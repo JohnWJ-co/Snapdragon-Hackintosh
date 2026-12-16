@@ -223,7 +223,7 @@ static __weak NSWindow *owner;
 static __weak CAMetalLayer *watched;
 static CGDirectDisplayID display;
 static bool ours = false, busy = false;
-static id tokens[6];
+static id tokens[7]; // Six lifecycle notifications plus the optional window update.
 static NSWindow *attached(NSApplication *app, CAMetalLayer *v) {
     if (!app || !v)
         return nil;
@@ -248,9 +248,18 @@ static CGDirectDisplayID builtin(NSWindow *w) {
 }
 
 static uint64_t observer = 0;
+// AppKit state is main-thread only. A renderer may consume one hint after
+// detachment, never a layer pointer. Each new decision supersedes old work.
+static uint64_t revision = 0;
+static std::atomic<uint64_t> drawHint{0};
+static void invalidateHints() {
+    ++revision;
+    drawHint.store(0);
+}
 static void forget() {
+    invalidateHints();
     ++observer;
-    for (unsigned j = 0; j < 6; j++) {
+    for (unsigned j = 0; j < sizeof(tokens) / sizeof(tokens[0]); j++) {
         id token = tokens[j];
         if (token)
             [[NSNotificationCenter defaultCenter] removeObserver:token];
@@ -261,6 +270,7 @@ static void forget() {
     ours = false;
 }
 static void withdraw(CAMetalLayer *v, State, bool terminal) {
+    invalidateHints();
     if (ours && v && v.wantsExtendedDynamicRangeContent) {
         bool ok = write(v, false);
         if (!ok && v == watched && v.wantsExtendedDynamicRangeContent) {
@@ -277,7 +287,8 @@ static void withdraw(CAMetalLayer *v, State, bool terminal) {
     if (terminal)
         forget();
 }
-static void step() {
+static void step(bool allowHint = true) {
+    invalidateHints();
     CAMetalLayer *v = watched;
     NSWindow *w = owner;
     NSApplication *app = runningApp();
@@ -312,6 +323,8 @@ static void step() {
     // windows. Never transfer an EDR request to another layer on this timer.
     if (!visible(v, w.contentView.layer)) {
         withdraw(v, Detached, false);
+        if (allowHint && watched == v && !w.attachedSheet)
+            drawHint.store(revision);
         return;
     }
     if (w.attachedSheet || !sizeOK(v)) {
@@ -344,12 +357,10 @@ static void step() {
         ours = true;
     }
 }
-static void tick() {
-    if (!onMain() || busy)
-        return;
+static void reconcile(bool allowHint) {
     busy = true;
     @try {
-        step();
+        step(allowHint);
     } @catch (NSException *) {
         @try {
             withdraw(watched, Failed, true);
@@ -359,6 +370,11 @@ static void tick() {
     } @finally {
         busy = false;
     }
+}
+static void tick() {
+    if (!onMain() || busy)
+        return;
+    reconcile(true);
     if (!watched) {
         forget();
         return;
@@ -368,6 +384,39 @@ static void tick() {
       if (token == observer)
           tick();
     });
+}
+// Wake the existing observer without starting a second periodic timer.
+// A render pass alone does not establish visibility or EDR ownership.
+static void galleryDraw(id<MTLDevice> device, uint32_t width, uint32_t height) {
+    auto token = drawHint.load();
+    if (!token || targetDevice.load() != (uintptr_t)(__bridge void *)device ||
+        dimensions.load() != ((uint64_t(width) << 32) | height) ||
+        !drawHint.compare_exchange_strong(token, 0))
+        return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (token == revision && !busy && watched && !ours && owner && (owner.keyWindow || owner.mainWindow))
+          reconcile(false);
+    });
+}
+static void windowUpdated() {
+    if (!onMain() || busy || !watched || !owner || !eligible())
+        return;
+    static uint64_t queued = 0;
+    @try {
+        if (queued == revision || (!ours && !drawHint.load()) ||
+            visible(watched, owner.contentView.layer) == ours)
+            return;
+        const auto token = revision;
+        queued = token;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (queued == token)
+              queued = 0;
+          if (token == revision && !busy && watched && owner && (owner.keyWindow || owner.mainWindow))
+              reconcile(true);
+        });
+    } @catch (NSException *) {
+        // The periodic check remains active if AppKit is changing the window.
+    }
 }
 static bool observe() {
     // Use public AppKit notification values from already-linked AppKit. Never
@@ -411,6 +460,18 @@ static bool observe() {
                                                           }];
         if (!tokens[i])
             return false;
+    }
+    // Optional on older AppKit versions. Only the gallery window can wake us.
+    void *slot = dlsym(RTLD_DEFAULT, "NSWindowDidUpdateNotification");
+    NSString *update = slot ? *(NSString * __unsafe_unretained *)slot : nil;
+    NSWindow *source = owner;
+    if (update.length && source) {
+        tokens[6] = [[NSNotificationCenter defaultCenter] addObserverForName:update
+                                                                     object:source
+                                                                      queue:nil
+                                                                 usingBlock:^(NSNotification *) {
+                                                                   windowUpdated();
+                                                                 }];
     }
     return true;
 }
@@ -611,7 +672,7 @@ static bool replaceGallery(CAMetalLayer *v, const Request &req, NSWindow *owner)
     return true;
 }
 static void attempt(Request req, unsigned trial);
-static void refresh(Request req, unsigned trial, uint64_t epoch) {
+static void refresh(Request req, unsigned trial, uint64_t epoch, bool early = false) {
     @autoreleasepool {
         @try {
             if (phase.load() != Changed || photos_policy::mode() != photos_policy::Mode::Photos ||
@@ -631,8 +692,12 @@ static void refresh(Request req, unsigned trial, uint64_t epoch) {
                     attempt(req, 0);
                 return;
             }
+            // Try a same-size replacement on the next main-queue turn.
+            // Preserve all four timed attempts if the transition is incomplete.
+            const bool defer = early && (dimensions.load() != ((uint64_t(req.width) << 32) | req.height) ||
+                                         visible(selected, window.contentView.layer));
             CAMetalLayer *found = nil;
-            auto roots = (app && app.active && !app.hidden) ? visibleRoots(app) : nil;
+            auto roots = (!defer && app && app.active && !app.hidden) ? visibleRoots(app) : nil;
             const unsigned n = match(roots, req, selected, &found);
 
             if (n == 1 && found) {
@@ -645,10 +710,11 @@ static void refresh(Request req, unsigned trial, uint64_t epoch) {
                     return;
                 }
             }
-            if (trial < 3) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (trial == 0 ? 130 : 380) * NSEC_PER_MSEC),
+            if (early || trial < 3) {
+                const int delay = early ? 80 : (trial == 0 ? 130 : 380);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC),
                                dispatch_get_main_queue(), ^{
-                                 refresh(req, trial + 1, epoch);
+                                 refresh(req, early ? 0 : trial + 1, epoch);
                                });
             } else {
                 pending = false;
@@ -714,8 +780,8 @@ static void schedule(id<MTLDevice> device, uint32_t width, uint32_t height) {
         if (prior == Changed && photos_policy::mode() == photos_policy::Mode::Photos &&
             targetDevice.load() == (uintptr_t)(__bridge void *)device && !pending.exchange(true)) {
             Request fresh{device, width, height};
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-              refresh(fresh, 0, epoch);
+            dispatch_async(dispatch_get_main_queue(), ^{
+              refresh(fresh, 0, epoch, true);
             });
         }
         return;

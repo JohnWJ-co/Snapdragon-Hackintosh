@@ -26,6 +26,8 @@ Closing the window clears the gallery state. After resizing, the original layer 
 
 A frame awaiting writeback cannot be reused. Main and submit threads reject this conflict immediately. Other threads may wait up to 350 ms. Aborted writes are quarantined before their reservations are released. Each XR intermediate surface is capped at 128 MiB. Each command buffer can retain at most 128 MiB of XR copy staging in total. Concurrent surfaces and command buffers have separate limits.
 
+When returning to the library from the sidebar, a window update or a matching FP16 draw can trigger an earlier check. Only the main thread can revalidate layer ownership and restore EDR. Duplicate notifications coalesce and stale callbacks expire. If the previous layer has detached, the plugin tries a same-size replacement early and keeps the original timed retries.
+
 ## Validation
 
 Run `bash tools/stage4-native-metal/photos/test.sh` from the repository root on an Apple Silicon Mac with the macOS 27 SDK. The ASan and UBSan tests cover concurrent first queries, cancelled writes, pixel conversion, repeated layer replacement and IOSurface publication without installing the plugin.

@@ -37,6 +37,22 @@ int main() {
         dimensions.store((uint64_t(req.width) << 32) | req.height);
         targetDevice.store((uintptr_t)(__bridge void *)device);
         phase.store(Changed);
+        // A renderer can wake only the matching detached gallery once.
+        edr::invalidateHints();
+        const auto token = edr::revision;
+        edr::drawHint.store(token);
+        edr::galleryDraw(nil, 240, 96);
+        edr::galleryDraw(device, 240, 97);
+        assert(edr::drawHint.load() == token);
+        dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t) {
+          edr::galleryDraw(device, 240, 96);
+        });
+        assert(!edr::drawHint.load());
+        edr::forget();
+        assert(edr::revision != token);
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        assert(!edr::watched && !edr::ours && !edr::busy);
+
         auto parent = [CALayer layer];
         parent.frame = CGRectMake(0, 0, 120, 48);
         auto old = makeLayer(device), next = makeLayer(device), other = makeLayer(device);
