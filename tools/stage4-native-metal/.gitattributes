@@ -1,0 +1,6 @@
+build-bundle-on-mac.sh text eol=lf
+photos/*.patch text eol=lf
+photos/*.sh text eol=lf
+photos/*.hpp text eol=lf
+photos/*.mm text eol=lf
+photos/*.cpp text eol=lf

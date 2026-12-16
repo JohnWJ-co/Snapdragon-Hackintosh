@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#include <mach-o/dyld.h>
+#include <sys/sysctl.h>
+#include <dlfcn.h>
+#include <cstring>
+#include <atomic>
+#include "Receipt.hpp"
+
+namespace photos_policy {
+constexpr uint32_t adrenoX185 = 0x43050c01u;
+enum class Mode { Original, Consumer, Photos };
+
+// Cache successful validation per device. Concurrent first callers use
+// independent scratch textures. A recursive query must not start another probe.
+class Capability {
+    std::atomic<bool> verified{false};
+    static bool &probing() {
+        static thread_local bool active = false;
+        return active;
+    }
+
+  public:
+    template <class Probe> bool query(Probe probe) {
+        if (verified.load(std::memory_order_acquire))
+            return true;
+        if (probing())
+            return false;
+        struct Guard {
+            Guard() { probing() = true; }
+            ~Guard() { probing() = false; }
+        } guard;
+        if (probe())
+            verified.store(true, std::memory_order_release);
+        return verified.load(std::memory_order_acquire);
+    }
+};
+
+// Permit a single known system build. No per-machine identity, global
+// preferences, filesystem markers or process environment overrides.
+static inline Mode select(const char *process, const char *path, const char *bundle, const char *build) {
+    if (!process || !path || !build || strcmp(build, "26C60"))
+        return Mode::Original;
+    if (!strcmp(process, "Photos") && bundle && !strcmp(bundle, "com.apple.Photos") &&
+        !strcmp(path, "/System/Applications/Photos.app/Contents/MacOS/Photos"))
+        return Mode::Photos;
+    if (!strcmp(process, "WindowServer") &&
+        (!strcmp(path,
+                 "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer") ||
+         !strcmp(path, "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer")))
+        return Mode::Consumer;
+    return Mode::Original;
+}
+static inline Mode mode() {
+    static const Mode m = [] {
+        const char *name = getprogname();
+        if (!name || (strcmp(name, "Photos") && strcmp(name, "WindowServer")))
+            return Mode::Original;
+        char path[4096], build[64] = {};
+        uint32_t n = sizeof path;
+        size_t len = sizeof build;
+        if (_NSGetExecutablePath(path, &n) || sysctlbyname("kern.osversion", build, &len, nullptr, 0))
+            return Mode::Original;
+        return select(name, path,
+                      !strcmp(name, "Photos") ? NSBundle.mainBundle.bundleIdentifier.UTF8String : nullptr,
+                      build);
+    }();
+    return m;
+}
+static inline bool permitted() {
+    return mode() == Mode::Photos;
+}
+static inline bool wsEnabled() {
+    return mode() == Mode::Consumer;
+}
+static inline bool localXR() {
+    return permitted() || wsEnabled();
+}
+static inline bool isPacked(uint32_t cc) {
+    return cc == 0x26773461u || cc == 0x26773372u;
+}
+static inline bool fromCoreAnimation(const void *ret) {
+    Dl_info info{};
+    if (!ret || !dladdr(ret, &info) || !info.dli_fname)
+        return false;
+    return !strcmp(info.dli_fname, "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore") ||
+           !strcmp(info.dli_fname, "/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
+}
+static bool matches(IOSurfaceRef s, uint32_t f) {
+    return s && photos_receipt::linearGeometry(s, IOSurfaceGetBytesPerRow(s), f);
+}
+static bool publish(IOSurfaceRef s, uint32_t f, uint32_t seed, bool ownProbe = false) {
+    return (permitted() || (ownProbe && wsEnabled())) && s &&
+           photos_receipt::publishLinear(s, IOSurfaceGetBytesPerRow(s), f, seed);
+}
+static bool canRead(IOSurfaceRef s, uint32_t f) {
+    uint32_t seed;
+    uint64_t generation;
+    return wsEnabled() && s &&
+           photos_receipt::acceptLinear(s, IOSurfaceGetBytesPerRow(s), f, seed, generation);
+}
+static bool coreImageName(NSString *name) {
+    return [name hasPrefix:@"ci"] || [name hasPrefix:@"_ci_"] || [name hasPrefix:@"__ci_"];
+}
+} // namespace photos_policy

@@ -1,0 +1,1327 @@
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -4,6 +4,8 @@
+ // and C++ `pm4-a740` + `compiler-shim`. Strictly ZERO Vulkan / Turnip / legacy translation linkage.
+
+ #import <Foundation/Foundation.h>
++#include "photos/Gallery.hpp"
++#include "photos/Ticket.hpp"
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurface.h>
+ #include <CommonCrypto/CommonDigest.h>
+@@ -2171,6 +2173,7 @@
+     kNMV2ShadowAccessShadowWrite = 1u << 1,
+     kNMV2ShadowAccessDirectRead  = 1u << 2,
+     kNMV2ShadowAccessDirectWrite = 1u << 3,
++    kNMV2ShadowAccessReceiptView = 1u << 4,
+ };
+
+ struct NMV2DirectAccessRecord {
+@@ -2237,6 +2240,11 @@
+     NSUInteger _slice;
+     size_t _origBpr;
+     size_t _planeHeight;
++    std::atomic<bool> _xrCAClient;
++    photos_store::Ticket _xrWrite;
++    uint32_t _xrFmt;             // 0 = normal byte-for-byte shadow
++    uint64_t _xrGeneration;     // last successful packed -> FP16 upload
++    uint32_t _xrWidth;
+     size_t _lastRowCopyBytes;     // Verified copyable bytes on final row (<= _origBpr)
+     uint32_t _shadowBpr;          // (origBpr + 63) & ~63
+     uint64_t _shadowViewBytes;    // shadowBpr * planeHeight (exact, NOT page-rounded!)
+@@ -2280,11 +2288,13 @@
+     NMV2PhysRange range;                 // always valid (byteExtent > 0)
+     NmV2ResourceInfo directToken;        // valid when shadowRoot == nil
+     BOOL isWrite;
++    bool receiptView=false;
+ };
+
+ @interface NMV2ShadowSyncEntry : NSObject {
+ @public
+     NMV2IoSurfaceShadowRoot *_root;
++    BOOL _xrBeganWrite;
+     uint32_t _accessFlags; // bitwise OR of NMV2ShadowAccessFlags
+     std::vector<NmV2ResourceInfo> _directTokens;
+ }
+@@ -2460,6 +2470,7 @@
+     std::atomic<uint64_t> _diagShadowWritebackCount;
+     std::atomic<uint64_t> _diagInlineSubmitCount;
+     std::atomic<uint64_t> _pressureCheckCounter;
++    photos_policy::Capability _photosXR;
+     std::atomic<uint64_t> _diagQueuedSubmitCount;
+     std::atomic<bool> _baseLimitsFilled;
+     NMV2Lock _volatileResourcesLock;
+@@ -2587,6 +2598,8 @@
+                                                    plane:(NSUInteger)plane
+                                                    slice:(NSUInteger)slice
+                                                  origBpr:(size_t)origBpr
++                                                xrFormat:(uint32_t)xrFmt
++                                                 xrWidth:(uint32_t)xrWidth
+                                              planeHeight:(size_t)planeHeight
+                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
+                                                    outRc:(int32_t *)outRc;
+@@ -2636,6 +2649,7 @@
+                             fence:(uint64_t)fenceValue;
+ - (void)_releaseShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)entries;
+ - (BOOL)_prepareShadowEntriesForSubmit:(NSArray<NMV2ShadowSyncEntry *> *)entries
++                              xrOwner:(uintptr_t)xrOwner
+                      selfDirectLeaseId:(uint64_t)selfDirectLeaseId
+                               outError:(NSError **)outErr;
+ - (BOOL)_finalizeShadowEntriesAfterRetire:(NSArray<NMV2ShadowSyncEntry *> *)entries
+@@ -6333,6 +6347,8 @@
+                                                    plane:(NSUInteger)plane
+                                                    slice:(NSUInteger)slice
+                                                  origBpr:(size_t)origBpr
++                                                xrFormat:(uint32_t)xrFmt
++                                                 xrWidth:(uint32_t)xrWidth
+                                              planeHeight:(size_t)planeHeight
+                                         lastRowCopyBytes:(size_t)lastRowCopyBytes
+                                                    outRc:(int32_t *)outRc {
+@@ -6349,7 +6365,12 @@
+         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+         return nil;
+     }
+-    const uint64_t shadowBpr64 = ((uint64_t)origBpr + 63ULL) & ~63ULL;
++    if (xrFmt && !photos_receipt::fitsShadow(xrWidth,planeHeight)) {
++        if (outRc) *outRc=NM_V2_ERR_UNSUPPORTED;
++        return nil;
++    }
++    // Storage extent and FP16 render extent differ for 32-bit XR.
++    const uint64_t shadowBpr64 = ((xrFmt ? (uint64_t)xrWidth*8ULL : (uint64_t)origBpr) + 63ULL) & ~63ULL;
+     if (shadowBpr64 == 0ULL || shadowBpr64 > UINT32_MAX ||
+         (uint64_t)planeHeight > (UINT64_MAX - 4095ULL) / shadowBpr64) {
+         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+@@ -6393,6 +6414,7 @@
+             if (sameSurface &&
+                 r->_physRange.relOffset == physRange.relOffset &&
+                 r->_physRange.byteExtent == physRange.byteExtent &&
++                r->_xrFmt == xrFmt && r->_xrWidth == xrWidth &&
+                 r->_origBpr == origBpr &&
+                 r->_planeHeight == planeHeight &&
+                 r->_lastRowCopyBytes == lastRowCopyBytes) {
+@@ -6426,6 +6448,8 @@
+         placeholder->_physRange = physRange;
+         placeholder->_plane = plane;
+         placeholder->_slice = slice;
++        placeholder->_xrFmt = xrFmt;
++        placeholder->_xrWidth = xrWidth;
+         placeholder->_origBpr = origBpr;
+         placeholder->_planeHeight = planeHeight;
+         placeholder->_lastRowCopyBytes = lastRowCopyBytes;
+@@ -7227,8 +7251,19 @@
+     [self _endInFlightDirectLease:leaseId fenceRetired:NO];
+ }
+
++- (void)_cancelUnfinishedXRWrites:(NSArray<NMV2ShadowSyncEntry *> *)entries {
++    // Drop failed writes before unlocking reservations or quarantining roots.
++    // Never acquire the ticket mutex while holding the shadow condition lock.
++    for (NMV2ShadowSyncEntry *e in entries) {
++        if (!e || !e->_xrBeganWrite) continue;
++        e->_xrBeganWrite = NO;
++        e->_root->_xrWrite.cancelUnfinished();
++    }
++}
++
+ - (void)_releaseShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)entries {
+     if (!entries || entries.count == 0 || !_shadowCond) return;
++    [self _cancelUnfinishedXRWrites:entries];
+     __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IoSurfaceShadowRoot *> *toReap = nil;
+     [_shadowCond lock];
+     for (NMV2ShadowSyncEntry *e in entries) {
+@@ -7251,6 +7286,7 @@
+ }
+
+ - (BOOL)_prepareShadowEntriesForSubmit:(NSArray<NMV2ShadowSyncEntry *> *)entries
++                              xrOwner:(uintptr_t)xrOwner
+                      selfDirectLeaseId:(uint64_t)selfDirectLeaseId
+                               outError:(NSError **)outErr {
+     if (!entries || entries.count == 0) return YES;
+@@ -7262,6 +7298,21 @@
+     for (NMV2ShadowSyncEntry *e in entries) {
+         NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
+         if (!r) continue;
++        const bool wireReader=(e->_accessFlags & kNMV2ShadowAccessReceiptView)!=0;
++        if(wireReader && (e->_accessFlags!=(kNMV2ShadowAccessShadowRead|kNMV2ShadowAccessReceiptView) ||
++             !e->_directTokens.empty() || !photos_receipt::known(r->_xrFmt) || r->_physRange.relOffset ||
++             photos_policy::mode()!=photos_policy::Mode::Consumer)){
++            if(outErr)*outErr=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR consumer requires nonaliased read-only access");
++            return NO;
++        }
++        if(r->_xrWrite.stage.load()!=photos_store::None) {
++            if(!r->_xrWrite.same(r->_xrFmt) || !r->_xrWrite.begin(r->_iosurface,r->_origBpr,xrOwner,e->_accessFlags==kNMV2ShadowAccessShadowWrite && e->_directTokens.empty())){
++                if(outErr)*outErr=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR requires a new write-only frame with verified owner");
++                return NO;
++            }
++            e->_xrBeganWrite = YES;
++            continue;
++        }
+         if ((e->_accessFlags & (kNMV2ShadowAccessShadowRead | kNMV2ShadowAccessShadowWrite)) != 0u) {
+             // #510 P1 #4/#7/#8/#9/#12 + F2/F3: Hold whole-root CPU cache scope across BOTH
+             // `prepare_cpu_read` AND IOSurface read -> shadow upload copy!
+@@ -7288,9 +7339,19 @@
+                 if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"IOSurfaceLock(RO) failed during shadow upload");
+                 return NO;
+             }
++            uint32_t wireSeed=0;
++            uint64_t wireGeneration=0;
++            if(wireReader && (hasDirectAlias ||
++                !photos_receipt::verifyRead(r->_iosurface,r->_origBpr,r->_xrFmt,wireSeed,wireGeneration) || wireSeed!=curSeed)){
++                IOSurfaceUnlock(r->_iosurface,kIOSurfaceLockReadOnly,nullptr);
++                [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
++                if(outErr)*outErr=nm_make_error(NM_V2_ERR_BACKEND,@"XR consumer rejected alias or expired receipt");
++                return NO;
++            }
+             BOOL needsUpload = NO;
+             [_shadowCond lock];
+-            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias;
++            needsUpload = !r->_shadowHasValidData || (curSeed != r->_lastSyncedSeed) || hasDirectAlias ||
++                          (wireReader && wireGeneration!=r->_xrGeneration);
+             [_shadowCond unlock];
+             BOOL copyOk = YES;
+             if (needsUpload) {
+@@ -7303,7 +7364,11 @@
+                 } else {
+                     const uint8_t *srcBase = (const uint8_t *)surfBase + r->_physRange.relOffset;
+                     uint8_t *dstBase = (uint8_t *)r->_res.cpu_ptr;
+-                    for (size_t y = 0; y < r->_planeHeight; ++y) {
++                    if (r->_xrFmt) {
++                        copyOk = photos_pixels::convert(r->_xrFmt, false, r->_xrWidth, r->_planeHeight,
++                            srcBase, r->_origBpr, r->_physRange.byteExtent,
++                            dstBase, r->_shadowBpr, r->_shadowViewBytes);
++                    } else for (size_t y = 0; y < r->_planeHeight; ++y) {
+                         const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
+                         uint8_t *dstRow = dstBase + y * (size_t)r->_shadowBpr;
+                         memcpy(dstRow, srcBase + y * r->_origBpr, rowCopy);
+@@ -7312,6 +7377,12 @@
+                         }
+                     }
+                 }
++            }
++            if(wireReader){
++                uint32_t checkSeed=0;
++                uint64_t checkGeneration=0;
++                if(!photos_receipt::verifyRead(r->_iosurface,r->_origBpr,r->_xrFmt,checkSeed,checkGeneration) ||
++                   checkSeed!=wireSeed || checkGeneration!=wireGeneration)copyOk=NO;
+             }
+             const IOReturn unlockRc = IOSurfaceUnlock(r->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+             [self _endDirectCpuCacheScope:upScope writeRanges:{} writeExtraTokens:{}];
+@@ -7333,6 +7404,7 @@
+                     return NO;
+                 }
+                 [_shadowCond lock];
++                if (wireReader) r->_xrGeneration = wireGeneration;
+                 r->_lastSyncedSeed = curSeed;
+                 r->_shadowHasValidData = YES;
+                 [_shadowCond unlock];
+@@ -7383,6 +7455,7 @@
+         for (NMV2ShadowSyncEntry *e in entries) {
+             if (e && e->_root) [faultedRoots addObject:e->_root];
+         }
++        [self _cancelUnfinishedXRWrites:entries];
+         [self _markShadowRootsFaulted:faultedRoots];
+         if (outErr) *outErr = nm_make_error(NM_V2_ERR_TIMEOUT, @"unretired GPU fence faulted shadow IOSurface BO");
+         return NO;
+@@ -7401,6 +7474,8 @@
+         return YES;
+     }
+
++    __strong id<MTLDevice> galleryDevice=nil;
++    uint32_t galleryWidth=0,galleryHeight=0;
+     NSError *firstErr = nil;
+     for (NMV2ShadowSyncEntry *e in entries) {
+         NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
+@@ -7468,6 +7543,20 @@
+             // #510 F2/F3: Hold whole-root CPU cache scope across prepare_cpu_read of direct aliases,
+             // IOSurface writeback copy, AND `mark_cpu_written` so concurrent GPU writes on another
+             // plane of the same root BO can never race `GpuDirty`/`CpuDirty` transitions!
++            if(r->_xrWrite.stage.load()==photos_store::Private){
++                const bool held=!firstErr && r->_xrWrite.same(r->_xrFmt) &&
++                    r->_xrWrite.quantize(r->_res.cpu_ptr,r->_xrWidth,r->_planeHeight,
++                                                r->_shadowBpr,r->_shadowViewBytes) &&
++                    nm_v2_resource_mark_cpu_written(_dev,r->_res.token_id,r->_res.token_generation,
++                        r->_res.token_kind,r->_res.token_flags)==NM_V2_OK &&
++                    r->_xrWrite.storedLocal(r->_iosurface);
++                if(!held){
++                    r->_xrWrite.deny("deny-intermediate");
++                    if(!firstErr)firstErr=nm_make_error(NM_V2_ERR_BACKEND,@"XR intermediate packing failed");
++                }
++                continue;
++            }
++            BOOL writeAlias=NO;
+             NMV2DirectRootCpuScope wbScope{};
+             const int32_t wbScopeRc = [self _beginDirectCpuCacheScopeForRanges:{r->_physRange}
+                                                                    extraTokens:{}
+@@ -7475,7 +7564,7 @@
+                                                                     isCpuWrite:YES
+                                                               doPrepareCpuRead:YES
+                                                                       outScope:&wbScope
+-                                                                   outHasAlias:nullptr];
++                                                                   outHasAlias:&writeAlias];
+             if (wbScopeRc != NM_V2_OK) {
+                 [_shadowCond lock];
+                 r->_shadowHasValidData = NO;
+@@ -7483,7 +7572,16 @@
+                 if (!firstErr) firstErr = nm_make_error(wbScopeRc, @"whole-root cache scope failed during shadow writeback");
+                 continue;
+             }
+-            if (IOSurfaceLock(r->_iosurface, 0, nullptr) != kIOReturnSuccess) {
++            if(r->_xrWrite.stage.load()!=photos_store::None && (firstErr || writeAlias ||
++               IOSurfaceGetSeed(r->_iosurface)!=r->_xrWrite.seed)){
++                [self _endDirectCpuCacheScope:wbScope writeRanges:{} writeExtraTokens:{}];
++                r->_xrWrite.deny("deny-prelock");
++                if(!firstErr)firstErr=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR alias or invalid seed");
++                continue;
++            }
++            const auto originalSeed = r->_xrWrite.stage.load()!=photos_store::None ? IOSurfaceGetSeed(r->_iosurface) : 0u;
++            uint32_t lockedSeed=0;
++            if (IOSurfaceLock(r->_iosurface, 0, &lockedSeed) != kIOReturnSuccess) {
+                 [self _endDirectCpuCacheScope:wbScope writeRanges:{} writeExtraTokens:{}];
+                 [_shadowCond lock];
+                 r->_shadowHasValidData = NO;
+@@ -7494,18 +7592,45 @@
+             void *surfBase = IOSurfaceGetBaseAddress(r->_iosurface);
+             const size_t allocSize = IOSurfaceGetAllocSize(r->_iosurface);
+             BOOL wbCopyOk = NO;
+-            if (surfBase && r->_physRange.relOffset <= (uint64_t)allocSize &&
++            const bool hasLease=r->_xrWrite.stage.load()!=photos_store::None;
++            const auto afterLock=hasLease ? IOSurfaceGetSeed(r->_iosurface) : 0u;
++            const bool validTicket=!hasLease ||
++                (r->_xrWrite.stage.load()==photos_store::Write && !firstErr && originalSeed==r->_xrWrite.seed &&
++                 lockedSeed==uint32_t(originalSeed+1u) && afterLock==lockedSeed &&
++                 r->_xrWrite.same(r->_xrFmt) && !r->_physRange.relOffset &&
++                 photos_receipt::geometry(r->_iosurface,r->_origBpr,r->_xrFmt));
++            if (validTicket && surfBase && r->_physRange.relOffset <= (uint64_t)allocSize &&
+                 r->_physRange.byteExtent <= (uint64_t)allocSize - r->_physRange.relOffset) {
+                 const uint8_t *srcBase = (const uint8_t *)r->_res.cpu_ptr;
+                 uint8_t *dstBase = (uint8_t *)surfBase + r->_physRange.relOffset;
+-                for (size_t y = 0; y < r->_planeHeight; ++y) {
+-                    const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
+-                    memcpy(dstBase + y * r->_origBpr, srcBase + y * (size_t)r->_shadowBpr, rowCopy);
++                if (r->_xrFmt) {
++                    // Only the validated Photos 554 client Store may use vector packing.
++                    // Fence retirement, IOSurface lock, seed and publication remain unchanged.
++                    const bool packLinear = hasLease && r->_xrFmt==554 &&
++                        r->_xrWrite.clientWrite.load() && photos_policy::mode()==photos_policy::Mode::Photos;
++                    if(packLinear){
++                        wbCopyOk = photos_pixels::convert<true>(554, true, r->_xrWidth, r->_planeHeight,
++                            srcBase, r->_shadowBpr, r->_shadowViewBytes,
++                            dstBase, r->_origBpr, r->_physRange.byteExtent);
++                    } else {
++                        wbCopyOk = photos_pixels::convert(r->_xrFmt, true, r->_xrWidth, r->_planeHeight,
++                                srcBase, r->_shadowBpr, r->_shadowViewBytes,
++                                dstBase, r->_origBpr, r->_physRange.byteExtent);
++                    }
++                } else {
++                    for (size_t y = 0; y < r->_planeHeight; ++y) {
++                        const size_t rowCopy = (y + 1u < r->_planeHeight) ? r->_origBpr : r->_lastRowCopyBytes;
++                        memcpy(dstBase + y * r->_origBpr, srcBase + y * (size_t)r->_shadowBpr, rowCopy);
++                    }
++                    wbCopyOk = YES;
+                 }
+-                wbCopyOk = YES;
+             }
+             uint32_t seedAfter = 0u;
+             const IOReturn unlockRc = IOSurfaceUnlock(r->_iosurface, 0, &seedAfter);
++            if(hasLease){
++                if(seedAfter!=lockedSeed || IOSurfaceGetSeed(r->_iosurface)!=seedAfter) wbCopyOk=NO;
++                if(!wbCopyOk || unlockRc!=kIOReturnSuccess)r->_xrWrite.deny("deny-copy");
++            }
+             if (!wbCopyOk || unlockRc != kIOReturnSuccess) {
+                 [self _endDirectCpuCacheScope:wbScope writeRanges:{} writeExtraTokens:{}];
+                 [_shadowCond lock];
+@@ -7516,16 +7641,31 @@
+             }
+             [_shadowCond lock];
+             r->_lastSyncedSeed = seedAfter;
+-            r->_shadowHasValidData = YES;
++            // An XR store is a quantization boundary. The FP16 values that produced
++            // the packed destination (notably BGR10_XR alpha) are not valid samples.
++            // Invalidate even if the IOSurface seed has not moved. The next read
++            // reservation decodes the committed packed surface via the cache path.
++            r->_shadowHasValidData = (r->_xrFmt == 0);
+             r->_directNeedsCpuClean = YES;
+             [_shadowCond unlock];
++            if(r->_xrFmt && !hasLease && photos_policy::permitted() &&
++               !photos_policy::publish(r->_iosurface,r->_xrFmt,seedAfter) && !firstErr)
++                firstErr=nm_make_error(NM_V2_ERR_BACKEND,@"XR linear publication failed");
+             _diagShadowWritebackCount.fetch_add(1ULL, std::memory_order_relaxed);
+             [self _endDirectCpuCacheScope:wbScope writeRanges:{r->_physRange} writeExtraTokens:{}];
++            const bool galleryEligible=r->_xrFmt==554 && r->_xrCAClient.load() && r->_xrWrite.clientWrite.load();
++            if(!firstErr && r->_xrWrite.stage.load()!=photos_store::None &&
++               !r->_xrWrite.finish(r->_iosurface,r->_origBpr,seedAfter))
++                firstErr=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR failed to publish a validated store");
++            if(!firstErr && galleryEligible && r->_xrWrite.stage.load()==photos_store::Delivered){
++                galleryDevice=r->_device;galleryWidth=r->_xrWidth;galleryHeight=uint32_t(r->_planeHeight);
++            }
+         }
+     }
+
+     // Always release ALL reservations BEFORE signaling events, presenting drawables, or calling handlers!
+     [self _releaseShadowReservationsForEntries:entries];
++    if(!firstErr && galleryDevice)photos_gallery::schedule(galleryDevice,galleryWidth,galleryHeight);
+     if (firstErr) {
+         if (outErr) *outErr = firstErr;
+         return NO;
+@@ -8471,6 +8611,8 @@
+     NmV2ResourceInfo _plane1Res; // Non-zero for bi-planar YCbCr (420v/420f/P010) plane 1 view
+     MTLTextureDescriptor *_desc;
+     NMV2Buffer *_parentBuffer; // Non-nil when aliasing a parent NMV2Buffer (#179.4)
++    bool _xrReceiptView; // per import, not shared with a local owner of the same root
++    bool _galleryOpaque;
+     NMV2Texture *_parentTexture; // Non-nil for texture views (Layer 6B)
+     NMV2Heap *_heap; // Non-nil when sub-allocated from NMV2Heap (Layer 6C)
+     NSUInteger _heapOffset;
+@@ -9701,6 +9843,7 @@
+     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
+     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
+     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
++    photos_receipt::StagingBudget _xrStaging;
+     NSMutableArray *_retainedObjects;
+     uintptr_t _retainedRecent[64];
+     id _x1eVideoLease;
+@@ -10297,7 +10440,7 @@
+     // Plane 0 (shadow OR direct)
+     if (tex->_iosurfaceShadowRoot) {
+         out.push_back(NMV2CmdPhysAccess{
+-            tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite});
++            tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite, tex->_xrReceiptView});
+     } else {
+         NMV2PhysRange pr{};
+         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
+@@ -12017,7 +12160,11 @@
+     if (_parentTexture) return [_parentTexture _effectiveIoSurface];
+     return nullptr;
+ }
+-- (IOSurfaceRef)iosurface { return _iosurface; }
++- (IOSurfaceRef)iosurface {
++    if (_iosurfaceShadowRoot && _iosurfaceShadowRoot->_xrFmt && _desc.storageMode==MTLStorageModePrivate)
++        return nullptr;
++    return _iosurface;
++}
+ - (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+ - (NSUInteger)bufferOffset { return _bufferOffset; }
+ - (NSUInteger)bufferBytesPerRow { return _iosurfaceShadowRoot ? _iosurfaceShadowRoot->_origBpr : (_isBufferShadow ? _bufShadowOrigBpr : _bytesPerRow); }
+@@ -12599,6 +12746,8 @@
+             withBytes:(const void *)pixelBytes
+           bytesPerRow:(NSUInteger)bytesPerRow
+         bytesPerImage:(NSUInteger)bytesPerImage {
++    if (_iosurfaceShadowRoot && _iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None)return;
++    if (_xrReceiptView)return;
+     if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
+         return;
+     }
+@@ -12688,6 +12837,8 @@
+     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     NMV2FormatBlockInfo bi{};
+     if (!nm_v2_get_format_block_info(fmt, &bi)) return;
++    if (_iosurfaceShadowRoot && _iosurfaceShadowRoot->_xrFmt)
++        bi.bytesPerBlock = (uint32_t)photos_pixels::bytes(_iosurfaceShadowRoot->_xrFmt);
+     if (!nm_v2_validate_block_region(region.origin.x, region.origin.y,
+                                      region.size.width, region.size.height, lw, lh, bi) ||
+         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
+@@ -12838,6 +12989,8 @@
+       fromRegion:(MTLRegion)region
+      mipmapLevel:(NSUInteger)level
+            slice:(NSUInteger)slice {
++    if (_iosurfaceShadowRoot && _iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None)return;
++    if (_xrReceiptView)return;
+     if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1)) {
+         return;
+     }
+@@ -12857,6 +13010,8 @@
+     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     NMV2FormatBlockInfo bi{};
+     if (!nm_v2_get_format_block_info(fmt, &bi)) return;
++    if (_iosurfaceShadowRoot && _iosurfaceShadowRoot->_xrFmt)
++        bi.bytesPerBlock = (uint32_t)photos_pixels::bytes(_iosurfaceShadowRoot->_xrFmt);
+     if (!nm_v2_validate_block_region(region.origin.x, region.origin.y,
+                                      region.size.width, region.size.height, lw, lh, bi) ||
+         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
+@@ -13046,7 +13201,15 @@
+          (uint64_t)pixelFormat == 252ULL /* MTLPixelFormatDepth32Float */ &&
+          parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+          _layout == NM_LAYOUT_TILED_6_3);
+-    const uint16_t viewFmt = isX32Stencil8View
++    // A checked slice of identical XR storage shares the same reservation root.
++    // Reject aliases to RGBA16Float or to the companion transfer function: the
++    // hardware view sees decoded floats and cannot reinterpret packed bits.
++    if (_iosurfaceShadowRoot && _iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None)return nil;
++    const bool parentXR = _iosurfaceShadowRoot && _iosurfaceShadowRoot->_xrFmt;
++    if (parentXR && (pixelFormat != _desc.pixelFormat || textureType != MTLTextureType2D ||
++        levelRange.location || sliceRange.location || levelRange.length!=1 ||
++        sliceRange.length!=1)) return nil;
++    const uint16_t viewFmt = parentXR ? parentFmt : isX32Stencil8View
+         ? (uint16_t)NM_FMT_STENCIL8
+         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
+                           : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat));
+@@ -13251,6 +13414,7 @@
+     view->_nmPixelFormat = viewFmt;
+     view->_layout = _layout;
+     view->_hwSampleCount = nm_v2_tex_hw_sample_count(self);
++    view->_xrReceiptView = _xrReceiptView;
+     view->_gpuReadOnly = _gpuReadOnly;
+     view->_isImmutableGpuRo = _isImmutableGpuRo;
+
+@@ -15575,7 +15739,13 @@
+             return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+         }();
+         id<MTLDevice> airDev = fn->_device;
+-        if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
++        // The Photos renderer passes GPU resource IDs in argument buffers.
++        // Leave the publicly advertised feature tier unchanged.
++        // Do not switch an already compiled pipeline when the gallery comes and goes.
++        const bool photosHandles = st->_devInfo.chip_id==photos_policy::adrenoX185 &&
++                                   !fn->_isOpenCL && photos_policy::permitted();
++        if (photosHandles || sTier2ArgbufEnv ||
++            (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
+             req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+         }
+         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
+@@ -17273,6 +17443,55 @@
+                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"MTLLibrary error"}];
+ }
+
++
++static inline Class nm_v2_device_superclass(void);
++namespace photos_policy {
++// Resolve only on the original library and device, without mutating the
++// published function dictionary while concurrent clients are enumerating it.
++// Use the same data-library constructor as the stock stitching implementation.
++// A compatibility lookup must never substitute a similarly named function.
++static NMV2Function *lookupFunction(NMV2Library *lib, NSString* key) {
++    if(!lib || !key.length || !permitted())return nil;
++    id<MTLDevice> device=lib->_device;
++    if(!device)return nil;
++    id<MTLLibrary> source=nil;
++    NMV2_LOCK_RAW(lib->_appleLibLock){source=lib->_appleLibrary;}
++    // No recursive call to NMV2Library. Only ask the original Metal data library.
++    if(!source){
++        NSData *bytes=lib->_metallibData;
++        if(!bytes.length){return nil;}
++        SEL sel=@selector(newLibraryWithData:error:);
++        Class supClass=nm_v2_device_superclass();
++        if(!supClass||!class_respondsToSelector(supClass,sel)||
++                ![device isKindOfClass:supClass]){return nil;}
++        dispatch_data_t dd=dispatch_data_create(bytes.bytes,bytes.length,
++             dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{(void)bytes;});
++        if(!dd){return nil;}
++        NSError *err=nil;
++        struct objc_super sup={device,supClass};
++        source=CFBridgingRelease(((void *(*)(struct objc_super*,SEL,dispatch_data_t,NSError**))
++                objc_msgSendSuper)(&sup,sel,dd,&err));
++        if(!source){return nil;}
++    }
++    if([source isKindOfClass:[NMV2Library class]]||
++       ![source respondsToSelector:@selector(newFunctionWithName:)] ||
++       source.device!=device){return nil;}
++    id<MTLFunction> original=[source newFunctionWithName:key];
++    if(!original){return nil;}
++    if(![original.name isEqualToString:key]||original.device!=device){return nil;}
++    SEL wrap=sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:");
++    if(![device respondsToSelector:wrap]){return nil;}
++    id wrapped=((id(*)(id,SEL,id,MTLFunctionType,const char*))objc_msgSend)(
++         device,wrap,original,original.functionType,"NMV2Library.photosLookup");
++    if(![wrapped isKindOfClass:[NMV2Function class]]){return nil;}
++    NMV2Function* p=(NMV2Function*)wrapped;
++    if(p->_device!=device || ![p->_name isEqualToString:key] ||
++       p->_functionType!=original.functionType || !p->_metallibData.length){return nil;}
++    // Caller applies the original function constant snapshot exactly once.
++
++    return p;
++}
++}
+ @implementation NMV2Library
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLLibrary"; }
+ // A fresh clone of the cached compile for `cacheKey`, or nil.
+@@ -17333,7 +17552,10 @@
+     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
+     if (!functionName) return nil;
+     NMV2Function *proto = _functions[functionName];
+-    if (!proto && _appleLibrary && [_appleLibrary respondsToSelector:@selector(newFunctionWithName:)]) {
++    if (!proto && photos_policy::permitted() && photos_policy::coreImageName(functionName) &&
++        nm_v2_state(_device) && nm_v2_state(_device)->_devInfo.chip_id==photos_policy::adrenoX185) {
++        proto=photos_policy::lookupFunction(self,functionName);
++    }else if (!proto && _appleLibrary && [_appleLibrary respondsToSelector:@selector(newFunctionWithName:)]) {
+         id appleFn = ((id (*)(id, SEL, NSString *))objc_msgSend)(_appleLibrary, @selector(newFunctionWithName:), functionName);
+         if (appleFn && [_device respondsToSelector:sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:")]) {
+             id<MTLFunction> wrapped = ((id (*)(id, SEL, id, MTLFunctionType, const char *))objc_msgSend)(
+@@ -18797,6 +19019,13 @@
+                     }
+                 }
+             }
++            if(hasShadow && !cb->_waitFlagAtCommit && !cb->_error){
++                for(NMV2ShadowSyncEntry *e in cb->_curBatchShadowSyncs){
++                    if(e && e->_root && e->_root->_xrWrite.stage.load()==photos_store::Clear &&
++                       e->_accessFlags==kNMV2ShadowAccessShadowWrite)
++                        e->_root->_xrWrite.queueStore(photos_store::identity(cb));
++                }
++            }
+             cb->_hasShadowAtCommit = hasShadow;
+             cb->_x1eInlineSafeWaitsAtCommit = (cbInlineSafeWaits && !hasShadow);
+         }
+@@ -19524,12 +19753,23 @@
+             nmTex = (NMV2Texture *)dtex;
+         }
+     }
++    const bool xrTarget=nmTex && nmTex->_iosurfaceShadowRoot && nmTex->_iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None;
++    bool extraWrite=false;
++    if(xrTarget){
++        bool ok= _batch && !_inRenderPass && nmTex->_res.token_id &&
++            nmTex.device==_device && nmTex->_iosurfaceShadowRoot->_xrWrite.same(nmTex->_iosurfaceShadowRoot->_xrFmt) &&
++            photos_store::validate(drawable,nmTex,_device,nmTex->_iosurfaceShadowRoot->_xrFmt);
++        if(!nmTex->_iosurfaceShadowRoot->_xrWrite.confirm(photos_store::identity(self),photos_store::identity(nmTex),drawable,ok,&extraWrite)){
++            NMV2_LOCK(self){_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR mismatched drawable");}
++            return;
++        }
++    }
+     if (nmTex && _batch && nmTex->_res.token_id != 0) {
+         // #510 P0 #1: Record presented drawable as a shadow/direct read BEFORE emitting present
+         // barriers so shadowed drawables retire & publish synchronously before display handoff
+         // without ever blocking the serial `_completionQueue`.
+         std::vector<NMV2CmdPhysAccess> presentAcc;
+-        nm_v2_append_texture_accesses(presentAcc, nmTex, NO);
++        if(!xrTarget || extraWrite)nm_v2_append_texture_accesses(presentAcc, nmTex, extraWrite ? YES : NO);
+         if (!presentAcc.empty() &&
+             ![self _recordCommandAccesses:presentAcc allowSplit:!_inRenderPass outDidSplit:nullptr]) {
+             return;
+@@ -19826,6 +20066,16 @@
+         for (size_t j = i + 1; j < accesses.size(); ++j) {
+             const NMV2CmdPhysAccess &aj = accesses[j];
+             if (aj.range.byteExtent == 0ULL) continue;
++            if (ai.shadowRoot && aj.shadowRoot &&
++                (ai.shadowRoot->_xrFmt || aj.shadowRoot->_xrFmt) &&
++                (ai.isWrite || aj.isWrite) &&
++                (ai.shadowRoot == aj.shadowRoot || nm_v2_phys_ranges_may_overlap(ai.range,aj.range))) {
++                NMV2_LOCK(self) {
++                    if (!_error) _error=nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                        @"XR cannot sample and store overlapping attachments in one GPU operation");
++                }
++                return NO;
++            }
+             if ((ai.shadowRoot != nil) == (aj.shadowRoot != nil)) continue;
+             if ((ai.isWrite || aj.isWrite) && nm_v2_phys_ranges_may_overlap(ai.range, aj.range)) {
+                 NMV2_LOCK(self) {
+@@ -19847,6 +20097,19 @@
+         for (const NMV2CmdPhysAccess &a : accesses) {
+             if (a.range.byteExtent == 0ULL) continue;
+             if (a.shadowRoot != nil) {
++                // A same-batch RAW or WAW dependency must not see unquantized
++                // FP16 storage. The standard segment split retires the first
++                // batch, performs XR writeback, then prepares the next upload.
++                for (NMV2ShadowSyncEntry *prior in _curBatchShadowSyncs) {
++                    if (!prior || !prior->_root || !(prior->_accessFlags & kNMV2ShadowAccessShadowWrite)) continue;
++                    if (!(a.shadowRoot->_xrFmt || prior->_root->_xrFmt)) continue;
++                    if (a.shadowRoot == prior->_root ||
++                        nm_v2_phys_ranges_may_overlap(a.range,prior->_root->_physRange)) {
++                        hasBatchConflict=YES;
++                        break;
++                    }
++                }
++                if (hasBatchConflict) break;
+                 for (const NMV2DirectAccessRecord &d : _curBatchDirectAccesses) {
+                     if ((d.isWrite || a.isWrite) && nm_v2_phys_ranges_may_overlap(a.range, d.range)) {
+                         hasBatchConflict = YES;
+@@ -19888,7 +20151,8 @@
+         for (const NMV2CmdPhysAccess &a : accesses) {
+             if (a.range.byteExtent == 0ULL) continue;
+             if (a.shadowRoot != nil) {
+-                const uint32_t newFlag = a.isWrite ? kNMV2ShadowAccessShadowWrite : kNMV2ShadowAccessShadowRead;
++                const uint32_t newFlag = (a.isWrite ? kNMV2ShadowAccessShadowWrite : kNMV2ShadowAccessShadowRead) |
++                                         (a.receiptView ? kNMV2ShadowAccessReceiptView : 0u);
+                 NMV2ShadowSyncEntry *found = nil;
+                 for (NMV2ShadowSyncEntry *e in _curBatchShadowSyncs) {
+                     if (e && e->_root == a.shadowRoot) {
+@@ -20709,6 +20973,17 @@
+                 }
+             }
+             if (p->_drawable) {
++                NMV2IoSurfaceShadowRoot *writer = p->_texture ? p->_texture->_iosurfaceShadowRoot : nil;
++                const bool xrTarget=writer && writer->_xrWrite.stage.load()!=photos_store::None;
++                if(xrTarget && !writer->_xrWrite.handoff(writer->_iosurface,writer->_origBpr,
++                          photos_store::identity(self),photos_store::identity(p->_texture),p->_drawable)){
++                    wrc=NM_V2_ERR_BACKEND;
++                    NMV2_LOCK(self){
++                        _status=MTLCommandBufferStatusError;
++                        if(!_error)_error=nm_make_error(wrc,@"XR expired display receipt");
++                    }
++                    continue;
++                }
+                 if (p->_mode == kNMV2PresentAtTime &&
+                     [p->_drawable respondsToSelector:@selector(presentAtTime:)]) {
+                     [p->_drawable presentAtTime:p->_param];
+@@ -20718,6 +20993,7 @@
+                 } else {
+                     [p->_drawable present];
+                 }
++                if(xrTarget)writer->_xrWrite.delivered();
+             }
+         }
+     }
+@@ -20853,6 +21129,7 @@
+     std::vector<NMV2DirectAccessRecord> tailDirectAccesses;
+     std::vector<NmV2ResourceInfo> sharedArenaDirtyBos;
+     BOOL hasAnyPresent = NO;
++    BOOL xrSyncStore=NO;
+     BOOL hasShadowedPresent = NO;
+     NMV2DeviceState *st = nm_v2_state(_device);
+     uint64_t submittedFence = 0;
+@@ -20995,7 +21272,7 @@
+                         segResHeld = (mergedSegSyncs.count > 0);
+                         if (segResHeld) {
+                             NSError *prepErr = nil;
+-                            if (![st _prepareShadowEntriesForSubmit:mergedSegSyncs
++                            if (![st _prepareShadowEntriesForSubmit:mergedSegSyncs xrOwner:photos_store::identity(self)
+                                                   selfDirectLeaseId:segLeaseId
+                                                            outError:&prepErr]) {
+                                 [st _endInFlightDirectLease:segLeaseId fenceRetired:YES];
+@@ -21234,7 +21511,7 @@
+             tailReservationsHeld = (mergedTailShadowSyncs.count > 0);
+             if (tailReservationsHeld) {
+                 NSError *prepErr = nil;
+-                if (![st _prepareShadowEntriesForSubmit:mergedTailShadowSyncs
++                if (![st _prepareShadowEntriesForSubmit:mergedTailShadowSyncs xrOwner:photos_store::identity(self)
+                                       selfDirectLeaseId:tailDirectLeaseId
+                                                outError:&prepErr]) {
+                     [st _endInFlightDirectLease:tailDirectLeaseId fenceRetired:YES];
+@@ -21336,6 +21613,22 @@
+             }
+             hasExistingError = YES;
+         }
++        // Finish Store-only frames before any scheduled callback can publish
++        // their drawable directly. The ordinary shader/WS path is unmodified.
++        if(commitRc==NM_V2_OK && !hasExistingError && tailReservationsHeld &&
++           submittedFence && st && st->_dev){
++            for(NMV2ShadowSyncEntry *e in mergedTailShadowSyncs){
++                if(e && e->_root && e->_root->_xrWrite.clientWrite.load() &&
++                   e->_root->_xrWrite.stage.load()==photos_store::Write){
++                    // Event waits are already resolved by submit, never wait on
++                    // such a CB until its independent GPU fence actually exists.
++                    uintptr_t empty=0;
++                    auto &gate=e->_root->_xrWrite.queued;
++                    gate.compare_exchange_strong(empty,photos_store::identity(self));
++                    if(gate.load()==photos_store::identity(self))xrSyncStore=YES;
++                }
++            }
++        }
+         const double tSched = nm_v2_uptime_sec();
+         uint64_t subNo = 0;
+         NMV2_LOCK(st) {
+@@ -21382,11 +21675,17 @@
+                 _error = nm_make_error(commitRc, @"nm_v2_batch_commit failed");
+             } else {
+                 _fenceValue = submittedFence;
+-                _status = MTLCommandBufferStatusScheduled;
+-            }
+-        }
+-    }
+-
++                if(!xrSyncStore)_status = MTLCommandBufferStatusScheduled;
++            }
++        }
++    }
++
++    auto xrReleaseStore=[&](){
++        for(NMV2ShadowSyncEntry *e in tailExplicitShadowSyncs)
++            if(e && e->_root && e->_root->_xrWrite.queued.load())
++                e->_root->_xrWrite.completeStore(photos_store::identity(self));
++    };
++    auto notifyScheduled=[&](){
+     // Fix one immutable callback queue per CB for both scheduled and completed phases so
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+@@ -21411,6 +21710,11 @@
+         [self _markScheduledHandlersDoneWithQueue:cbQ];
+     }
+
++    };
++    if(!xrSyncStore){
++        xrReleaseStore();
++        notifyScheduled();
++    }
+     // #510 P0 #1 / P1 #2 / P1 #3 / P1 #7:
+     // For any CB touching a shadow root (or presenting a shadowed drawable):
+     //   1) Wait GPU fence, finalize shadow writebacks, release shadow reservations, end direct lease,
+@@ -21483,7 +21787,7 @@
+     }
+     static const bool x1eAsyncShadowRetire =
+         access("/Library/GPUBundles/NativeAdrenoMetal.noasyncshadow", F_OK) != 0;
+-    if (needSyncRetire && x1eAsyncShadowRetire && submittedFence != 0 && st && st->_dev &&
++    if (needSyncRetire && !xrSyncStore && x1eAsyncShadowRetire && submittedFence != 0 && st && st->_dev &&
+         st->_completionQueue) {
+         static dispatch_queue_t sX1EShadowRetireQ = nil;
+         static dispatch_once_t sX1EShadowRetireOnce;
+@@ -21634,6 +21938,14 @@
+         if ((committedWrites.count > 0 || committedDirectWriteId != 0ULL) && st) {
+             [st _finishCommittedShadowWrites:committedWrites
+                       committedDirectWriteId:committedDirectWriteId];
++        }
++        if(xrSyncStore){
++            xrReleaseStore();
++            NMV2_LOCK(self){
++                _status=finalRc==NM_V2_OK ? MTLCommandBufferStatusScheduled : MTLCommandBufferStatusError;
++                if(finalRc!=NM_V2_OK && !_error)_error=nm_make_error(finalRc,@"XR store retire failed");
++            }
++            notifyScheduled();
+         }
+         if (st && st->_completionQueue) {
+             [st _dispatchCompletion:^{
+@@ -22169,6 +22481,31 @@
+             return nil;
+         }
+         NMV2Texture *tex = (NMV2Texture *)texObj;
++        if(tex->_iosurfaceShadowRoot && tex->_iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None) {
++            const bool full=tex->_iosurfaceShadowRoot->_xrWrite.same(tex.pixelFormat) &&
++                i==0 && !att.resolveTexture && !att.level && !att.slice && !att.depthPlane &&
++                (att.loadAction==MTLLoadActionClear || att.loadAction==MTLLoadActionDontCare ||
++                 att.loadAction==MTLLoadActionLoad) && att.storeAction==MTLStoreActionStore &&
++                (!desc.renderTargetWidth || desc.renderTargetWidth==tex.width) &&
++                (!desc.renderTargetHeight || desc.renderTargetHeight==tex.height);
++            auto &ticket=tex->_iosurfaceShadowRoot->_xrWrite;
++            if(full && ticket.queued.load()){
++                const bool worker=tNMV2ActiveSubmitQueue!=nullptr || dispatch_get_specific(&kNMV2SubmitQueueKey);
++                // An encoding caller must not block the UI or the submit queue.
++                // Reuse before retirement is refused without changing the prior ticket.
++                if(!ticket.awaitStore(photos_store::identity(self),!worker && ![NSThread isMainThread])){
++                    NMV2_LOCK(self){_error=nm_make_error(NM_V2_ERR_TIMEOUT,@"XR previous Store is still retiring");}
++                    return nil;
++                }
++            }
++            if(!tex->_iosurfaceShadowRoot->_xrWrite.cleared(tex->_iosurfaceShadowRoot->_iosurface,tex->_iosurfaceShadowRoot->_origBpr,photos_store::identity(self),photos_store::identity(tex),full,att.loadAction==MTLLoadActionLoad,
++                full && att.loadAction==MTLLoadActionClear && tex.pixelFormat==554 &&
++                tex->_desc.usage==MTLTextureUsageRenderTarget && tex->_desc.storageMode==MTLStorageModeManaged &&
++                tex.device==_device && photos_policy::permitted())){
++                NMV2_LOCK(self){_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR requires full clear/store");}
++                return nil;
++            }
++        }
+         const BOOL is3dAtt = (tex->_desc && tex->_desc.textureType == MTLTextureType3D);
+         if (is3dAtt && (att.level > 0 || att.depthPlane > 0)) {
+             const NSUInteger lw = (tex->_desc.width >> att.level) ? (tex->_desc.width >> att.level) : 1;
+@@ -22436,9 +22773,21 @@
+         dst.token_generation = tex->_res.token_generation;
+         dst.token_kind = tex->_res.token_kind;
+         dst.token_flags = tex->_res.token_flags;
+-        dst.load_action = nm_v2_map_load_action(att.loadAction);
++        // DontCare permits a deterministic zero clear. Do not convert Load.
++        const bool xrInitialize=tex->_iosurfaceShadowRoot &&
++            tex->_iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None &&
++            att.loadAction==MTLLoadActionDontCare;
++        dst.load_action = nm_v2_map_load_action(xrInitialize ? MTLLoadActionClear : att.loadAction);
+         dst.store_action = cStore;
+-        const MTLClearColor cc = att.clearColor;
++        MTLClearColor cc = xrInitialize ? MTLClearColorMake(0,0,0,1) : att.clearColor;
++        if(tex->_galleryOpaque && i==0 && tex.pixelFormat==MTLPixelFormatRGBA16Float){
++            // BGR10_XR has no alpha. Initialize the FP16 backing alpha even
++            // when the old BGR pipeline's color write mask excludes alpha.
++            if(att.loadAction==MTLLoadActionDontCare){
++                dst.load_action=nm_v2_map_load_action(MTLLoadActionClear);
++                cc=MTLClearColorMake(0,0,0,1);
++            } else if(att.loadAction==MTLLoadActionClear)cc.alpha=1.0;
++        }
+         const uint16_t cFmt = tex->_nmPixelFormat;
+         dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
+         dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
+@@ -22901,6 +23250,12 @@
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                    @"render pass requires at least one color or depth attachment with non-zero size");
+         }
++        return nil;
++    }
++    if(colorTextures[0] && colorTextures[0]->_iosurfaceShadowRoot &&
++       colorTextures[0]->_iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None &&
++       (colorTextures[0].width!=derivedWidth || colorTextures[0].height!=derivedHeight)){
++        NMV2_LOCK(self){_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR short render pass");}
+         return nil;
+     }
+     rp.render_width = derivedWidth;
+@@ -23886,6 +24241,50 @@
+         }
+         return;
+     }
++    // XR IOSurfaces store packed bits even when the GPU backing format is
++    // RGBA16Float. A raw copy must never use the physical format or pitch.
++    const uint32_t sfXR=s->_iosurfaceShadowRoot ? s->_iosurfaceShadowRoot->_xrFmt : 0;
++    const uint32_t dfXR=d->_iosurfaceShadowRoot ? d->_iosurfaceShadowRoot->_xrFmt : 0;
++    if (sfXR || dfXR) {
++        if (s->_xrReceiptView || d->_xrReceiptView || !sfXR || sfXR!=dfXR || sfXR!=s->_desc.pixelFormat || dfXR!=d->_desc.pixelFormat ||
++            sourceLevel || sourceSlice || destinationLevel || destinationSlice ||
++            sourceOrigin.z || destinationOrigin.z || sourceSize.depth!=1 ||
++            sourceOrigin.x>s.width || sourceSize.width>s.width-sourceOrigin.x ||
++            sourceOrigin.y>s.height || sourceSize.height>s.height-sourceOrigin.y ||
++            destinationOrigin.x>d.width || sourceSize.width>d.width-destinationOrigin.x ||
++            destinationOrigin.y>d.height || sourceSize.height>d.height-destinationOrigin.y ||
++            sourceSize.width>16384 || sourceSize.height>16384) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"incompatible packed XR texture copy");
++            }
++            return;
++        }
++        const size_t packedPitch=(sourceSize.width*photos_pixels::bytes(sfXR)+255u)&~size_t(255);
++        const size_t sizeBytes=packedPitch*sourceSize.height;
++        if (!_cmdBuf->_xrStaging.reserve(sizeBytes)) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error=nm_make_error(NM_V2_ERR_UNSUPPORTED,@"packed XR staging limit");
++            }
++            return;
++        }
++        // A single temporary also gives overlapping copies snapshot semantics.
++        // Both operations are v59 deferred linear blits and ordered in the same CB.
++        id<MTLBuffer> tmp=[s.device newBufferWithLength:sizeBytes options:MTLResourceStorageModeShared];
++        if (!tmp) {
++            _cmdBuf->_xrStaging.cancel(sizeBytes);
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error=nm_make_error(NM_V2_ERR_BACKEND,@"packed XR staging allocation failed");
++            }
++            return;
++        }
++        [_cmdBuf->_retainedObjects addObject:tmp];
++        [self copyFromTexture:s sourceSlice:0 sourceLevel:0 sourceOrigin:sourceOrigin sourceSize:sourceSize
++                     toBuffer:tmp destinationOffset:0 destinationBytesPerRow:packedPitch destinationBytesPerImage:sizeBytes];
++        if (_cmdBuf->_error) return;
++        [self copyFromBuffer:tmp sourceOffset:0 sourceBytesPerRow:packedPitch sourceBytesPerImage:sizeBytes sourceSize:sourceSize
++                   toTexture:d destinationSlice:0 destinationLevel:0 destinationOrigin:destinationOrigin];
++        return;
++    }
+     if (s->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+         d->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         [self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel
+@@ -24526,6 +24925,21 @@
+         }
+         return;
+     }
++    if(d->_xrReceiptView || (d->_iosurfaceShadowRoot && d->_iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None)){
++        NMV2_LOCK(_cmdBuf){_cmdBuf->_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR cannot blit a pending display target");}
++        return;
++    }
++    const bool packedXR=(uint64_t)d->_desc.pixelFormat>=552 && (uint64_t)d->_desc.pixelFormat<=555;
++    // v59's deferred linear path locks the packed IOSurface and participates in the usual
++    // shadow reservations. Never feed packed XR bytes to a native RGBA16Float A2D operation.
++    if(packedXR && (!d->_iosurfaceShadowRoot ||
++       d->_iosurfaceShadowRoot->_xrFmt!=d->_desc.pixelFormat ||
++       d->_layout!=NM_LAYOUT_LINEAR)) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error=nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromBuffer:toTexture requires linear XR surface");
++        }
++        return;
++    }
+     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+     if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+@@ -24586,7 +25000,7 @@
+         return;
+     }
+     // Bytes per pixel, or per 4x4 block for compressed (BC1-BC7) formats.
+-    const uint32_t bpp = bi.bytesPerBlock;
++    const uint32_t bpp = packedXR ? (uint32_t)photos_pixels::bytes(d->_iosurfaceShadowRoot->_xrFmt) : bi.bytesPerBlock;
+     if (bi.isCompressed && ((destinationOrigin.x % bi.blockW) != 0u || (destinationOrigin.y % bi.blockH) != 0u)) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
+@@ -24676,7 +25090,7 @@
+     [_cmdBuf->_retainedObjects addObject:d];
+
+     // Check if ALL Z-slices satisfy GPU alignment.
+-    BOOL allGpuAligned = YES;
++    BOOL allGpuAligned = !packedXR;
+     for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
+         const uint64_t zSrcOff = (uint64_t)sourceOffset + (uint64_t)z * effBpi;
+         const uint64_t zTexOff = mipOff + (uint64_t)(destinationOrigin.z + z) * texSliceStride;
+@@ -25015,6 +25429,21 @@
+         }
+         return;
+     }
++    if(s->_xrReceiptView || (s->_iosurfaceShadowRoot && s->_iosurfaceShadowRoot->_xrWrite.stage.load()!=photos_store::None)){
++        NMV2_LOCK(_cmdBuf){_cmdBuf->_error=nm_make_error(NM_V2_ERR_INVALID_ARG,@"XR cannot blit a pending display target");}
++        return;
++    }
++    const bool packedXR=(uint64_t)s->_desc.pixelFormat>=552 && (uint64_t)s->_desc.pixelFormat<=555;
++    // v59's deferred linear path locks the packed IOSurface and participates in the usual
++    // shadow reservations. Never feed packed XR bytes to a native RGBA16Float A2D operation.
++    if(packedXR && (!s->_iosurfaceShadowRoot ||
++       s->_iosurfaceShadowRoot->_xrFmt!=s->_desc.pixelFormat ||
++       s->_layout!=NM_LAYOUT_LINEAR)) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error=nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture:toBuffer requires linear XR surface");
++        }
++        return;
++    }
+     const uint16_t fmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+     if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+@@ -25075,7 +25504,7 @@
+         return;
+     }
+     // Bytes per pixel, or per 4x4 block for compressed (BC1-BC7) formats.
+-    const uint32_t bpp = bi.bytesPerBlock;
++    const uint32_t bpp = packedXR ? (uint32_t)photos_pixels::bytes(s->_iosurfaceShadowRoot->_xrFmt) : bi.bytesPerBlock;
+     if (bi.isCompressed && ((sourceOrigin.x % bi.blockW) != 0u || (sourceOrigin.y % bi.blockH) != 0u)) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: BC source origin must be 4x4 aligned");
+@@ -25164,7 +25593,7 @@
+     [_cmdBuf->_retainedObjects addObject:s];
+     [_cmdBuf->_retainedObjects addObject:d];
+
+-    BOOL allGpuAligned = YES;
++    BOOL allGpuAligned = !packedXR;
+     for (NSUInteger z = 0; z < sourceSize.depth; ++z) {
+         const uint64_t zDstOff = (uint64_t)destinationOffset + (uint64_t)z * effBpi;
+         const uint64_t zTexOff = mipOff + (uint64_t)(sourceOrigin.z + z) * texSliceStride;
+@@ -30522,6 +30951,7 @@
+     return devCls ? class_getSuperclass(devCls) : Nil;
+ }
+
++static id<MTLTexture> photos_import_surface(id,MTLTextureDescriptor *,IOSurfaceRef,NSUInteger,bool,const void*) __attribute__((ns_returns_retained));
+ @implementation NMV2DeviceMethods
+
+ - (BOOL)respondsToSelector:(SEL)selector {
+@@ -30768,6 +31198,58 @@
+ - (BOOL)supports32BitMSAA { return YES; }
+ - (BOOL)isMsaa32bSupported { return YES; }
+ - (BOOL)supportsQueryTextureLOD { return YES; }
++// Only copy this selector to an opted-in producer, with a per-device check
++// that all four XR storage modes can actually bind the FP16 render path.
++// Never call a system registration API or replace methods of another device.
++- (BOOL)supportsExtendedXR10Formats {
++    NMV2DeviceState *st=nm_v2_state((id<MTLDevice>)self);
++    if (!photos_policy::localXR() || !st || !st->_dev) return NO;
++#if !defined(NM_V2_HOST_TEST)
++    if (st->_devInfo.chip_id!=0x43050c01u) return NO;
++#endif
++    return st->_photosXR.query([&]() -> bool {
++        bool ok=true;
++        @try {
++            for(unsigned f=552;f<=555 && ok;f++) @autoreleasepool {
++                auto d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)f
++                                                                width:16 height:16 mipmapped:NO];
++                d.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
++                for(auto m:{MTLStorageModeShared,MTLStorageModePrivate}){
++                    d.storageMode=m;
++                    NMV2Texture *t=(NMV2Texture*)[(id<MTLDevice>)self newTextureWithDescriptor:d];
++                    if(!t || t.pixelFormat!=f || !t->_iosurfaceShadowRoot ||
++                       t->_iosurfaceShadowRoot->_xrFmt!=f ||
++                       t->_nmPixelFormat!=nm_v2_map_mtl_pixel_format(MTLPixelFormatRGBA16Float) ||
++                       t->_gpuReadOnly || t.storageMode!=m) {ok=false;break;}
++                    if(photos_policy::wsEnabled() && m==MTLStorageModeShared) {
++                        IOSurfaceRef probe=t->_iosurface;
++                        const size_t pitch=16u*photos_pixels::bytes(f);
++                        uint32_t seed=0;
++                        if(!probe || !photos_policy::matches(probe,f) ||
++                           IOSurfaceLock(probe,0,nullptr)!=kIOReturnSuccess){ok=false;break;}
++                        photos_pixels::rgba src[16]{}; photos_pixels::rgba dst[16]{};
++                        src[0].r=1.125f;src[0].g=-0.125f;src[0].b=0.5f;src[0].a=1.0f;
++                        void* ptr=IOSurfaceGetBaseAddress(probe);
++                        if(ptr)memset(ptr,0,IOSurfaceGetAllocSize(probe));
++                        ok=ptr && photos_pixels::convert(f,true,16,1,src,sizeof src,sizeof src,ptr,pitch,pitch) &&
++                           photos_pixels::convert(f,false,16,1,ptr,pitch,pitch,dst,sizeof dst,sizeof dst) &&
++                           dst[0].r>1 && dst[0].g<0 && dst[0].b>0.45f && dst[0].b<0.55f;
++                        if(IOSurfaceUnlock(probe,0,&seed)!=kIOReturnSuccess || !ok){ok=false;break;}
++                        if(!photos_policy::publish(probe,f,seed,true)){ok=false;break;}
++                        MTLTextureDescriptor *rd=[d copy]; rd.usage=MTLTextureUsageShaderRead;
++                        NMV2Texture *reader=(NMV2Texture*)[(id<MTLDevice>)self
++                            newTextureWithDescriptor:rd iosurface:probe plane:0];
++                        if(!reader || reader.pixelFormat!=f || !reader->_iosurfaceShadowRoot ||
++                           reader->_iosurfaceShadowRoot->_xrFmt!=f || !reader->_gpuReadOnly ||
++                           reader->_nmPixelFormat!=nm_v2_map_mtl_pixel_format(MTLPixelFormatRGBA16Float)){
++                            ok=false;break;}
++                    }
++                }
++            }
++        } @catch (NSException *) {ok=false;}
++        return ok;
++    });
++}
+ - (BOOL)supportsBCTextureCompression { return YES; }
+ - (BOOL)isBCTextureCompressionSupported { return YES; }
+ - (BOOL)supportsASTCTextureCompression { return NO; }
+@@ -31549,7 +32031,31 @@
+         sDisableUbwc = (env != nullptr && env[0] == '1');
+     });
+
+-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
++    const uint64_t external = (uint64_t)desc.pixelFormat;
++    const bool useXR = external>=552 && external<=555 && photos_policy::localXR() && st->_devInfo.chip_id==0x43050c01u;
++    if (useXR) {
++        if (desc.textureType!=MTLTextureType2D || reqSampleCount!=1 || desc.mipmapLevelCount!=1 ||
++            desc.width>4096 || desc.height>4096 || desc.depth!=1 || desc.arrayLength!=1 ||
++            (desc.usage & ~(MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|MTLTextureUsagePixelFormatView))!=0 ||
++            (desc.storageMode!=MTLStorageModeShared && desc.storageMode!=MTLStorageModePrivate &&
++             desc.storageMode!=MTLStorageModeManaged)) return nil;
++        const size_t n=photos_pixels::bytes((uint32_t)external),pitch=(desc.width*n+255)&~size_t(255);
++        NSDictionary *props=@{(id)kIOSurfaceWidth:@(desc.width),(id)kIOSurfaceHeight:@(desc.height),
++            (id)kIOSurfaceBytesPerElement:@(n),(id)kIOSurfaceBytesPerRow:@(pitch),
++            (id)kIOSurfacePixelFormat:@(n==8?'w40a':'w30r'),(id)kIOSurfaceAllocSize:@(pitch*desc.height)};
++        IOSurfaceRef owner=IOSurfaceCreate((__bridge CFDictionaryRef)props);
++        if (!owner) return nil;
++        MTLTextureDescriptor *import=[desc copy];
++        import.storageMode=MTLStorageModeShared;
++        import.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
++        NMV2Texture *texture=(NMV2Texture *)photos_import_surface(self,import,owner,0,true,nullptr);
++        CFRelease(owner);
++        if (!texture || !texture->_iosurfaceShadowRoot ||
++            texture->_iosurfaceShadowRoot->_xrFmt!=external) return nil;
++        texture->_desc=[desc copy];
++        return texture;
++    }
++    const uint16_t fmt = nm_v2_map_mtl_pixel_format(external);
+     if (fmt == NM_FMT_NONE) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+         return nil;
+@@ -32041,6 +32547,9 @@
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                  iosurface:(IOSurfaceRef)iosurface
+                                      plane:(NSUInteger)plane {
++    return photos_import_surface(self,desc,iosurface,plane,false,__builtin_extract_return_addr(__builtin_return_address(0)));
++}
++static id<MTLTexture> photos_import_surface(id self,MTLTextureDescriptor *desc,IOSurfaceRef iosurface,NSUInteger plane,bool createdHere,const void* callerPC) {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "invalid_args", desc, 0, 0);
+@@ -32066,6 +32575,9 @@
+                  surfFourCC == 0x78663230u /* 'xf20' */) ycbcrFmt = NM_FMT_YCBCR_P010;
+     }
+     const uint64_t rawMtlFmt = (uint64_t)desc.pixelFormat;
++    const bool galleryOpaque=rawMtlFmt==115 && !createdHere && st->_devInfo.chip_id==0x43050c01u &&
++        (photos_gallery::phase.load()==photos_gallery::Changed || photos_gallery::phase.load()==photos_gallery::Changing) &&
++        photos_gallery::candidate(self,iosurface,desc,plane,photos_policy::fromCoreAnimation(callerPC));
+     // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
+     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
+     const BOOL bindBiPlanarYCbCr =
+@@ -32177,6 +32689,47 @@
+     }
+     const uint64_t planeOffsetFromPage = (uint64_t)planeAddr - pageAlignedBase;
+     const uint64_t planeRegionLimit = nextPlaneRel - planeRelToSurf;
++    // Never normalize an unmarked producer's tiled allocation. Use one
++    // checked pitch for CPU I/O, shadow import, publication and alias ranges.
++    const bool packedSurface = rawMtlFmt>=552 && rawMtlFmt<=555 && photos_policy::permitted() && photos_policy::isPacked(surfFourCC);
++    // Gate the layer write at commit, with no upload.
++    const bool isolatedPackedXR = packedSurface && photos_receipt::known(rawMtlFmt) &&
++        photos_policy::permitted() && st->_devInfo.chip_id==0x43050c01u &&
++        !plane && !planeRelToSurf && planeCount==1 &&
++        desc.usage==MTLTextureUsageRenderTarget && desc.storageMode==MTLStorageModeManaged &&
++        bpr%16u==0 && photos_receipt::geometry(iosurface,bpr/16u,rawMtlFmt);
++    if(isolatedPackedXR) bpr/=16u;
++    else if (packedSurface) return nil;
++    bool xrReceiptRead=false;
++    uint32_t receiptFormat=0;
++    if (photos_policy::isPacked(surfFourCC) && st->_devInfo.chip_id==photos_policy::adrenoX185 &&
++        photos_policy::mode()==photos_policy::Mode::Consumer) {
++        const size_t linear=bpr/16u;
++        uint32_t seed=0;
++        uint64_t generation=0;
++        // Never route a receipt for a different view through the legacy path.
++        // FourCC alone cannot distinguish linear RGB from sRGB.
++        photos_receipt::Record prior{};
++        bool tagged=false;
++        const bool validTag=photos_receipt::get(iosurface,prior,&tagged);
++        bool receipt=validTag &&
++            photos_receipt::accept(iosurface,linear,prior.format,seed,generation);
++        receipt = receipt && prior.format == rawMtlFmt;
++        if(receipt)receiptFormat=prior.format;
++        const bool compatible=photos_receipt::known(rawMtlFmt) && !plane && planeCount==1 &&
++            !planeRelToSurf && bpr%16u==0 && desc.usage==MTLTextureUsageShaderRead &&
++            (desc.storageMode==MTLStorageModeManaged || desc.storageMode==MTLStorageModeShared) &&
++            desc.textureType==MTLTextureType2D && desc.height==planeHeight &&
++            desc.width==IOSurfaceGetWidth(iosurface) && desc.height==IOSurfaceGetHeight(iosurface) &&
++            desc.mipmapLevelCount==1 && desc.sampleCount==1 && desc.arrayLength==1 && desc.depth==1;
++        // Never reinterpret an authorized surface with other transfer/alias semantics.
++        // Other unrelated, unmarked formats retain their original code path.
++        if(tagged || photos_receipt::known(rawMtlFmt)){
++            if(!receipt||!compatible)return nil;
++            bpr=linear;
++            xrReceiptRead=true;
++        }
++    }
+     const uint64_t rawPlaneBytes = (uint64_t)bpr * (uint64_t)planeHeight;
+     const uint64_t planeBytes = (rawPlaneBytes <= planeRegionLimit) ? rawPlaneBytes : planeRegionLimit;
+     if (planeBytes == 0) {
+@@ -32184,7 +32737,31 @@
+         return nil;
+     }
+
+-    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
++    // Limited to full 2D views, exactly matching XR storage. No global feature claim.
++    const bool xrRead = xrReceiptRead ||
++        (rawMtlFmt>=552 && rawMtlFmt<=555 && desc.usage==MTLTextureUsageShaderRead &&
++         st->_devInfo.chip_id==0x43050c01u && photos_policy::canRead(iosurface,(uint32_t)rawMtlFmt));
++    const uint32_t xrFmt = (st->_devInfo.chip_id==photos_policy::adrenoX185 && rawMtlFmt>=552 && rawMtlFmt<=555 &&
++        (photos_policy::permitted() || xrRead || (createdHere && photos_policy::wsEnabled()))) ?
++            (xrReceiptRead?receiptFormat:(uint32_t)rawMtlFmt):0;
++    if (xrFmt && (plane || planeCount > 1 || desc.textureType != MTLTextureType2D ||
++                  desc.width != IOSurfaceGetWidth(iosurface) || desc.height != IOSurfaceGetHeight(iosurface) ||
++                  desc.height != planeHeight || desc.width > 16384u || desc.height > 16384u ||
++                  (!packedSurface && !xrReceiptRead && (planeCount != 0 ||
++                     IOSurfaceGetBytesPerElement(iosurface) != photos_pixels::bytes(xrFmt) ||
++                     (xrFmt<554 ? surfFourCC!=0x77343061u : surfFourCC!=0x77333072u))) ||
++                  // Never infer permission to decode from a usage mask alone.
++                  (!xrRead && (desc.usage == MTLTextureUsageUnknown
++                      ? desc.storageMode != MTLStorageModeManaged
++                      : ((desc.usage & MTLTextureUsageRenderTarget)==0 ||
++                         ((desc.usage & ~(MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead))!=0 &&
++                          desc.usage != (MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead|
++                                         MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView))))) ||
++                  (desc.storageMode != MTLStorageModeShared && desc.storageMode != MTLStorageModeManaged) ||
++                  desc.arrayLength!=1 || desc.mipmapLevelCount!=1 ||
++                  desc.depth!=1 || desc.sampleCount!=1)) return nil;
++    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(
++        xrFmt ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
+     const uint32_t surfId = IOSurfaceGetID(iosurface);
+     const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
+     const NMV2PhysRange p0PhysRange =
+@@ -32224,7 +32801,7 @@
+         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
+     }
+
+-    const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    const BOOL p0NeedsShadow = xrFmt || nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+     const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
+@@ -32247,7 +32824,7 @@
+     {
+         const uint32_t p0Bpp = bindBiPlanarYCbCr
+             ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
+-            : nm_v2_bytes_per_pixel(fmt);
++            : xrFmt ? (uint32_t)photos_pixels::bytes(xrFmt) : nm_v2_bytes_per_pixel(fmt);
+         if (!nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
+                                                  p0Bpp, p0NeedsShadow, &p0LastRowBytes)) {
+             if (p0NeedsShadow || p1NeedsShadow) {
+@@ -32433,7 +33010,7 @@
+                         tex->_hwSampleCount = 1u;
+                         tex->_gpuReadOnly = NO;
+                         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+-                        return tex;
++                        tex->_galleryOpaque=galleryOpaque;return tex;
+                     }
+                     nm_v2_oslog_err("G4e scanout UBWC view failed: sid=%u fmt=%u vrc=%d", surfId, (unsigned)fmt, vrc);
+                     sidecarRoot->_refCount.fetch_sub(1u, std::memory_order_acq_rel);
+@@ -32527,7 +33104,7 @@
+         tex->_nmPixelFormat = fmt;
+         tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+-        return tex;
++        tex->_galleryOpaque=galleryOpaque;return tex;
+     }
+
+     // ========================================================================
+@@ -32594,7 +33171,7 @@
+                                              physRange:p0PhysRange
+                                                  plane:plane
+                                                  slice:0
+-                                               origBpr:bpr
++                                               origBpr:bpr xrFormat:xrFmt xrWidth:(xrFmt ? (uint32_t)desc.width : 0u)
+                                            planeHeight:planeHeight
+                                       lastRowCopyBytes:p0LastRowBytes
+                                                  outRc:&srRc];
+@@ -32646,7 +33223,7 @@
+                                                  physRange:p1PhysRange
+                                                      plane:1
+                                                      slice:0
+-                                                   origBpr:plane1Bpr
++                                                   origBpr:plane1Bpr xrFormat:0 xrWidth:0
+                                                planeHeight:plane1Height
+                                           lastRowCopyBytes:p1LastRowBytes
+                                                      outRc:&sr1Rc];
+@@ -32685,8 +33262,18 @@
+     NMV2Texture *tex = [[NMV2Texture alloc] init];
+     tex->_device = (id<MTLDevice>)self;
+     tex->_backendBox = st->_backendBox;
++    if(isolatedPackedXR && (!p0ShadowRoot || p0ShadowRoot->_xrFmt!=rawMtlFmt ||
++        !p0ShadowRoot->_xrWrite.bind(iosurface,p0ShadowRoot->_origBpr,photos_store::identity(tex),rawMtlFmt))){
++        cleanupPartial();return nil;
++    }
++    if(xrReceiptRead && (!p0ShadowRoot || p0ShadowRoot->_xrFmt!=receiptFormat)){cleanupPartial();return nil;}
++    if(isolatedPackedXR && rawMtlFmt==554 && p0ShadowRoot && photos_policy::permitted()){
++        const bool ca=photos_policy::fromCoreAnimation(callerPC);
++        p0ShadowRoot->_xrCAClient.store(ca);
++    }
+     tex->_res = activeInfo;
+     tex->_iosurfaceRoot = directRoot;
++    tex->_xrReceiptView=xrRead;
+     tex->_iosurfaceShadowRoot = p0ShadowRoot;
+     tex->_plane1ShadowRoot = p1ShadowRoot;
+     tex->_ownsShadowRootRef = (p0ShadowRoot != nil || p1ShadowRoot != nil);
+@@ -32702,9 +33289,9 @@
+     tex->_bytesPerImage = activeViewBytes;
+     tex->_bufferOffset = activeBufOffset;
+     tex->_nmPixelFormat = fmt;
+-    tex->_gpuReadOnly = activeGpuRo;
++    tex->_gpuReadOnly = activeGpuRo || xrRead;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+-    return tex;
++    tex->_galleryOpaque=galleryOpaque;return tex;
+ }
+
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+@@ -32712,7 +33299,7 @@
+                                      plane:(NSUInteger)plane
+                                      slice:(NSUInteger)slice {
+     if (slice == 0) {
+-        return [self newTextureWithDescriptor:desc iosurface:iosurface plane:plane];
++        return photos_import_surface(self,desc,iosurface,plane,false,__builtin_extract_return_addr(__builtin_return_address(0)));
+     }
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0 || desc.sampleCount > 1) {
+@@ -32843,7 +33430,7 @@
+                                                         physRange:slicePhysRange
+                                                             plane:plane
+                                                             slice:slice
+-                                                          origBpr:bpr
++                                                          origBpr:bpr xrFormat:0 xrWidth:0
+                                                       planeHeight:planeHeight
+                                                  lastRowCopyBytes:sliceLastRowBytes
+                                                             outRc:&srRc];
+@@ -35639,7 +36226,22 @@
+     for (NSUInteger i = 0; i < 8; ++i) {
+         MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[i];
+         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+-        const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)ca.pixelFormat);
++        const uint64_t targetFormat = (uint64_t)ca.pixelFormat;
++        const bool xrTarget = photos_receipt::known(targetFormat) &&
++                              st->_devInfo.chip_id==photos_policy::adrenoX185 && photos_policy::localXR();
++        if (xrTarget &&
++            (descriptor.rasterSampleCount!=1 || descriptor.alphaToCoverageEnabled ||
++             descriptor.alphaToOneEnabled || (ca.blendingEnabled && (
++             ca.sourceRGBBlendFactor>=MTLBlendFactorSource1Color ||
++             ca.destinationRGBBlendFactor>=MTLBlendFactorSource1Color ||
++             ca.sourceAlphaBlendFactor>=MTLBlendFactorSource1Color ||
++             ca.destinationAlphaBlendFactor>=MTLBlendFactorSource1Color)))) {
++            if (error) *error=nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                @"XR requires single-sample, single-source rendering without alpha coverage");
++            return nil;
++        }
++        const uint16_t mapped = nm_v2_map_mtl_pixel_format(
++            (xrTarget) ? (uint64_t)MTLPixelFormatRGBA16Float : targetFormat);
+         if (mapped == NM_FMT_NONE) {
+             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
+                             (unsigned long)i, (unsigned long)ca.pixelFormat,
+@@ -35664,6 +36266,22 @@
+         ms.src_alpha_factor = (uint8_t)nm_v2_map_blend_factor(ca.sourceAlphaBlendFactor);
+         ms.dst_alpha_factor = (uint8_t)nm_v2_map_blend_factor(ca.destinationAlphaBlendFactor);
+         ms.alpha_blend_op = (uint8_t)nm_v2_map_blend_op(ca.alphaBlendOperation);
++        // The FP16 shadow is in linear light. BGR10_XR has no stored alpha;
++        // destination-alpha references must see one on every draw, not just reload.
++        if (xrTarget && (targetFormat==554 || targetFormat==555)) {
++            ms.color_write_mask &= 7u;
++            auto noAlpha = [](uint8_t factor)->uint8_t {
++                if(factor==NM_BLEND_DST_ALPHA)return NM_BLEND_ONE;
++                if(factor==NM_BLEND_ONE_MINUS_DST_ALPHA || factor==NM_BLEND_SRC_ALPHA_SATURATED)
++                    return NM_BLEND_ZERO;
++                return factor;
++            };
++            ms.src_rgb_factor=noAlpha(ms.src_rgb_factor);
++            ms.dst_rgb_factor=noAlpha(ms.dst_rgb_factor);
++            ms.src_alpha_factor=NM_BLEND_ZERO;
++            ms.dst_alpha_factor=NM_BLEND_ONE;
++            ms.alpha_blend_op=NM_BLEND_OP_ADD;
++        }
+         uint32_t regid = fsFn->_fsMrtRegid[i];
+         if (i == 0 && regid == 0xFCu && fsFn->_psOutputRegid != 0xFCu) {
+             regid = fsFn->_psOutputRegid;
+@@ -36750,6 +37368,8 @@
+         unsigned count = 0;
+         Method *methods = class_copyMethodList([NMV2DeviceMethods class], &count);
+         for (unsigned i = 0; i < count; ++i) {
++            if (method_getName(methods[i]) == sel_registerName("supportsExtendedXR10Formats") &&
++                !photos_policy::localXR()) continue;
+             class_addMethod(cls, method_getName(methods[i]), method_getImplementation(methods[i]),
+                             method_getTypeEncoding(methods[i]));
+         }
