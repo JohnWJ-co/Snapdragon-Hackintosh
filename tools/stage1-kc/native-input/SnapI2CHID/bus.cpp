@@ -5,14 +5,6 @@
 
 /* --------------------------------------------------------------- bus ---- */
 
-struct SnapRequest {
-    uint32_t kind;
-    uint8_t type, id;
-    uint8_t *buf;
-    uint32_t len, *got;
-    int result;
-};
-
 /* The only MMIO in this file. tools/test-snap-i2c-hid-start.cpp defines these
  * two to its controller model; the kext uses the plain volatile accesses. */
 #ifndef SNAP_I2C_HID_MMIO_READ
@@ -66,22 +58,48 @@ int SnapI2CHIDBus::attention(void *ctx)
     return self->fAttentionActiveLow ? level == 0u : level == 1u;
 }
 
+/* Called from i2c_hid_step() while holding leaf gGeniBusLock: buffer the report
+ * locally without touching IOHIDFamily / DriverKit locks. flushPendingReports()
+ * delivers queued reports in FIFO order on WL_i after gGeniBusLock is released. */
 void SnapI2CHIDBus::deliver(void *ctx, const uint8_t *report, uint32_t len)
 {
     SnapI2CHIDBus *self = static_cast<SnapI2CHIDBus *>(ctx);
+    if (!report || !len || len > I2C_HID_MAX_INPUT)
+        return;
+    if (self->fPendingReports && self->fPendingCount < kPendingReportCap) {
+        PendingReport &slot = self->fPendingReports[self->fPendingCount++];
+        slot.len = static_cast<uint16_t>(len);
+        bcopy(report, slot.data, len);
+    } else {
+        self->fPendingDrops++;
+    }
+}
+
+void SnapI2CHIDBus::flushPendingReports()
+{
+    const uint32_t count = fPendingCount;
+    fPendingCount = 0;
+    if (!count || !fPendingReports || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE))
+        return;
+    for (uint32_t i = 0; i < count; i++) {
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE))
+            break;
+        const uint8_t *report = fPendingReports[i].data;
+        const uint32_t len = fPendingReports[i].len;
 #if X1E_TRACKPAD_TEST
-    self->cancelTrackpadTest();
+        cancelTrackpadTest();
 #endif
-    if (self->fDev && self->fDev->state == I2C_HID_S_RUNNING)
-        x1eNoteUserInteraction();
-    if (self->fKeyboard)
-        self->fKeyboard->handleReport(report, len);
-    if (self->fPointer)
-        self->fPointer->handleReport(report, len);
-    if (self->fTouchscreen)
-        self->fTouchscreen->handleReport(report, len);
-    if (self->fHID)
-        self->fHID->deliverReport(report, len);
+        if (fDev && __atomic_load_n(&fDev->state, __ATOMIC_RELAXED) == I2C_HID_S_RUNNING)
+            x1eNoteUserInteraction();
+        if (fKeyboard)
+            fKeyboard->handleReport(report, len);
+        if (fPointer)
+            fPointer->handleReport(report, len);
+        if (fTouchscreen)
+            fTouchscreen->handleReport(report, len);
+        if (fHID)
+            fHID->deliverReport(report, len);
+    }
 }
 
 bool SnapI2CHIDBus::readU32(const char *key, uint32_t *out, uint32_t count) const
@@ -183,12 +201,13 @@ bool SnapI2CHIDBus::start(IOService *provider)
     X1EHidIrqManager::instance().ensureInit();
 
     fDev = static_cast<struct i2c_hid_dev *>(IOMallocZero(sizeof(*fDev)));
+    fPendingReports = static_cast<PendingReport *>(IOMallocZero(kPendingReportCap * sizeof(PendingReport)));
     fWorkLoop = IOWorkLoop::workLoop();
     fGate = IOCommandGate::commandGate(this);
     fTimer = IOTimerEventSource::timerEventSource(this, timerAction);
     fIrqSource = IOInterruptEventSource::interruptEventSource(this, irqAction);
     fPublish = thread_call_allocate(publishCall, this);
-    if (!fDev || !fWorkLoop || !fGate || !fTimer || !fIrqSource || !fPublish ||
+    if (!fDev || !fPendingReports || !fWorkLoop || !fGate || !fTimer || !fIrqSource || !fPublish ||
         fWorkLoop->addEventSource(fGate) != kIOReturnSuccess ||
         fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess ||
         fWorkLoop->addEventSource(fIrqSource) != kIOReturnSuccess)
@@ -223,29 +242,31 @@ fail:
 
 IOReturn SnapI2CHIDBus::gatedStart(OSObject *owner, void *, void *, void *, void *)
 {
-    GeniBusLockGuard busGuard;
     SnapI2CHIDBus *self = static_cast<SnapI2CHIDBus *>(owner);
-    const struct geni_i2c_io io = {self, ioRead32, ioWrite32, ioNowUs, ioDelayUs};
-    int r = geni_i2c_start(&self->fBus, &io, self->fBusHz, self->fPolicy);
-    const struct geni_i2c *b = &self->fBus;
-    if (r != GENI_I2C_OK) {
-        /* The registers as found, before any write (geni-i2c.h); no further MMIO. */
-        IOLog(LOG_PREFIX "controller refused (%s): status 0x%x irq 0x%x irq-en 0x%x tx 0x%x rx 0x%x, "
-              "recovered %u words\n", geni_i2c_result_name(r), b->found_status, b->found_irq,
-              b->found_irq_en, b->found_tx_fifo, b->found_rx_fifo, b->stats.recovered_words);
-        return kIOReturnNotReady;
+    {
+        GeniBusLockGuard busGuard;
+        const struct geni_i2c_io io = {self, ioRead32, ioWrite32, ioNowUs, ioDelayUs};
+        int r = geni_i2c_start(&self->fBus, &io, self->fBusHz, self->fPolicy);
+        const struct geni_i2c *b = &self->fBus;
+        if (r != GENI_I2C_OK) {
+            /* The registers as found, before any write (geni-i2c.h); no further MMIO. */
+            IOLog(LOG_PREFIX "controller refused (%s): status 0x%x irq 0x%x irq-en 0x%x tx 0x%x rx 0x%x, "
+                  "recovered %u words\n", geni_i2c_result_name(r), b->found_status, b->found_irq,
+                  b->found_irq_en, b->found_tx_fifo, b->found_rx_fifo, b->stats.recovered_words);
+            return kIOReturnNotReady;
+        }
+        if (b->recovered)
+            IOLog(LOG_PREFIX "recovered a previous run's controller state: status 0x%x irq 0x%x irq-en 0x%x "
+                  "tx 0x%x rx 0x%x; discarded %u words, %u cancels, %u aborts\n", b->found_status,
+                  b->found_irq, b->found_irq_en, b->found_tx_fifo, b->found_rx_fifo,
+                  b->stats.recovered_words, b->stats.cancels, b->stats.aborts);
+        if (i2c_hid_begin(self->fDev, &self->fBus, &self->fCfg, deliver, self) != I2C_HID_R_OK) {
+            (void)geni_i2c_stop(&self->fBus);
+            return kIOReturnBadArgument;
+        }
+        if (self->fAttention)
+            i2c_hid_set_attention(self->fDev, attention, self);
     }
-    if (b->recovered)
-        IOLog(LOG_PREFIX "recovered a previous run's controller state: status 0x%x irq 0x%x irq-en 0x%x "
-              "tx 0x%x rx 0x%x; discarded %u words, %u cancels, %u aborts\n", b->found_status,
-              b->found_irq, b->found_irq_en, b->found_tx_fifo, b->found_rx_fifo,
-              b->stats.recovered_words, b->stats.cancels, b->stats.aborts);
-    if (i2c_hid_begin(self->fDev, &self->fBus, &self->fCfg, deliver, self) != I2C_HID_R_OK) {
-        (void)geni_i2c_stop(&self->fBus);
-        return kIOReturnBadArgument;
-    }
-    if (self->fAttention)
-        i2c_hid_set_attention(self->fDev, attention, self);
     self->registerSleepHooks();
     IOLog(LOG_PREFIX "addr 0x%02x clock 0x%x scl 0x%x fifo %u/%u policy %u%s\n",
           self->fCfg.address, self->fBus.clock_cfg, self->fBus.scl_counters,
@@ -303,10 +324,15 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
         self->fTimer->cancelTimeout();
     if (self->fKeyboardStarted)
         self->fKeyboardStarted->releaseKeys();
-    if (self->fDev && self->fAttention && attention(self)) {
+    {
+        /* Unconditional barrier under leaf gGeniBusLock: wait for any in-flight request()
+         * to finish GENI I2C before sleep, drain asserted attention, and discard pre-sleep reports. */
         GeniBusLockGuard busGuard;
-        for (int i = 0; i < 4 && attention(self); i++)
-            (void)i2c_hid_step(self->fDev);
+        if (self->fDev && self->fAttention && attention(self)) {
+            for (int i = 0; i < 4 && attention(self); i++)
+                (void)i2c_hid_step(self->fDev);
+        }
+        self->fPendingCount = 0;
     }
     return kIOReturnSuccess;
 }
@@ -315,12 +341,15 @@ IOReturn SnapI2CHIDBus::gatedPostWake(OSObject *owner, void *, void *, void *, v
 {
     auto *self = static_cast<SnapI2CHIDBus *>(owner);
     __atomic_store_n(&self->fSystemSuspended, false, __ATOMIC_RELEASE);
-    if (self->fDev && self->fAttention && attention(self)) {
+    {
         GeniBusLockGuard busGuard;
-        for (int i = 0; i < 4 && attention(self); i++)
-            (void)i2c_hid_step(self->fDev);
+        if (self->fDev && self->fAttention && attention(self)) {
+            for (int i = 0; i < 4 && attention(self); i++)
+                (void)i2c_hid_step(self->fDev);
+        }
     }
-    if (self->fTimer && !self->fStopping)
+    self->flushPendingReports();
+    if (self->fTimer && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE))
         self->fTimer->setTimeoutMS(5);
     return kIOReturnSuccess;
 }
@@ -576,6 +605,7 @@ void SnapI2CHIDBus::step(bool fromIrq)
             else fStepBuckets[4]++;
         }
     }
+    flushPendingReports();
 #if SNAP_I2C_HID_FNKEYS
     noteRejectedInput();
 #endif
