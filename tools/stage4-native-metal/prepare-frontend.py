@@ -4,6 +4,96 @@ import argparse
 from pathlib import Path
 
 
+def order_surface_callbacks(text):
+    """Keep adjacent IOSurface handoffs ordered on the built-in callback queue."""
+    marker = "    uint64_t _issuedSubmitSeq;"
+    text = replace_once(text, marker, """    uint64_t _surfaceWriterSeq;
+    uint64_t _surfaceWriterFence;
+""" + marker)
+
+    # Reuse the commit-time range scan. Segmented buffers never participate.
+    marker = "    uint64_t _committedDirectWriteId;"
+    text = replace_once(text, marker, "    BOOL _writesDirectSurface;\n" + marker)
+    marker = """        collectEntries(_curBatchShadowSyncs);
+        for (const NMV2DirectAccessRecord &d : _curBatchDirectAccesses) {
+            if (d.isWrite && d.range.byteExtent > 0ULL) writeRanges.push_back(d.range);
+        }"""
+    text = replace_once(text, marker, """        collectEntries(_curBatchShadowSyncs);
+        for (const NMV2DirectAccessRecord &d : _curBatchDirectAccesses) {
+            if (!d.isWrite || !d.range.byteExtent) continue;
+            writeRanges.push_back(d.range);
+            if (d.range.iosurfaceId || d.range.fallbackSurfPtr) _writesDirectSurface = YES;
+        }""")
+
+    marker = "- (void)_executeCommitOnSubmitQueue {"
+    text = replace_once(text, marker, marker + """
+    // Inline and worker submits hold the same per-queue execution token.
+    // Every submission consumes the preceding record, even on failure.
+    uint64_t precedingFence = 0;
+    if (_queue) {
+        if (_submitSeq > 1 && _queue->_surfaceWriterSeq == _submitSeq - 1)
+            precedingFence = _queue->_surfaceWriterFence;
+        _queue->_surfaceWriterSeq = 0;
+        _queue->_surfaceWriterFence = 0;
+    }""")
+
+    marker = """    BOOL needSchedDrainer = NO;
+    NMV2_LOCK(self) {
+        _resolvedCallbackQueue = cbQ;"""
+    text = replace_once(text, marker, """    static const bool orderSurfaces = [] {
+        const char *opt = getenv("NATIVE_METAL_SURFACE_CALLBACK");
+        return !opt || *opt != '0';
+    }();
+    uint64_t callbackFence = 0;
+""" + marker + """
+        // A separate empty buffer can publish the preceding surface from a
+        // scheduled handler. Even an empty batch has its own CP_NOP fence.
+        if (orderSurfaces && _queue && _submitSeq && cbQ && cbQ == _queue->_callbackQueue &&
+            !_queue->_rtCallbackExecutor && !hasAnyPresent && !hasExistingError &&
+            commitRc == NM_V2_OK && st && st->_dev && submittedFence &&
+            !tailReservationsHeld && !tailExplicitShadowSyncs.count && !segs.count &&
+            !_hasEventWaits && !_pendingEventSignals.count && !waits.count) {
+            if (!_scheduledHandlers.count && _writesDirectSurface) {
+                _queue->_surfaceWriterSeq = _submitSeq;
+                _queue->_surfaceWriterFence = submittedFence;
+            } else if (_scheduledHandlers.count && precedingFence && !_hasGpuCommands &&
+                       tailDirectAccesses.empty() && !tailDeferredUboCopies.count &&
+                       !_diagDrawCount && !_diagDispatchCount) {
+                callbackFence = precedingFence;
+            }
+        }""")
+    marker = """        [self _markSubmitDoneWithQueue:cbQ];
+        [self _runScheduledDrainerOnQueue:cbQ];"""
+    text = replace_once(text, marker, """        [self _markSubmitDoneWithQueue:cbQ];
+        [self _runScheduledDrainerOnQueue:cbQ afterFence:callbackFence];""")
+    text = replace_once(text, "[self _runScheduledDrainerOnQueue:cbQ];",
+                       "[self _runScheduledDrainerOnQueue:cbQ afterFence:0];")
+    marker = """- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ {
+    void (^runBlock)(void) = ^{"""
+    text = replace_once(text, marker, """- (void)_runScheduledDrainerOnQueue:(dispatch_queue_t)cbQ afterFence:(uint64_t)producer {
+    void (^runBlock)(void) = ^{
+        // Only the private FIFO callback queue waits. Keep submit, completion
+        // and resource retirement independent, including on timeout or fault.
+        if (producer) {
+            NMV2DeviceState *state = self->_deviceState ?: nm_v2_state(self->_device);
+            const int32_t rc = state && state->_dev
+                ? nm_v2_wait_fence(state->_dev, producer, nm_v2_fence_wait_timeout_ns())
+                : NM_V2_ERR_BACKEND;
+            static const bool trace = [] {
+                const char *opt = getenv("NATIVE_METAL_SURFACE_TRACE");
+                return opt && *opt == '1';
+            }();
+            if (rc != NM_V2_OK || trace)
+                nm_v2_diag_logf("SURFWAIT f=%llu rc=%d", (unsigned long long)producer, (int)rc);
+        }""")
+    # Draining moves the handlers to a local array before invoking them.
+    marker = """                         _scheduledHandlers.count == 0 &&
+                         _pendingEventSignals.count == 0 &&"""
+    return replace_once(text, marker, """                         _scheduledHandlers.count == 0 &&
+                         !_schedDispatchInFlight && !_schedDrainerActive &&
+                         _pendingEventSignals.count == 0 &&""")
+
+
 def replace_once(source, marker, replacement):
     if source.count(marker) != 1:
         raise ValueError(f"Metal 源码版本不匹配，未找到唯一位置 {marker[:70]!r}")
@@ -16,6 +106,7 @@ def prepare(source, output):
     text = source.read_text()
     if "IOSurfaceIncrementUseCount(" in text:
         raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
+    text = order_surface_callbacks(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
