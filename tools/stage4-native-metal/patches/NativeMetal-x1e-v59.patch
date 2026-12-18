@@ -7467,7 +7467,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/ib_writer.cpp nm-src/cpp/pm4-a740/src
 diff --color -ruN nm-base/cpp/pm4-a740/src/sysmem_3d.cpp nm-src/cpp/pm4-a740/src/sysmem_3d.cpp
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp	2026-12-05 16:52:55.000000000 -0400
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp	2026-12-13 08:23:50.000000000 -0400
-@@ -1115,32 +1115,111 @@
+@@ -1115,32 +1115,115 @@
          st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
          if (st != NM_EMIT_OK) return st;
      }
@@ -7550,7 +7550,11 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/sysmem_3d.cpp nm-src/cpp/pm4-a740/src
 +        const auto cflag_addr0 = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0, {.qword = ubwc0 ? att0.va : 0u});
 +        const auto cflag_pitch0 = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(0, .dword = ubwc0 ? color_ubwc[0].flag_pitch_reg_val : 0u);
 +        const auto lrz_mrt0_fc = GRAS_LRZ_MRT_BUFFER_INFO_0(A7XX, .color_format = hw_fmt0);
++        // The MRT mask can stay constant across single-layer and layered passes.
++        const uint32_t arr_sz_fc = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved - 1u, 2047u) : 0u;
++        const auto cl_arr_fc = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz_fc);
 +        const std::pair<uint32_t, uint32_t> fc_bunch[] = {
++            {cl_arr_fc.reg, static_cast<uint32_t>(cl_arr_fc.value)},
 +            {win_tl_fc.reg, static_cast<uint32_t>(win_tl_fc.value)},
 +            {win_br_fc.reg, static_cast<uint32_t>(win_br_fc.value)},
 +            {info0.reg, static_cast<uint32_t>(info0.value)},
@@ -7600,7 +7604,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/sysmem_3d.cpp nm-src/cpp/pm4-a740/src
  
      // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
      // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!).
-@@ -1174,7 +1253,7 @@
+@@ -1174,7 +1257,7 @@
      );
      const auto gras_sc = GRAS_SC_CNTL(
          A7XX,
@@ -7609,7 +7613,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/sysmem_3d.cpp nm-src/cpp/pm4-a740/src
          .raster_mode = TYPE_TILED,
          .raster_direction = LR_TB,
          .sequenced_thread_distribution = DIST_SCREEN_COORD,
-@@ -1449,7 +1528,8 @@
+@@ -1449,7 +1532,8 @@
              bunch.push_back({cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu)});
              bunch.push_back({cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu)});
              bunch.push_back({cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value)});
@@ -7619,7 +7623,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/sysmem_3d.cpp nm-src/cpp/pm4-a740/src
              const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
              const auto pitch = A6XX_RB_MRT_PITCH(i, .dword = 0u);
              const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .dword = 0u);
-@@ -1468,11 +1548,23 @@
+@@ -1468,11 +1552,23 @@
              bunch.push_back({cflag_pitch.reg, 0u});
          }
      }
@@ -7643,7 +7647,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/sysmem_3d.cpp nm-src/cpp/pm4-a740/src
  
      // Reset full Metal default dynamic render-encoder state at every Sysmem pass begin
      // so zero depth/stencil/blend-color/depth-bias/cull/winding/clip/viewport/prefetch/restart
-@@ -1480,16 +1572,23 @@
+@@ -1480,16 +1576,23 @@
      return emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height);
  }
  
@@ -7676,7 +7680,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/sysmem_3d.cpp nm-src/cpp/pm4-a740/src
  
      const uint32_t dis_ds[3] = {
          static_cast<uint32_t>(CP_SET_DRAW_STATE__0(0, .count = 0, .disable_all_groups = true, .group_id = 0).value),
-@@ -1499,6 +1598,10 @@
+@@ -1499,6 +1602,10 @@
      return writer.emit_pkt7(CP_SET_DRAW_STATE, dis_ds, 3);
  }
  
