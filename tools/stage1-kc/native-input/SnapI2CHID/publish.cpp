@@ -195,7 +195,12 @@ IOReturn SnapI2CHIDBus::gatedRun(OSObject *owner, void *hid, void *mt, void *, v
     self->fKeyboard = self->fKeyboardStarted;
     self->fPointer = self->fPointerStarted;
     self->fTouchscreen = self->fTouchscreenStarted;
-    if (i2c_hid_run(self->fDev) == I2C_HID_R_OK && !self->fStopping) {
+    int runRes;
+    {
+        GeniBusLockGuard busGuard;
+        runRes = i2c_hid_run(self->fDev);
+    }
+    if (runRes == I2C_HID_R_OK && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) {
         self->noteState();
         self->syncIrqMode(self->ioNowUs(self));
         self->publishIrqTelemetry(true);
@@ -204,40 +209,45 @@ IOReturn SnapI2CHIDBus::gatedRun(OSObject *owner, void *hid, void *mt, void *, v
     return kIOReturnSuccess;
 }
 
-IOReturn SnapI2CHIDBus::gatedRequest(OSObject *owner, void *arg, void *, void *, void *)
-{
-    GeniBusLockGuard busGuard;
-    SnapI2CHIDBus *self = static_cast<SnapI2CHIDBus *>(owner);
-    SnapRequest *req = static_cast<SnapRequest *>(arg);
-    switch (req->kind) {
-    case kRequestOutput:
-        req->result = i2c_hid_send_output(self->fDev, req->buf, req->len);
-        break;
-    case kRequestSetReport:
-        req->result = i2c_hid_set_report(self->fDev, req->type, req->buf, req->len);
-        break;
-    case kRequestGetReport:
-        req->result = i2c_hid_get_report(self->fDev, req->type, req->id, req->buf, req->len,
-                                         req->got);
-        break;
-    default:
-        req->result = I2C_HID_R_INVALID;
-        break;
-    }
-    self->noteState();
-    return kIOReturnSuccess;
-}
-
+/* Execute I2C-HID output / feature requests directly under leaf gGeniBusLock without
+ * entering fGate->runAction() / fWorkLoop. IOHIDDevice::setReport()/getReport() are
+ * invoked by IOHIDFamily / DriverKit while holding external HID locks; acquiring WL_i
+ * here previously ABBA-deadlocked against step() -> handleReportWithTime(). */
 IOReturn SnapI2CHIDBus::request(uint32_t kind, uint8_t type, uint8_t id, uint8_t *buf,
                                 uint32_t len, uint32_t *got)
 {
-    SnapRequest req = {kind, type, id, buf, len, got, I2C_HID_R_INVALID};
-    if (fStopping || !fGate)
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&fSystemSuspended, __ATOMIC_ACQUIRE))
         return kIOReturnOffline;
-    /* Re-entrant from deliver() on the work loop thread: the gate is recursive
-     * and the bus is idle between transfers. */
-    fGate->runAction(gatedRequest, &req);
-    switch (req.result) {
+    int result = I2C_HID_R_INVALID;
+    bool fatalBusFail = false;
+    {
+        GeniBusLockGuard busGuard;
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&fSystemSuspended, __ATOMIC_ACQUIRE) ||
+            !fDev || !fBus.started)
+            return kIOReturnOffline;
+        const uint32_t prevState = fDev->state;
+        switch (kind) {
+        case kRequestOutput:
+            result = i2c_hid_send_output(fDev, buf, len);
+            break;
+        case kRequestSetReport:
+            result = i2c_hid_set_report(fDev, type, buf, len);
+            break;
+        case kRequestGetReport:
+            result = i2c_hid_get_report(fDev, type, id, buf, len, got);
+            break;
+        default:
+            result = I2C_HID_R_INVALID;
+            break;
+        }
+        fatalBusFail = (prevState != I2C_HID_S_FAILED && fDev->state == I2C_HID_S_FAILED);
+    }
+    if (fatalBusFail)
+        IOLog(LOG_PREFIX "addr 0x%02x request kind=%u triggered fatal bus failure\n",
+              fCfg.address, kind);
+    switch (result) {
     case I2C_HID_R_OK: return kIOReturnSuccess;
     case I2C_HID_R_EMPTY: return kIOReturnNotReady;
     case I2C_HID_R_NOT_READY: return kIOReturnNotReady;
@@ -249,7 +259,6 @@ IOReturn SnapI2CHIDBus::request(uint32_t kind, uint8_t type, uint8_t id, uint8_t
 
 IOReturn SnapI2CHIDBus::gatedStop(OSObject *owner, void *, void *, void *, void *)
 {
-    GeniBusLockGuard busGuard;
     SnapI2CHIDBus *self = static_cast<SnapI2CHIDBus *>(owner);
     if (self->fKeyboard)
         self->fKeyboard->releaseKeys();
@@ -267,9 +276,15 @@ IOReturn SnapI2CHIDBus::gatedStop(OSObject *owner, void *, void *, void *, void 
         X1EHidIrqManager::instance().unregisterPin(self->fIrqSlot);
         self->fIrqSlot = -1;
     }
-    i2c_hid_stop(self->fDev);
-    if (self->fBus.started && !self->fBus.wedged)
-        (void)geni_i2c_stop(&self->fBus);        /* restore lengths and IRQ enables */
+    {
+        /* Teardown barrier under leaf gGeniBusLock: waits for any in-flight request()
+         * to finish before marking fDev/fBus stopped and freeing fDev in releaseAll(). */
+        GeniBusLockGuard busGuard;
+        self->fPendingCount = 0;
+        i2c_hid_stop(self->fDev);
+        if (self->fBus.started && !self->fBus.wedged)
+            (void)geni_i2c_stop(&self->fBus);    /* restore lengths and IRQ enables */
+    }
     return kIOReturnSuccess;
 }
 
@@ -295,7 +310,7 @@ bool SnapI2CHIDBus::eventServicePublished(void *target, void *ref, IOService *se
 
 void SnapI2CHIDBus::stop(IOService *provider)
 {
-    fStopping = true;
+    __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
     unregisterSleepHooks();
     if (fEventNotifier) {
         fEventNotifier->remove();
@@ -349,6 +364,11 @@ void SnapI2CHIDBus::releaseAll()
     OSSafeReleaseNULL(fGpio);
     fBase = nullptr;
     fAttention = nullptr;
+    if (fPendingReports) {
+        IOFree(fPendingReports, kPendingReportCap * sizeof(PendingReport));
+        fPendingReports = nullptr;
+    }
+    fPendingCount = 0;
     if (fDev) {
         IOFree(fDev, sizeof(*fDev));
         fDev = nullptr;

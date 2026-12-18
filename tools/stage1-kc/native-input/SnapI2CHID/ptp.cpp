@@ -19,11 +19,13 @@ int SnapI2CHIDBus::ptpSet(void *ctx, const uint8_t *report, uint32_t len)
  * readback) as one gated sequence: no poll runs between its transfers. */
 IOReturn SnapI2CHIDBus::gatedPtp(OSObject *owner, void *setup, void *, void *, void *)
 {
-    GeniBusLockGuard busGuard;
     SnapI2CHIDBus *self = static_cast<SnapI2CHIDBus *>(owner);
-    const struct hid_ptp_io io = {self, ptpGet, ptpSet};
-    hid_ptp_enable(&self->fPtp, &io, self->fPtpScratch, sizeof(self->fPtpScratch),
-                   static_cast<struct hid_ptp_setup *>(setup));
+    {
+        GeniBusLockGuard busGuard;
+        const struct hid_ptp_io io = {self, ptpGet, ptpSet};
+        hid_ptp_enable(&self->fPtp, &io, self->fPtpScratch, sizeof(self->fPtpScratch),
+                       static_cast<struct hid_ptp_setup *>(setup));
+    }
     self->noteState();
     return kIOReturnSuccess;
 }
