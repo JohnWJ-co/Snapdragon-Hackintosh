@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "build/ath12k/src"
 OBJ = ROOT / "build/ath12k/obj"
-CLANG = os.environ.get("CLANG", "clang-23")
+CLANG = os.environ.get("CLANG") or shutil.which("clang-22") or shutil.which("clang-23") or shutil.which("clang") or "clang-23"
 AWDL_UNIT = "src/nw_awdl_bridge.c"
 AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"

@@ -1,6 +1,6 @@
 # Notes for contributors and AI assistants
 
-Read in this order: `README.md` (or `README.zh-TW.md` / `README.en.md`), then `docs/<lang>/architecture.md`, `docs/<lang>/install.md`, `docs/<lang>/benchmarks.md`, and `CONTRIBUTING.md`.
+Read in this order: `README.md` (or `README.zh-CN.md` / `README.zh-TW.md`), then `docs/<lang>/architecture.md`, `docs/<lang>/install.md`, `docs/<lang>/benchmarks.md`, and `CONTRIBUTING.md`.
 
 Rules:
 1. Never write firmware partitions; never change BootOrder (use one-shot `BootNext`); keep the Windows and Linux fallback entries. Back up the ESP and GPT before touching them.

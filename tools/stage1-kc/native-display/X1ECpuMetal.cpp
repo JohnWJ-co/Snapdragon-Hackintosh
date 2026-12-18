@@ -47,7 +47,12 @@ class X1EAcceleratorChild : public IOService {
 	OSDeclareDefaultStructors(X1EAcceleratorChild)
 };
 
+class IOMobileFramebufferShim : public IOService {
+	OSDeclareDefaultStructors(IOMobileFramebufferShim)
+};
+
 OSDefineMetaClassAndStructors(X1EAcceleratorChild, IOService)
+OSDefineMetaClassAndStructors(IOMobileFramebufferShim, IOService)
 OSDefineMetaClassAndStructors(XnuCpuMetalAccelerator, IOAccelerator)
 
 static void publishPerfStats(IOService *svc, uint32_t utilPct, uint64_t allocBytes)
@@ -78,6 +83,8 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 	setName("sgx");
 	uint32_t phandle = 0x58475055u; // 'XGPU'
 	setProperty("AAPL,phandle", &phandle, sizeof(phandle));
+	static char kDeviceTypeSgx[] = "sgx";
+	setProperty("device_type", kDeviceTypeSgx, sizeof(kDeviceTypeSgx));
 	uint32_t useNativeMetal = 0;
 	PE_parse_boot_argn("x1e-native-metal", &useNativeMetal, sizeof(useNativeMetal));
 	if (useNativeMetal) {
@@ -134,6 +141,15 @@ bool XnuCpuMetalAccelerator::start(IOService *provider)
 			}
 		}
 		child->release();
+	}
+	if (IOMobileFramebufferShim *fbShim = OSTypeAlloc(IOMobileFramebufferShim)) {
+		if (fbShim->init()) {
+			fbShim->setName("IOMobileFramebufferShim");
+			if (fbShim->attach(this)) {
+				fbShim->registerService();
+			}
+		}
+		fbShim->release();
 	}
 	IOLog("xnucpumetal: Metal accelerator (sgx, %u cores, %s) published on %s\n", gpuCores, modelStr, provider->getName());
 	fPerfWL = IOWorkLoop::workLoop();

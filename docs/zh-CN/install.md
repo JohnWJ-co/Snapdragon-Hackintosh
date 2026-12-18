@@ -42,7 +42,7 @@
   - `qcom/gen70500_gmu.bin`、`qcom/gen70500_sqe.fw`（GPU，来自 linux-firmware）
   - `qcom/x1e80100/LENOVO/83ED/`（GPU ZAP、ADSP、CDSP 等，来自发行版的 X1E 支持包，或从 Windows 驱动中提取）
   - `ath12k/WCN7850/hw2.0/` 和 `qca/`（Wi-Fi / 蓝牙，来自 linux-firmware）
-- macOS **27.3（26C60）** UniversalMac IPSW。本项目实测的就是这个版本。可以用 [blacktop/ipsw](https://github.com/blacktop/ipsw) 查询下载地址：
+- macOS **27.3（26C60）** UniversalMac IPSW。本项目实测基线为 **26C60**（[Issue #11](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/11) 已反馈 `ipsw.me` 当前 `27.3` 默认返回 `26C62`）。若使用 `26C62` 等其他小版本：务必使用同一版本 IPSW 配套生成 `trustcache`（设置 `X1E_MACOS_BUILD=custom`）并核对 `vma2` 内核缓存与符号，不要与 `26C60` 产物混用。可用 [blacktop/ipsw](https://github.com/blacktop/ipsw) 查询最新下载地址：
 
 ```bash
 ipsw download ipsw --macos --version 27.3 --urls
@@ -259,8 +259,9 @@ sudo tools/deploy-esp.sh
 
 ## 9. 恢复与排错
 
-- **“照片”启动退出（[社区实测 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。若日志出现 `unsupported extended range format`，可将内屏颜色描述文件从 Color LCD 临时切为 sRGB IEC61966-2.1，再打开“照片”，遇到恢复提示选“不重新打开”。这会影响其他应用的广色域显示，选回原描述文件即可撤销。可用 `tools/stage4-native-metal/probes/layer_formats.m` 对比 P3 和 80、552、554 三种格式的设置结果。
-- **其他机型（[移植讨论 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下运行 `python3 tools/board-info.py` 读取板型、CPU 拓扑、NVMe 控制器和内屏模式。当前 ADT 固定为 83ED 的 12 核三簇和 DRAM 布局，X1P-42-100 待适配。
+- **“照片”启动退出（[社区实测 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主线已合入 Photos/Color XR 像素与色域修复（PR #10，`b7acd86`）。若仍在使用旧版或日志出现 `unsupported extended range format`，可将内屏颜色描述文件从 Color LCD 临时切为 sRGB IEC61966-2.1，再打开“照片”，遇到恢复提示选“不重新打开”。
+- **16 GiB 内存版 83ED 布局（[社区实测 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)）**。社区实测表明 16 GiB 版 Yoga Slim 7x（83ED）的 `dram-base` 同为 `0x880000000`，仅物理 DRAM 区间为 `0x800000000 .. 0xC00000000`（32 GiB 为 `0x800000000 .. 0x1000000000`）；移植时需按实际容量调整窗口终点并在真机验证。
+- **其他机型（[移植讨论 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下运行 `python3 tools/board-info.py` 读取板型、CPU 拓扑、NVMe 控制器和内屏模式。当前 ADT 固定为 83ED 的 12 核三簇和 32 GiB DRAM 布局，X1P-42-100 与 16 GiB 机型适配欢迎在 #7 汇总。
 
 - **macOS 卡住或黑屏**：长按电源键关机，再开机就会按原来的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次启动的内核日志**：macOS 的驱动会把日志写到 iSC 分区尾部的 512 KiB 环形缓冲区。回到 Linux 后执行：

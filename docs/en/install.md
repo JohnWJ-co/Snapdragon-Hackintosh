@@ -42,7 +42,7 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
   - `qcom/gen70500_gmu.bin`, `qcom/gen70500_sqe.fw` (GPU, from linux-firmware)
   - `qcom/x1e80100/LENOVO/83ED/` (GPU ZAP, ADSP, CDSP, …, from your distro's X1E support package or extracted from the Windows drivers)
   - `ath12k/WCN7850/hw2.0/` and `qca/` (Wi-Fi / Bluetooth, from linux-firmware)
-- The macOS **27.3 (26C60)** UniversalMac IPSW, which is the version this project is tested on. [blacktop/ipsw](https://github.com/blacktop/ipsw) can list the download URL:
+- The macOS **27.3 (26C60)** UniversalMac IPSW. **26C60** is the tested baseline ([Issue #11](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/11) notes that `ipsw.me` now defaults `27.3` queries to `26C62`). If you use `26C62` or another point build, generate the matching `trustcache` (`X1E_MACOS_BUILD=custom`) and verify `vma2` kernelcache symbols from the same IPSW—do not mix builds with `26C60`. [blacktop/ipsw](https://github.com/blacktop/ipsw) lists the latest download URL:
 
 ```bash
 ipsw download ipsw --macos --version 27.3 --urls
@@ -271,8 +271,9 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 
 ## 9. Recovery and troubleshooting
 
-- **Photos quits on launch ([community measurement #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5))**. For `unsupported extended range format`, temporarily switch the internal display from Color LCD to sRGB IEC61966-2.1, launch Photos and decline window restoration. This affects wide gamut in other apps. Select the previous profile to undo it. `tools/stage4-native-metal/probes/layer_formats.m` compares P3 and setter results for formats 80, 552 and 554.
-- **Other boards ([porting discussion #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7))**. Run `python3 tools/board-info.py` on Linux for board, CPU topology, NVMe controller and panel modes. The current ADT assumes the 12 cores, three clusters and DRAM layout of the 83ED. X1P-42-100 needs porting work.
+- **Photos quits on launch ([community measurement #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5))**. `main` now includes Photos/Color XR extended-range pixel fixes (PR #10, `b7acd86`). On older builds encountering `unsupported extended range format`, temporarily switch the internal display from Color LCD to sRGB IEC61966-2.1, launch Photos, and decline window restoration.
+- **16 GiB 83ED memory layout ([community measurement #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9))**. Community measurement on a 16 GiB Yoga Slim 7x (83ED) shows the same `dram-base` (`0x880000000`) with physical DRAM spanning `0x800000000 .. 0xC00000000` (vs `0x800000000 .. 0x1000000000` on 32 GiB). Adjust the upper window bound accordingly and verify on hardware.
+- **Other boards ([porting discussion #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7))**. Run `python3 tools/board-info.py` on Linux for board, CPU topology, NVMe controller and panel modes. The current ADT assumes the 12 cores, three clusters and 32 GiB DRAM layout of the 83ED; X1P-42-100 and 16 GiB porting reports are tracked in #7.
 
 - **macOS hangs or the screen stays black**: hold the power button to switch off. The next power-on follows your normal BootOrder back to Windows or Linux.
 - **Read the kernel log from the last boot**: the macOS drivers write their log into a 512 KiB ring at the end of the iSC partition. From Linux:

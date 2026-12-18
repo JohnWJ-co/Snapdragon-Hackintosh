@@ -3659,7 +3659,7 @@ static int x1eSmcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sy
     if (toRegister) {
         toRegister->registerService();
         toRegister->release();
-        IOLog("X1EAppleSmc: published minimal AppleSMC stand-in (type-1 only)\n");
+        IOLog("X1EAppleSmc: published minimal AppleSMC stand-in (type-0/1)\n");
     }
     if (toTerminate) {
         toTerminate->terminate(kIOServiceSynchronous);
@@ -6546,7 +6546,12 @@ static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A
 // '&BGA' plane 0 comes in two forms: WindowServer's framebuffers carry plain BGRA rows (bytes per element 4, linear row bytes),
 // while surfaces whose plane is described by the compressed accounting report one 16-line tile row (16 x the 16-pixel-aligned
 // width x 4) as their row bytes. Nothing here compresses, so both hold linear BGRA: the second form's rows are bpr / 16 apart
-// (the Metal driver views them the same way, tools/stage4-native-metal/history/patch-bga-linear.py).
+// (the Metal driver views them the same way, tools/stage4-native-metal/patch-bga-linear.py).
+static constexpr bool losslessValidBpe(uint64_t bpe)
+{
+    return bpe == 4u || bpe == 1u || bpe == 1024u;
+}
+
 static uint64_t losslessLinearRowBytes(uint64_t planeRowBytes, uint64_t width)
 {
     const uint64_t linear = planeRowBytes / 16u;
@@ -6578,7 +6583,7 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
     bool isLosslessBgra = (fmt == kFormatLosslessBGRA);
     if (!memory || (fmt != kFormatBGRA && !isLosslessBgra) || !width || !height || width > 256 || height > 256)
         return;
-    if (isLosslessBgra && (ioSurfacePlaneCount(surface) < 1u || ioSurfacePlaneBytesPerElement(surface, 0u) != 4u))
+    if (isLosslessBgra && (ioSurfacePlaneCount(surface) < 1u || !losslessValidBpe(ioSurfacePlaneBytesPerElement(surface, 0u))))
         return;
     uint32_t seed = ioSurfaceUnlockSeed(surface);
     if (surface == fCursorSurface && seed == fCursorSeed) {
@@ -7090,7 +7095,7 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
     IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
     bool isB3A8 = false;
     if (format == kFormatLosslessBGRA) {
-        if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+        if (ioSurfacePlaneCount(surface) < 1 || !losslessValidBpe(ioSurfacePlaneBytesPerElement(surface, 0)))
             return false;
         base += ioSurfacePlaneOffset(surface, 0);
         rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0), width);
@@ -9121,7 +9126,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
                 rowBytes = ioSurfacePlaneBytesPerRow(surface, 0u);
                 base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
             } else if (fmt == kFormatLosslessBGRA && ioSurfacePlaneCount(surface) >= 1u &&
-                       ioSurfacePlaneBytesPerElement(surface, 0u) == 4u) {
+                       losslessValidBpe(ioSurfacePlaneBytesPerElement(surface, 0u))) {
                 rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0u), w);
                 base = ioSurfaceBaseOffset(surface) + ioSurfacePlaneOffset(surface, 0u);
             } else {
@@ -9971,7 +9976,7 @@ bool XnuDisplay::copySurface(IOSurface *surface, bool refresh)
     // xnulinux: WindowServer's framebuffers are '&BGA' (Apple's lossless-compressed 32-bit BGRA). The CPU Metal device never
     // compresses: plane 0 holds plain BGRA rows (the surface's own row bytes are those of the compressed layout).
     if (format == kFormatLosslessBGRA) {
-        if (ioSurfacePlaneCount(surface) < 1 || ioSurfacePlaneBytesPerElement(surface, 0) != 4)
+        if (ioSurfacePlaneCount(surface) < 1 || !losslessValidBpe(ioSurfacePlaneBytesPerElement(surface, 0)))
             return false;
         base += ioSurfacePlaneOffset(surface, 0);
         rowBytes = losslessLinearRowBytes(ioSurfacePlaneBytesPerRow(surface, 0), width);
@@ -10430,7 +10435,8 @@ IOReturn XnuDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes 
 // The mode of a color and a timing element (the IDs published above); AppleParavirtDisplay's block takes the timing's active size.
 IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
-    if (colorID != kColorID || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
+    const bool validColor = (colorID == kColorID) || (fDpu10BitEnabled && colorID == kColorID + 1u);
+    if (!validColor || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
         return kIOReturnBadArgument;
     uint32_t hz = fTimingHz[timingID - kTimingID];
     if (fPanel) {

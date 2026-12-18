@@ -5,112 +5,113 @@
 <h1 align="center">Snapdragon Hackintosh</h1>
 
 <p align="center">
-  <b>在骁龙 X Elite 笔记本上，从 UEFI 直接启动 macOS 27</b><br>
-  联想 Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C60）
+  <b>macOS 27 booting straight from UEFI on a Snapdragon X Elite laptop</b><br>
+  Lenovo Yoga Slim 7x · X1E-78-100 · 12-core Oryon · Adreno X1-85 · macOS 27.3 (26C60)
 </p>
 
 <p align="center">
-  <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.en.md">English</a>
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a>
 </p>
 
 <p align="center">
-  <a href="https://apple.sqlsec.com/">官网</a> ·
-  <a href="docs/zh-CN/install.md">安装教程</a> ·
-  <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
-  <a href="docs/zh-CN/architecture.md">工作原理</a> ·
-  <a href="CONTRIBUTING.md">参与贡献</a>
+  <a href="https://apple.sqlsec.com/">Website</a> ·
+  <a href="docs/en/install.md">Install guide</a> ·
+  <a href="docs/en/benchmarks.md">Benchmarks</a> ·
+  <a href="docs/en/architecture.md">How it works</a> ·
+  <a href="CONTRIBUTING.en.md">Contributing</a>
 </p>
 
 ---
 
 > [!WARNING]
-> 这是实验性软件，按现状提供。安装可能导致设备无法启动或数据丢失，请先备份，只在备用机上尝试。本项目由社区独立开展，开源、非营利，与 Apple、高通、联想均无隶属关系。项目**不分发**任何 Apple 系统文件和高通、联想固件。
+> This is experimental software, provided as is. Installing it can leave your device unbootable or lose data, so back up first and only try it on a spare machine. This is an independent, open-source, non-profit community project with no affiliation to Apple, Qualcomm or Lenovo. It does **not** distribute any Apple system files or Qualcomm/Lenovo firmware.
 
-## 这是什么
+## What is it
 
-Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**：不用虚拟机，也不借 Linux 宿主。启动链为：
+Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X Elite laptop**, with no virtual machine and no Linux host. The boot chain is:
 
 ```
-原厂 Insyde UEFI → UniXNU 引导菜单 → DarwinBoot → XNU（EL1，Gunyah 在 EL2）+ 原生驱动
+Stock Insyde UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + native drivers
 ```
 
-内核基于 Apple 开源的 XNU 12377.121.6。默认 `legacy` 使用 27.2（26B123）vma2 驱动搭配 27.3 系统盘。实验配置 `26C60` 使用同版 27.3 驱动，`26C60-control` 用 27.2 驱动做对照。 [12 月 16 日实机进展](docs/zh-CN/benchmarks.md#dec16)
+The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C60` profile uses matching 27.3 drivers. `26C60-control` uses the 27.2 drivers for comparison. See [Hardware results from December 18](docs/en/benchmarks.md#dec18) ([December 16](docs/en/benchmarks.md#dec16)).
 
-## 跑分（Geekbench 7 历史最高，同一台 Yoga Slim 7x 32 GB）
+## Benchmarks (Geekbench 7 best results, same Yoga Slim 7x 32 GB)
 
-| 项目 | macOS 27.3（本项目） | Windows 11（同机） | 对比 |
+| Test | macOS 27.3 (this project) | Windows 11 (same machine) | Ratio |
 | --- | ---: | ---: | ---: |
-| CPU 单核 | **2,219** | 2,119 | +4.7% |
-| CPU 多核 | **16,025** | 14,967 | +7.1% |
-| GPU Metal | **20,999** | — | 约为同机 Win11 GPU 得分的 1.3 倍 |
-| GPU OpenCL | **15,984** | 15,910 | 100.5% |
+| CPU single-core | **2,219** | 2,119 | +4.7% |
+| CPU multi-core | **16,025** | 14,967 | +7.1% |
+| GPU Metal (pure GPU, no NPU) | **20,999** | — | ≈ 1.3× the Win11 GPU score |
+| GPU Metal (Hexagon NPU-assisted, `NM_V2_NPU_OFFLOAD=1`) | **22,418** | — | +7.10% over baseline `20,931` (opt-in) |
+| GPU OpenCL (pure GPU) | **15,984** | 15,910 | 100.5% |
 
-流畅度：在 Safari 起始页拖动带毛玻璃效果的窗口，平均 **90.02 FPS**，1% low 87.58 FPS，0% 的帧超过 16 ms。同时启动地图和照片时拖窗平均 **86.35 FPS**。GPU 显存带宽 **97 GB/s**，CPU 内存带宽 **115 GB/s**（与 Win11 持平）。测试方法和逐版本优化见[跑分与优化](docs/zh-CN/benchmarks.md)。
+Smoothness: dragging a frosted-glass window over the Safari start page averages **90.02 FPS**, with a 1% low of 87.58 FPS and 0% of frames over 16 ms. With Maps and Photos launching at the same time, the drag still averages **86.35 FPS**. GPU memory bandwidth is **97 GB/s** and CPU memory bandwidth is **115 GB/s** (on par with Win11). See [Benchmarks](docs/en/benchmarks.md) for the method and the optimization history.
 
-## 硬件支持
+## Hardware support
 
-| 功能 | 状态 | 说明 |
+| Feature | Status | Notes |
 | --- | :---: | --- |
-| Oryon CPU（3 簇 12 核） | ✅ | 全核 SMP，按簇调频，TSENS 温控 |
-| Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 计算 |
-| 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示 |
-| NVMe SSD / APFS | ✅ | 从内置 SSD 启动，APFS 读写，带 LBA 写保护白名单 |
-| 键盘 / 触控板 / 触摸屏 | ✅ | 原生多指手势，触屏绑定内置显示器 |
-| USB（xHCI） | ✅ | USB 2/3 外设 |
-| Wi-Fi（WCN7850） | ✅ | WPA2 / WPA3，菜单栏选网，开机自动连接 |
-| 蓝牙 | ✅ | 耳机、鼠标等外设 |
-| 隔空投送 | ✅ | 与 Mac 双向高速传输 |
-| 扬声器 / 麦克风 | ✅ | 四扬声器外放，内置麦克风录音 |
-| 电池 | ✅ | 电量、循环、健康度、最大容量和 PowerLog 记录。冷启动后恢复 80% 充电上限 |
-| OV02C10 前置摄像头 | ✅ | 可选驱动和 CMIO 扩展，Photo Booth 与 FaceTime 取流，物理开关控制传感器供电 |
-| Hexagon NPU | 🔧 | 实况文本检测及部分中文识别，混合执行，仍有错字 |
-| 4K 视频硬件加速 | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解 |
-| 外接显示器（USB-C DP） | ✅ | 3 个 USB-C 口都能输出，最高 2560×1600 144 Hz；镜像或扩展桌面，60 / 120 / 144 Hz 切换，10 档 HiDPI |
-| 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
-| 雷电 / USB4 隧道 | 🔧 | 调试中 |
-| 睡眠与唤醒 | ⏳ | 待验证 |
-| iPhone 镜像 / 随航 / 接力 | ⏳ | 待验证 |
+| Oryon CPU (3 clusters, 12 cores) | ✅ | All-core SMP, per-cluster DVFS, TSENS thermal control |
+| Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute |
+| Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone |
+| NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
+| Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
+| USB (xHCI) | ✅ | USB 2/3 peripherals |
+| Wi-Fi (WCN7850) | ✅ | WPA2 / WPA3, menu-bar network picker, auto-join at boot |
+| Bluetooth | ✅ | Headphones, mice and other peripherals |
+| AirDrop | ✅ | Fast two-way transfers with Macs |
+| Speakers / microphone | ✅ | Four speakers, built-in mic recording |
+| Battery | ✅ | Charge, cycles, health, maximum capacity and PowerLog records. The 80% charge limit returned after a cold boot |
+| OV02C10 front camera | ✅ | Optional driver and CMIO extension. Photo Booth and FaceTime received frames. The shutter controls sensor power |
+| Hexagon NPU | 🔧 | Live Text K1B `630 ms`, Super Resolution whole-graph offload `2.4x` faster, Face Tracking VTCM tiling `21.6 ms`, opt-in Metal offload `22,418` (`NM_V2_NPU_OFFLOAD=1`) |
+| 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
+| External display (USB-C DP) | ✅ | All 3 USB-C ports, up to 2560×1600 144 Hz; mirror or extend, 60 / 120 / 144 Hz switching, 10 HiDPI scales |
+| Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
+| Thunderbolt / USB4 tunneling | 🔧 | In progress |
+| Sleep and wake | ⏳ | Not yet verified |
+| iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 
-✅ 已在实机验证 · 🔧 调试中 · ⏳ 待验证。目前只在 Yoga Slim 7x（83ED，32 GB）上验证过，其他骁龙 X 机型尚未确认兼容。
+✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED, 32 GB) has been tested; other Snapdragon X laptops are unconfirmed.
 
-## 快速开始
+## Quick start
 
-完整步骤见 **[安装教程](docs/zh-CN/install.md)**。大致流程如下：
+The full walkthrough is in the **[install guide](docs/en/install.md)**. In short:
 
-1. 在 Yoga 上保留 Windows，安装一个 aarch64 Linux，用来构建和部署。
-2. 备份 ESP 和分区表：`sudo tools/backup-boot.sh`。
-3. 腾出约 100 GB 空间，新建 APFS 分区和 iSC 分区。
-4. 用 [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) 从你自己下载的 macOS 27.3 IPSW 生成内核缓存和系统盘，再写入新分区。
-5. 为本机生成**独立的**序列号和磁盘配置：`tools/gen-identity.py`、`sudo tools/detect-disk-layout.py --write`。
-6. 构建引导器和内核：`tools/build-unixnu-efi.sh`、`tools/stage1-kc/build-kc-x1e.sh`。
-7. 部署到 ESP，并设置一次性启动项：`sudo tools/deploy-esp.sh`，然后重启。
+1. Keep Windows on the Yoga and install an aarch64 Linux next to it for building and deploying.
+2. Back up the ESP and partition table: `sudo tools/backup-boot.sh`.
+3. Free about 100 GB and create an APFS partition plus an iSC partition.
+4. Use [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) to build the kernelcache and system disk from a macOS 27.3 IPSW that you download yourself, then write the disk into the new partitions.
+5. Generate a **unique** serial number and disk config for your machine: `tools/gen-identity.py` and `sudo tools/detect-disk-layout.py --write`.
+6. Build the bootloader and kernel: `tools/build-unixnu-efi.sh` and `tools/stage1-kc/build-kc-x1e.sh`.
+7. Deploy to the ESP and arm a one-time boot: `sudo tools/deploy-esp.sh`, then reboot.
 
 > [!IMPORTANT]
-> 每台机器必须用 `tools/gen-identity.py` 生成自己的序列号、MLB 和 MAC。不要复制别人的 `config/machine.env`，也不要把自己的提交到仓库（`.gitignore` 已经排除了这个文件）。
+> Every machine must generate its own serial number, MLB and MAC with `tools/gen-identity.py`. Never copy someone else's `config/machine.env`, and never commit yours (`.gitignore` already excludes it).
 
-## 仓库结构
+## Repository layout
 
-| 路径 | 内容 |
+| Path | Contents |
 | --- | --- |
-| [patches/xnu-x1e/](patches/xnu-x1e/) | xnu-12377 内核补丁（SMP、控制台、PSCI、内存布局、macOS 27 适配、睡眠等） |
-| [patches/efi/](patches/efi/) | DarwinBoot 补丁（8 GiB 内存窗口、EBS 诊断） |
-| [patches/drivers/](patches/drivers/) | 上游驱动补丁（16 CPU、RTC 时钟、Ath12kWifi 完整改动） |
-| [tools/stage1-kc/](tools/stage1-kc/) | **原生 kext 源码**与 Kernel Collection 构建脚本 |
-| [tools/stage1-kernel/](tools/stage1-kernel/) | XNU 内核构建、Apple 设备树（ADT）生成 |
-| [tools/stage4-native-metal/](tools/stage4-native-metal/) | Adreno X1-85 原生 Metal 插件（`v59`）的完整补丁与构建脚本 |
-| [tools/stage5-wifi/](tools/stage5-wifi/)、[tools/stage5-bt/](tools/stage5-bt/) | Wi-Fi / 蓝牙用户态组件 |
-| [tools/perf-suite/](tools/perf-suite/)、[tools/frame-pacing/](tools/frame-pacing/) | 跑分与流畅度测试套件（提交 PR 时必须用） |
-| [config/](config/) | 引导菜单模板、本机配置模板 |
-| [docs/](docs/) | 三语文档 |
+| [patches/xnu-x1e/](patches/xnu-x1e/) | xnu-12377 kernel patches (SMP, console, PSCI, memory layout, macOS 27 compatibility, sleep, …) |
+| [patches/efi/](patches/efi/) | DarwinBoot patches (8 GiB memory window, EBS diagnostics) |
+| [patches/drivers/](patches/drivers/) | Upstream driver patches (16 CPUs, RTC clock, the full Ath12kWifi changes) |
+| [tools/stage1-kc/](tools/stage1-kc/) | **Native kext sources** and the Kernel Collection build |
+| [tools/stage1-kernel/](tools/stage1-kernel/) | XNU kernel build and Apple Device Tree (ADT) generator |
+| [tools/stage4-native-metal/](tools/stage4-native-metal/) | Full patches and build scripts for the native Adreno X1-85 Metal plugin (`v59`) |
+| [tools/stage5-wifi/](tools/stage5-wifi/), [tools/stage5-bt/](tools/stage5-bt/) | Wi-Fi / Bluetooth userland components |
+| [tools/perf-suite/](tools/perf-suite/), [tools/frame-pacing/](tools/frame-pacing/) | Benchmark and smoothness suites (required for PRs) |
+| [config/](config/) | Boot menu template and per-machine config template |
+| [docs/](docs/) | Documentation in three languages |
 
-## 参与贡献
+## Contributing
 
-欢迎提交 PR。**每个 PR 都必须附上跑分和优化前后的对比数据**，否则不会被合并。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+PRs are welcome. **Every PR must include before/after benchmark numbers**, or it will not be merged. See [CONTRIBUTING.en.md](CONTRIBUTING.en.md).
 
-## 致谢
+## Credits
 
-本项目站在这些社区项目的肩膀上（按字母排序）：[UniXNU](https://github.com/UniXNU)（引导、DarwinBoot、驱动框架）、[Snapintosh](https://github.com/Snapintosh)（X2 Elite、SnapI2CHID）、[macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)（k27 内核与 KC 工具链）、[xnulinux](https://github.com/AFK-surf/xnulinux)、[lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro)、[yzddmr6](https://github.com/yzddmr6)、[CyberK1911](https://github.com/CyberK1911)、[mccding](https://github.com/mccding)、[Mesa](https://gitlab.freedesktop.org/mesa/mesa)，以及 Apple 开源的 [XNU](https://github.com/apple-oss-distributions/xnu)。完整列表见 [tools/fetch-refs.sh](tools/fetch-refs.sh)。
+This project builds on the work of these communities (alphabetical): [UniXNU](https://github.com/UniXNU) (boot, DarwinBoot, driver framework), [Snapintosh](https://github.com/Snapintosh) (X2 Elite, SnapI2CHID), [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) (k27 kernel and KC toolchain), [xnulinux](https://github.com/AFK-surf/xnulinux), [lenzhang/UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro), [yzddmr6](https://github.com/yzddmr6), [CyberK1911](https://github.com/CyberK1911), [mccding](https://github.com/mccding), [Mesa](https://gitlab.freedesktop.org/mesa/mesa), and Apple's open-source [XNU](https://github.com/apple-oss-distributions/xnu). The full list is in [tools/fetch-refs.sh](tools/fetch-refs.sh).
 
-## 许可证
+## License
 
-本项目原创代码以 [MIT 许可证](LICENSE) 发布，第三方代码说明见 [NOTICE](NOTICE)。各源文件以文件头标注的许可证为准。改写自第三方的代码保留原作者版权头（MIT / BSD / APSL）。GPL 组件（如 Ath12k Wi-Fi）作为独立组件构建，保持原许可证。本仓库不包含任何 Apple、高通或联想的二进制文件。
+The project's original code is released under the [MIT License](LICENSE); see [NOTICE](NOTICE) for third-party code. Each source file is governed by the license in its header. Code adapted from third parties keeps the original copyright notice (MIT / BSD / APSL). GPL components such as Ath12k Wi-Fi are built as separate components under their original license. This repository contains no Apple, Qualcomm or Lenovo binaries.

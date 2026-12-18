@@ -4,7 +4,7 @@
 
 本頁記錄目前的效能水準、主要最佳化帶來的提升，以及**統一的測試方法**。提交 PR 時必須依此方法量測，並附上前後對比（見 [CONTRIBUTING.zh-TW.md](../../CONTRIBUTING.zh-TW.md)）。
 
-## 歷史最高成績（截至 2026-12-14，macOS 27.3 26C60）
+## 歷史最高成績（截至 2026-12-18，macOS 27.3 26C60）
 
 測試機：Lenovo Yoga Slim 7x 83ED，X1E-78-100，32 GB LPDDR5X-8448，接交流電源，90 Hz。
 
@@ -14,10 +14,20 @@
 | --- | ---: | ---: | ---: |
 | CPU 單核 | **2,219** | 2,119 | — |
 | CPU 多核 | **16,025** | 14,967 | 12,404 |
-| GPU Metal | **20,999** | — | — |
-| GPU OpenCL | **15,984** | 15,910 | — |
+| GPU Metal（純 GPU，不含 NPU） | **20,999** | — | — |
+| GPU Metal（Hexagon NPU 協同，`NM_V2_NPU_OFFLOAD=1`） | **22,418** | — | — |
+| GPU OpenCL（純 GPU） | **15,984** | 15,910 | — |
 
-CPU 成績實測於 12 月 12 日，GPU 成績為 12 月 14 日不同建置的單次最高值。Metal 來自 5.52f，OpenCL 來自 5.52j（批次處理關閉，期間曾短暫開啟相機），比同機 Windows 高約 0.5%。
+CPU 成績實測於 12 月 12 日；純 GPU 最高成績為 12 月 14 日不同建置的單次最高值（Metal 20,999 來自 5.52f，OpenCL 15,984 來自 5.52j，比同機 Windows 高約 0.5%）。NPU 協同成績為 12 月 18 日開啟 `NM_V2_NPU_OFFLOAD=1` 後的 Geekbench 7 Metal 實測（較同日基線 `20,931` 提升 **+7.10%**；開啟動態路由為 `20,733 → 22,402`，**+8.05%**）。
+
+<a id="dec18"></a>
+
+### 12 月 18 日實機進度
+
+- **Hexagon NPU**：`Live Text` K1B 端到端中位數降至 **630 ms**；`Super Resolution` 整圖卸載至 NPU 提速 **2.4x**；`Face Tracking` 啟用 VTCM 分塊後達 **21.6 ms**；Metal 計算路徑在顯式開啟 `NM_V2_NPU_OFFLOAD=1` 時 Geekbench 7 Metal 達 **22,418**（同時保留純 GPU 峰值 `20,999` 作為無 NPU 基準）。
+- **顯示與色彩描述檔**：修正內建螢幕 `SPDisplays` 報告；合入照片/Color XR 擴展格式與像素路徑修復（PR #10，`b7acd86`）；修正 `&BGA` BPE 相容（`4 / 1 / 1024`）及 10-bit 模式校驗（Issue #15）。
+- **SMC 與開發核心最佳化**：`X1EAppleSmc` 補齊 type-0 與 `0xa8` 列舉，用戶端拒絕計數由 `1,928` 降至 **`0`**，`PerfPowerServices` 維持 `0.0%` CPU；選用修補 `0043-x1e-dev-no-assertions.patch`（`XNU_ASSERTIONS=0`，參考 `AFK-surf/xnulinux#203`）3 輪中位數對比：`open_close_50k` **-28.0%**、`spawn_true_200` **-22.0%**、`mmap_fault_64k_2k` **-19.2%**、`ioreg_smc_25` **-19.0%**。
+- **社群 PR 與穩定性**：合入 `SnapI2CHID` 鎖序修復（PR #17，`af212fd`）、Metal 命令提交最佳化（PR #20，`82c86c3`）、GPU 搶占逾時恢復與 fence 故障計數修正（Issue #15）、`FairPlayIOKit` KC 保留（Issue #16）及 `ath12k` clang 自動回退（Issue #15），均已在 `565` 實機驗證。
 
 <a id="dec16"></a>
 

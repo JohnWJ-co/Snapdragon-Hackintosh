@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · <b>繁體中文</b> · <a href="README.en.md">English</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <b>繁體中文</b>
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 原廠 Insyde UEFI → UniXNU 開機選單 → DarwinBoot → XNU（EL1，Gunyah 位於 EL2）+ 原生驅動程式
 ```
 
-核心以 Apple 開源的 XNU 12377.121.6 為基礎。預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。 [12 月 16 日實機進度](docs/zh-TW/benchmarks.md#dec16)
+核心以 Apple 開源的 XNU 12377.121.6 為基礎。預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。見 [12 月 18 日實機進度](docs/zh-TW/benchmarks.md#dec18)（[12 月 16 日](docs/zh-TW/benchmarks.md#dec16)）。
 
 ## 跑分（Geekbench 7 歷史最高，同一台 Yoga Slim 7x 32 GB）
 
@@ -42,8 +42,9 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | --- | ---: | ---: | ---: |
 | CPU 單核 | **2,219** | 2,119 | +4.7% |
 | CPU 多核 | **16,025** | 14,967 | +7.1% |
-| GPU Metal | **20,999** | — | 約為同機 Win11 GPU 分數的 1.3 倍 |
-| GPU OpenCL | **15,984** | 15,910 | 100.5% |
+| GPU Metal（純 GPU，不含 NPU） | **20,999** | — | 約為同機 Win11 GPU 分數的 1.3 倍 |
+| GPU Metal（Hexagon NPU 協同，`NM_V2_NPU_OFFLOAD=1`） | **22,418** | — | 較基線 `20,931` 提升 +7.10%（選用開關） |
+| GPU OpenCL（純 GPU） | **15,984** | 15,910 | 100.5% |
 
 流暢度：在 Safari 起始頁拖曳帶毛玻璃效果的視窗，平均 **90.02 FPS**，1% low 87.58 FPS，0% 的影格超過 16 ms。同時啟動地圖與照片時拖曳視窗平均 **86.35 FPS**。GPU 顯示記憶體頻寬 **97 GB/s**，CPU 記憶體頻寬 **115 GB/s**（與 Win11 持平）。測試方法與逐版最佳化見[跑分與最佳化](docs/zh-TW/benchmarks.md)。
 
@@ -63,7 +64,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | 揚聲器 / 麥克風 | ✅ | 四揚聲器外放，內建麥克風錄音 |
 | 電池 | ✅ | 電量、循環、健康度、最大容量與 PowerLog 紀錄。冷開機後恢復 80% 充電上限 |
 | OV02C10 前置相機 | ✅ | 選配驅動程式和 CMIO 延伸功能，Photo Booth 與 FaceTime 可接收影像，實體開關控制感測器供電 |
-| Hexagon NPU | 🔧 | 原況文字偵測及部分中文辨識，混合執行，仍有錯字 |
+| Hexagon NPU | 🔧 | 原況文字 K1B `630 ms`、Super Resolution 整圖卸載快 `2.4x`、Face Tracking VTCM 分塊 `21.6 ms`，開啟 `NM_V2_NPU_OFFLOAD=1` 時 Geekbench 7 Metal 達 **22,418** |
 | 4K 影片硬體加速 | ✅ | H.264 / HEVC 硬體編解碼，VP9 / AV1 硬體解碼 |
 | 外接顯示器（USB-C DP） | ✅ | 3 個 USB-C 埠都能輸出，最高 2560×1600 144 Hz；鏡像或延伸桌面，60 / 120 / 144 Hz 切換，10 檔 HiDPI |
 | 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |

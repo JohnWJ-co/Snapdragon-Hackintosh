@@ -1739,7 +1739,12 @@ static void servicePreemptLocked()
         } else if (act == x1e_gpu::PreemptAction::Nudge) {
             nudgePreemptYieldLocked(hwWptr);
         } else if (act == x1e_gpu::PreemptAction::TimeoutDead) {
+            const uint32_t loadedRing = gCp.preempt.loadedRing;
             markPreemptDeadLocked("switch-timeout-1s");
+            // 若超时时硬件仍停在 Ring 1 或 CONTEXT_SWITCH_CNTL.STOP 仍置位，
+            // 必须触发复位回到 Ring 0，避免后续提交与硬件状态失步。
+            if (loadedRing != 0u || (cntl & 1u))
+                recoverHungGpuLocked("preempt-switch-timeout");
             return;
         }
     }
@@ -2474,9 +2479,16 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                     if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                         IOLockLock(gCp.lock);
                         if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                            updateSharedStatus();
+                            const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                            const uint64_t failuresBefore = gCp.recoveryFailures;
                             recoverHungGpuLocked("fence-timeout-irq");
+                            // 仅当存在 SMMU fault 或恢复失败/进入 poisoned 时递增 fault_epoch，
+                            // 避免可恢复超时误触发 WindowServer StaleGeneration 死锁。
+                            if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                                __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                                updateSharedStatus();
+                            }
                         }
                         IOLockUnlock(gCp.lock);
                     }
@@ -2543,9 +2555,14 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
                 if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                     IOLockLock(gCp.lock);
                     if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                        __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                        updateSharedStatus();
+                        const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
+                        const uint64_t failuresBefore = gCp.recoveryFailures;
                         recoverHungGpuLocked("fence-timeout-poll");
+                        if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                            __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                            updateSharedStatus();
+                        }
                     }
                     IOLockUnlock(gCp.lock);
                 }

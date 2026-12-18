@@ -40,3 +40,4 @@
 0040-x1e-ane-user-chip-id.patch
 0041-x1e-26c60-launch-constraints.patch
 0042-x1e-enable-config-volfs.patch
+0043-x1e-dev-no-assertions.patch

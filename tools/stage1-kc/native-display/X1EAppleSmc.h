@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Clean-room minimal AppleSMC stand-in for X1E80100 bare-metal macOS 27.3.
-// Handles type-1 AppleSMCClient connections and 80/168-byte SMC struct calls
-// for charge-limit keys ('CHLS', 'BSEC', 'BSCL', 'BSEI'), returning 0x84
-// (kSMCKeyNotFound) for all other keys. Runtime-gated off by default.
+// Handles type-0 (libSMC / PerfPowerServices) and type-1 (powerd) AppleSMCClient
+// connections and 80/168-byte SMC struct calls for charge-limit keys
+// ('CHLS', 'BSEC', 'BSCL', 'BSEI'), returning 0xb8 on cmd 8 (GET_KEY_FROM_INDEX)
+// and 0x84 (kSMCKeyNotFound) for all other keys. Runtime-gated off by default.
 #pragma once
 
-#include <stdint.h>
-#include <stddef.h>
-#include <string.h>
+#include "X1EAppleSmcProto.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -16,48 +15,6 @@
 extern "C" void proc_selfname(char *, int);
 
 namespace x1e_smc {
-
-static constexpr uint8_t  kCmdReadKey      = 5u;
-static constexpr uint8_t  kCmdWriteKey     = 6u;
-static constexpr uint8_t  kCmdGetKeyInfo   = 9u;
-
-static constexpr uint8_t  kSmcSuccess      = 0x00u;
-static constexpr uint8_t  kSmcKeyNotFound  = 0x84u;
-
-static constexpr uint32_t kKeyChls         = 0x43484c53u; // 'CHLS'
-static constexpr uint32_t kKeyBsec         = 0x42534543u; // 'BSEC'
-static constexpr uint32_t kKeyBscl         = 0x4253434cu; // 'BSCL'
-static constexpr uint32_t kKeyBsei         = 0x42534549u; // 'BSEI'
-
-static constexpr uint32_t kTypeHex         = 0x6865785fu; // 'hex_'
-static constexpr uint32_t kTypeUi8         = 0x75693820u; // 'ui8 '
-
-static constexpr uint8_t  kAttrRead        = 0x80u;
-static constexpr uint8_t  kAttrReadWrite   = 0xC0u;
-
-struct __attribute__((packed)) SmcParam80 {
-    uint32_t key;
-    uint8_t  pad0[24];
-    uint32_t dataSize;
-    uint32_t dataType;
-    uint8_t  dataAttributes;
-    uint8_t  pad1[3];
-    uint8_t  result;
-    uint8_t  status;
-    uint8_t  data8;
-    uint8_t  pad2;
-    uint32_t data32;
-    uint8_t  bytes[32];
-};
-
-static_assert(sizeof(SmcParam80) == 80u, "SmcParam80 must be 80 bytes");
-static_assert(offsetof(SmcParam80, key) == 0x00u, "SmcParam80 key offset");
-static_assert(offsetof(SmcParam80, dataSize) == 0x1cu, "SmcParam80 dataSize offset");
-static_assert(offsetof(SmcParam80, dataType) == 0x20u, "SmcParam80 dataType offset");
-static_assert(offsetof(SmcParam80, dataAttributes) == 0x24u, "SmcParam80 dataAttributes offset");
-static_assert(offsetof(SmcParam80, result) == 0x28u, "SmcParam80 result offset");
-static_assert(offsetof(SmcParam80, data8) == 0x2au, "SmcParam80 data8 offset");
-static_assert(offsetof(SmcParam80, bytes) == 0x30u, "SmcParam80 bytes offset");
 
 struct SmcBatteryCallbacks {
     void (*readState)(uint8_t *chlsSoc, uint8_t *chlsFlags, bool *shipEnabled, bool *shipHeld);
@@ -74,13 +31,16 @@ struct SmcLogEntry {
     char     caller[24];
 };
 
-static inline void formatFourCC(uint32_t fourcc, char out[5])
+static inline IOReturn toIoReturn(SmcIoStatus st)
 {
-    for (int i = 0; i < 4; ++i) {
-        const uint8_t ch = static_cast<uint8_t>((fourcc >> ((3 - i) * 8)) & 0xFFu);
-        out[i] = (ch >= 0x20u && ch <= 0x7Eu) ? static_cast<char>(ch) : '?';
+    switch (st) {
+        case SmcIoStatus::Success:       return kIOReturnSuccess;
+        case SmcIoStatus::BadArgument:   return kIOReturnBadArgument;
+        case SmcIoStatus::NotPrivileged: return kIOReturnNotPrivileged;
+        case SmcIoStatus::NotWritable:   return kIOReturnNotWritable;
+        case SmcIoStatus::Unsupported:
+        default:                         return kIOReturnUnsupported;
     }
-    out[4] = '\0';
 }
 
 } // namespace x1e_smc
@@ -105,6 +65,7 @@ public:
         fLogSeq = 0u;
         fUnknownCount = 0u;
         fRefusedClientCount = 0u;
+        fLoggedKeyEnum = false;
         return true;
     }
 
@@ -132,136 +93,60 @@ public:
     IOReturn handleStructCall(task_t task, const void *inBuf, size_t inSize,
                               void *outBuf, size_t outSize)
     {
-        if (!inBuf || !outBuf || inSize != outSize || (inSize != 80u && inSize != 168u))
+        if (!inBuf || !outBuf || !x1e_smc::isValidStructSize(inSize, outSize))
             return kIOReturnBadArgument;
-
-        x1e_smc::SmcParam80 in{};
-        x1e_smc::SmcParam80 out{};
-        memcpy(&in, inBuf, sizeof(in));
-        memset(outBuf, 0, outSize);
 
         char caller[24] = {};
         proc_selfname(caller, sizeof(caller));
         if (!caller[0])
             strlcpy(caller, "unknown", sizeof(caller));
 
-        out.key = in.key;
-        out.data8 = in.data8;
-        out.result = x1e_smc::kSmcSuccess;
-
         x1e_smc::SmcBatteryCallbacks cbs{};
         if (fLock) IOLockLock(fLock);
         cbs = fCallbacks;
         if (fLock) IOLockUnlock(fLock);
 
-        uint8_t chlsSoc = 0u;
-        uint8_t chlsFlags = 0u;
-        bool shipEnabled = false;
-        bool shipHeld = false;
+        x1e_smc::SmcState state{};
         if (cbs.readState)
-            cbs.readState(&chlsSoc, &chlsFlags, &shipEnabled, &shipHeld);
+            cbs.readState(&state.chlsSoc, &state.chlsFlags, &state.shipEnabled, &state.shipHeld);
 
-        IOReturn ioStatus = kIOReturnSuccess;
-        bool knownKey = true;
-
-        switch (in.key) {
-            case x1e_smc::kKeyChls:
-                out.dataSize = 2u;
-                out.dataType = x1e_smc::kTypeHex;
-                out.dataAttributes = x1e_smc::kAttrReadWrite;
-                if (in.data8 == x1e_smc::kCmdGetKeyInfo) {
-                    // Metadata already populated above.
-                } else if (in.data8 == x1e_smc::kCmdReadKey) {
-                    out.bytes[0] = chlsSoc;
-                    out.bytes[1] = chlsFlags;
-                } else if (in.data8 == x1e_smc::kCmdWriteKey) {
-                    if (IOUserClient::clientHasPrivilege(
-                            reinterpret_cast<void *>(task ? task : current_task()),
-                            kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
-                        ioStatus = kIOReturnNotPrivileged;
-                    } else if (in.dataSize != 2u) {
-                        ioStatus = kIOReturnBadArgument;
-                    } else if (cbs.writeChls) {
-                        ioStatus = cbs.writeChls(in.bytes[0], in.bytes[1], caller);
-                    } else {
-                        ioStatus = kIOReturnNotReady;
-                    }
-                } else {
-                    ioStatus = kIOReturnUnsupported;
-                }
-                break;
-
-            case x1e_smc::kKeyBsec:
-                out.dataSize = 1u;
-                out.dataType = x1e_smc::kTypeUi8;
-                out.dataAttributes = x1e_smc::kAttrRead;
-                if (in.data8 == x1e_smc::kCmdGetKeyInfo) {
-                    // Metadata only.
-                } else if (in.data8 == x1e_smc::kCmdReadKey) {
-                    out.bytes[0] = 1u;
-                } else if (in.data8 == x1e_smc::kCmdWriteKey) {
-                    ioStatus = kIOReturnNotWritable;
-                } else {
-                    ioStatus = kIOReturnUnsupported;
-                }
-                break;
-
-            case x1e_smc::kKeyBscl:
-                out.dataSize = 1u;
-                out.dataType = x1e_smc::kTypeUi8;
-                out.dataAttributes = x1e_smc::kAttrReadWrite;
-                if (in.data8 == x1e_smc::kCmdGetKeyInfo) {
-                    // Metadata only.
-                } else if (in.data8 == x1e_smc::kCmdReadKey) {
-                    out.bytes[0] = shipEnabled ? 1u : 0u;
-                } else if (in.data8 == x1e_smc::kCmdWriteKey) {
-                    if (IOUserClient::clientHasPrivilege(
-                            reinterpret_cast<void *>(task ? task : current_task()),
-                            kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
-                        ioStatus = kIOReturnNotPrivileged;
-                    } else if (in.dataSize != 1u) {
-                        ioStatus = kIOReturnBadArgument;
-                    } else if (cbs.writeBscl) {
-                        ioStatus = cbs.writeBscl(in.bytes[0], caller);
-                    } else {
-                        ioStatus = kIOReturnNotReady;
-                    }
-                } else {
-                    ioStatus = kIOReturnUnsupported;
-                }
-                break;
-
-            case x1e_smc::kKeyBsei:
-                out.dataSize = 1u;
-                out.dataType = x1e_smc::kTypeUi8;
-                out.dataAttributes = x1e_smc::kAttrRead;
-                if (in.data8 == x1e_smc::kCmdGetKeyInfo) {
-                    // Metadata only.
-                } else if (in.data8 == x1e_smc::kCmdReadKey) {
-                    out.bytes[0] = shipEnabled ? (shipHeld ? 2u : 1u) : 0u;
-                } else if (in.data8 == x1e_smc::kCmdWriteKey) {
-                    ioStatus = kIOReturnNotWritable;
-                } else {
-                    ioStatus = kIOReturnUnsupported;
-                }
-                break;
-
-            default:
-                knownKey = false;
-                out.result = x1e_smc::kSmcKeyNotFound;
-                break;
+        // 仅在写键命令时才检查管理员权限，避免给高频读/枚举路径增加开销。
+        x1e_smc::SmcParam80 peek{};
+        memcpy(&peek, inBuf, sizeof(peek));
+        bool isAdmin = false;
+        if (peek.data8 == x1e_smc::kCmdWriteKey) {
+            isAdmin = (IOUserClient::clientHasPrivilege(
+                reinterpret_cast<void *>(task ? task : current_task()),
+                kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
         }
 
-        if (ioStatus == kIOReturnSuccess)
-            memcpy(outBuf, &out, sizeof(out));
+        const x1e_smc::SmcCallPlan plan =
+            x1e_smc::evaluateStructCall(inBuf, inSize, outBuf, outSize, state, isAdmin);
+        IOReturn ioStatus = x1e_smc::toIoReturn(plan.ioStatus);
 
-        recordCall(in.key, in.data8, out.result, ioStatus, caller, knownKey);
+        if (ioStatus == kIOReturnSuccess) {
+            if (plan.writeAction == x1e_smc::SmcWriteAction::WriteChls) {
+                ioStatus = cbs.writeChls
+                    ? cbs.writeChls(plan.writeChlsSoc, plan.writeChlsFlags, caller)
+                    : kIOReturnNotReady;
+                if (ioStatus == kIOReturnSuccess)
+                    memcpy(outBuf, &plan.out, sizeof(plan.out));
+            } else if (plan.writeAction == x1e_smc::SmcWriteAction::WriteBscl) {
+                ioStatus = cbs.writeBscl
+                    ? cbs.writeBscl(plan.writeBsclVal, caller)
+                    : kIOReturnNotReady;
+                if (ioStatus == kIOReturnSuccess)
+                    memcpy(outBuf, &plan.out, sizeof(plan.out));
+            }
+        }
+
+        recordCall(plan.key, plan.cmd, plan.smcResult, ioStatus, caller, plan.knownKey, plan.isKeyEnum);
         return ioStatus;
     }
 
 private:
     void recordCall(uint32_t key, uint8_t cmd, uint8_t smcResult,
-                    IOReturn ioStatus, const char *caller, bool knownKey)
+                    IOReturn ioStatus, const char *caller, bool knownKey, bool isKeyEnum)
     {
         bool logToConsole = knownKey;
         char fourcc[5] = {};
@@ -269,7 +154,12 @@ private:
 
         if (!fLock) return;
         IOLockLock(fLock);
-        if (!knownKey) {
+        if (isKeyEnum) {
+            if (!fLoggedKeyEnum) {
+                fLoggedKeyEnum = true;
+                logToConsole = true;
+            }
+        } else if (!knownKey) {
             bool seen = false;
             for (uint32_t i = 0; i < fUnknownCount; ++i) {
                 if (fSeenUnknownKeys[i] == key) {
@@ -325,6 +215,7 @@ private:
     uint32_t fSeenUnknownKeys[16]{};
     uint32_t fUnknownCount = 0u;
     uint32_t fRefusedClientCount = 0u;
+    bool     fLoggedKeyEnum = false;
 };
 
 class AppleSMCClient : public IOUserClient {
@@ -387,7 +278,7 @@ inline IOReturn AppleSMC::newUserClient(task_t owningTask, void *securityID, UIn
     if (!handler)
         return kIOReturnBadArgument;
     *handler = nullptr;
-    if (type != 1u) {
+    if (!x1e_smc::isValidClientType(type)) {
         char caller[24] = {};
         proc_selfname(caller, sizeof(caller));
         if (fLock) {
@@ -396,7 +287,7 @@ inline IOReturn AppleSMC::newUserClient(task_t owningTask, void *securityID, UIn
             setProperty("X1EAppleSmcRefusedClients", static_cast<unsigned long long>(fRefusedClientCount), 32u);
             IOLockUnlock(fLock);
         }
-        IOLog("X1EAppleSmc: refused non-type1 client type=%u caller=%s\n",
+        IOLog("X1EAppleSmc: refused unsupported client type=%u caller=%s\n",
               static_cast<unsigned int>(type), caller[0] ? caller : "unknown");
         return kIOReturnUnsupported;
     }

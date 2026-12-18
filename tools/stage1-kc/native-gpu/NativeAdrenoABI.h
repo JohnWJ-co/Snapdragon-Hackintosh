@@ -57,7 +57,9 @@ enum {
     NativeAdrenoParamsSubmitManifestSeed = 16, /* Method 19 access entries carry cpu_tag / IOSurface seed */
     NativeAdrenoParamsStatusPage = 32,         /* clientMemoryForType('STAT') RO shared status page supported */
     NativeAdrenoParamsSubmitManifestFlex = 64, /* Method 21 (NativeAdrenoMethodSubmitManifestFlex) supported */
-    NativeAdrenoParamsScanoutUbwc = 128        /* Method 22 (NativeAdrenoMethodBindScanoutUbwc) supported */
+    NativeAdrenoParamsImportRwCoherent = 128,   /* Reserved for upstream UniXNU/NativeMetal IMPORT_RW_COHERENT */
+    NativeAdrenoParamsImportUncachedProbe = 256, /* Reserved for upstream UniXNU/NativeMetal IMPORT_UNCACHED_PROBE */
+    NativeAdrenoParamsScanoutUbwc = 1024        /* X1E extension (1u << 10): Method 22 (NativeAdrenoMethodBindScanoutUbwc) supported */
 };
 enum {
     NativeAdrenoStatusPageMemoryType = 0x53544154u, /* 'STAT' */
@@ -267,5 +269,15 @@ static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
+static_assert(NativeAdrenoParamsScanoutUbwc == 1024u, "ScanoutUbwc bit must stay at 1u << 10");
+static_assert(NativeAdrenoParamsScanoutUbwc != NativeAdrenoParamsImportRwCoherent &&
+              NativeAdrenoParamsScanoutUbwc != NativeAdrenoParamsImportUncachedProbe,
+              "ScanoutUbwc bit must not collide with upstream params flags");
+static_assert((NativeAdrenoParamsHostImport | NativeAdrenoParamsOwnedCoherent |
+               NativeAdrenoParamsMemoryPressure | NativeAdrenoParamsSubmitManifest |
+               NativeAdrenoParamsSubmitManifestSeed | NativeAdrenoParamsStatusPage |
+               NativeAdrenoParamsSubmitManifestFlex | NativeAdrenoParamsImportRwCoherent |
+               NativeAdrenoParamsImportUncachedProbe | NativeAdrenoParamsScanoutUbwc) == 0x5FFu,
+              "NativeAdrenoParams bits must be mutually disjoint");
 #endif
 #endif
