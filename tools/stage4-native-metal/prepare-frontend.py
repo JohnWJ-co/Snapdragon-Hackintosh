@@ -30,7 +30,7 @@ def order_surface_callbacks(text):
     // Inline and worker submits hold the same per-queue execution token.
     // Every submission consumes the preceding record, even on failure.
     uint64_t precedingFence = 0;
-    if (_queue) {
+    if (_queue && _queue->_surfaceWriterFence) {
         if (_submitSeq > 1 && _queue->_surfaceWriterSeq == _submitSeq - 1)
             precedingFence = _queue->_surfaceWriterFence;
         _queue->_surfaceWriterSeq = 0;
@@ -48,7 +48,8 @@ def order_surface_callbacks(text):
 """ + marker + """
         // A separate empty buffer can publish the preceding surface from a
         // scheduled handler. Even an empty batch has its own CP_NOP fence.
-        if (orderSurfaces && _queue && _submitSeq && cbQ && cbQ == _queue->_callbackQueue &&
+        if ((_writesDirectSurface || precedingFence) && orderSurfaces &&
+            _queue && _submitSeq && cbQ && cbQ == _queue->_callbackQueue &&
             !_queue->_rtCallbackExecutor && !hasAnyPresent && !hasExistingError &&
             commitRc == NM_V2_OK && st && st->_dev && submittedFence &&
             !tailReservationsHeld && !tailExplicitShadowSyncs.count && !segs.count &&
@@ -94,6 +95,42 @@ def order_surface_callbacks(text):
                          _pendingEventSignals.count == 0 &&""")
 
 
+def streamline_submissions(text):
+    """Keep the internal submission wait independent of callback delivery."""
+    # Adapt UniXNU/NativeMetal 21deec45 to v59's existing condition and flags.
+    # Both the handler and no-handler paths publish _submitDone under _waitCond.
+    marker = """    [self waitUntilScheduled];
+    return ([self status] != MTLCommandBufferStatusError);"""
+    text = replace_once(text, marker, """    // The SPI promises submission. Public waitUntilScheduled still waits
+    // for the scheduled handlers, including deferred surface notifications.
+    [self _ensureSubmittedIfOnSubmitQueue];
+    [_waitCond lock];
+    while (!_submitDone) [_waitCond wait];
+    [_waitCond unlock];
+    return ([self status] != MTLCommandBufferStatusError);""")
+
+    # The dictionary getter already allocates under the command-buffer lock.
+    # Initialize each optional array at its sole insertion site under that lock.
+    text = replace_once(text, "    cb->_userDictionary = [[NSMutableDictionary alloc] init];\n", "")
+    for name, value in (("_scheduledHandlers", "copied"),
+                        ("_completedHandlers", "copied"),
+                        ("_presentedDrawables", "pending")):
+        text = replace_once(text, f"    cb->{name} = [[NSMutableArray alloc] init];\n", "")
+        insert = f"        [{name} addObject:{value}];"
+        text = replace_once(text, insert,
+                            f"        if (!{name}) {name} = [[NSMutableArray alloc] init];\n" + insert)
+
+    # Reuse the strong device state already captured when the buffer was made.
+    text = replace_once(text, "NMV2DeviceState *commitSt = nm_v2_state(_device);",
+                        "NMV2DeviceState *commitSt = cb->_deviceState ?: nm_v2_state(_device);")
+    marker = "    if (runInline) {\n        NMV2DeviceState *st = nm_v2_state(_device);"
+    text = replace_once(text, marker, "    if (runInline) {\n        NMV2DeviceState *st = commitSt;")
+    for following in ("    uint64_t submittedFence = 0;", "    if (st && st->_dev) {\n        uint8_t expected = 1u;"):
+        text = replace_once(text, "    NMV2DeviceState *st = nm_v2_state(_device);\n" + following,
+                            "    NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);\n" + following)
+    return text
+
+
 def replace_once(source, marker, replacement):
     if source.count(marker) != 1:
         raise ValueError(f"Metal 源码版本不匹配，未找到唯一位置 {marker[:70]!r}")
@@ -107,6 +144,7 @@ def prepare(source, output):
     if "IOSurfaceIncrementUseCount(" in text:
         raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
     text = order_surface_callbacks(text)
+    text = streamline_submissions(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
