@@ -17,6 +17,7 @@
 4. [准备工具链、内核缓存和系统盘](#4-准备工具链内核缓存和系统盘)
 5. [生成本机配置（序列号与磁盘）](#5-生成本机配置序列号与磁盘)
 6. [构建引导器与内核](#6-构建引导器与内核)
+   - [6.2 灵动岛按需显示](#dynamic-island)
 7. [部署并启动](#7-部署并启动)
 8. [进入桌面后的设置](#8-进入桌面后的设置)
 9. [恢复与排错](#9-恢复与排错)
@@ -124,6 +125,9 @@ git clone https://github.com/Droid-VM/macOS-DroidVM.git ~/Documents/Github/xnuli
 
    装出的 `~/.tart/vms/x1e-mac/disk.img` 是完整的 Apple Silicon 布局：第 1 个分区是 iBootSystemContainer（里面有 iSCPreboot、xART、Hardware 三个卷，都由 Apple 安装器生成，本项目不自己造），第 2 个分区是主 APFS 容器（System、Data、带 cryptex 的 Preboot），第 3 个分区是 Recovery（不需要）。维护者最初装的是更早的版本，后来在 Mac 上离线升级到 26C60；直接用 26C60 的 IPSW 安装应得到同样的结果（推断）。
 2. 用 [xnulinux](https://github.com/AFK-surf/xnulinux) 的 `scripts/mk-macvm-disk.sh`（GPL-2.0，在 Mac 上运行）定制 Data 卷：本地用户与自动登录、跳过设置助理、关掉没有对应硬件的守护进程、把 cryptex 内容放到 dyld 不嫁接也能找到的位置等。`SRC=~/.tart/vms/x1e-mac/disk.img` 指定输入，产物是 `../macvm/mac.img`，同目录的 `mac.conf` 里有第 5 步要用的 `ROOT_UUID` 和 `BOOT_UUID`。这个脚本是为 xnulinux 的 hosted 场景写的：它需要 `GPU=` 指向一个 CPU Metal bundle（xnulinux 的 `gpu/xnu-cpu-metal`），最后几行会把镜像传进 xnulinux 虚拟机，没有那台虚拟机时这几行会失败，此时 `mac.img` 和 `mac.conf` 已经写好，可以忽略。
+
+   > 如需[灵动岛按需显示](#dynamic-island)，在复制镜像前完成第 6.2 节的 Mac 操作。
+
 3. 把 `mac.img` 拷到 Yoga 的 Linux 上，写入第 3 步建好的分区（**写之前务必再核对一次分区编号**）：
 
 ```bash
@@ -207,7 +211,7 @@ tools/stage1-kc/build-kc-x1e.sh
 tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw
 ```
 
-  它从 IPSW 里取出 StaticTrustCache 和 Cryptex1 的 SystemOS、AppOS 两个信任缓存，写成 `build/efi/kc-x1e.macho.trustcache`。维护者那份另外在最前面多一个模块，是自己重签名的 MenuBarAgent 的 CDHash（可选，用 `--extra` 加）；除此之外与本工具的输出逐字节相同（实测）。
+  工具从 IPSW 提取 StaticTrustCache 和 Cryptex1 的 SystemOS、AppOS 两个信任缓存，写入 `build/efi/kc-x1e.macho.trustcache`。默认保留原版 MenuBarAgent。若已按[第 6.2 节](#dynamic-island)修改镜像，请改用该节带 `--extra` 的命令。
 
 > 构建脚本检测到 hosted `xnu.ko` 正在运行时会拒绝编译，防止把宿主机卡死。
 
@@ -226,6 +230,67 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 - **电池**。充电上限需将 `tools/macos/x1e-smc-boot.sh` 放到 `/usr/local/libexec/`，配套的 `com.x1e.smc-enable.plist` 放到 `/Library/LaunchDaemons/`，两者归 `root:wheel`。重启后检查 `system_profiler SPPowerDataType`。`x1e-powerlog.sh` 提供 `status`、`enable`、`disable`、`guard 300 60`，用于可选的历史记录和 CPU 监测。
 - **摄像头**。在所选启动项追加 `x1e-camera=3`。用 `bash tools/stage5-camera/build-macos.sh` 构建本地预览，`bash tools/stage5-camera/cmio/build.sh` 构建扩展和安装器。系统相机需另行签名并在系统设置中批准。实测用的是开发签名环境，默认设置下的激活待验。
 - **NPU 实验**。两种 26C60 配置都包含 CDSP 驱动。在带 Hexagon 后端的 Linux LLVM 环境和 arm64 Mac 上分别运行 `bash tools/cdsp-npu/build.sh`，产物位于 `build/cdsp-npu/`。运行时另需本机 CDSP 固件、DSP 模块、RPC 库及签名的 `x1e-aned`。`ane_system/install-aned.sh` 会切换系统服务，配套回退脚本为 `rollback-aned.sh`。
+
+<a id="dynamic-island"></a>
+
+### 6.2 可选：灵动岛按需显示（仅限 26C60）
+
+**历史实测**（Yoga Slim 7x，macOS 27.3，默认机型 `Mac17,11`）：空闲时隐藏小黑胶囊，隔空投送或屏幕共享时仍显示活动卡片。保持默认启动参数即可。`x1e-notch-mode` 只改变面板几何，无法控制空闲状态。复核 4.95 和 4.96 的实机截图，活动胶囊上沿（`y=16` 行居中 145 像素）露出的黑色像素数从 48 降到 0（RGB 各通道均小于 10）。
+
+**在 Mac 上制作镜像（第 4.2 步写盘前）**。以下是按实机记录整理的复现步骤，新脚本尚待真机复测。保留未修改的 `mac.img` 和原信任缓存，用镜像副本 `build/mac.img` 操作。已安装的机器应使用当前系统的离线副本，切勿用新镜像覆盖现有数据。需要 Python 3 和能识别 `arm64e.x1` 的 macOS 签名工具。以下命令在仓库根目录执行，任一步失败就停止。
+
+```bash
+hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount build/mac.img
+diskutil apfs list
+```
+
+将 `diskN` 替换为刚挂接的镜像整盘编号，`diskXsY` 替换为其第 2 分区对应的 APFS 容器内角色为 **System** 的卷。核对 Physical Store 为 `diskNs2`，避开宿主系统和 Data 卷。仅在镜像可写时继续。
+
+```bash
+SYS="$PWD/build/island-system"
+mkdir -p "$SYS" &&
+sudo mount -t apfs -o rw,nobrowse /dev/diskXsY "$SYS" &&
+python3 tools/macos/dynamic_island.py --system "$SYS"
+```
+
+[脚本](../../tools/macos/dynamic_island.py)检查系统版本、架构和五处原始指令，仅在副本中去掉硬件黑遮罩并将空闲胶囊的尺寸和圆角归零。它重新签名完整的 `.app`，校验签名，并将两个架构的 CDHash 写入同一模块。单独签名可执行文件会漏掉 `Info.plist` 绑定，实测会导致菜单栏进程崩溃。若输出目录已存在，先移走旧产物。
+
+**将重签后的两个文件一起装入镜像**，检查通过后卸载。回到第 4.2 步时，使用修改后的镜像。
+
+```bash
+app="${SYS:?}/System/Library/CoreServices/MenuBarAgent.app"
+src=build/dynamic-island/MenuBarAgent.app/Contents
+python3 tools/macos/dynamic_island.py --system "$SYS" --check &&
+sudo install -o root -g wheel -m 755 "$src/MacOS/MenuBarAgent" "$app/Contents/MacOS/MenuBarAgent" &&
+sudo install -o root -g wheel -m 644 "$src/_CodeSignature/CodeResources" "$app/Contents/_CodeSignature/CodeResources" &&
+codesign --verify --strict --all-architectures "$app"
+```
+
+```bash
+sudo umount "$SYS" && hdiutil detach /dev/diskN
+```
+
+**在 Yoga 的 Linux 上配套生成信任缓存**。把同一次生成的 `MenuBarAgent.module` 复制到 Linux 仓库的 `build/dynamic-island/`。用下方命令替换第 6 或 6.1 节的信任缓存命令。默认 `legacy` 使用 `build/efi`。第 6.1 节需先设好 `profile`，将第一行改为 `out="build/xnu-x1e/$profile/efi"`，在构建 KC 前执行。
+
+```bash
+out=build/efi
+export X1E_MACOS_BUILD=custom
+tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw \
+  --extra build/dynamic-island/MenuBarAgent.module \
+  --out "$out/kc-x1e.macho.trustcache"
+```
+
+确认输出包含 `26C60` 和 `4 modules`，再按第 2、7 步备份 ESP 和 GPT，部署对应配置。重新签名后需重新生成配套缓存。镜像、应用和缓存只留在本地。
+
+**验证与回退**。在 Yoga 的 macOS 终端确认依次输出 `26C60`、`Mac17,11` 和进程号。
+
+```bash
+sw_vers -buildVersion
+sysctl -n hw.model
+pgrep -x MenuBarAgent
+```
+
+发起屏幕共享，确认活动卡片出现。断开后等至少 15 秒，在内屏观察空闲状态。若菜单栏消失或要恢复常驻显示，离线恢复同版原始 `MenuBarAgent.app`，恢复配套的原信任缓存（或去掉本模块的 `--extra` 后重建），再按第 7 步部署。升级系统后不要复用旧补丁或模块。
 
 ## 7. 部署并启动
 

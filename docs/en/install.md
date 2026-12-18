@@ -17,6 +17,7 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
 4. [Toolchain, kernelcache and system disk](#4-toolchain-kernelcache-and-system-disk)
 5. [Per-machine config (serial and disk)](#5-per-machine-config-serial-and-disk)
 6. [Build the bootloader and kernel](#6-build-the-bootloader-and-kernel)
+   - [6.2 On-demand Dynamic Island](#dynamic-island)
 7. [Deploy and boot](#7-deploy-and-boot)
 8. [After you reach the desktop](#8-after-you-reach-the-desktop)
 9. [Recovery and troubleshooting](#9-recovery-and-troubleshooting)
@@ -132,6 +133,9 @@ The system disk is **not** made with DroidVM's `product.py disk`. What the maint
    Point it at the input with `SRC=~/.tart/vms/x1e-mac/disk.img`. It writes `../macvm/mac.img`, plus a `mac.conf` next to it that holds the `ROOT_UUID` and `BOOT_UUID` used in step 5.
 
    The script was written for xnulinux's hosted setup, so two things differ here. It needs `GPU=` pointing at a CPU Metal bundle (xnulinux's `gpu/xnu-cpu-metal`). Its last lines copy the image into the xnulinux VM; without that VM they fail, but by then `mac.img` and `mac.conf` are already written, so the error can be ignored.
+
+   > For the [on-demand Dynamic Island](#dynamic-island), complete the Mac part of step 6.2 before copying the image.
+
 3. Copy `mac.img` to Linux on the Yoga and write it into the partitions from step 3 (**check the partition numbers again before writing**):
 
 ```bash
@@ -219,7 +223,7 @@ tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw
 
   It extracts three trust caches from the IPSW (StaticTrustCache, plus the Cryptex1 SystemOS and AppOS ones) and writes them to `build/efi/kc-x1e.macho.trustcache`.
 
-  The maintainer's copy differs in one way: it has one extra module at the front, holding the CDHashes of a re-signed MenuBarAgent. That module is optional; add it with `--extra`. Otherwise the two are byte-identical (measured).
+  The default setup keeps the original MenuBarAgent. If you modified the image in [step 6.2](#dynamic-island), use the command with `--extra` there instead.
 
 > The build scripts refuse to run while a hosted `xnu.ko` is loaded, so a heavy build can't freeze the host.
 
@@ -238,6 +242,67 @@ For the control, set `profile` to `26C60-control` and repeat both commands with 
 - **Battery**. For charge limits, place `tools/macos/x1e-smc-boot.sh` in `/usr/local/libexec/` and `com.x1e.smc-enable.plist` in `/Library/LaunchDaemons/`, both owned by `root:wheel`. After reboot check `system_profiler SPPowerDataType`. For optional battery history and CPU monitoring, `x1e-powerlog.sh` supports `status`, `enable`, `disable` and `guard 300 60`.
 - **Camera**. Append `x1e-camera=3` to the chosen boot entry. Run `bash tools/stage5-camera/build-macos.sh` for local preview and `bash tools/stage5-camera/cmio/build.sh` for the extension and installer. System camera access requires signing and approval in System Settings. Hardware measurements used a development signing environment. Activation under default settings remains unverified.
 - **NPU experiments**. Both 26C60 profiles include the CDSP driver. Run `bash tools/cdsp-npu/build.sh` on Linux with Hexagon LLVM and on an arm64 Mac for the respective components in `build/cdsp-npu/`. Runtime requires local CDSP firmware, the DSP module, the RPC library and a signed `x1e-aned`. `ane_system/install-aned.sh` switches system services and `rollback-aned.sh` reverts the switch.
+
+<a id="dynamic-island"></a>
+
+### 6.2 Optional on-demand Dynamic Island (26C60 only)
+
+**Previously measured** on the Yoga Slim 7x with macOS 27.3 and the default `Mac17,11` identity. The small black pill disappears at idle. Activities such as AirDrop and Screen Sharing still appear. Keep the default boot arguments. `x1e-notch-mode` changes panel geometry only. In screenshots from builds 4.95 and 4.96, the number of black pixels protruding above the active pill fell from 48 to 0 (center 145 pixels at `y=16`, all RGB channels below 10).
+
+**Prepare the image on the Mac before writing it in step 4.2.** These steps reproduce the recorded procedure. The new script still needs a hardware retest. Keep the original `mac.img` and trust cache, and work on a copy at `build/mac.img`. For an existing installation use an offline copy of the current system to avoid overwriting your data with a fresh image. Use Python 3 and macOS signing tools that recognize `arm64e.x1`. Run from the repository root and stop on any error.
+
+```bash
+hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount build/mac.img
+diskutil apfs list
+```
+
+Substitute the newly attached whole image device for `diskN`. For `diskXsY`, choose the volume with the **System** role in the APFS container backed by the image's second partition. Confirm its Physical Store is `diskNs2`. Avoid the host OS and the Data volume. Continue only with a writable image.
+
+```bash
+SYS="$PWD/build/island-system"
+mkdir -p "$SYS" &&
+sudo mount -t apfs -o rw,nobrowse /dev/diskXsY "$SYS" &&
+python3 tools/macos/dynamic_island.py --system "$SYS"
+```
+
+The [script](../../tools/macos/dynamic_island.py) checks the build, architectures and five original instructions. On a copy, it skips the hardware mask and sets the idle pill's size and corner radius to zero. It signs the entire `.app`, verifies the signature and writes both architectures' CDHashes into one module. Signing the executable alone left `Info.plist` unbound and crashed the menu bar process in testing. Move any previous output directory aside before rerunning.
+
+**Install both re-signed files together in the image.** Verify the result before unmounting. Use the modified image when you resume step 4.2.
+
+```bash
+app="${SYS:?}/System/Library/CoreServices/MenuBarAgent.app"
+src=build/dynamic-island/MenuBarAgent.app/Contents
+python3 tools/macos/dynamic_island.py --system "$SYS" --check &&
+sudo install -o root -g wheel -m 755 "$src/MacOS/MenuBarAgent" "$app/Contents/MacOS/MenuBarAgent" &&
+sudo install -o root -g wheel -m 644 "$src/_CodeSignature/CodeResources" "$app/Contents/_CodeSignature/CodeResources" &&
+codesign --verify --strict --all-architectures "$app"
+```
+
+```bash
+sudo umount "$SYS" && hdiutil detach /dev/diskN
+```
+
+**Build the matching trust cache on the Yoga under Linux.** Copy `MenuBarAgent.module` from the same run to `build/dynamic-island/` in the Linux checkout. Replace the trust cache command in step 6 or 6.1 with the one below. The default `legacy` profile uses `build/efi`. For step 6.1, set `profile` first, change the first line to `out="build/xnu-x1e/$profile/efi"` and run this before building the KC.
+
+```bash
+out=build/efi
+export X1E_MACOS_BUILD=custom
+tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw \
+  --extra build/dynamic-island/MenuBarAgent.module \
+  --out "$out/kc-x1e.macho.trustcache"
+```
+
+Check for `26C60` and `4 modules` in the output. Back up the ESP and GPT as in step 2 and deploy the selected profile as in step 7. Rebuild the cache after each re-sign. Keep the image, app and cache local.
+
+**Verify and roll back.** In Terminal on the Yoga running macOS, expect `26C60`, `Mac17,11` and a process ID, respectively.
+
+```bash
+sw_vers -buildVersion
+sysctl -n hw.model
+pgrep -x MenuBarAgent
+```
+
+Start Screen Sharing and check for the activity. Disconnect, wait at least 15 seconds and check the built-in display for the idle state. If the menu bar disappears or you want the idle pill back, restore the original matching `MenuBarAgent.app` offline and restore its original trust cache (or rebuild without this module's `--extra`). Redeploy as in step 7. After an OS update, discard the old patch and module.
 
 ## 7. Deploy and boot
 
