@@ -10,7 +10,17 @@ MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of an Apple Silicon Mac (Xcode,
 mkdir -p "$OUT_LOCAL"
 
 scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1ENpuOffload.hpp} "$MAC_HOST":~/x1e-native-metal/
-ssh "$MAC_HOST" "SKIP_RUST=${SKIP_RUST:-0} RUST_OPT_LEVEL=${RUST_OPT_LEVEL:-3} bash -s" <<'REMOTE_EOF'
+# Optional Photos XR compatibility, off for the normal build.
+case "${X1E_PHOTOS_XR:-0}" in
+  0) ;;
+  1)
+    ssh "$MAC_HOST" 'mkdir -p ~/x1e-native-metal/photos'
+    scp -q "$ROOT/tools/stage4-native-metal/photos/"{Gallery,Target,Policy,Packing,Ticket,Receipt}.hpp \
+      "$ROOT/tools/stage4-native-metal/photos/frontend.patch" "$MAC_HOST":~/x1e-native-metal/photos/
+    ;;
+  *) echo "X1E_PHOTOS_XR must be 0 or 1" >&2; exit 2 ;;
+esac
+ssh "$MAC_HOST" "X1E_PHOTOS_XR=${X1E_PHOTOS_XR:-0} SKIP_RUST=${SKIP_RUST:-0} RUST_OPT_LEVEL=${RUST_OPT_LEVEL:-3} bash -s" <<'REMOTE_EOF'
 set -eu
 export PATH="$HOME/x1e-native-metal/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 WORK="$HOME/x1e-native-metal"
@@ -41,6 +51,14 @@ python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/X1ENpuOffload.hpp" "$OBJ/"
+PHOTOS_LDFLAGS=()
+if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
+  mkdir -p "$OBJ/photos"
+  cp "$WORK/photos/"{Gallery,Target,Policy,Packing,Ticket,Receipt}.hpp "$OBJ/photos/"
+  # Apply only to the generated translation unit, never to the pinned source tree.
+  (cd "$OBJ" && git apply --check "$WORK/photos/frontend.patch" && git apply "$WORK/photos/frontend.patch")
+  PHOTOS_LDFLAGS=(-framework CoreGraphics -framework CoreVideo)
+fi
 compile_pids=()
 AIR_FLAGS=(
   "${COMMON_FLAGS[@]}"
@@ -140,7 +158,7 @@ xcrun clang++ "${COMMON_FLAGS[@]}" -bundle \
   "$MESA_BLD/src/util/blake3/libblake3.a" \
   -Wl,-map,"$MAP" \
   -Wl,-dead_strip \
-  -lz -lobjc \
+  -lz -lobjc ${PHOTOS_LDFLAGS[@]+"${PHOTOS_LDFLAGS[@]}"} \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit \
   -F"$SDK/System/Library/PrivateFrameworks" -framework IOGPU \
   -o "$EXE"
