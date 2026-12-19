@@ -39,6 +39,8 @@ public:
         bool                 inUse;
         bool                 imported;
         bool                 readOnly;
+        bool                 cleanSynced;
+        uint32_t             memFlags;
         uint32_t             bufId;
         uint32_t             cpuToken;
         uint64_t             reqBytes;
@@ -69,6 +71,7 @@ private:
     IOReturn handlePerfVote(IOExternalMethodArguments *args);
     IOReturn handleAneDequeue(IOExternalMethodArguments *args);
     IOReturn handleAneComplete(IOExternalMethodArguments *args);
+    IOReturn handleSurfaceRW(IOExternalMethodArguments *args);
 
     void cleanupClient();
     int acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova);
@@ -106,6 +109,7 @@ private:
     int32_t                   fClientId  = 0;
     bool                      fPerfVoted = false;
     bool                      fIsAneWorker = false;
+    bool                      fWorkerClosed = false;
 };
 
 /*

@@ -126,7 +126,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    char cdsp_stats[512];
+    char cdsp_stats[1280];
     int has_cdsp = (read_sysctl_str("debug.x1e_cdsp_stats", cdsp_stats, sizeof(cdsp_stats)) == 0);
     char tsens[512];
     int has_tsens = (read_sysctl_str("hw.x1e_tsens", tsens, sizeof(tsens)) == 0);

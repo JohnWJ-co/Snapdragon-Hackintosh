@@ -54,16 +54,37 @@ typedef struct {
 } x1e_npu_arg_t;
 
 /* Native zero-copy X1E NPU session API */
+#define X1E_NPU_MEM_CONTIG    (1u << 0)
+#define X1E_NPU_MEM_STATIC_RO (1u << 1)
+#define X1E_NPU_MEM_DSP_ONLY  (1u << 2)
+
 int  x1e_npu_open(x1e_npu_session_t **out_sess, int unsigned_pd);
 void x1e_npu_close(x1e_npu_session_t *sess);
 int  x1e_npu_get_info(x1e_npu_session_t *sess, x1e_npu_info_t *out_info);
 int  x1e_npu_alloc(x1e_npu_session_t *sess, size_t bytes, int contig, x1e_npu_buf_t *out_buf);
+int  x1e_npu_alloc_flags(x1e_npu_session_t *sess, size_t bytes, uint32_t mem_flags, x1e_npu_buf_t *out_buf);
 int  x1e_npu_import(x1e_npu_session_t *sess, void *user_ptr, size_t bytes, x1e_npu_buf_t *out_buf);
+int  x1e_npu_import_flags(x1e_npu_session_t *sess, void *user_ptr, size_t bytes, uint32_t mem_flags, x1e_npu_buf_t *out_buf);
 int  x1e_npu_import_iosurface(x1e_npu_session_t *sess, uint32_t surface_id, size_t bytes, x1e_npu_buf_t *out_buf);
+int  x1e_npu_surface_rw(x1e_npu_session_t *sess, uint32_t surface_id, int is_write,
+                        uint64_t offset, uint64_t len, void *user_ptr,
+                        uint64_t *out_done, uint64_t *out_cap);
 void x1e_npu_free(x1e_npu_session_t *sess, x1e_npu_buf_t *buf);
 int  x1e_npu_module_open(x1e_npu_session_t *sess, const char *uri, uint32_t *out_handle, char *err_buf, size_t err_cap);
 int  x1e_npu_module_close(x1e_npu_session_t *sess, uint32_t handle);
 int  x1e_npu_invoke(x1e_npu_session_t *sess, uint32_t handle, uint32_t sc, const x1e_npu_arg_t *args, uint32_t timeout_ms);
+
+typedef struct {
+    uint32_t surface_id;
+    uint32_t arg_idx;
+    size_t   size;
+    uint64_t reject_if_ge;
+} x1e_npu_batch_surf_t;
+
+int  x1e_npu_batch_exec(x1e_npu_session_t *sess, uint32_t handle, uint32_t sc,
+                        const x1e_npu_arg_t *args,
+                        const x1e_npu_batch_surf_t *surfs, uint32_t n_surfs,
+                        uint32_t timeout_ms, int *out_dsp_ret);
 int  x1e_npu_perf_vote(x1e_npu_session_t *sess, int enable, uint32_t nsp_level);
 int  x1e_npu_get_timeout_stats(x1e_npu_session_t *sess, uint64_t *listener_to, uint64_t *invoke_to);
 
@@ -79,20 +100,39 @@ int  x1e_npu_get_timeout_stats(x1e_npu_session_t *sess, uint64_t *listener_to, u
 #define X1E_NPU_SKEL_METHOD_GEMM_INT8_W8A8  8u
 #define X1E_NPU_SKEL_METHOD_PREPACK_HMX_F16 9u
 #define X1E_NPU_SKEL_METHOD_EXEC_GRAPH      10u
+#define X1E_NPU_SKEL_METHOD_PROF_CTRL       11u
 
 /* GEMM_FP16 / CONV2D flags */
 #define X1E_NPU_GEMM_FLAG_TRANSB            (1u << 0)
 #define X1E_NPU_GEMM_FLAG_B_PREPACKED       (1u << 1)
 #define X1E_NPU_GEMM_FLAG_HAS_BIAS          (1u << 2)
+#define X1E_NPU_CONV_FLAG_EXPLICIT_HW       (1u << 2) /* CONV2D: Ho/Wo come from output tensor dims (folded asym pad) */
 #define X1E_NPU_GEMM_FLAG_FORCE_HVX         (1u << 3)
 #define X1E_NPU_GEMM_FLAG_FORCE_HMX         (1u << 4)
+#define X1E_NPU_CONV_FLAG_TILE_ROW          (1u << 4) /* CONV2D: internal HMX_TILE_NC uses H * W_pad row-aligned tiles */
 #define X1E_NPU_FLAG_NHWC                   (1u << 5)
 /* CONV2D: weights are [Co, Ci_g, KH, KW+1] with a zero tap appended (KW odd, stride_w 1/2), the layout
  * x1e_convt_rowpack_worker packs directly. A skel without the row-buffered pack must not run such plans. */
 #define X1E_NPU_CONV_FLAG_KW_PADDED         (1u << 6)
+#define X1E_NPU_CONV_FLAG_A_PREPACKED       (1u << 7)
 #define X1E_NPU_FLAG_ACT_SHIFT              8u
 #define X1E_NPU_FLAG_ACT_MASK               (0xFu << X1E_NPU_FLAG_ACT_SHIFT)
 #define X1E_NPU_FLAG_WITH_ACT(act)          (((uint32_t)(act) & 0xFu) << X1E_NPU_FLAG_ACT_SHIFT)
+#define X1E_NPU_CONV_FLAG_QF32              (1u << 12)
+#define X1E_NPU_CONV_FLAG_IN_TILE_NC        (1u << 13)
+#define X1E_NPU_CONV_FLAG_OUT_TILE_NC       (1u << 14)
+/* CONV2D 3x3 / stride 1 / pad 1 with A_PREPACKED: weights are in the implicit-GEMM layout (per C_out block
+ * [dy][m_tile][k_tile], K = (group, ic, kw) with kw padded to 4). Needs skel ABI >= 0x00010012; an older skel
+ * ignores the bit and would read the weights as the im2col layout. */
+#define X1E_NPU_CONV_FLAG_IG3               (1u << 15)
+/* Graph op `resv` (route-2 cross-layer cascade). Set on the FIRST op of a group
+ * [CONV1x1 (PRE)] -> DWCONV3 -> [CONV1x1 (POST)] whose intermediates have exactly one consumer. A skel that
+ * understands it runs the group band by band through VTCM and never touches the intermediate tensors;
+ * older skels ignore resv and execute the ops one by one, so intermediates must keep real storage. */
+#define X1E_NPU_OP_RESV_CASCADE_MASK        0xF000u
+#define X1E_NPU_OP_RESV_CASCADE_MAGIC       0xC000u
+#define X1E_NPU_OP_RESV_CASCADE_PRE         0x0001u
+#define X1E_NPU_OP_RESV_CASCADE_POST        0x0002u
 
 /* Activation op codes */
 enum {
@@ -126,6 +166,7 @@ enum {
     X1E_NPU_DTYPE_UINT8           = 3u,
     X1E_NPU_DTYPE_HMX_F16_PREPACK = 4u,
     X1E_NPU_DTYPE_INT32           = 5u,
+    X1E_NPU_DTYPE_HMX_TILE_NC     = 6u,
 };
 
 enum {
@@ -158,6 +199,9 @@ enum { X1E_NPU_POOL_AVG = 0u, X1E_NPU_POOL_MAX = 1u, X1E_NPU_POOL_GLOBAL_AVG = 2
 enum { X1E_NPU_RED_MAX = 0u, X1E_NPU_RED_SUM = 1u, X1E_NPU_RED_ARGMAX = 2u, X1E_NPU_RED_LOGSUMEXP = 3u, X1E_NPU_RED_MEAN = 4u };
 enum { X1E_NPU_CMP_GE = 0u, X1E_NPU_CMP_GT = 1u, X1E_NPU_CMP_LT = 2u, X1E_NPU_CMP_EQ = 3u, X1E_NPU_CMP_SELECT = 4u };
 enum { X1E_NPU_PAD_CONST = 0u, X1E_NPU_PAD_REFLECT = 1u, X1E_NPU_PAD_REPLICATE = 2u };
+
+#define X1E_NPU_CPY_FLAG_BPR64_UNPACK 1u /* EXT_BUF (bpr64/compact) -> compact internal */
+#define X1E_NPU_CPY_FLAG_BPR64_PACK   2u /* compact internal -> EXT_BUF (bpr64/compact + tail zero) */
 
 #define X1E_NPU_GRAPH_FLAG_PROFILE 0x1u /* hdr->reserved[0] = plan offset of u64 pcycle stamps[n_ops+1] */
 

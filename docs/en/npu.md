@@ -1,0 +1,176 @@
+# Reproducing Hexagon NPU measurements on the Yoga
+
+[简体中文](../zh-CN/npu.md) · [繁體中文](../zh-TW/npu.md) · **English**
+
+Use a spare Yoga Slim 7x 83ED with 32 GB, macOS 27.3 (26C60), a trusted administrator account and a [working recovery path](install.md). The procedure below follows the code. The integrated public build still needs a hardware retest. Run commands from the repository root at the same commit on each machine. Stop on error.
+
+## Measured baselines and limitations
+
+The [December 18 measurements](benchmarks.md#dec18) span several builds. Record the commit, toolchain, firmware version, module hashes and inputs for each run. Keep results from different builds separate.
+
+| Workload | Measured control → experiment | Interpretation |
+| --- | --- | --- |
+| Bilingual Live Text | 832.50 → 630.00 ms | K1 → K1B warm median, end-to-end CPU and NPU pipeline. IRQ and hardware coherency enabled on both |
+| Geekbench 7.1 Metal | 20,931 → 22,418 (+7.10%) | Early 16 MiB external buffer limit, one online pair |
+| Geekbench 7.1 Metal | 20,733 → 22,402 (+8.05%) | Dynamic routing, one online pair. Warm Super Resolution took 25.75 → 10.41 ms |
+| Face Tracking | About 21.6 ms | DSP time with later VTCM tiling. Best warm time including transfers was about 23.1 ms. The GPU can still win |
+
+This branch includes later routing and tiling changes. K1B used a DSP module with SHA-256 prefix `207d7d97`. The original images are not distributed. Use the procedure to check behavior and compare runs on your machine. Scores vary. The GPU-only peak of 20,999 came from a separate run.
+
+## 1. Linux build and offline tests
+
+Use the `26C60` kernel and drivers from this branch per [installation](install.md) steps 6.1 and 7. Back up the ESP and GPT first, keep Windows and Linux available and use one-shot BootNext only. Never write firmware partitions. The default `legacy` profile lacks this driver. The commands below create local files only. Install Clang with Hexagon support, LLD, LLVM tools, C++17, ASan, UBSan and QEMU with v73 support.
+
+```bash
+git rev-parse HEAD
+bash tools/cdsp-npu/build.sh
+llvm-readelf -lW build/cdsp-npu/libx1e_npu_skel.so
+sha256sum build/cdsp-npu/libx1e_npu_skel.so
+bash tools/cdsp-npu/tests/run-host.sh
+bash tools/cdsp-npu/tests/run-dwconv3-qemu.sh
+```
+
+Linux measurements with Clang 23.1.7 and QEMU 11.1.3 yielded non-overlapping LOAD segments, module SHA-256 `5cd0c4ecb362420888a0d9aed492438cb92965db72056d55cfa6227b4d1c56fe`, passing CDSP host tests, 30 comparator checks and 103 convolution cases. Other toolchains may produce different hashes. Emulation cannot validate hardware timing or macOS entitlements.
+
+## 2. Build and sign on an Apple silicon Mac
+
+Use Xcode and the macOS 27 SDK. The build script signs arm64 components ad hoc and signs `x1e-aned` with the [project entitlements](../../tools/cdsp-npu/ane_system/x1e-aned.entitlements). Use the project development environment only. Signature verification cannot guarantee that macOS grants a private entitlement. On rejection, stop and follow section 6.
+
+```bash
+bash tools/cdsp-npu/build.sh
+cd build/cdsp-npu
+for f in libcdsprpc.dylib x1e-npud x1e-aned x1e-ane-stat live-text; do
+  codesign --verify --strict "$f" || exit 1
+done
+codesign -d --entitlements :- x1e-aned
+otool -L x1e-npud
+shasum -a 256 libcdsprpc.dylib x1e-npud x1e-aned x1e-ane-stat live-text
+cd ../..
+```
+
+Check that `com.apple.ane.iokit-user-access` is true and the library path is `/usr/local/lib/libcdsprpc.dylib`. Transfer these five files and the Linux-built `libx1e_npu_skel.so` to `build/cdsp-npu/` in the Yoga macOS checkout. Preserve executable permissions and compare hashes. Keep the kernel, RPC library, services, DSP module and Metal plugin together as a set.
+
+## 3. Start CDSP under macOS on the Yoga
+
+Use matching firmware from your own 83ED driver package. Copy `qccdsp8380.mbn`, `cdsp_dtbs.elf` and the entire `dsp/` directory including `fastrpc_shell_unsigned_3` and dependencies to the path below. Do not mix in generic firmware or upload any of these files. Back up the system and service configuration. Roll back any previous installation with its original tools first. Check that no custom npud or aned starts automatically and that both stock Apple services are enabled.
+
+```bash
+fw=/private/var/firmware/qcom/x1e80100/LENOVO/83ED
+ls -l "$fw/qccdsp8380.mbn" "$fw/cdsp_dtbs.elf" "$fw/dsp/fastrpc_shell_unsigned_3"
+sw_vers -buildVersion
+sysctl debug.x1e_cdsp_pas debug.x1e_cdsp_fw debug.x1e_cdsp_stats
+sudo bash tools/cdsp-npu/runtime.sh install
+```
+
+The [runtime installer](../../tools/cdsp-npu/runtime.sh) backs up six destinations to `/private/var/db/x1e-npu-runtime.previous`, then installs two identical copies of the DSP module, the RPC library, two daemons and the statistics tool. Use the next two writes only after a fresh boot with PAS at 0. If already at 11, verify firmware mode 1 and skip both writes. For other stages, stop and inspect `debug.x1e_cdsp_pas_status`. Avoid repeated retries.
+
+```bash
+sudo sysctl debug.x1e_cdsp_fw=1
+sudo sysctl debug.x1e_cdsp_pas=2
+sysctl debug.x1e_cdsp_pas_status debug.x1e_cdsp_stats
+```
+
+Wait for `stage=11 glinkUp=1`, `rootPdStage=5` and `activeNpu=0`. In terminal A enable IRQ and hardware coherency for this test on the 83ED only. Start one foreground service and keep that terminal open until rollback.
+
+```bash
+sudo sysctl debug.x1e_cdsp_irq=1
+sudo sysctl debug.x1e_cdsp_coherent=1
+sudo /usr/local/bin/x1e-npud
+```
+
+In terminal B run `/usr/local/bin/x1e-ane-stat` and check for `online`, `hmx=1` and `vtcm=8192KB`. This branch moves the socket to `/var/run/x1e-npud.sock` with `root:admin 0660` permissions. Use an isolated test machine. If loading fails, compare the two module digests, DSP dependencies and `miss` field. Repeated launches can exhaust UserPD slots.
+
+## 4. Live Text comparison
+
+Use Python 3 in a graphical login session. Generate one sample and reference on your control setup. Manually review the transcript, then preserve the exact pair across builds. You can substitute your own image. Keep transcripts and logs local.
+
+```bash
+b=build/cdsp-npu
+"$b/live-text" --sample "$b/sample.png"
+"$b/live-text" "$b/sample.png" 1 "$b/reference.txt"
+cat "$b/reference.txt"
+```
+
+The following installer disables `com.apple.aned` and `com.apple.aneuserd` and registers `com.x1e.aned`. This persists across boots, while foreground npud does not. **Roll back the ANE service before rebooting or closing terminal A.** Skip this section for Metal-only experiments.
+
+```bash
+bash tools/cdsp-npu/ane_system/install-aned.sh
+sudo launchctl print system/com.x1e.aned | grep 'state = running'
+/usr/local/bin/x1e-ane-stat
+python3 tools/cdsp-npu/tests/measure.py live build/cdsp-npu/sample.png build/cdsp-npu/reference.txt
+sudo tail -20 /var/db/x1e-ane/gate_status.tsv
+/usr/local/bin/x1e-ane-stat
+```
+
+The daemon compares CPU and NPU outputs before promoting a model to `PROMOTED_NPU`. Check the relevant detection and recognition widths, `x1e-aned` calls and `exec_graph` deltas. `DEMOTED_CPU` means fallback. Counter growth alone cannot identify which models ran on the NPU. If the daemon exits, inspect `/var/log/x1e-aned.log` and roll back.
+
+Each group discards three warmups, times 30 calls and runs five more calls in separate processes. Report both medians. Fresh processes may share system caches. A changed transcript, missing text, daemon restart or invoke error fails the run. Comparing K1B requires a saved K1 control. With only the current build, toggle the two sysctls together between runs and label this an IRQ/coherency comparison.
+
+## 5. Metal offload and performance checks
+
+Restore stock ANE services first using step 1 of section 6. Close other NPU clients. Prepare the Mac builder SSH alias, Xcode, Rust nightly and Mesa toolchain per [installation](install.md) step 8. Run these commands on Linux with your SSH destinations. Preserve a working plugin and safe boot entry first. Record the backup path printed during installation.
+
+```bash
+export MAC_HOST=mac-builder
+bash tools/stage4-native-metal/prepare-sources-on-mac.sh
+bash tools/stage4-native-metal/build-bundle-on-mac.sh
+TARGET=user@yoga.local bash tools/macos/install-native-metal.sh
+```
+
+The installer signs and verifies the bundle. Use a fresh process to check that it loads. If you need to reboot, roll back the services first, use the one-shot native GPU boot entry and repeat the initialization in section 3 without reinstalling the runtime.
+
+Compile the pixel probe on both the reference Mac and Yoga. Run only the reference test on the Mac and copy its output directory to the same path on the Yoga. Run the loop on the Yoga. Use fresh output directories.
+
+```bash
+clang -O2 -fobjc-arc tools/stage4-native-metal/probes/pixel_regression.m \
+  -framework Foundation -framework AppKit -framework CoreImage -framework QuartzCore \
+  -framework Metal -framework IOSurface -framework CoreGraphics -o build/cdsp-npu/pixels
+# Mac
+build/cdsp-npu/pixels build/pixels-ref
+# Yoga
+test "$(find build/pixels-ref -name '*.rgba8' | wc -l)" -eq 21 || exit 1
+for mode in 0 1; do
+  NM_V2_NPU_OFFLOAD=$mode build/cdsp-npu/pixels "build/pixels-$mode" || exit 1
+  python3 tools/stage4-native-metal/probes/compare_pixels.py build/pixels-ref "build/pixels-$mode" || exit 1
+done
+```
+
+Require 21/21 passes in both modes. Follow the [benchmark protocol](benchmarks.md) on AC, above 80% charge, 90 Hz, after five idle minutes. Use the same Geekbench 7.1 version and confirm you allow online result submission. Point to the actual arm64 executable. The runner alternates three pairs, preserves logs and compares medians. Use a new log directory each time.
+
+```bash
+gb='/Applications/Geekbench 7.app/Contents/Resources/geekbench_aarch64'
+python3 tools/cdsp-npu/tests/measure.py metal "$gb" build/metal-ab
+grep -hE 'VERIFY GRAPH|ROUTE GRAPH|GPU Score' build/metal-ab/*.log
+sysctl debug.x1e_cdsp_stats
+```
+
+`NM_V2_NPU_OFFLOAD` defaults to 0. The runner toggles 0/1 for the test process only and enables statistics and first-frame DualCheck. Look for `VERIFY ... PASS` followed by `ROUTE ... -> NPU` for the same graph. By default the warm NPU time must be at most 95% of the GPU time. Incorrect or slow graphs fall back to GPU, as observed with Background Blur. The runner rejects missing verified routes or graph activity in the control. Check that `invErr` and GPU resets do not increase. Record raw scores, result URLs and temperatures. Report graph latency, overall score and GPU-only scores separately.
+
+## 6. Roll back in reverse order
+
+1. Stop tests. If you switched ANE services, run the following in terminal B. Confirm both Apple services are enabled again and `com.x1e.aned` is unloaded. Check after an interrupted install too. Retain the original configuration backup.
+
+```bash
+bash tools/cdsp-npu/ane_system/rollback-aned.sh
+sudo launchctl print-disabled system | grep -E 'apple.ane|x1e.aned'
+```
+
+2. Close clients of the experimental plugin. If you replaced a bundle, substitute the complete backup path printed by the installer for `bak` on the Yoga. Verify the backup first, preserve the test version and restore the original. If there was no previous plugin, use the safe entry and move only the newly installed bundle aside.
+
+```bash
+dst=/Library/GPUBundles/NativeAdrenoMetalV2.bundle
+bak="/Library/GPUBundles/.NativeAdrenoMetalV2.bundle.bak-YYYYMMDD-HHMMSS"
+sudo codesign --verify --strict "$bak" &&
+  sudo mv "$dst" "$dst.test-$(date +%s)" &&
+  sudo mv "$bak" "$dst" &&
+  sudo touch /Library/GPUBundles/NativeAdrenoMetal.publish
+```
+
+3. Press Ctrl+C in terminal A. Verify npud has exited and `activeNpu=0`, then restore the original switch values (defaults below) and runtime. The script removes only files absent before installation and retains a timestamped backup. If the desktop is inaccessible, use your known-good system or safe entry. Reboot to clear CDSP state and follow the installation guide to restore the kernel without changing BootOrder.
+
+```bash
+sysctl debug.x1e_cdsp_stats
+sudo sysctl debug.x1e_cdsp_irq=0
+sudo sysctl debug.x1e_cdsp_coherent=0
+sudo bash tools/cdsp-npu/runtime.sh restore
+```

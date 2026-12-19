@@ -241,7 +241,7 @@ For the control, set `profile` to `26C60-control` and repeat both commands with 
 
 - **Battery**. For charge limits, place `tools/macos/x1e-smc-boot.sh` in `/usr/local/libexec/` and `com.x1e.smc-enable.plist` in `/Library/LaunchDaemons/`, both owned by `root:wheel`. After reboot check `system_profiler SPPowerDataType`. For optional battery history and CPU monitoring, `x1e-powerlog.sh` supports `status`, `enable`, `disable` and `guard 300 60`.
 - **Camera**. Append `x1e-camera=3` to the chosen boot entry. Run `bash tools/stage5-camera/build-macos.sh` for local preview and `bash tools/stage5-camera/cmio/build.sh` for the extension and installer. System camera access requires signing and approval in System Settings. Hardware measurements used a development signing environment. Activation under default settings remains unverified.
-- **NPU experiments**. Both 26C60 profiles include the CDSP driver. Run `bash tools/cdsp-npu/build.sh` on Linux with Hexagon LLVM and on an arm64 Mac for the respective components in `build/cdsp-npu/`. Runtime requires local CDSP firmware, the DSP module, the RPC library and a signed `x1e-aned`. `ane_system/install-aned.sh` switches system services and `rollback-aned.sh` reverts the switch.
+- **NPU experiments**. Both 26C60 profiles include the CDSP driver. Run `bash tools/cdsp-npu/build.sh` on Linux with Hexagon LLVM and on an arm64 Mac for the respective components in `build/cdsp-npu/`. Runtime requires local CDSP firmware, the DSP module, the RPC library and a signed `x1e-aned`. `ane_system/install-aned.sh` switches system services and `rollback-aned.sh` reverts the switch. [**Build, deploy and benchmark the Hexagon NPU**](npu.md)
 
 <a id="dynamic-island"></a>
 

@@ -60,7 +60,41 @@ static inline float f16_bits_to_f32(uint16_t u) {
 
 static void record_bridge_stats(uint64_t compile_ok, uint64_t compile_fb, const char *fb_reason,
                                 uint64_t eval_ok, uint64_t eval_err, uint64_t copy_bytes) {
-    int fd = open(X1E_ANE_BRIDGE_STATS_PATH, O_RDWR | O_CREAT, 0666);
+    static std::atomic<uint64_t> pend_compile_ok{0u};
+    static std::atomic<uint64_t> pend_compile_fb{0u};
+    static std::atomic<uint64_t> pend_eval_ok{0u};
+    static std::atomic<uint64_t> pend_eval_err{0u};
+    static std::atomic<uint64_t> pend_copy_bytes{0u};
+    static std::atomic<uint64_t> last_flush_ms{0u};
+    static std::mutex flush_mu;
+
+    if (compile_ok) pend_compile_ok.fetch_add(compile_ok, std::memory_order_relaxed);
+    if (compile_fb) pend_compile_fb.fetch_add(compile_fb, std::memory_order_relaxed);
+    if (eval_ok) pend_eval_ok.fetch_add(eval_ok, std::memory_order_relaxed);
+    if (eval_err) pend_eval_err.fetch_add(eval_err, std::memory_order_relaxed);
+    if (copy_bytes) pend_copy_bytes.fetch_add(copy_bytes, std::memory_order_relaxed);
+
+    const uint64_t now_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool force = (compile_ok != 0u || compile_fb != 0u || eval_err != 0u);
+    const uint64_t prev_ms = last_flush_ms.load(std::memory_order_relaxed);
+    if (!force && now_ms - prev_ms < 2000u) return;
+
+    std::unique_lock<std::mutex> lk(flush_mu, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        if (!force) return;
+        lk.lock();
+    }
+    if (!force && now_ms - last_flush_ms.load(std::memory_order_relaxed) < 2000u) return;
+    last_flush_ms.store(now_ms, std::memory_order_relaxed);
+
+    const uint64_t c_ok = pend_compile_ok.exchange(0u, std::memory_order_relaxed);
+    const uint64_t c_fb = pend_compile_fb.exchange(0u, std::memory_order_relaxed);
+    const uint64_t e_ok = pend_eval_ok.exchange(0u, std::memory_order_relaxed);
+    const uint64_t e_err = pend_eval_err.exchange(0u, std::memory_order_relaxed);
+    const uint64_t c_bytes = pend_copy_bytes.exchange(0u, std::memory_order_relaxed);
+
+    int fd = open(X1E_ANE_BRIDGE_STATS_PATH, O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
     if (fd < 0) return;
     if (flock(fd, LOCK_EX) == 0) {
         x1e_ane_bridge_stats_t st;
@@ -73,13 +107,13 @@ static void record_bridge_stats(uint64_t compile_ok, uint64_t compile_fb, const 
             st.magic = X1E_ANE_BRIDGE_STATS_MAGIC;
             st.version = X1E_ANE_BRIDGE_STATS_VER;
         }
-        st.compile_ok += compile_ok;
-        st.compile_fallback += compile_fb;
-        st.eval_ok += eval_ok;
-        st.eval_err += eval_err;
-        st.host_copy_bytes += copy_bytes;
+        st.compile_ok += c_ok;
+        st.compile_fallback += c_fb;
+        st.eval_ok += e_ok;
+        st.eval_err += e_err;
+        st.host_copy_bytes += c_bytes;
         st.last_update_sec = (uint64_t)time(nullptr);
-        if (compile_fb && fb_reason && *fb_reason) {
+        if (c_fb && fb_reason && *fb_reason) {
             uint32_t nr = st.n_reasons;
             if (nr > X1E_ANE_MAX_FALLBACK_REASONS) nr = X1E_ANE_MAX_FALLBACK_REASONS;
             int found = -1;
@@ -90,11 +124,11 @@ static void record_bridge_stats(uint64_t compile_ok, uint64_t compile_fb, const 
                 }
             }
             if (found >= 0) {
-                st.reasons[found].count += compile_fb;
+                st.reasons[found].count += c_fb;
             } else if (nr < X1E_ANE_MAX_FALLBACK_REASONS) {
                 memset(&st.reasons[nr], 0, sizeof(st.reasons[nr]));
                 snprintf(st.reasons[nr].reason, sizeof(st.reasons[nr].reason), "%s", fb_reason);
-                st.reasons[nr].count = compile_fb;
+                st.reasons[nr].count = c_fb;
                 st.n_reasons = nr + 1u;
             }
         }
@@ -112,11 +146,15 @@ struct NpuRpcApi {
     void (*close)(x1e_npu_session_t *) = nullptr;
     int (*perf_vote)(x1e_npu_session_t *, uint32_t, uint32_t) = nullptr;
     int (*alloc)(x1e_npu_session_t *, size_t, uint32_t, x1e_npu_buf_t *) = nullptr;
+    int (*alloc_flags)(x1e_npu_session_t *, size_t, uint32_t, x1e_npu_buf_t *) = nullptr;
     int (*import_iosurf)(x1e_npu_session_t *, uint32_t, size_t, x1e_npu_buf_t *) = nullptr;
+    int (*surface_rw)(x1e_npu_session_t *, uint32_t, int, uint64_t, uint64_t, void *, uint64_t *, uint64_t *) = nullptr;
     void (*free_buf)(x1e_npu_session_t *, x1e_npu_buf_t *) = nullptr;
     int (*module_open)(x1e_npu_session_t *, const char *, uint32_t *, char *, size_t) = nullptr;
     int (*module_close)(x1e_npu_session_t *, uint32_t) = nullptr;
     int (*invoke)(x1e_npu_session_t *, uint32_t, uint32_t, const x1e_npu_arg_t *, uint32_t) = nullptr;
+    int (*batch_exec)(x1e_npu_session_t *, uint32_t, uint32_t, const x1e_npu_arg_t *,
+                      const x1e_npu_batch_surf_t *, uint32_t, uint32_t, int *) = nullptr;
     bool loaded = false;
 
     bool ensure() {
@@ -131,11 +169,14 @@ struct NpuRpcApi {
         close = reinterpret_cast<decltype(close)>(dlsym(dl, "x1e_npu_close"));
         perf_vote = reinterpret_cast<decltype(perf_vote)>(dlsym(dl, "x1e_npu_perf_vote"));
         alloc = reinterpret_cast<decltype(alloc)>(dlsym(dl, "x1e_npu_alloc"));
+        alloc_flags = reinterpret_cast<decltype(alloc_flags)>(dlsym(dl, "x1e_npu_alloc_flags"));
         import_iosurf = reinterpret_cast<decltype(import_iosurf)>(dlsym(dl, "x1e_npu_import_iosurface"));
+        surface_rw = reinterpret_cast<decltype(surface_rw)>(dlsym(dl, "x1e_npu_surface_rw"));
         free_buf = reinterpret_cast<decltype(free_buf)>(dlsym(dl, "x1e_npu_free"));
         module_open = reinterpret_cast<decltype(module_open)>(dlsym(dl, "x1e_npu_module_open"));
         module_close = reinterpret_cast<decltype(module_close)>(dlsym(dl, "x1e_npu_module_close"));
         invoke = reinterpret_cast<decltype(invoke)>(dlsym(dl, "x1e_npu_invoke"));
+        batch_exec = reinterpret_cast<decltype(batch_exec)>(dlsym(dl, "x1e_npu_batch_exec"));
         return open && close && alloc && free_buf && module_open && module_close && invoke;
     }
 };
@@ -182,9 +223,14 @@ struct RuntimeTensorDesc {
     uint32_t elms = 0;
     uint32_t byte_off = 0;
     uint32_t byte_size = 0;
+    bool dsp_handles_bpr64 = false;
 };
 
 struct SubProc {
+#if defined(X1E_ANE_TRACE_TENSORS)
+    // Diagnostic-only bindings from the compiler, before serialization and DSP upload.
+    std::unordered_map<std::string, uint16_t> trace_tensors;
+#endif
     std::string name;
     std::vector<std::string> aliases;
     std::vector<RuntimeTensorDesc> inputs;
@@ -579,6 +625,153 @@ struct ParsedMilFunc {
     std::string body;
     std::vector<std::string> return_names;
 };
+
+static inline void pack_hmx_a_rm_f16(const uint16_t *src, uint32_t M, uint32_t K,
+                                     uint32_t src_stride, std::vector<uint16_t> &dst) {
+    const uint32_t n_mt = (M + 31u) >> 5;
+    const uint32_t n_kt = (K + 31u) >> 5;
+    const size_t base = dst.size();
+    dst.resize(base + (size_t)n_mt * n_kt * 1024u, 0u);
+    uint16_t *out = dst.data() + base;
+    for (uint32_t r0 = 0u; r0 < M; r0 += 2u) {
+        const uint32_t r_tile = r0 >> 5;
+        const uint32_t r_vec  = (r0 >> 1) & 15u;
+        const uint16_t *s0 = src + (size_t)r0 * src_stride;
+        const uint16_t *s1 = (r0 + 1u < M) ? (src + (size_t)(r0 + 1u) * src_stride) : nullptr;
+        for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+            uint16_t *tile_vec = out + ((size_t)r_tile * n_kt + kt) * 1024u + r_vec * 64u;
+            const uint32_t c0 = kt * 32u;
+            const uint32_t rem = (c0 < K) ? std::min<uint32_t>(32u, K - c0) : 0u;
+            for (uint32_t c = 0u; c < rem; ++c) {
+                tile_vec[c * 2u + 0u] = s0[c0 + c];
+                tile_vec[c * 2u + 1u] = s1 ? s1[c0 + c] : 0u;
+            }
+        }
+    }
+}
+
+static inline bool try_a_prepack_nchw_conv(uint32_t Nb, uint32_t Ci, uint32_t Hi, uint32_t Wi,
+                                           uint32_t Co, uint32_t KH, uint32_t KW,
+                                           uint32_t sh, uint32_t sw, uint32_t ph, uint32_t pw,
+                                           uint32_t Ho, uint32_t Wo, uint32_t groups,
+                                           bool kw_padded, const std::vector<float> &wvals,
+                                           std::vector<uint16_t> &out_packed) {
+    if (groups == 0u || (Ci % groups) || (Co % groups) || Wo == 0u || Ho == 0u || Nb == 0u) return false;
+    const uint32_t ci_g = Ci / groups, co_g = Co / groups;
+    if (KH == 1u && KW == 1u && sh == 1u && sw == 1u && ph == 0u && pw == 0u && groups == 1u && Nb == 1u) {
+        if (Co > 2048u || Ci > 2048u || (Ho * Wo == 1u && Co > 512u)) return false;
+        const size_t n_mt = (Co + 31u) >> 5, n_kt = (Ci + 31u) >> 5;
+        if ((n_mt * n_kt * 1024u) * 2u > 8u * 1024u * 1024u) return false;
+        std::vector<uint16_t> raw(wvals.size());
+        for (size_t i = 0u; i < wvals.size(); ++i) raw[i] = f32_to_f16_bits(wvals[i]);
+        out_packed.clear();
+        pack_hmx_a_rm_f16(raw.data(), Co, Ci, Ci, out_packed);
+        return true;
+    }
+    const uint32_t W_tile = (Wo > 512u) ? 512u : Wo;
+    const uint32_t Wo_pad = (W_tile + 31u) & ~31u;
+    const uint32_t rows_tot = Nb * Ho;
+    if (Wo_pad > 512u || Wo_pad == 0u) return false;
+    if (groups > 1u && (co_g > 128u || ci_g < 4u)) return false;
+    const uint32_t rowpack = ((sw == 1u || sw == 2u) && KW >= 2u) ? 1u : 0u;
+    const uint32_t KW_e = rowpack ? (KW + (KW & 1u)) : KW;
+    const uint32_t Kg_e = ci_g * KH * KW_e;
+    const uint32_t Kg_w = kw_padded ? Kg_e : (ci_g * KH * KW);
+    const uint32_t buf_len = rowpack ? ((Wo * sw + KW_e + 128u + pw + Wi + 63u) & ~63u) : 0u;
+    uint32_t G = 1u;
+    if (groups > 1u) { G = 128u / co_g; if (G > groups) G = groups; if (G == 0u) G = 1u; }
+    uint32_t Co_blk = (groups > 1u) ? (G * co_g) : ((Co > 512u) ? 512u : Co);
+    const size_t kSafeScratchCap = 2600000u;
+    const uint32_t K_blk = (groups > 1u) ? (G * Kg_e) : Kg_e;
+    const size_t K_pad = ((size_t)K_blk + 31u) & ~(size_t)31u;
+    const size_t M_pad = ((size_t)Co_blk + 31u) & ~(size_t)31u;
+    const size_t need_min = (M_pad * K_pad + (size_t)Wo_pad * K_pad + M_pad * Wo_pad) * 2u +
+                            K_pad * 8u + 4u * (size_t)buf_len * 2u + 8192u;
+    if (need_min > kSafeScratchCap) return false;
+
+    std::vector<uint16_t> raw(wvals.size());
+    for (size_t i = 0u; i < wvals.size(); ++i) raw[i] = f32_to_f16_bits(wvals[i]);
+    out_packed.clear();
+    if (groups == 1u && (KW_e == KW || kw_padded)) {
+        for (uint32_t co0 = 0u; co0 < Co; co0 += Co_blk) {
+            uint32_t co_cur = std::min<uint32_t>(Co_blk, Co - co0);
+            pack_hmx_a_rm_f16(raw.data() + (size_t)co0 * Kg_w, co_cur, Kg_e, Kg_w, out_packed);
+        }
+        return true;
+    }
+    std::vector<uint16_t> stage;
+    for (uint32_t co0 = 0u; co0 < Co; co0 += Co_blk) {
+        const uint32_t co_cur = std::min<uint32_t>(Co_blk, Co - co0);
+        const uint32_t g_cur = (groups > 1u) ? (co_cur / co_g) : 1u;
+        const uint32_t K_cur = g_cur * Kg_e;
+        stage.assign((size_t)co_cur * K_cur, 0u);
+        uint32_t gl = 0u, in_g = 0u;
+        for (uint32_t r = 0u; r < co_cur; ++r) {
+            const uint16_t *wr = raw.data() + (size_t)(co0 + r) * Kg_w;
+            uint16_t *sr = stage.data() + (size_t)r * K_cur + (size_t)gl * Kg_e;
+            if (KW_e == KW || kw_padded) {
+                memcpy(sr, wr, (size_t)Kg_e * 2u);
+            } else {
+                for (uint32_t t = 0u; t < ci_g * KH; ++t)
+                    memcpy(sr + (size_t)t * KW_e, wr + (size_t)t * KW, (size_t)KW * 2u);
+            }
+            if (groups > 1u && ++in_g == co_g) { in_g = 0u; ++gl; }
+        }
+        pack_hmx_a_rm_f16(stage.data(), co_cur, K_cur, K_cur, out_packed);
+    }
+    return true;
+}
+
+/* 3x3 / stride 1 / pad 1 convs for the skel's implicit-GEMM path (X1E_NPU_CONV_FLAG_IG3, skel ABI >= 0x00010012).
+ * Layout per C_out block (same blocking as x1e_hmx_conv3x3_ig3): for dy 0..2, HMX A tiles of rows
+ * [co, (local group, ic, kw)] with kw padded 3 -> 4 (4th tap zero), block-diagonal over the G batched groups.
+ * wvals is [Co, Ci_g, 3, 3], or [Co, Ci_g, 3, 4] when kw_padded. */
+static inline bool try_a_prepack_ig3_conv(uint32_t Nb, uint32_t Ci, uint32_t Hi, uint32_t Wi,
+                                          uint32_t Co, uint32_t KH, uint32_t KW,
+                                          uint32_t sh, uint32_t sw, uint32_t ph, uint32_t pw,
+                                          uint32_t Ho, uint32_t Wo, uint32_t groups,
+                                          bool kw_padded, const std::vector<float> &wvals,
+                                          std::vector<uint16_t> &out_packed, bool allow_s2 = false) {
+    if (KH != 3u || KW != 3u || sh != sw || !(sh == 1u || (allow_s2 && sh == 2u)) || ph != 1u || pw != 1u) return false;
+    if (Nb != 1u || Ho != (Hi + 2u * ph - 3u) / sh + 1u || Wo != (Wi + 2u * pw - 3u) / sw + 1u ||
+        Wo == 0u || Wo > 512u || Ho == 0u) return false;
+    if (groups == 0u || (Ci % groups) || (Co % groups)) return false;
+    const uint32_t ci_g = Ci / groups, co_g = Co / groups;
+    if (groups > 1u && (co_g > 128u || ci_g < 4u)) return false;
+    const uint32_t kw_src = kw_padded ? 4u : 3u;
+    if (wvals.size() != (size_t)Co * ci_g * 3u * kw_src) return false;
+    uint32_t G = 1u;
+    if (groups > 1u) { G = 128u / co_g; if (G > groups) G = groups; if (G == 0u) G = 1u; }
+    const uint32_t Co_blk = (groups > 1u) ? G * co_g : std::min<uint32_t>(Co, 512u);
+    const uint32_t Wo_pad = (Wo + 31u) & ~31u;
+    const size_t K_pad = ((size_t)((groups > 1u) ? G * ci_g : Ci) * 4u + 31u) & ~(size_t)31u;
+    const size_t M_pad = ((size_t)Co_blk + 31u) & ~(size_t)31u;
+    const uint32_t buf_len = (Wo_pad * sw + 256u) & ~63u;
+    const size_t need_min = (3u * M_pad * K_pad + 3u * (size_t)Wo_pad * K_pad + M_pad * Wo_pad) * 2u +
+                            4u * (size_t)buf_len * 2u + 8192u;
+    if (need_min > 2600000u) return false;
+    const uint32_t Kd = ci_g * 4u;
+    out_packed.clear();
+    std::vector<uint16_t> stage;
+    for (uint32_t co0 = 0u; co0 < Co; co0 += Co_blk) {
+        const uint32_t co_cur = std::min<uint32_t>(Co_blk, Co - co0);
+        const uint32_t K_cur = ((groups > 1u) ? co_cur / co_g : 1u) * Kd;
+        for (uint32_t dy = 0u; dy < 3u; ++dy) {
+            stage.assign((size_t)co_cur * K_cur, 0u);
+            uint32_t gl = 0u, in_g = 0u;
+            for (uint32_t r = 0u; r < co_cur; ++r) {
+                uint16_t *sr = stage.data() + (size_t)r * K_cur + (size_t)gl * Kd;
+                for (uint32_t ic = 0u; ic < ci_g; ++ic) {
+                    const float *w = wvals.data() + (((size_t)(co0 + r) * ci_g + ic) * 3u + dy) * kw_src;
+                    for (uint32_t kw = 0u; kw < 3u; ++kw) sr[ic * 4u + kw] = f32_to_f16_bits(w[kw]);
+                }
+                if (groups > 1u && ++in_g == co_g) { in_g = 0u; ++gl; }
+            }
+            pack_hmx_a_rm_f16(stage.data(), co_cur, K_cur, K_cur, out_packed);
+        }
+    }
+    return true;
+}
 
 struct WtDedupState {
     std::vector<uint8_t> &wt_buf;
@@ -1330,9 +1523,13 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
         g_tensors.push_back(t);
     }
 
-    /* Lifetime-reusing allocator: VTCM Arena up to 5.0 MB (leaving ~3 MB scratch in 8 MB VTCM),
-     * overflow to ext_scratch_buf (ext_idx=2). Override via X1E_VTCM_ARENA_KB. */
-    uint32_t vtcm_arena_limit = 5120u * 1024u;
+    uint32_t max_batch = 1u;
+    for (const auto &gt : g_tensors) {
+        if (gt.dims[0] > max_batch) max_batch = gt.dims[0];
+    }
+    /* Lifetime-reusing allocator: VTCM Arena up to 6.0 MB for batch=1 models (cr_td/SceneNet),
+     * 5.0 MB for batch>1 models (cr_rec leaves ~3 MB scratch for exec_graph), override via X1E_VTCM_ARENA_KB. */
+    uint32_t vtcm_arena_limit = (max_batch > 1u) ? (5120u * 1024u) : (6144u * 1024u);
     if (const char *akb = getenv("X1E_VTCM_ARENA_KB")) {
         uint32_t v = (uint32_t)atoi(akb);
         if (v >= 512u && v <= 6912u) vtcm_arena_limit = v * 1024u;
@@ -1476,6 +1673,27 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             }
         }
     };
+
+    for (size_t ri_idx = 0; ri_idx < out_proc.inputs.size(); ++ri_idx) {
+        auto &ri = out_proc.inputs[ri_idx];
+        const uint32_t in_lw = (ri.shape.size() >= 2u) ? ri.shape.back() : 0u;
+        const uint32_t in_rows = (in_lw > 0u) ? (ri.elms / in_lw) : 0u;
+        if (ri.dtype != "pixel_buffer_bgra8" && in_rows > 1u && in_lw > 0u && ((in_lw * 2u) % 64u) != 0u) {
+            ri.dsp_handles_bpr64 = true;
+            uint16_t ext_tid = tid_map[ri.name];
+            uint16_t compact_tid = alloc_interm(ri.name, ri.shape);
+            x1e_npu_graph_op_t ucopy = {};
+            ucopy.opcode = X1E_NPU_GOP_RESHAPE_CPY;
+            ucopy.flags = X1E_NPU_CPY_FLAG_BPR64_UNPACK;
+            ucopy.n_inputs = 1u;
+            ucopy.in[0] = ext_tid;
+            ucopy.out = compact_tid;
+            ucopy.p[0] = in_rows;
+            ucopy.p[1] = in_lw * 2u;
+            ucopy.p[2] = ((in_lw * 2u) + 63u) & ~63u;
+            g_ops.push_back(ucopy);
+        }
+    }
 
     auto append_wt_i32 = [&](const std::vector<int64_t> &vals, uint32_t dims4[4]) -> uint16_t {
         uint32_t bytes = (uint32_t)vals.size() * 4u;
@@ -2089,11 +2307,60 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
                          : normalize_dims4(cur_sh);
             bool is_dw3 = (groups == Ci && Ci == Co && KH == 3u && KW == 3u && sh == sw && ph == pw);
             uint32_t K_col = Ci_g * KH * KW;
+            const uint32_t out_hw = cur_od4[2] * cur_od4[3];
+            const char *qf32_env = getenv("X1E_ANE_QF32_MODE");
+            const int qf32_mode = (qf32_env && *qf32_env) ? atoi(qf32_env) : 0;
+            bool want_qf32 = false;
+            const bool is_1x1_s1_qf32_ok = (KH == 1u && KW == 1u && sh == 1u && sw == 1u && ph == 0u && pw == 0u);
+            const bool is_1x1_s2_qf32_ok = (KH == 1u && KW == 1u && sh == 2u && sw == 2u && ph == 0u && pw == 0u);
+            const bool is_1x1_qf32_ok = is_1x1_s1_qf32_ok;
+            const bool is_3x3_qf32_ok = (KH == 3u && KW == 3u && (sh == 1u || sh == 2u) && (sw == 1u || sw == 2u) &&
+                                         ph <= 1u && pw <= 1u);
+            if (!is_dw3 && dh == 1u && dw == 1u && (is_1x1_qf32_ok || is_1x1_s2_qf32_ok || is_3x3_qf32_ok)) {
+                if (groups == 1u && Ci <= 4u && is_3x3_qf32_ok) {
+                    /* Default minimal exact set: cr_td op5 (3->32 480x480) & cr_rec op[0] must stay QF32 to pass out=5 norm_ratio>=0.95 */
+                    want_qf32 = true;
+                } else if (groups == 1u && is_1x1_qf32_ok && ((Nb == 1u && Co <= 4u && Ci <= 32u && out_hw >= 128u) || out_hw == 1u || (out_hw == 900u && Ci >= 440u))) {
+                    /* 1x1x1 SE layers (0.05% MACs) + 4x 30x30 FPN merge layers */
+                    want_qf32 = true;
+                } else if (groups == 1u && qf32_mode >= 1 && qf32_mode <= 3) {
+                    if (is_1x1_qf32_ok && out_hw <= 900u) {
+                        want_qf32 = true;
+                    } else if (qf32_mode >= 2 && is_3x3_qf32_ok && out_hw <= 900u) {
+                        want_qf32 = true;
+                    } else if (qf32_mode >= 3 && (is_1x1_qf32_ok || is_3x3_qf32_ok) && out_hw <= 3600u) {
+                        want_qf32 = true;
+                    }
+                } else if (groups == 1u && qf32_mode == 4) {
+                    /* Targeted cr_td table_score FPN branch (L544..L627) */
+                    auto has_pref = [&](const char *p) { return cur_out.find(p) != std::string::npos; };
+                    if (has_pref("var_1915") || has_pref("input_5_cast") || has_pref("input_129") ||
+                        has_pref("input_11_cast") || has_pref("var_1981") || has_pref("input_133") ||
+                        has_pref("input_137") || has_pref("input_139") || has_pref("input_143") ||
+                        has_pref("input_4_cast") || has_pref("input_145") || has_pref("input_165") ||
+                        has_pref("input_169")) {
+                        if (is_1x1_qf32_ok || is_3x3_qf32_ok) want_qf32 = true;
+                    }
+                } else if (qf32_mode == 5) {
+                    if ((is_1x1_qf32_ok || is_3x3_qf32_ok) && out_hw >= 14400u) want_qf32 = true;
+                } else if (qf32_mode == 6) {
+                    if ((is_1x1_qf32_ok || is_3x3_qf32_ok) && groups > 1u) want_qf32 = true;
+                } else if (qf32_mode == 7) {
+                    if ((is_1x1_qf32_ok || is_3x3_qf32_ok) && (out_hw >= 14400u || groups > 1u)) want_qf32 = true;
+                } else if (qf32_mode == 8) {
+                    /* cr_rec op[0]+op[1] 3x3 test (without slow Transformer 1x1) */
+                    if (Ci <= 24u && Co <= 24u && is_3x3_qf32_ok && groups == 1u) want_qf32 = true;
+                } else if (qf32_mode == 9) {
+                    want_qf32 = true;
+                } else if (qf32_mode == 10) {
+                    if (is_1x1_s2_qf32_ok && groups == 1u) want_qf32 = true;
+                }
+            }
             /* NCHW KxK convs now run weights-as-A on the DSP (x1e_hmx_conv2d_nchw_t), which wants raw
              * [Co, K_col] weights; prepacked B-layout weights would force the old im2col+scatter path.
              * Keep prepacking disabled (X1E_ANE_CONV_PREPACK=1 restores it for A/B comparison). */
             static const bool kConvPrepack = getenv("X1E_ANE_CONV_PREPACK") && atoi(getenv("X1E_ANE_CONV_PREPACK")) != 0;
-            bool prepack_conv = (kConvPrepack && !is_dw3 && groups == 1u && (KH > 1u || KW > 1u) && K_col >= 16u && Co >= 16u &&
+            bool prepack_conv = (!want_qf32 && kConvPrepack && !is_dw3 && groups == 1u && (KH > 1u || KW > 1u) && K_col >= 16u && Co >= 16u &&
                                  (Nb * cur_od4[2] * cur_od4[3]) >= 16u);
             uint32_t wd4[4] = { Co, Ci_g, KH, KW };
             /* Odd-width KxK convs with stride_w 1/2 run the DSP's row-buffered B pack, which wants each
@@ -2104,7 +2371,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             {
                 const uint32_t co_g = groups ? Co / groups : 0u;
                 const bool shape_ok = (groups == 1u) || (co_g <= 128u && Ci_g >= 4u);
-                if (!is_dw3 && !prepack_conv && KW >= 3u && (KW & 1u) && (sw == 1u || sw == 2u) &&
+                if (!want_qf32 && !is_dw3 && !prepack_conv && KW >= 3u && (KW & 1u) && (sw == 1u || sw == 2u) &&
                     cur_od4[3] > 0u && shape_ok && getenv("X1E_ANE_NO_KWPAD") == nullptr) {
                     const uint32_t rows = Co * Ci_g * KH;
                     std::vector<float> padded((size_t)rows * (KW + 1u), 0.0f);
@@ -2116,7 +2383,28 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
                 }
             }
             uint16_t wid = 0;
-            if (prepack_conv) {
+            bool a_prepacked = false, ig3 = false;
+            std::vector<uint16_t> a_packed_wt;
+            /* Default on since the 2026-12-17 deploy (aned 3199cd72 + skel 54ea522f, ABI 0x00010012; cr_td passes
+             * the whole-distribution strict gate 57 -> 56/70). Needs an ABI >= 0x00010012 skel: an older skel
+             * would read IG3 weights as the old layout. X1E_ANE_IG3=0 or X1E_ANE_NO_IG3 forces off. */
+            static const bool kIg3 = getenv("X1E_ANE_NO_IG3") == nullptr &&
+                                     !(getenv("X1E_ANE_IG3") && atoi(getenv("X1E_ANE_IG3")) == 0);
+            if (!prepack_conv && !want_qf32 && !is_dw3 && kIg3 && getenv("X1E_ANE_NO_APREPACK") == nullptr &&
+                try_a_prepack_ig3_conv(Nb, Ci, Hi, Wi, Co, KH, KW, sh, sw, ph, pw, cur_od4[2], cur_od4[3], groups,
+                                       kw_padded, wvals, a_packed_wt)) {
+                a_prepacked = true;
+                ig3 = true;
+                kw_padded = false; /* IG3 weights carry their own kw padding; the flag means the im2col layout */
+                uint32_t pk_bytes = (uint32_t)(a_packed_wt.size() * 2u);
+                uint32_t pk_off = wt_dedup.intern_raw(a_packed_wt.data(), pk_bytes);
+                x1e_npu_graph_tensor_t wt = {};
+                wt.loc = X1E_NPU_TLOC_EXT_BUF; wt.dtype = X1E_NPU_DTYPE_FP16;
+                wt.ext_idx = 1u; wt.byte_offset = pk_off; wt.byte_size = pk_bytes;
+                wt.dims[0] = Co; wt.dims[1] = Ci / groups; wt.dims[2] = 3u; wt.dims[3] = 4u;
+                wid = (uint16_t)g_tensors.size();
+                g_tensors.push_back(wt);
+            } else if (prepack_conv) {
                 /* Reserve packed layout buffer right after raw buffer so PREPACK_HMX_F16 transforms at loadModel */
                 uint32_t raw_bytes = (uint32_t)wvals.size() * 2u;
                 uint32_t pk_bytes = (((Co + 31u) >> 5) * ((K_col + 31u) >> 5)) * 2048u;
@@ -2127,6 +2415,20 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
                 wt.loc = X1E_NPU_TLOC_EXT_BUF; wt.dtype = X1E_NPU_DTYPE_HMX_F16_PREPACK;
                 wt.ext_idx = 1u; wt.byte_offset = pk_off; wt.byte_size = pk_bytes;
                 wt.dims[0] = Co; wt.dims[1] = Ci_g; wt.dims[2] = KH; wt.dims[3] = KW;
+                wid = (uint16_t)g_tensors.size();
+                g_tensors.push_back(wt);
+            } else if (!want_qf32 && !is_dw3 && !(KH == 1u && KW == 1u && sh == 1u && sw == 1u && ph == 0u && pw == 0u &&
+                                    Nb == 1u && Co <= 4u && Ci <= 24u && (cur_od4[2] * cur_od4[3]) >= 128u) &&
+                       getenv("X1E_ANE_NO_APREPACK") == nullptr &&
+                       try_a_prepack_nchw_conv(Nb, Ci, Hi, Wi, Co, KH, KW, sh, sw, ph, pw,
+                                               cur_od4[2], cur_od4[3], groups, kw_padded, wvals, a_packed_wt)) {
+                a_prepacked = true;
+                uint32_t pk_bytes = (uint32_t)(a_packed_wt.size() * 2u);
+                uint32_t pk_off = wt_dedup.intern_raw(a_packed_wt.data(), pk_bytes);
+                x1e_npu_graph_tensor_t wt = {};
+                wt.loc = X1E_NPU_TLOC_EXT_BUF; wt.dtype = X1E_NPU_DTYPE_FP16;
+                wt.ext_idx = 1u; wt.byte_offset = pk_off; wt.byte_size = pk_bytes;
+                wt.dims[0] = wd4[0]; wt.dims[1] = wd4[1]; wt.dims[2] = wd4[2]; wt.dims[3] = wd4[3];
                 wid = (uint16_t)g_tensors.size();
                 g_tensors.push_back(wt);
             } else {
@@ -2152,6 +2454,9 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
                 op.opcode = X1E_NPU_GOP_CONV2D_F16;
                 op.act = fused_act;
                 if (kw_padded) op.flags |= (uint16_t)X1E_NPU_CONV_FLAG_KW_PADDED;
+                if (a_prepacked) op.flags |= (uint16_t)X1E_NPU_CONV_FLAG_A_PREPACKED;
+                if (ig3) op.flags |= (uint16_t)X1E_NPU_CONV_FLAG_IG3;
+                if (want_qf32) op.flags |= (uint16_t)X1E_NPU_CONV_FLAG_QF32;
                 op.n_inputs = has_bias ? 3u : 2u;
                 op.in[0] = x_tid; op.in[1] = wid; if (has_bias) op.in[2] = bid;
                 op.out = oid;
@@ -3272,13 +3577,19 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             continue;
         }
 
+        const uint32_t out_lw = (rd.shape.size() >= 2u) ? rd.shape.back() : 0u;
+        const uint32_t out_rows = (out_lw > 0u) ? (rd.elms / out_lw) : 0u;
+        if (rd.dtype != "pixel_buffer_bgra8" && out_rows > 1u && out_lw > 0u && ((out_lw * 2u) % 64u) != 0u) {
+            rd.dsp_handles_bpr64 = true;
+        }
         out_proc.total_out_bytes += (rd.byte_size + 127u) & ~127u;
         out_proc.outputs.push_back(rd);
 
         /* Rewrite last producer only if still VTCM/ext_scratch and never read later */
         bool rewrote = false;
-        bool can_rewrite_loc = (g_tensors[src_tid].loc == X1E_NPU_TLOC_VTCM_ARENA) ||
-                               (g_tensors[src_tid].loc == X1E_NPU_TLOC_EXT_BUF && g_tensors[src_tid].ext_idx == 2u);
+        bool can_rewrite_loc = !rd.dsp_handles_bpr64 &&
+                               ((g_tensors[src_tid].loc == X1E_NPU_TLOC_VTCM_ARENA) ||
+                                (g_tensors[src_tid].loc == X1E_NPU_TLOC_EXT_BUF && g_tensors[src_tid].ext_idx == 2u));
         if (can_rewrite_loc) {
             for (int oi = (int)g_ops.size() - 1; oi >= 0; --oi) {
                 if (g_ops[oi].out == src_tid) {
@@ -3304,7 +3615,225 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             g_tensors.push_back(ot);
             x1e_npu_graph_op_t cpy = {};
             cpy.opcode = X1E_NPU_GOP_RESHAPE_CPY; cpy.n_inputs = 1u; cpy.in[0] = src_tid; cpy.out = new_out;
+            if (rd.dsp_handles_bpr64) {
+                cpy.flags = X1E_NPU_CPY_FLAG_BPR64_PACK;
+                cpy.p[0] = out_rows;
+                cpy.p[1] = out_lw * 2u;
+                cpy.p[2] = ((out_lw * 2u) + 63u) & ~63u;
+            }
             g_ops.push_back(cpy);
+        }
+    }
+
+    /* Wave 10 Stage 1: Tile-Native (HMX_TILE_NC) cross-layer layout propagation pass.
+     * Eliminates packB + unpack between consecutive HMX 1x1 convs, elemwise/SE ops, unary, and global_avg. */
+    {
+        const char *tn_env = getenv("X1E_ANE_TILE_NATIVE");
+        const bool tn_on = (!tn_env || atoi(tn_env) != 0);
+        if (tn_on && !g_tensors.empty() && !g_ops.empty()) {
+            const size_t nT = g_tensors.size();
+            std::vector<uint8_t> mode(nT, 0u);
+            std::vector<int> prod_op(nT, -1);
+            std::vector<int> prod_cnt(nT, 0);
+            std::vector<std::vector<int>> cons_ops(nT);
+            for (int oi = 0; oi < (int)g_ops.size(); ++oi) {
+                const auto &op = g_ops[(size_t)oi];
+                if (op.out < nT) { prod_op[op.out] = oi; prod_cnt[op.out]++; }
+                for (uint16_t k = 0; k < op.n_inputs; ++k) {
+                    if (op.in[k] < nT) cons_ops[op.in[k]].push_back(oi);
+                }
+            }
+            auto is_zero_preserving_act = [](uint32_t act) {
+                return act == X1E_NPU_ACT_NONE || act == X1E_NPU_ACT_RELU || act == X1E_NPU_ACT_RELU6 ||
+                       act == X1E_NPU_ACT_SILU || act == X1E_NPU_ACT_GELU || act == X1E_NPU_ACT_HARDSWISH ||
+                       act == X1E_NPU_ACT_TANH || act == X1E_NPU_ACT_NEG || act == X1E_NPU_ACT_ABS ||
+                       act == X1E_NPU_ACT_SQRT;
+            };
+            auto is_1x1_hmx_conv = [](const x1e_npu_graph_op_t &op) {
+                return op.opcode == X1E_NPU_GOP_CONV2D_F16 &&
+                       op.p[0] == 1u && op.p[1] <= 2048u && op.p[4] <= 2048u &&
+                       op.p[5] == 1u && op.p[6] == 1u && op.p[7] == 1u && op.p[8] == 1u &&
+                       op.p[9] == 0u && op.p[10] == 0u && (op.p[11] == 0u || op.p[11] == 1u) &&
+                       !(op.flags & (X1E_NPU_FLAG_NHWC | X1E_NPU_CONV_FLAG_QF32 |
+                                     X1E_NPU_CONV_FLAG_KW_PADDED | X1E_NPU_GEMM_FLAG_B_PREPACKED));
+            };
+            auto is_kxk_tile_nc_producer = [](const x1e_npu_graph_op_t &op) {
+                if (op.opcode != X1E_NPU_GOP_CONV2D_F16 || op.p[0] != 1u) return false;
+                if (op.flags & (X1E_NPU_FLAG_NHWC | X1E_NPU_CONV_FLAG_QF32 | X1E_NPU_GEMM_FLAG_B_PREPACKED)) return false;
+                const uint32_t Ci = op.p[1], Hi = op.p[2], Wi = op.p[3];
+                const uint32_t Co = op.p[4], kh = op.p[5], kw = op.p[6];
+                const uint32_t sh = op.p[7] ? op.p[7] : 1u, sw = op.p[8] ? op.p[8] : 1u;
+                const uint32_t ph = op.p[9], pw = op.p[10], g = op.p[11] ? op.p[11] : 1u;
+                if (kh == 1u && kw == 1u && sh == 1u && sw == 1u && ph == 0u && pw == 0u) return false;
+                if (g == Ci && Ci == Co && kh == 3u && kw == 3u && sh == sw && ph == pw) return false; /* dwconv3 */
+                if (g == Ci && Ci == Co && kh == 5u && kw == 5u && sh == sw && (sh == 1u || sh == 2u) && ph == pw && (ph == 0u || ph == 2u)) return false; /* dwconv5 */
+                if (g == 1u && Ci <= 4u && kh == 3u && kw == 3u && (sh == 1u || sh == 2u) && (sw == 1u || sw == 2u) && ph <= 1u && pw <= 1u) return false;
+                const uint32_t Ho = (Hi + 2u * ph - kh) / sh + 1u;
+                const uint32_t Wo = (Wi + 2u * pw - kw) / sw + 1u;
+                if (Ho * Wo <= 1u || Wo > 512u) return false;
+                if (g > 1u) {
+                    const uint32_t ci_g = Ci / g, co_g = Co / g;
+                    if (co_g > 128u || ci_g < 4u) return false;
+                    uint32_t G = 128u / co_g; if (G > g) G = g; if (G == 0u) G = 1u;
+                    const uint32_t Co_blk = G * co_g;
+                    if (Co_blk < Co && (Co_blk & 31u) != 0u) return false;
+                }
+                return true;
+            };
+            for (size_t tid = 0; tid < nT; ++tid) {
+                const auto &t = g_tensors[tid];
+                const bool is_interm = (t.loc == X1E_NPU_TLOC_VTCM_ARENA) ||
+                                       (t.loc == X1E_NPU_TLOC_EXT_BUF && t.ext_idx == 2u);
+                if (!is_interm || t.dtype != X1E_NPU_DTYPE_FP16) continue;
+                if (t.dims[0] != 1u || t.dims[1] == 0u || t.dims[2] * t.dims[3] <= 1u) continue;
+                if (prod_cnt[tid] != 1 || cons_ops[tid].empty()) continue;
+                mode[tid] = 1u;
+            }
+            const bool ig3_tiles = (getenv("X1E_ANE_NO_IG3_TILES") == nullptr);
+            // Monotone mode inference & pruning: mode 1 = flat HW_pad, mode 2 = IG3 row-aligned H*W_pad
+            for (;;) {
+                bool changed = false;
+                for (size_t tid = 0; tid < nT; ++tid) {
+                    if (!mode[tid]) continue;
+                    const auto &op = g_ops[(size_t)prod_op[tid]];
+                    uint8_t want_mode = 0u;
+                    if (ig3_tiles && (op.flags & X1E_NPU_CONV_FLAG_IG3) && is_kxk_tile_nc_producer(op) &&
+                        g_tensors[tid].dims[3] >= 15u && g_tensors[tid].dims[3] <= 240u &&
+                        (g_tensors[tid].dims[1] & 31u) == 0u) {
+                        want_mode = ((g_tensors[tid].dims[3] & 31u) == 0u) ? 1u : 2u;
+                    } else if (is_1x1_hmx_conv(op) && op.out == tid &&
+                               (g_tensors[tid].dims[2] * g_tensors[tid].dims[3] > 1u)) {
+                        want_mode = 1u;
+                    } else if (op.opcode == X1E_NPU_GOP_UNARY_ACT && op.in[0] < nT && mode[op.in[0]] &&
+                               g_tensors[op.in[0]].byte_size == g_tensors[tid].byte_size) {
+                        uint32_t uact = op.act ? op.act : op.p[0];
+                        if (is_zero_preserving_act(uact)) want_mode = mode[op.in[0]];
+                    } else if (op.opcode == X1E_NPU_GOP_BINARY_EW && op.in[0] < nT && op.in[1] < nT) {
+                        uint32_t bin_op = op.p[0], bcast = op.p[1];
+                        if (bcast == 0u && mode[op.in[0]] && mode[op.in[0]] == mode[op.in[1]] &&
+                            g_tensors[op.in[0]].byte_size == g_tensors[tid].byte_size &&
+                            g_tensors[op.in[1]].byte_size == g_tensors[tid].byte_size &&
+                            (bin_op == X1E_NPU_BIN_ADD || bin_op == X1E_NPU_BIN_SUB || bin_op == X1E_NPU_BIN_MUL) &&
+                            is_zero_preserving_act(op.act)) {
+                            want_mode = mode[op.in[0]];
+                        } else if (bcast == 2u && bin_op == X1E_NPU_BIN_MUL && op.act == X1E_NPU_ACT_NONE &&
+                                   mode[op.in[0]] && g_tensors[op.in[1]].dtype == X1E_NPU_DTYPE_FP16 &&
+                                   g_tensors[op.in[0]].byte_size == g_tensors[tid].byte_size &&
+                                   op.p[2] == g_tensors[tid].dims[1]) {
+                            want_mode = mode[op.in[0]];
+                        }
+                    }
+                    if (!want_mode) { mode[tid] = 0u; changed = true; continue; }
+                    if (mode[tid] != want_mode) { mode[tid] = want_mode; changed = true; }
+
+                    bool ok = true;
+                    for (int coi : cons_ops[tid]) {
+                        const auto &cop = g_ops[(size_t)coi];
+                        bool cok = false;
+                        if (is_1x1_hmx_conv(cop) && cop.in[0] == tid && (cop.n_inputs < 3u || cop.in[2] != tid)) {
+                            /* mode 2 (row-aligned) consumers must unpack back to NCHW (cop.out mode == 0) */
+                            cok = (want_mode == 1u) || (cop.out < nT && mode[cop.out] == 0u);
+                        } else if (cop.opcode == X1E_NPU_GOP_UNARY_ACT && cop.in[0] == tid && cop.out < nT &&
+                                   mode[cop.out] == want_mode) {
+                            uint32_t uact = cop.act ? cop.act : cop.p[0];
+                            cok = is_zero_preserving_act(uact);
+                        } else if (cop.opcode == X1E_NPU_GOP_BINARY_EW && cop.out < nT && mode[cop.out] == want_mode) {
+                            uint32_t bin_op = cop.p[0], bcast = cop.p[1];
+                            if (bcast == 0u && cop.in[0] < nT && cop.in[1] < nT &&
+                                mode[cop.in[0]] == want_mode && mode[cop.in[1]] == want_mode &&
+                                g_tensors[cop.in[0]].byte_size == g_tensors[cop.out].byte_size &&
+                                g_tensors[cop.in[1]].byte_size == g_tensors[cop.out].byte_size &&
+                                (bin_op == X1E_NPU_BIN_ADD || bin_op == X1E_NPU_BIN_SUB || bin_op == X1E_NPU_BIN_MUL) &&
+                                is_zero_preserving_act(cop.act)) {
+                                cok = true;
+                            } else if (bcast == 2u && bin_op == X1E_NPU_BIN_MUL && cop.act == X1E_NPU_ACT_NONE &&
+                                       cop.in[0] == tid && cop.in[1] < nT && g_tensors[cop.in[1]].dtype == X1E_NPU_DTYPE_FP16 &&
+                                       g_tensors[cop.in[0]].byte_size == g_tensors[cop.out].byte_size &&
+                                       cop.p[2] == g_tensors[cop.out].dims[1]) {
+                                cok = true;
+                            }
+                        } else if (cop.opcode == X1E_NPU_GOP_POOL && cop.in[0] == tid &&
+                                   cop.p[0] == X1E_NPU_POOL_GLOBAL_AVG && cop.act == X1E_NPU_ACT_NONE &&
+                                   cop.p[1] == 1u && !(cop.flags & X1E_NPU_FLAG_NHWC)) {
+                            cok = true;
+                        } else if (cop.opcode == X1E_NPU_GOP_REDUCE && cop.in[0] == tid &&
+                                   (cop.p[0] == X1E_NPU_RED_SUM || cop.p[0] == X1E_NPU_RED_MEAN) &&
+                                   (cop.p[3] ? cop.p[3] : 1u) == 1u &&
+                                   cop.p[1] == g_tensors[tid].dims[1] &&
+                                   cop.p[2] == g_tensors[tid].dims[2] * g_tensors[tid].dims[3]) {
+                            cok = true;
+                        }
+                        if (!cok) { ok = false; break; }
+                    }
+                    if (!ok) { mode[tid] = 0u; changed = true; }
+                }
+                if (!changed) break;
+            }
+            /* Lifetime-reusing pool for expanded TILE_NC allocations (serial RegNetY SE blocks share ~2 buffers) */
+            struct TnItem { size_t tid; int birth; int death; uint32_t new_bytes; uint32_t new_aligned; };
+            std::vector<TnItem> tn_items;
+            for (size_t tid = 0; tid < nT; ++tid) {
+                if (!mode[tid]) continue;
+                const auto &t = g_tensors[tid];
+                const uint32_t C = t.dims[1], H = t.dims[2], W = t.dims[3];
+                const uint32_t new_bytes = (mode[tid] == 2u)
+                    ? (((C + 31u) >> 5) * H * ((W + 31u) >> 5) * 2048u)
+                    : (((C + 31u) >> 5) * ((H * W + 31u) >> 5) * 2048u);
+                int d_op = prod_op[tid];
+                for (int coi : cons_ops[tid]) { if (coi > d_op) d_op = coi; }
+                tn_items.push_back({ tid, prod_op[tid], d_op, new_bytes, (new_bytes + 127u) & ~127u });
+            }
+            const uint32_t tn_vtcm_limit = std::min<uint32_t>(vtcm_arena_limit, 5632u * 1024u);
+            std::sort(tn_items.begin(), tn_items.end(), [](const TnItem &a, const TnItem &b) {
+                return a.birth < b.birth;
+            });
+            std::vector<FreeBlock> tn_vtcm_free, tn_scratch_free;
+            struct TnLive { int death; bool in_vtcm; uint32_t off; uint32_t size; };
+            std::vector<TnLive> tn_live;
+            uint32_t tn_cnt = 0u;
+            for (const auto &it : tn_items) {
+                for (size_t li = 0; li < tn_live.size();) {
+                    if (tn_live[li].death < it.birth) {
+                        free_pool_push(tn_live[li].in_vtcm ? tn_vtcm_free : tn_scratch_free, tn_live[li].off, tn_live[li].size);
+                        tn_live[li] = tn_live.back();
+                        tn_live.pop_back();
+                    } else {
+                        ++li;
+                    }
+                }
+                auto &t = g_tensors[it.tid];
+                const uint32_t old_aligned = (t.byte_size + 127u) & ~127u;
+                t.dtype = X1E_NPU_DTYPE_HMX_TILE_NC;
+                t.byte_size = it.new_bytes;
+                if (it.new_bytes > old_aligned) {
+                    uint32_t boff = 0u;
+                    bool in_vtcm = false;
+                    if (free_pool_pop(tn_vtcm_free, it.new_aligned, boff)) {
+                        in_vtcm = true;
+                    } else if (vtcm_cursor + it.new_aligned <= tn_vtcm_limit) {
+                        in_vtcm = true;
+                        boff = vtcm_cursor;
+                        vtcm_cursor += it.new_aligned;
+                    } else if (free_pool_pop(tn_scratch_free, it.new_aligned, boff)) {
+                        in_vtcm = false;
+                    } else {
+                        in_vtcm = false;
+                        boff = ext_scratch_cursor;
+                        ext_scratch_cursor += it.new_aligned;
+                        if (ext_scratch_cursor > out_proc.total_ext_scratch_bytes)
+                            out_proc.total_ext_scratch_bytes = ext_scratch_cursor;
+                    }
+                    t.loc = in_vtcm ? X1E_NPU_TLOC_VTCM_ARENA : X1E_NPU_TLOC_EXT_BUF;
+                    t.ext_idx = in_vtcm ? 0u : 2u;
+                    t.byte_offset = boff;
+                    tn_live.push_back({ it.death, in_vtcm, boff, it.new_aligned });
+                }
+                tn_cnt++;
+            }
+            if (ane_log_enabled() && tn_cnt > 0u) {
+                fprintf(stderr, "[x1e-ane] tile-native pass '%s': %u tensors promoted to HMX_TILE_NC\n",
+                        out_proc.name.c_str(), tn_cnt);
+            }
         }
     }
 
@@ -3313,6 +3842,9 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
         return false;
     }
 
+#if defined(X1E_ANE_TRACE_TENSORS)
+    out_proc.trace_tensors = std::move(tid_map);
+#endif
     /* Serialize EXEC_GRAPH plan header + tensors + ops */
     x1e_npu_graph_hdr_t hdr = {};
     hdr.magic = X1E_NPU_GRAPH_MAGIC;
@@ -3523,9 +4055,12 @@ static bool prepare_plan_on_dsp(std::shared_ptr<CompiledModelPlan> &plan) {
     uint32_t wt_sz = std::max<uint32_t>(4096u, plan->total_wt_bytes);
     uint32_t sc_sz = std::max<uint32_t>(4096u, plan->total_ext_scratch_bytes);
 
-    if ((!multi && st.rpc.alloc(st.sess, pl_sz, 0u, &plan->buf_plan) != 0) ||
-        st.rpc.alloc(st.sess, wt_sz, 0u, &plan->buf_wt) != 0 ||
-        (!multi && st.rpc.alloc(st.sess, sc_sz, 0u, &plan->buf_scratch) != 0)) {
+    if ((!multi && (st.rpc.alloc_flags ? st.rpc.alloc_flags(st.sess, pl_sz, X1E_NPU_MEM_STATIC_RO, &plan->buf_plan)
+                                       : st.rpc.alloc(st.sess, pl_sz, 0u, &plan->buf_plan)) != 0) ||
+        (st.rpc.alloc_flags ? st.rpc.alloc_flags(st.sess, wt_sz, X1E_NPU_MEM_STATIC_RO, &plan->buf_wt)
+                            : st.rpc.alloc(st.sess, wt_sz, 0u, &plan->buf_wt)) != 0 ||
+        (!multi && (st.rpc.alloc_flags ? st.rpc.alloc_flags(st.sess, sc_sz, X1E_NPU_MEM_DSP_ONLY, &plan->buf_scratch)
+                                       : st.rpc.alloc(st.sess, sc_sz, 0u, &plan->buf_scratch)) != 0)) {
         st.rpc.free_buf(st.sess, &plan->buf_plan);
         st.rpc.free_buf(st.sess, &plan->buf_wt);
         st.rpc.free_buf(st.sess, &plan->buf_scratch);
@@ -3589,8 +4124,10 @@ static bool ensure_subproc_on_dsp_locked(BridgeState &st, SubProc &sp) {
     if (sp.exec_plan.empty()) return false;
     uint32_t pl_sz = std::max<uint32_t>(4096u, (uint32_t)sp.exec_plan.size());
     uint32_t sc_sz = std::max<uint32_t>(4096u, sp.total_ext_scratch_bytes);
-    if (st.rpc.alloc(st.sess, pl_sz, 0u, &sp.buf_plan) != 0 ||
-        st.rpc.alloc(st.sess, sc_sz, 0u, &sp.buf_scratch) != 0) {
+    if ((st.rpc.alloc_flags ? st.rpc.alloc_flags(st.sess, pl_sz, X1E_NPU_MEM_STATIC_RO, &sp.buf_plan)
+                            : st.rpc.alloc(st.sess, pl_sz, 0u, &sp.buf_plan)) != 0 ||
+        (st.rpc.alloc_flags ? st.rpc.alloc_flags(st.sess, sc_sz, X1E_NPU_MEM_DSP_ONLY, &sp.buf_scratch)
+                            : st.rpc.alloc(st.sess, sc_sz, 0u, &sp.buf_scratch)) != 0) {
         st.rpc.free_buf(st.sess, &sp.buf_plan);
         st.rpc.free_buf(st.sess, &sp.buf_scratch);
         return false;
@@ -3606,8 +4143,8 @@ static bool ensure_subproc_on_dsp_locked(BridgeState &st, SubProc &sp) {
 static inline bool core_use_bpr64(uint32_t W, uint32_t rows, size_t cap_bytes, uint32_t &out_bpr64) {
     out_bpr64 = ((W * 2u) + 63u) & ~63u;
     if (rows > 1u && W > 0u && ((W * 2u) % 64u) != 0u) {
-        size_t a64 = ((size_t)out_bpr64 * rows + 4095u) & ~4095ULL;
-        if (cap_bytes >= a64) return true;
+        const size_t raw64 = static_cast<size_t>(out_bpr64) * rows;
+        if (cap_bytes >= raw64) return true;
     }
     return false;
 }
@@ -3627,7 +4164,7 @@ static uint64_t iosurface_copy_to_f16(IOSurfaceRef srf, uint16_t *dst_f16, uint3
     uint64_t copied = 0u;
     uint32_t bpr64 = 0u;
 
-    if (base && w > 0 && h > 1 && bpr > w * esz && w * h >= elms && (h - 1u) * bpr + w * esz <= alloc_sz) {
+    if (base && w > 0 && h > 1 && bpr >= w * esz && w * h >= elms && (h - 1u) * bpr + w * esz <= alloc_sz) {
         size_t done = 0;
         for (size_t r = 0; r < h && done < elms; ++r) {
             const uint8_t *row = base + r * bpr;
@@ -3678,7 +4215,7 @@ static uint64_t iosurface_copy_from_f16(IOSurfaceRef srf, const uint16_t *src_f1
     uint64_t copied = 0u;
     uint32_t bpr64 = 0u;
 
-    if (base && w > 0 && h > 1 && bpr > w * esz && w * h >= elms && (h - 1u) * bpr + w * esz <= alloc_sz) {
+    if (base && w > 0 && h > 1 && bpr >= w * esz && w * h >= elms && (h - 1u) * bpr + w * esz <= alloc_sz) {
         size_t done = 0;
         for (size_t r = 0; r < h && done < elms; ++r) {
             uint8_t *row = base + r * bpr;
@@ -3755,7 +4292,8 @@ static bool can_zero_copy_surface_desc(IOSurfaceRef srf, const RuntimeTensorDesc
     if ((fmt == 0x4C303066u /* 'L00f' */) || (fmt == 0 && bpe == 4u)) return false;
     if (alloc_sz < (size_t)td.elms * 2u) return false;
     if (h > 1 && w > 0 && bpr != w * 2u) return false;
-    if (td.shape.size() >= 2u && td.shape.back() > 0u) {
+    const bool packed_2d = (h > 1 && w > 0 && bpr == w * 2u && w * h >= td.elms);
+    if (!packed_2d && !td.dsp_handles_bpr64 && td.shape.size() >= 2u && td.shape.back() > 0u) {
         uint32_t lw = td.shape.back();
         uint32_t lrows = td.elms / lw;
         uint32_t bpr64 = 0u;
@@ -3768,11 +4306,19 @@ static bool dsp_query_iosurface_size(uint32_t sid, size_t &out_aligned_bytes);
 static bool dsp_read_iosurface_bytes(uint32_t sid, std::vector<uint8_t> &out_bytes);
 static bool dsp_write_iosurface_bytes(uint32_t sid, const uint8_t *data, size_t len, size_t *out_cap);
 
+// Only populated by cross-process writers during a dual probe. Allocation size
+// alone cannot distinguish compact and padded rows in the same 4 KiB page.
+struct RawOutputLayout {
+    size_t width = 0;
+    size_t rows = 0;
+    size_t bytes = 0;
+};
+
 static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int proc_idx,
                                   const IOSurfaceRef *in_srfs, const uint32_t *in_sids, size_t n_in,
                                   const IOSurfaceRef *out_srfs, const uint32_t *out_sids, size_t n_out,
                                   uint64_t *out_copy_bytes,
-                                  const char **err_msg) {
+                                  const char **err_msg, RawOutputLayout *raw_layouts = nullptr) {
     if (out_copy_bytes) *out_copy_bytes = 0u;
     if (err_msg) *err_msg = nullptr;
     if (!plan || !plan->supported || !prepare_plan_on_dsp(plan)) {
@@ -3859,7 +4405,8 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
         } else if (td.byte_off == 0u) {
             if (st.rpc.import_iosurf(st.sess, sid, 0u, &zc_buf) == 0 && zc_buf.buf_id != 0u) {
                 bool needs_bpr64 = false;
-                if (td.dtype != "pixel_buffer_bgra8" && td.shape.size() >= 2u && td.shape.back() > 0u) {
+                if (!td.dsp_handles_bpr64 && td.dtype != "pixel_buffer_bgra8" &&
+                    td.shape.size() >= 2u && td.shape.back() > 0u) {
                     uint32_t lw = td.shape.back();
                     uint32_t lrows = td.elms / lw;
                     uint32_t bpr64 = 0u;
@@ -3881,6 +4428,111 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
         lw = (td.shape.size() >= 2u) ? td.shape.back() : 0u;
         lrows = (lw > 0u) ? (td.elms / lw) : 0u;
     };
+
+    /* Fast path: single-IPC batch_exec when all IO slots are zero-copy eligible */
+    {
+        const char *nb_env = getenv("X1E_ANE_NO_BATCH_EXEC");
+        bool allow_batch = !(nb_env && nb_env[0] == '1' && nb_env[1] == '\0');
+        if (allow_batch && st.rpc.batch_exec != nullptr && (n_in + n_out > 0u)) {
+            x1e_npu_batch_surf_t bsurfs[16] = {};
+            uint32_t n_bsurfs = 0u;
+            bool batch_eligible = true;
+
+            auto add_batch_slot = [&](IOSurfaceRef srf, uint32_t sid, const RuntimeTensorDesc &td, uint32_t arg_idx) -> bool {
+                if (sid == 0u) return false;
+                if (srf) {
+                    if (!can_zero_copy_surface_desc(srf, td)) return false;
+                    bsurfs[n_bsurfs++] = { sid, arg_idx, IOSurfaceGetAllocSize(srf), 0ULL };
+                    return true;
+                }
+                if (td.byte_off != 0u) return false;
+                uint64_t reject_ge = 0ULL;
+                if (!td.dsp_handles_bpr64 && td.dtype != "pixel_buffer_bgra8" &&
+                    td.shape.size() >= 2u && td.shape.back() > 0u) {
+                    uint32_t lw = td.shape.back();
+                    uint32_t lrows = td.elms / lw;
+                    if (lrows > 1u && ((lw * 2u) % 64u) != 0u) {
+                        uint32_t bpr64 = ((lw * 2u) + 63u) & ~63u;
+                        reject_ge = ((uint64_t)bpr64 * lrows + 4095ULL) & ~4095ULL;
+                    }
+                }
+                bsurfs[n_bsurfs++] = { sid, arg_idx, 0u, reject_ge };
+                return true;
+            };
+
+            for (size_t i = 0; i < n_in && batch_eligible; ++i) {
+                uint32_t sid = eff_in_srf[i] ? IOSurfaceGetID(eff_in_srf[i]) : (in_sids ? in_sids[i] : 0u);
+                if (!add_batch_slot(eff_in_srf[i], sid, v_inputs[i], (uint32_t)(3u + i)))
+                    batch_eligible = false;
+            }
+            for (size_t j = 0; j < n_out && batch_eligible; ++j) {
+                uint32_t sid = eff_out_srf[j] ? IOSurfaceGetID(eff_out_srf[j]) : (out_sids ? out_sids[j] : 0u);
+                if (!add_batch_slot(eff_out_srf[j], sid, v_outputs[j], (uint32_t)(3u + n_in + j)))
+                    batch_eligible = false;
+            }
+
+            if (batch_eligible) {
+                for (size_t i = 0; i < n_in; ++i) {
+                    if (eff_in_srf[i]) IOSurfaceLock(eff_in_srf[i], kIOSurfaceLockReadOnly, nullptr);
+                }
+                for (size_t j = 0; j < n_out; ++j) {
+                    if (eff_out_srf[j]) IOSurfaceLock(eff_out_srf[j], 0, nullptr);
+                }
+
+                int brc = -1;
+                int dsp_ret = -1;
+                {
+                    std::lock_guard<std::mutex> lk(st.mu);
+                    x1e_npu_arg_t args[16] = {};
+                    args[0] = { nullptr, v_plan_len, v_buf_plan.buf_id, 0u };
+                    args[1] = { nullptr, plan->buf_wt.size, plan->buf_wt.buf_id, 0u };
+                    args[2] = { nullptr, v_buf_scratch.size, v_buf_scratch.buf_id, 0u };
+                    brc = st.rpc.batch_exec(
+                        st.sess, st.skel_mod,
+                        X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_EXEC_GRAPH, (uint32_t)(3u + n_in), (uint32_t)n_out),
+                        args, bsurfs, n_bsurfs, 15000u, &dsp_ret);
+                }
+
+                for (size_t j = 0; j < n_out; ++j) {
+                    if (eff_out_srf[j]) IOSurfaceUnlock(eff_out_srf[j], 0, nullptr);
+                }
+                for (size_t i = 0; i < n_in; ++i) {
+                    if (eff_in_srf[i]) IOSurfaceUnlock(eff_in_srf[i], kIOSurfaceLockReadOnly, nullptr);
+                }
+
+                if (brc == 0) {
+                    if (dsp_ret != 0) {
+                        release_owned();
+                        record_bridge_stats(0u, 0u, nullptr, 0u, 1u, 0u);
+                        if (out_copy_bytes) *out_copy_bytes = 0u;
+                        if (err_msg) *err_msg = "CDSP EXEC_GRAPH execution error";
+                        return false;
+                    }
+                    if (raw_layouts) {
+                        for (size_t j = 0; j < n_out; ++j) {
+                            if (!eff_out_srf[j]) {
+                                uint32_t lw = 0u, rows = 0u, bpr64 = 0u;
+                                logical_w_rows(v_outputs[j], lw, rows);
+                                size_t lbytes = size_t(v_outputs[j].elms) * 2u;
+                                if (v_outputs[j].dsp_handles_bpr64 && out_sids && out_sids[j]) {
+                                    size_t cap = 0u;
+                                    if (dsp_query_iosurface_size(out_sids[j], cap) &&
+                                        core_use_bpr64(lw, rows, cap, bpr64)) {
+                                        lbytes = (size_t)rows * bpr64;
+                                    }
+                                }
+                                raw_layouts[j] = {lw, rows, lbytes};
+                            }
+                        }
+                    }
+                    release_owned();
+                    record_bridge_stats(0u, 0u, nullptr, 1u, 0u, 0u);
+                    if (out_copy_bytes) *out_copy_bytes = 0u;
+                    return true;
+                }
+            }
+        }
+    }
 
     /* Import zero-copy IOSurfaces wherever possible; fallback per-slot to lazy host staging buffers */
     {
@@ -4054,6 +4706,11 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
     }
 
     for (size_t j = 0; j < n_out; ++j) {
+        if (raw_layouts && used_zc_out[j] && !eff_out_srf[j]) {
+            uint32_t lw = 0, rows = 0;
+            logical_w_rows(v_outputs[j], lw, rows);
+            raw_layouts[j] = {lw, rows, size_t(v_outputs[j].elms) * 2u};
+        }
         if (!used_zc_out[j]) {
             if (!v_buf_outs[j].cpu_ptr) {
                 release_owned();
@@ -4121,6 +4778,7 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                     if (err_msg) *err_msg = "cross-process output IOSurface write failed";
                     return false;
                 }
+                if (raw_layouts) raw_layouts[j] = {lw, lrows, raw.size()};
                 copy_bytes += raw.size();
             } else {
                 release_owned();
@@ -4183,16 +4841,31 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                                       const uint32_t *out_sids, size_t n_out,
                                       uint64_t *out_copy_bytes,
                                       const char **err_msg,
-                                      int proc_idx = -1) {
-    return exec_plan_on_surfaces(plan, proc_idx, nullptr, in_sids, n_in, nullptr, out_sids, n_out, out_copy_bytes, err_msg);
+                                      int proc_idx = -1, RawOutputLayout *raw_layouts = nullptr) {
+    return exec_plan_on_surfaces(plan, proc_idx, nullptr, in_sids, n_in, nullptr, out_sids, n_out,
+                                 out_copy_bytes, err_msg, raw_layouts);
 }
+
+static std::atomic<bool> g_surface_rw_unsupported{false};
 
 [[maybe_unused]] static bool dsp_query_iosurface_size(uint32_t sid, size_t &out_aligned_bytes) {
     out_aligned_bytes = 0u;
     if (!sid) return false;
     auto &st = g_state();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (!st.ensure_dsp() || !st.rpc.import_iosurf) return false;
+    if (!st.ensure_dsp()) return false;
+    if (st.rpc.surface_rw && !g_surface_rw_unsupported.load(std::memory_order_relaxed)) {
+        uint64_t done = 0ULL, cap = 0ULL;
+        int rc0 = st.rpc.surface_rw(st.sess, sid, 0, 0ULL, 0ULL, nullptr, &done, &cap);
+        if (rc0 == 0 && cap > 0ULL && cap <= 512ULL * 1024ULL * 1024ULL) {
+            out_aligned_bytes = static_cast<size_t>(cap);
+            return true;
+        }
+        if (rc0 == -ENOTSUP) {
+            g_surface_rw_unsupported.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (!st.rpc.import_iosurf) return false;
     x1e_npu_buf_t zc = {};
     if (st.rpc.import_iosurf(st.sess, sid, 0u, &zc) != 0 || zc.buf_id == 0u) return false;
     out_aligned_bytes = (size_t)zc.aligned_size;
@@ -4205,7 +4878,43 @@ static bool dsp_xfer_iosurface_bytes_locked(BridgeState &st, uint32_t sid, bool 
                                             const uint8_t *write_in, size_t write_len,
                                             size_t *out_cap) {
     if (out_cap) *out_cap = 0u;
-    if (!sid || !st.ensure_dsp() || !st.rpc.import_iosurf) return false;
+    if (!sid || !st.ensure_dsp()) return false;
+
+    if (st.rpc.surface_rw && !g_surface_rw_unsupported.load(std::memory_order_relaxed)) {
+        uint64_t done = 0ULL, cap = 0ULL;
+        if (is_read) {
+            int rc0 = st.rpc.surface_rw(st.sess, sid, 0, 0ULL, 0ULL, nullptr, &done, &cap);
+            if (rc0 == 0) {
+                if (out_cap) *out_cap = (size_t)cap;
+                if (cap == 0ULL || cap > 512ULL * 1024ULL * 1024ULL) return false;
+                if (read_out) {
+                    read_out->resize((size_t)cap);
+                    int rc1 = st.rpc.surface_rw(st.sess, sid, 0, 0ULL, cap, read_out->data(), &done, &cap);
+                    if (rc1 == 0) {
+                        if (done < cap) read_out->resize((size_t)done);
+                        return true;
+                    }
+                    if (rc1 == -ENOTSUP) g_surface_rw_unsupported.store(true, std::memory_order_relaxed);
+                    else return false;
+                } else {
+                    return true;
+                }
+            } else if (rc0 == -ENOTSUP) {
+                g_surface_rw_unsupported.store(true, std::memory_order_relaxed);
+            }
+        } else {
+            int rcw = st.rpc.surface_rw(st.sess, sid, 1, 0ULL, (uint64_t)write_len,
+                                        const_cast<uint8_t *>(write_in), &done, &cap);
+            if (rcw == 0) {
+                if (out_cap) *out_cap = (size_t)cap;
+                return done == (uint64_t)write_len;
+            }
+            if (rcw == -ENOTSUP) g_surface_rw_unsupported.store(true, std::memory_order_relaxed);
+            else return false;
+        }
+    }
+
+    if (!st.rpc.import_iosurf) return false;
     x1e_npu_buf_t zc = {};
     if (st.rpc.import_iosurf(st.sess, sid, 0u, &zc) != 0 || zc.buf_id == 0u) return false;
     const size_t cap = (size_t)zc.aligned_size;
@@ -4371,8 +5080,10 @@ static constexpr uint32_t kX1ePlanCacheMagic = 0x58314543u; /* 'X1EC' */
 /* Bump whenever the compiled exec_plan format or the lowering changes. v6: NCHW KxK conv no
  * longer prepacks weights (v8 skel path); a v5 .x1ec still drives the old, ~4x slower path.
  * v7: odd-KW convs carry host-padded weights + X1E_NPU_CONV_FLAG_KW_PADDED (needs skel v9).
- * v9: multi-procedure (EnumeratedShapes) proc_name + procs[] serialization. */
-static constexpr uint32_t kX1ePlanCacheVer   = 9u;
+ * v9: multi-procedure (EnumeratedShapes) proc_name + procs[] serialization.
+ * v29: 3x3 stride-1 convs use the implicit-GEMM weight layout + X1E_NPU_CONV_FLAG_IG3 (needs skel ABI 0x00010012).
+ * v30: Espresso static convolution IG3 plans. */
+static constexpr uint32_t kX1ePlanCacheVer   = 34u;
 
 [[maybe_unused]] static bool save_plan_cache(const char *path, const CompiledModelPlan &plan) {
     if (!path || !plan.supported) return false;
@@ -4396,6 +5107,8 @@ static constexpr uint32_t kX1ePlanCacheVer   = 9u;
             if (!wr(&rank, sizeof(rank)) || !wr(d.shape.data(), rank * sizeof(uint32_t))) return false;
             if (!wr(&d.elms, sizeof(d.elms)) || !wr(&d.byte_off, sizeof(d.byte_off)) ||
                 !wr(&d.byte_size, sizeof(d.byte_size))) return false;
+            uint8_t bpr64_flag = d.dsp_handles_bpr64 ? 1u : 0u;
+            if (!wr(&bpr64_flag, sizeof(bpr64_flag))) return false;
         }
         return true;
     };
@@ -4462,6 +5175,9 @@ static constexpr uint32_t kX1ePlanCacheVer   = 9u;
             if (!rd(vec[i].shape.data(), rank * sizeof(uint32_t))) return false;
             if (!rd(&vec[i].elms, sizeof(vec[i].elms)) || !rd(&vec[i].byte_off, sizeof(vec[i].byte_off)) ||
                 !rd(&vec[i].byte_size, sizeof(vec[i].byte_size))) return false;
+            uint8_t bpr64_flag = 0u;
+            if (!rd(&bpr64_flag, sizeof(bpr64_flag))) return false;
+            vec[i].dsp_handles_bpr64 = (bpr64_flag != 0u);
         }
         return true;
     };

@@ -23,6 +23,8 @@ extern "C" {
 #include "X1ECdspCore.h"
 #include "../native-display/X1EFastRpcCore.h"
 void thread_set_thread_name(thread_t th, const char *name);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router);
 }
 
 class IOSurface;
@@ -35,6 +37,7 @@ uint64_t x1eCdspSurfBytesPerRow(const IOSurface *) __asm("__ZNK9IOSurface14getBy
 uint64_t x1eCdspSurfHeight(const IOSurface *) __asm("__ZNK9IOSurface9getHeightEv");
 uint32_t x1eCdspSurfPlaneCount(const IOSurface *) __asm("__ZNK9IOSurface13getPlaneCountEv");
 OSObject *x1eSharedEventRetainFromTask(task_t, uint32_t) __asm("__ZN20IOSurfaceSharedEvent14retainFromTaskEP4taskj");
+uint64_t x1eSharedEventCompleted(const OSObject *) __asm("__ZNK20IOSurfaceSharedEvent17getCompletedValueEv");
 void x1eSharedEventSignalCompleted(OSObject *, uint64_t) __asm("__ZN20IOSurfaceSharedEvent15signalCompletedEy");
 }
 
@@ -103,18 +106,84 @@ struct AneTraceState {
 static AneTraceState gAneTrace{};
 static bool          gAneSysctlRegistered = false;
 
+static volatile int32_t  gCdspCoherent = 0;
+static volatile int32_t  gCdspIrqEn = 0;
+static volatile bool     gCdspIrqAttached = false;
+static volatile bool     gCdspIrqTripped = false;
+static volatile uint64_t gCdspIrqOk = 0ULL;
+static volatile uint64_t gCdspIrqOther = 0ULL;
+static volatile uint64_t gCdspIrqStray = 0ULL;
+static volatile uint32_t gCdspIrqConsecStray = 0u;
+static uint64_t          gSurfCleanNs = 0ULL;
+static uint64_t          gSurfCleanCount = 0ULL;
+
 enum {
     ANE_SLOT_FREE     = 0u,
     ANE_SLOT_PENDING  = 1u,
     ANE_SLOT_INFLIGHT = 2u,
     ANE_SLOT_DONE     = 3u,
+    ANE_SLOT_PREPARING = 4u, // owned by the submitting thread, invisible to workers
+    ANE_SLOT_ABANDONED = 5u, // waiter left, worker still owns the request
 };
 
-#define X1E_ANE_BRIDGE_SLOTS 8u
+#define X1E_ANE_BRIDGE_SLOTS 32u
+
+// 26C60: two counts, then two arrays of 64 entries (48 bytes each).
+// Resolve signal ports before submission so late completion cannot signal a reused name.
+struct AneEvents {
+    static constexpr uint32_t capacity = 64;
+    uint32_t waits = 0, signals = 0, completed = 0;
+    OSObject *objects[capacity]{};
+    uint64_t values[capacity]{};
+
+    ~AneEvents() {
+        for (auto *obj : objects) if (obj) obj->release();
+    }
+
+    IOReturn prepare(uint64_t addr, task_t task, uint64_t deadline) {
+        if (!addr) return kIOReturnSuccess;
+        uint32_t counts[2]{};
+        if (!task || addr > UINT64_MAX - sizeof(counts) - 2 * capacity * 48u ||
+            copyin(addr, counts, sizeof(counts))) return kIOReturnVMError;
+        if (counts[0] > capacity || counts[1] > capacity) return kIOReturnBadArgument;
+        waits = counts[0];
+        signals = counts[1];
+        for (uint32_t i = 0; i < waits + signals; ++i) {
+            const uint32_t index = i < waits ? i : capacity + i - waits;
+            struct { uint32_t port, reserved; uint64_t value; } entry{};
+            if (copyin(addr + sizeof(counts) + index * 48u, &entry, sizeof(entry)))
+                return kIOReturnVMError;
+            OSObject *obj = x1eSharedEventRetainFromTask(task, entry.port);
+            if (!obj) return kIOReturnBadArgument;
+            if (i >= waits) {
+                objects[i - waits] = obj;
+                values[i - waits] = entry.value;
+                continue;
+            }
+            while (x1eSharedEventCompleted(obj) < entry.value) {
+                if (mach_absolute_time() >= deadline) {
+                    obj->release();
+                    return kIOReturnTimeout;
+                }
+                IOSleep(1);
+            }
+            obj->release();
+        }
+        return kIOReturnSuccess;
+    }
+
+    void signal() {
+        for (uint32_t i = 0; i < signals; ++i) {
+            x1eSharedEventSignalCompleted(objects[i], values[i]);
+            ++completed;
+        }
+    }
+};
 
 struct AneBridgeSlot {
     uint32_t       state;
     uint8_t        doneEvt;
+    X1ECdspUserClient *worker;
     X1ECdspAneReq  req;
     X1ECdspAneResp resp;
 };
@@ -198,6 +267,73 @@ static void kickPoller()
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)));
 }
 
+static void cdspIpccIrqHandler(void *)
+{
+    const uint32_t cdspGlinkId = x1e_cdsp_pas::ipccId(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+    bool gotGlink = false;
+    bool gotAny = false;
+    for (uint32_t iter = 0; iter < 32u; ++iter) {
+        const uint32_t id = x1e_cdsp_pas::ipccRecvRead();
+        if (id == x1e_cdsp_pas::kIpccRecvNone) break;
+        gotAny = true;
+        x1e_cdsp_pas::ipccRecvClear(id);
+        if (id == cdspGlinkId) {
+            __atomic_fetch_add(&gCdspIrqOk, 1ULL, __ATOMIC_RELAXED);
+            gotGlink = true;
+        } else {
+            __atomic_fetch_add(&gCdspIrqOther, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+    if (gotAny) {
+        __atomic_store_n(&gCdspIrqConsecStray, 0u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&gCdspIrqStray, 1ULL, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&gCdspIrqConsecStray, 1u, __ATOMIC_RELAXED) + 1u > 10000u) {
+            x1e_cdsp_pas::ipccRecvDisable(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+            __atomic_store_n(&gCdspIrqTripped, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gCdspIrqEn, 0, __ATOMIC_RELEASE);
+            kickPoller();
+            return;
+        }
+    }
+    if (gotGlink) kickPoller();
+}
+
+static int setCdspIrqEnabled(bool enable)
+{
+    if (!x1e_cdsp_pas::ipccReady()) return ENXIO;
+    if (!enable) {
+        x1e_cdsp_pas::ipccRecvDisable(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+        __atomic_store_n(&gCdspIrqEn, 0, __ATOMIC_RELEASE);
+        kickPoller();
+        return 0;
+    }
+    if (!__atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0; i < 64u; ++i) {
+            const uint32_t id = x1e_cdsp_pas::ipccRecvRead();
+            if (id == x1e_cdsp_pas::kIpccRecvNone) break;
+            x1e_cdsp_pas::ipccRecvClear(id);
+        }
+        uint32_t rb = 0u;
+        uint64_t router = ~0ULL;
+        const IOReturn rc = armcpu_spi_attach(x1e_cdsp_pas::kIpccSpiIntid, false,
+                                              cdspIpccIrqHandler, nullptr, &rb, &router);
+        if (rc != kIOReturnSuccess) {
+            IOLog("[x1e-cdsp] IPCC SPI %u attach failed rc=%#x\n", x1e_cdsp_pas::kIpccSpiIntid, rc);
+            return EIO;
+        }
+        __atomic_store_n(&gCdspIrqAttached, true, __ATOMIC_RELEASE);
+        IOLog("[x1e-cdsp] IPCC SPI %u attached (rb=%#x router=%#llx)\n",
+              x1e_cdsp_pas::kIpccSpiIntid, rb, static_cast<unsigned long long>(router));
+    }
+    __atomic_store_n(&gCdspIrqTripped, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCdspIrqConsecStray, 0u, __ATOMIC_RELAXED);
+    x1e_cdsp_pas::ipccRecvEnable(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+    __atomic_store_n(&gCdspIrqEn, 1, __ATOMIC_RELEASE);
+    kickPoller();
+    return 0;
+}
+
 static void onGlinkState(void *, QcomGlinkChannel *, int up)
 {
     x1e_cdsp_pas::gPas.glinkChanUp = (up != 0);
@@ -252,6 +388,28 @@ static void glinkPollerThread(void *, wait_result_t)
         if (fg > 0u) {
             if (pumped) {
                 activeLoops = 0u;
+                continue;
+            }
+            if (__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0 &&
+                __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&gCdspIrqTripped, __ATOMIC_ACQUIRE)) {
+                if (activeLoops < 2u) {
+                    IODelay(10);
+                    ++activeLoops;
+                    continue;
+                }
+                const uint32_t seen = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
+                uint64_t dl = 0;
+                clock_interval_to_deadline(2u, NSEC_PER_MSEC, &dl);
+                assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)),
+                                     THREAD_UNINT, dl);
+                if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seen ||
+                    __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) == 0) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
                 continue;
             }
             if (activeLoops < 100u) { // up to ~2 ms tight spin for sub-100us RPC latency
@@ -350,7 +508,11 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
         return prc;
     }
 
-    x1e_cdsp_smmu::cleanDcache(ctrlVa, layout.aligned_size);
+    if (__atomic_load_n(&gCdspCoherent, __ATOMIC_ACQUIRE) != 0) {
+        __asm__ volatile("dsb ish" ::: "memory");
+    } else {
+        x1e_cdsp_smmu::cleanDcache(ctrlVa, layout.aligned_size);
+    }
 
     int sendRc = QcomGlinkAgain;
     for (unsigned attempt = 0; attempt < 200u; ++attempt) {
@@ -879,17 +1041,43 @@ static int cdspFwSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
     return 0;
 }
 
+// Method 10 (EXEC_GRAPH) inputs 0/1/2 are plan, weights and scratch.
+// Measure the whole cache-maintenance call, including the temporary mapping.
+static uint64_t graphInputNs[3]{};
+static uint64_t graphInputCount[3]{};
+
+static int cdspCoherentSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&gCdspCoherent, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(nullptr, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&gCdspCoherent, value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int cdspIrqSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(nullptr, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value != 0 && value != 1) return EINVAL;
+    return setCdspIrqEnabled(value != 0);
+}
+
 static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr) return EPERM;
-    char buf[640]{};
+    char buf[1280]{};
     X1EPlatformShared *shared = x1ePlatformShared();
     uint32_t activeCnt = shared ? __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) : 0u;
     int n = snprintf(
         buf, sizeof(buf),
         "stage=%d glinkUp=%d poller=%d tx=%llu rx=%llu invOk=%llu invErr=%llu invTo=%llu "
         "rootPdStage=%d calls=%u opensOk=%u opensMiss=%u activeNpu=%u cbMask=0x%x last=\"%s\" miss=\"%s\" "
-        "iosurfImports=%llu aneOpens=%u aneCalls=%u",
+        "iosurfImports=%llu aneOpens=%u aneCalls=%u "
+        "planCleanNs=%llu planCount=%llu wtCleanNs=%llu wtCount=%llu scratchCleanNs=%llu scratchCount=%llu "
+        "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqOk=%llu irqOther=%llu irqStray=%llu",
         static_cast<int>(__atomic_load_n(&x1e_cdsp_pas::gPas.stage, __ATOMIC_ACQUIRE)),
         x1e_cdsp_pas::gPas.glinkChanUp ? 1 : 0,
         __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE) ? 1 : 0,
@@ -908,7 +1096,16 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
         gListener.firstMiss,
         static_cast<unsigned long long>(__atomic_load_n(&gMux.iosurfImports, __ATOMIC_RELAXED)),
         __atomic_load_n(&gAneTrace.opens, __ATOMIC_RELAXED),
-        __atomic_load_n(&gAneTrace.calls, __ATOMIC_RELAXED));
+        __atomic_load_n(&gAneTrace.calls, __ATOMIC_RELAXED),
+        __atomic_load_n(&graphInputNs[0], __ATOMIC_RELAXED), __atomic_load_n(&graphInputCount[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&graphInputNs[1], __ATOMIC_RELAXED), __atomic_load_n(&graphInputCount[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&graphInputNs[2], __ATOMIC_RELAXED), __atomic_load_n(&graphInputCount[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&gSurfCleanNs, __ATOMIC_RELAXED), __atomic_load_n(&gSurfCleanCount, __ATOMIC_RELAXED),
+        static_cast<int>(__atomic_load_n(&gCdspCoherent, __ATOMIC_ACQUIRE)),
+        static_cast<int>(__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE)),
+        static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOk, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOther, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqStray, __ATOMIC_RELAXED)));
     if (n < 0) n = 0;
     if (static_cast<size_t>(n) >= sizeof(buf)) n = static_cast<int>(sizeof(buf)) - 1;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1u);
@@ -942,14 +1139,37 @@ static int aneTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return SYSCTL_OUT(req, buf, static_cast<size_t>(pos) + 1u);
 }
 
+static IOService *gIoSurfaceRoot = nullptr;
+
+extern "C" const char x1eKernelBanner[] __asm("_version");
+
+// Keep the private offsets below tied to the kernel checked by verify_26c60.py.
+static bool supportsSurfaceLayout(const char *banner)
+{
+    constexpr char prefix[] = "Darwin Kernel Version 27.3.0:";
+    return strncmp(banner, prefix, sizeof(prefix) - 1u) == 0 &&
+           strnstr(banner, ":xnu-12377.121.6-X1E-compat-26C60/", 256u) != nullptr;
+}
+
 /* 参照 macOS 27.3 IOSurfaceRoot 偏移查表 retain 指定 ID 的 IOSurface */
 static OSObject *retainKernelIOSurfaceById(uint32_t surfaceId)
 {
     if (!surfaceId) return nullptr;
-    OSDictionary *m = IOService::nameMatching("IOSurfaceRoot");
-    IOService *root = m ? IOService::waitForMatchingService(m, 1000000000ULL) : nullptr;
-    OSSafeReleaseNULL(m);
-    if (!root) return nullptr;
+    IOService *root = __atomic_load_n(&gIoSurfaceRoot, __ATOMIC_ACQUIRE);
+    if (!root) {
+        OSDictionary *m = IOService::nameMatching("IOSurfaceRoot");
+        IOService *cand = m ? IOService::waitForMatchingService(m, 1000000000ULL) : nullptr;
+        OSSafeReleaseNULL(m);
+        if (!cand) return nullptr;
+        IOService *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&gIoSurfaceRoot, &expected, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            cand->release();
+            root = expected;
+        } else {
+            root = cand;
+        }
+    }
+    if (!root || root->isInactive() || !root->metaCast("IOSurfaceRoot")) return nullptr;
 
     const uint8_t *r = reinterpret_cast<const uint8_t *>(root);
     OSObject *found = nullptr;
@@ -960,9 +1180,9 @@ static OSObject *retainKernelIOSurfaceById(uint32_t surfaceId)
         const uint32_t count = *reinterpret_cast<const uint32_t *>(r + 0xd8u);
         if (table && surfaceId < count) {
             OSObject *o = table[surfaceId];
-            if (o) {
+            if (o && o->metaCast("IOSurface")) {
                 const IOSurface *s = reinterpret_cast<const IOSurface *>(o);
-                if (x1eCdspSurfID(s) == surfaceId) {
+                if (x1eCdspSurfID(s) == surfaceId && x1eCdspSurfMemory(s) != nullptr) {
                     o->retain();
                     found = o;
                 }
@@ -970,7 +1190,6 @@ static OSObject *retainKernelIOSurfaceById(uint32_t surfaceId)
         }
         IOLockUnlock(lock);
     }
-    OSSafeReleaseNULL(root);
     return found;
 }
 
@@ -986,6 +1205,22 @@ static void cleanMdCache(IOMemoryDescriptor *md, uint64_t len)
         x1e_cdsp_smmu::cleanDcache(va, static_cast<size_t>(n));
     }
     m->release();
+}
+
+static bool cleanMdCacheRange(IOMemoryDescriptor *md, uint64_t offset, uint64_t len)
+{
+    if (!md || !len) return false;
+    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    if (!map) return false;
+    const auto *base = reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
+    const uint64_t bytes = map->getLength();
+    const bool valid = base && offset <= bytes && len <= bytes - offset;
+    if (valid) {
+        const uint64_t line = offset & ~63ULL;
+        x1e_cdsp_smmu::cleanDcache(base + line, static_cast<size_t>(offset - line + len));
+    }
+    map->release();
+    return valid;
 }
 
 } // namespace
@@ -1006,6 +1241,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_stats,
                   CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, cdspStatsSysctl, "A",
                   "X1E CDSP GLINK mux, listener & SMMU stats");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_coherent,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, cdspCoherentSysctl, "I",
+                  "X1E CDSP hardware IO coherency fastpath (0=cleanDcache, 1=dsb ish)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_irq,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, cdspIrqSysctl, "I",
+                  "X1E CDSP IPCC GICv3 SPI 261 wakeup (0=poll, 1=irq)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ane_trace,
                   CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, aneTraceSysctl, "A",
@@ -1027,12 +1270,20 @@ bool X1ECdspNpu::start(IOService *provider)
     uint32_t fwArg = 0u;
     if (PE_parse_boot_argn("x1e-cdsp-fw", &fwArg, sizeof(fwArg)) && fwArg <= 1u)
         __atomic_store_n(&x1e_cdsp_pas::gPas.fwMode, static_cast<int32_t>(fwArg), __ATOMIC_RELEASE);
+    uint32_t cohArg = 0u;
+    if (PE_parse_boot_argn("x1e-cdsp-coherent", &cohArg, sizeof(cohArg)))
+        __atomic_store_n(&gCdspCoherent, cohArg ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t irqArg = 0u;
+    if (PE_parse_boot_argn("x1e-cdsp-irq", &irqArg, sizeof(irqArg)) && irqArg != 0u)
+        (void)setCdspIrqEnabled(true);
 
     if (!gSysctlsRegistered) {
         sysctl_register_oid(&sysctl__debug_x1e_cdsp_pas);
         sysctl_register_oid(&sysctl__debug_x1e_cdsp_pas_status);
         sysctl_register_oid(&sysctl__debug_x1e_cdsp_fw);
         sysctl_register_oid(&sysctl__debug_x1e_cdsp_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_cdsp_coherent);
+        sysctl_register_oid(&sysctl__debug_x1e_cdsp_irq);
         gSysctlsRegistered = true;
     }
 
@@ -1212,6 +1463,7 @@ void X1ECdspUserClient::releaseCtrlSlot(int slotIdx)
 
 void X1ECdspUserClient::cleanupClient()
 {
+    __atomic_store_n(&fWorkerClosed, true, __ATOMIC_RELEASE);
     if (fPerfVoted) {
         if (X1EPlatformShared *shared = x1ePlatformShared()) {
             uint32_t prev = __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_ACQUIRE);
@@ -1264,26 +1516,31 @@ void X1ECdspUserClient::cleanupClient()
         fClientId = 0;
     }
 
-    if (fIsAneWorker) {
-        fIsAneWorker = false;
+    if (__atomic_load_n(&gAneBridgeInit, __ATOMIC_ACQUIRE) == 2u) {
         AneBridgeState *br = gAneBridge;
-        if (br && br->lock) {
-            uint32_t rem = __atomic_sub_fetch(&br->activeWorkers, 1u, __ATOMIC_ACQ_REL);
-            IOLockLock(br->lock);
-            if (rem == 0u) {
-                for (uint32_t i = 0u; i < X1E_ANE_BRIDGE_SLOTS; ++i) {
-                    if (br->slots[i].state == ANE_SLOT_PENDING || br->slots[i].state == ANE_SLOT_INFLIGHT) {
-                        bzero(&br->slots[i].resp, sizeof(br->slots[i].resp));
-                        br->slots[i].resp.reqId = br->slots[i].req.reqId;
-                        br->slots[i].resp.kr = kIOReturnAborted;
-                        br->slots[i].state = ANE_SLOT_DONE;
-                        IOLockWakeup(br->lock, &br->slots[i].doneEvt, true);
+        IOLockLock(br->lock);
+        if (fIsAneWorker) {
+            fIsAneWorker = false;
+            --br->activeWorkers;
+            for (auto &slot : br->slots) {
+                if (slot.worker == this) {
+                    slot.worker = nullptr;
+                    if (slot.state == ANE_SLOT_ABANDONED) {
+                        slot.state = ANE_SLOT_FREE;
+                        continue;
                     }
+                } else if (br->activeWorkers || slot.state != ANE_SLOT_PENDING) {
+                    continue;
                 }
+                bzero(&slot.resp, sizeof(slot.resp));
+                slot.resp.reqId = slot.req.reqId;
+                slot.resp.kr = kIOReturnAborted;
+                slot.state = ANE_SLOT_DONE;
+                IOLockWakeup(br->lock, &slot.doneEvt, true);
             }
             IOLockWakeup(br->lock, &br->pendingEvt, false);
-            IOLockUnlock(br->lock);
         }
+        IOLockUnlock(br->lock);
     }
 
     if (fLock) {
@@ -1570,6 +1827,8 @@ IOReturn X1ECdspUserClient::handleBufAlloc(IOExternalMethodArguments *args)
 
     const auto *in = static_cast<const X1ECdspBufAllocIn *>(args->structureInput);
     auto *out = static_cast<X1ECdspBufAllocOut *>(args->structureOutput);
+    if ((in->flags & X1E_CDSP_MEM_FLAG_STATIC_RO) && (in->flags & X1E_CDSP_MEM_FLAG_DSP_ONLY))
+        return kIOReturnBadArgument;
     if (!in->size || in->size > 512ULL * 1024ULL * 1024ULL)
         return kIOReturnBadArgument;
 
@@ -1620,6 +1879,9 @@ IOReturn X1ECdspUserClient::handleBufAlloc(IOExternalMethodArguments *args)
     slot->inUse        = true;
     slot->imported     = false;
     slot->readOnly     = false;
+    slot->memFlags     = in->flags;
+    // CPU mappings can be initialised after allocation. Synchronise at first use.
+    slot->cleanSynced  = false;
     slot->bufId        = fNextBufId++;
     slot->cpuToken     = fNextCpuToken++;
     slot->reqBytes     = in->size;
@@ -1656,6 +1918,7 @@ IOReturn X1ECdspUserClient::handleBufImport(IOExternalMethodArguments *args)
     uint64_t aligned = 0ULL;
 
     if (isSurf) {
+        if (!supportsSurfaceLayout(x1eKernelBanner)) return kIOReturnUnsupported;
         const uint32_t sid = static_cast<uint32_t>(in->userVaOrSurfaceId);
         surfObj = retainKernelIOSurfaceById(sid);
         if (!surfObj)
@@ -1758,9 +2021,12 @@ IOReturn X1ECdspUserClient::handleBufImport(IOExternalMethodArguments *args)
         if (surfObj) surfObj->release();
         return kIOReturnNoResources;
     }
+    const uint32_t importMemFlags = isSurf ? 0u : (in->flags & (X1E_CDSP_MEM_FLAG_STATIC_RO | X1E_CDSP_MEM_FLAG_DSP_ONLY));
     slot->inUse        = true;
     slot->imported     = true;
     slot->readOnly     = readOnly;
+    slot->memFlags     = importMemFlags;
+    slot->cleanSynced  = false;
     slot->bufId        = fNextBufId++;
     slot->cpuToken     = 0u;
     slot->reqBytes     = reqBytes;
@@ -1836,8 +2102,25 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
 
     X1ECdspPackArg packArgs[X1E_CDSP_MAX_INVOKE_ARGS]{};
     IOMemoryDescriptor *zcMds[X1E_CDSP_MAX_INVOKE_ARGS]{};
-    uint64_t zcLens[X1E_CDSP_MAX_INVOKE_ARGS]{};
+    uint64_t zcOffs[X1E_CDSP_MAX_INVOKE_ARGS]{};
+    uint64_t zcArgLens[X1E_CDSP_MAX_INVOKE_ARGS]{};
+    bool firstSync[X1E_CDSP_MAX_INVOKE_ARGS]{};
+    bool zcNeedCleanOut[X1E_CDSP_MAX_INVOKE_ARGS]{};
     uint32_t bOff = 0u;
+
+    for (uint32_t i = 0; i < total; ++i) {
+        const X1ECdspInvokeArg &a = in->args[i];
+        packArgs[i].len = a.length;
+        if (a.bufId == 0u && a.length > 0u) {
+            packArgs[i].is_mapped = 0u;
+            packArgs[i].ptr = bounce + bOff;
+            bOff += static_cast<uint32_t>(a.length);
+            if (i < inBufs && copyin(static_cast<user_addr_t>(a.ptr), packArgs[i].ptr, static_cast<size_t>(a.length)) != 0) {
+                if (bounce) IOFree(bounce, inlineNeed);
+                return kIOReturnVMError;
+            }
+        }
+    }
 
     auto releaseZcMds = [&]() {
         for (uint32_t j = 0; j < X1E_CDSP_MAX_INVOKE_ARGS; ++j) {
@@ -1851,7 +2134,6 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
     IOLockLock(fLock);
     for (uint32_t i = 0; i < total; ++i) {
         const X1ECdspInvokeArg &a = in->args[i];
-        packArgs[i].len = a.length;
         if (a.bufId != 0u) {
             ClientBuf *cb = findBufLocked(a.bufId);
             if (!cb || a.ptr > cb->alignedBytes || a.length > cb->alignedBytes - a.ptr) {
@@ -1865,27 +2147,63 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
             packArgs[i].mapped_page_size = cb->alignedBytes;
             packArgs[i].offset           = a.ptr;
             packArgs[i].dmabuf_fd        = static_cast<int32_t>(cb->bufId);
-            if (cb->md && a.length > 0u) {
-                cb->md->retain();
-                zcMds[i]  = cb->md;
-                zcLens[i] = cb->alignedBytes;
-            }
-        } else if (a.length > 0u) {
-            packArgs[i].is_mapped = 0u;
-            packArgs[i].ptr = bounce + bOff;
-            bOff += static_cast<uint32_t>(a.length);
-            if (i < inBufs && copyin(static_cast<user_addr_t>(a.ptr), packArgs[i].ptr, static_cast<size_t>(a.length)) != 0) {
+            if (!cb->md || !a.length || i >= nbufs) continue;
+            const bool staticRo = (cb->memFlags & X1E_CDSP_MEM_FLAG_STATIC_RO) != 0u;
+            const bool dspOnly = (cb->memFlags & X1E_CDSP_MEM_FLAG_DSP_ONLY) != 0u;
+            if (staticRo && i >= inBufs) {
                 IOLockUnlock(fLock);
                 releaseZcMds();
                 if (bounce) IOFree(bounce, inlineNeed);
-                return kIOReturnVMError;
+                return kIOReturnBadArgument;
             }
+            if ((staticRo || dspOnly) && cb->cleanSynced) continue;
+            cb->md->retain();
+            zcMds[i] = cb->md;
+            firstSync[i] = staticRo || dspOnly;
+            zcOffs[i] = firstSync[i] ? 0 : a.ptr;
+            zcArgLens[i] = firstSync[i] ? cb->md->getLength() : a.length;
+            zcNeedCleanOut[i] = i >= inBufs && !dspOnly;
         }
     }
     IOLockUnlock(fLock);
 
-    for (uint32_t i = 0; i < inBufs; ++i) {
-        if (zcMds[i]) cleanMdCache(zcMds[i], zcLens[i]);
+    const uint32_t mid = (in->sc >> 24) & 0x1Fu;
+    const bool useCoherent = (__atomic_load_n(&gCdspCoherent, __ATOMIC_ACQUIRE) != 0);
+    if (useCoherent) {
+        __asm__ volatile("dsb ish" ::: "memory");
+    } else {
+        for (uint32_t i = 0; i < nbufs; ++i) {
+            if (!zcMds[i] || zcNeedCleanOut[i]) continue;
+            const bool measure = mid == 10u && inBufs >= 3u && i < 3u;
+            const uint64_t start = mach_absolute_time();
+            if (!cleanMdCacheRange(zcMds[i], zcOffs[i], zcArgLens[i])) {
+                releaseZcMds();
+                if (bounce) IOFree(bounce, inlineNeed);
+                return kIOReturnVMError;
+            }
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+            if (measure) {
+                __atomic_fetch_add(&graphInputNs[i], ns, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&graphInputCount[i], 1ULL, __ATOMIC_RELAXED);
+            } else {
+                __atomic_fetch_add(&gSurfCleanNs, ns, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&gSurfCleanCount, 1ULL, __ATOMIC_RELAXED);
+            }
+            if (firstSync[i]) {
+                // Publish only after a successful full clean, and only for this descriptor.
+                IOLockLock(fLock);
+                ClientBuf *cb = findBufLocked(in->args[i].bufId);
+                const bool valid = cb && cb->md == zcMds[i];
+                if (valid) cb->cleanSynced = true;
+                IOLockUnlock(fLock);
+                if (!valid) {
+                    releaseZcMds();
+                    if (bounce) IOFree(bounce, inlineNeed);
+                    return kIOReturnNotFound;
+                }
+            }
+        }
     }
 
     uint8_t *slotVa = nullptr;
@@ -1897,7 +2215,6 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
         return kIOReturnBusy;
     }
 
-    const uint32_t mid = (in->sc >> 24) & 0x1Fu;
     const bool isLst = ((in->handle == X1E_CDSP_HANDLE_LISTENER && mid == 4u) ||
                         (in->handle == 7u && mid == 6u));
     int32_t dspRet = -1;
@@ -1911,8 +2228,21 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
     if (rc != 0) {
         ret = (rc == -ETIMEDOUT) ? kIOReturnTimeout : kIOReturnError;
     } else {
+        if (useCoherent) {
+            __asm__ volatile("dsb ish" ::: "memory");
+        }
         for (uint32_t i = inBufs; i < nbufs; ++i) {
-            if (zcMds[i]) cleanMdCache(zcMds[i], zcLens[i]);
+            if (!useCoherent && zcNeedCleanOut[i]) {
+                const uint64_t start = mach_absolute_time();
+                if (!cleanMdCacheRange(zcMds[i], zcOffs[i], zcArgLens[i])) {
+                    ret = kIOReturnVMError;
+                    break;
+                }
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+                __atomic_fetch_add(&gSurfCleanNs, ns, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&gSurfCleanCount, 1ULL, __ATOMIC_RELAXED);
+            }
             const X1ECdspInvokeArg &a = in->args[i];
             if (a.bufId == 0u && a.length > 0u && packArgs[i].ptr) {
                 if (copyout(packArgs[i].ptr, static_cast<user_addr_t>(a.ptr), static_cast<size_t>(a.length)) != 0) {
@@ -1988,17 +2318,20 @@ IOReturn X1ECdspUserClient::handleAneDequeue(IOExternalMethodArguments *args)
     }
     if (timeoutMs > 5000u) timeoutMs = 5000u;
 
-    if (!fIsAneWorker) {
-        fIsAneWorker = true;
-        __atomic_fetch_add(&br->activeWorkers, 1u, __ATOMIC_ACQ_REL);
-    }
-
     uint64_t ticks = 0ULL;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(timeoutMs) * 1000000ULL, &ticks);
     const uint64_t endAbs = mach_absolute_time() + ticks;
 
     IOReturn ret = kIOReturnTimeout;
     IOLockLock(br->lock);
+    if (__atomic_load_n(&fWorkerClosed, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(br->lock);
+        return kIOReturnAborted;
+    }
+    if (!fIsAneWorker) {
+        fIsAneWorker = true;
+        ++br->activeWorkers;
+    }
     for (;;) {
         if (!fIsAneWorker) {
             ret = kIOReturnAborted;
@@ -2013,12 +2346,14 @@ IOReturn X1ECdspUserClient::handleAneDequeue(IOExternalMethodArguments *args)
         }
         if (found >= 0) {
             AneBridgeSlot &slot = br->slots[found];
-            slot.state = ANE_SLOT_INFLIGHT;
             if (args->structureOutput) {
                 memcpy(args->structureOutput, &slot.req, sizeof(X1ECdspAneReq));
-            } else {
-                args->structureOutputDescriptor->writeBytes(0, &slot.req, sizeof(X1ECdspAneReq));
+            } else if (args->structureOutputDescriptor->writeBytes(0, &slot.req, sizeof(slot.req)) != sizeof(slot.req)) {
+                ret = kIOReturnVMError;
+                break;
             }
+            slot.worker = this;
+            slot.state = ANE_SLOT_INFLIGHT;
             args->structureOutputSize = sizeof(X1ECdspAneReq);
             ret = kIOReturnSuccess;
             break;
@@ -2044,8 +2379,8 @@ IOReturn X1ECdspUserClient::handleAneComplete(IOExternalMethodArguments *args)
         return kIOReturnBadArgument;
     }
 
+    if (__atomic_load_n(&gAneBridgeInit, __ATOMIC_ACQUIRE) != 2u) return kIOReturnNotReady;
     AneBridgeState *br = gAneBridge;
-    if (!br || !br->lock) return kIOReturnNotReady;
 
     X1ECdspAneResp localResp{};
     if (args->structureInput) {
@@ -2060,15 +2395,93 @@ IOReturn X1ECdspUserClient::handleAneComplete(IOExternalMethodArguments *args)
     IOLockLock(br->lock);
     for (uint32_t i = 0u; i < X1E_ANE_BRIDGE_SLOTS; ++i) {
         AneBridgeSlot &slot = br->slots[i];
-        if (slot.state == ANE_SLOT_INFLIGHT && slot.req.reqId == localResp.reqId) {
+        if (slot.worker != this || slot.req.reqId != localResp.reqId) continue;
+        slot.worker = nullptr;
+        if (slot.state == ANE_SLOT_ABANDONED) {
+            slot.state = ANE_SLOT_FREE;
+        } else {
             memcpy(&slot.resp, &localResp, sizeof(localResp));
             slot.state = ANE_SLOT_DONE;
             IOLockWakeup(br->lock, &slot.doneEvt, true);
-            ret = kIOReturnSuccess;
-            break;
         }
+        ret = kIOReturnSuccess;
+        break;
     }
     IOLockUnlock(br->lock);
+    return ret;
+}
+
+IOReturn X1ECdspUserClient::handleSurfaceRW(IOExternalMethodArguments *args)
+{
+    // Only the privileged service may access a surface on behalf of another process.
+    if (current_task() != fTask || clientHasPrivilege((void *)fTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
+    if (!supportsSurfaceLayout(x1eKernelBanner)) return kIOReturnUnsupported;
+    if (!args || !args->structureInput || !args->structureOutput ||
+        args->structureInputSize != sizeof(X1ECdspSurfaceRWIn) ||
+        args->structureOutputSize < sizeof(X1ECdspSurfaceRWOut)) {
+        return kIOReturnBadArgument;
+    }
+    const auto *in = static_cast<const X1ECdspSurfaceRWIn *>(args->structureInput);
+    auto *out = static_cast<X1ECdspSurfaceRWOut *>(args->structureOutput);
+    if (!in->surfaceId || in->op > 1u || !in->userVa || in->len > 256ULL * 1024ULL * 1024ULL) {
+        return kIOReturnBadArgument;
+    }
+
+    OSObject *surfObj = retainKernelIOSurfaceById(in->surfaceId);
+    if (!surfObj) return kIOReturnNotFound;
+
+    const IOSurface *surf = reinterpret_cast<const IOSurface *>(surfObj);
+    IOMemoryDescriptor *smd = x1eCdspSurfMemory(surf);
+    if (!smd) {
+        surfObj->release();
+        return kIOReturnBadArgument;
+    }
+    const uint64_t smdLen = smd->getLength();
+    const uint64_t baseOff = x1eCdspSurfBaseOffset(surf);
+    if (baseOff >= smdLen) {
+        surfObj->release();
+        return kIOReturnBadArgument;
+    }
+    const uint64_t allocation = x1eCdspSurfAllocSize(surf);
+    const uint64_t avail = allocation < smdLen - baseOff ? allocation : smdLen - baseOff;
+    if (in->offset > avail || in->len > avail - in->offset) {
+        surfObj->release();
+        return kIOReturnBadArgument;
+    }
+
+    IOReturn ret = kIOReturnSuccess;
+    if (in->len > 0ULL) {
+        IOMemoryMap *map = smd->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+        if (!map) {
+            surfObj->release();
+            return kIOReturnNoMemory;
+        }
+        uint8_t *kva = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+        const uint64_t mapLen = map->getLength();
+        if (!kva || baseOff + in->offset + in->len > mapLen) {
+            map->release();
+            surfObj->release();
+            return kIOReturnVMError;
+        }
+        uint8_t *ptr = kva + baseOff + in->offset;
+        if (in->op == 0u) {
+            if (copyout(ptr, static_cast<user_addr_t>(in->userVa), static_cast<size_t>(in->len)) != 0)
+                ret = kIOReturnVMError;
+        } else {
+            if (copyin(static_cast<user_addr_t>(in->userVa), ptr, static_cast<size_t>(in->len)) != 0)
+                ret = kIOReturnVMError;
+            else
+                x1e_cdsp_smmu::cleanDcache(ptr, static_cast<size_t>(in->len));
+        }
+        map->release();
+    }
+    surfObj->release();
+    if (ret == kIOReturnSuccess) {
+        out->bytesDone = in->len;
+        out->surfaceCap = avail;
+        args->structureOutputSize = sizeof(*out);
+    }
     return ret;
 }
 
@@ -2087,6 +2500,7 @@ IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
     case X1ECdspMethodPerfVote:    return handlePerfVote(args);
     case X1ECdspMethodAneDequeue:  return handleAneDequeue(args);
     case X1ECdspMethodAneComplete: return handleAneComplete(args);
+    case X1ECdspMethodSurfaceRW:   return handleSurfaceRW(args);
     default:                       return kIOReturnUnsupported;
     }
 }
@@ -2264,16 +2678,20 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
               callerPid, fType, selector, isAsync, scInCnt, stInSz, stOutCap);
     }
 
+    if (__atomic_load_n(&gAneBridgeInit, __ATOMIC_ACQUIRE) != 2u) return kIOReturnUnsupported;
     AneBridgeState *br = gAneBridge;
-    if (!br || !br->lock || __atomic_load_n(&br->activeWorkers, __ATOMIC_ACQUIRE) == 0u) {
-        return kIOReturnUnsupported;
-    }
+    if (!args || stInSz > X1E_ANE_MAX_STRUCT || scInCnt > 16u || (scInCnt && !args->scalarInput))
+        return kIOReturnBadArgument;
 
     uint64_t ticks = 0ULL;
     nanoseconds_to_absolutetime(15000ULL * 1000000ULL, &ticks);
     const uint64_t endAbs = mach_absolute_time() + ticks;
 
     IOLockLock(br->lock);
+    if (!br->activeWorkers) {
+        IOLockUnlock(br->lock);
+        return kIOReturnUnsupported;
+    }
     int slotIdx = -1;
     for (uint32_t i = 0u; i < X1E_ANE_BRIDGE_SLOTS; ++i) {
         if (br->slots[i].state == ANE_SLOT_FREE) {
@@ -2287,9 +2705,18 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
     }
 
     AneBridgeSlot &slot = br->slots[slotIdx];
+    slot.state = ANE_SLOT_PREPARING;
+    const uint64_t requestId = br->nextReqId++;
+    IOLockUnlock(br->lock);
+    auto discard = [&](IOReturn error) {
+        IOLockLock(br->lock);
+        slot.state = ANE_SLOT_FREE;
+        IOLockUnlock(br->lock);
+        return error;
+    };
     bzero(&slot.req, sizeof(slot.req));
     bzero(&slot.resp, sizeof(slot.resp));
-    slot.req.reqId        = br->nextReqId++;
+    slot.req.reqId        = requestId;
     slot.req.pid          = static_cast<uint32_t>(callerPid);
     slot.req.ucType       = fType;
     slot.req.selector     = selector;
@@ -2304,50 +2731,34 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
     if (copyIn > 0u) {
         if (args->structureInput) {
             memcpy(slot.req.structIn, args->structureInput, copyIn);
-        } else if (args->structureInputDescriptor) {
-            args->structureInputDescriptor->readBytes(0, slot.req.structIn, copyIn);
+        } else if (!args->structureInputDescriptor ||
+                   args->structureInputDescriptor->readBytes(0, slot.req.structIn, copyIn) != copyIn) {
+            return discard(kIOReturnVMError);
         }
+    }
+
+    AneEvents events;
+    if (selector == 2u && copyIn >= 0xc38u) {
+        uint64_t addr = 0;
+        memcpy(&addr, slot.req.structIn + 0xc30u, sizeof(addr));
+        if (addr && current_task() != fTask) return discard(kIOReturnNotPrivileged);
+        IOReturn status = events.prepare(addr, fTask, endAbs);
+        if (status != kIOReturnSuccess) return discard(status);
+    }
+
+    IOLockLock(br->lock);
+    if (!br->activeWorkers || mach_absolute_time() >= endAbs) {
+        slot.state = ANE_SLOT_FREE;
+        const IOReturn error = br->activeWorkers ? kIOReturnTimeout : kIOReturnAborted;
+        IOLockUnlock(br->lock);
+        return error;
     }
     if (selector == 0u && copyIn >= 24u) {
         memcpy(&fFrameDoneFunc, slot.req.structIn + 8u, sizeof(fFrameDoneFunc));
         memcpy(&fFrameDoneRefcon, slot.req.structIn + 16u, sizeof(fFrameDoneRefcon));
     }
-
-    struct SigEvItem {
-        uint32_t port;
-        uint64_t val;
-    } sigEvs[16]{};
-    uint32_t numWait = 0u, numSig = 0u, savedSig = 0u;
-    if (selector == 2u && copyIn >= 0xc38u) {
-        uint64_t sharedEventsUa = 0ULL;
-        memcpy(&sharedEventsUa, slot.req.structIn + 0xc30u, sizeof(sharedEventsUa));
-        if (sharedEventsUa != 0ULL) {
-            uint32_t hdr[2] = {0u, 0u};
-            if (copyin(static_cast<user_addr_t>(sharedEventsUa), hdr, sizeof(hdr)) == 0) {
-                numWait = hdr[0];
-                numSig = hdr[1];
-                if (numSig > 0u && numSig <= 64u) {
-                    const uint32_t lim = (numSig <= 16u) ? numSig : 16u;
-                    for (uint32_t i = 0u; i < lim; ++i) {
-                        uint8_t ent[48]{};
-                        if (copyin(static_cast<user_addr_t>(sharedEventsUa + 0x0c08ULL + static_cast<uint64_t>(i) * 48ULL),
-                                   ent, sizeof(ent)) == 0) {
-                            uint32_t port = 0u;
-                            uint64_t val = 0ULL;
-                            memcpy(&port, ent + 0u, sizeof(port));
-                            memcpy(&val, ent + 8u, sizeof(val));
-                            if (port != 0u) {
-                                sigEvs[savedSig].port = port;
-                                sigEvs[savedSig].val = val;
-                                savedSig++;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    const auto callback = fFrameDoneFunc;
+    const auto refcon = fFrameDoneRefcon;
     slot.state = ANE_SLOT_PENDING;
     IOLockWakeup(br->lock, &br->pendingEvt, false);
 
@@ -2365,10 +2776,12 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
     }
 
     X1ECdspAneResp localResp{};
-    if (waitErr == kIOReturnSuccess && slot.state == ANE_SLOT_DONE) {
+    if (slot.state == ANE_SLOT_DONE) {
+        // Completion won the race with timeout or interruption.
+        waitErr = kIOReturnSuccess;
         memcpy(&localResp, &slot.resp, sizeof(localResp));
     }
-    slot.state = ANE_SLOT_FREE;
+    slot.state = slot.state == ANE_SLOT_INFLIGHT ? ANE_SLOT_ABANDONED : ANE_SLOT_FREE;
     IOLockUnlock(br->lock);
 
     if (waitErr != kIOReturnSuccess) {
@@ -2390,23 +2803,14 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
         if (stOut > 0u) {
             if (args->structureOutput) {
                 memcpy(args->structureOutput, localResp.structOut, stOut);
-            } else if (args->structureOutputDescriptor) {
-                args->structureOutputDescriptor->writeBytes(0, localResp.structOut, stOut);
+            } else if (!args->structureOutputDescriptor ||
+                       args->structureOutputDescriptor->writeBytes(0, localResp.structOut, stOut) != stOut) {
+                return kIOReturnVMError;
             }
             args->structureOutputSize = stOut;
         }
 
-        uint32_t sigOk = 0u;
-        if (localResp.kr == KERN_SUCCESS && savedSig > 0u && fTask != TASK_NULL) {
-            for (uint32_t i = 0u; i < savedSig; ++i) {
-                OSObject *evObj = x1eSharedEventRetainFromTask(fTask, sigEvs[i].port);
-                if (evObj) {
-                    x1eSharedEventSignalCompleted(evObj, sigEvs[i].val);
-                    evObj->release();
-                    sigOk++;
-                }
-            }
-        }
+        if (localResp.kr == KERN_SUCCESS) events.signal();
 
         IOReturn asyncKr = kIOReturnSuccess;
         if (isAsync && localResp.sendAsync != 0u) {
@@ -2415,9 +2819,9 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
             if (args->asyncReference) {
                 memcpy(ref, args->asyncReference, sizeof(ref));
             }
-            if (fFrameDoneFunc != 0ULL) {
-                ref[kIOAsyncCalloutFuncIndex]   = fFrameDoneFunc;
-                ref[kIOAsyncCalloutRefconIndex] = fFrameDoneRefcon;
+            if (callback != 0ULL) {
+                ref[kIOAsyncCalloutFuncIndex]   = callback;
+                ref[kIOAsyncCalloutRefconIndex] = refcon;
             }
             const uint32_t refCnt = (localResp.asyncRefCnt <= 16u) ? localResp.asyncRefCnt : 16u;
             asyncKr = sendAsyncResult64(ref,
@@ -2427,7 +2831,7 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
         }
         if (callSeq < 32u) {
             IOLog("[x1e-ane] done pid=%d sel=%u shEv(w=%u s=%u ok=%u) asyncKr=0x%x\n",
-                  callerPid, selector, numWait, numSig, sigOk, asyncKr);
+                  callerPid, selector, events.waits, events.signals, events.completed, asyncKr);
         }
     }
     return static_cast<IOReturn>(localResp.kr);

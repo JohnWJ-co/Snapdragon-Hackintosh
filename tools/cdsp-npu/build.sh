@@ -18,6 +18,14 @@ case "$(uname -s)" in
     clang++ -arch arm64 -std=c++17 -O2 -DACCELERATE_NEW_LAPACK -fobjc-arc ane_system/x1e_aned.mm \
       -framework Foundation -framework IOSurface -framework IOKit -framework CoreFoundation \
       -framework Accelerate -o "$out/x1e-aned"
+    clang -arch arm64 -O2 ane_bridge/x1e_ane_stat.c -o "$out/x1e-ane-stat"
+    xcrun swiftc -swift-version 5 -O -target arm64-apple-macos13.0 tests/live-text.swift -o "$out/live-text"
+    for file in libcdsprpc.dylib x1e-npud x1e-ane-stat live-text; do
+      codesign --force --sign - "$out/$file"
+      codesign --verify --strict "$out/$file"
+    done
+    codesign --force --sign - --entitlements ane_system/x1e-aned.entitlements "$out/x1e-aned"
+    codesign --verify --strict "$out/x1e-aned"
     ;;
   *) echo 'Use Linux for Hexagon or macOS for arm64.' >&2; exit 1 ;;
 esac

@@ -80,6 +80,12 @@ static constexpr uint32_t kIpccClientCdsp = 6u;
 static constexpr uint32_t kIpccSigGlink   = 0u;
 static constexpr uint32_t kIpccSigSmp2p   = 2u;
 static constexpr uint32_t kIpccSendOff    = 0x000Cu;
+static constexpr uint32_t kIpccRecvIdOff      = 0x0010u;
+static constexpr uint32_t kIpccRecvEnableOff  = 0x0014u;
+static constexpr uint32_t kIpccRecvDisableOff = 0x0018u;
+static constexpr uint32_t kIpccRecvClearOff   = 0x001Cu;
+static constexpr uint32_t kIpccRecvNone       = 0xFFFFFFFFu;
+static constexpr uint32_t kIpccSpiIntid       = 261u; // GICv3 SPI 0xe5 (229) + 32
 
 static constexpr uint32_t kBitFatal     = 1u << 0;
 static constexpr uint32_t kBitReady     = 1u << 1;
@@ -199,6 +205,31 @@ static inline uint32_t ipccId(uint32_t client, uint32_t sig)
 static inline void kickIpcc(uint32_t client, uint32_t sig)
 {
     if (gIpccW.va) gIpccW.wr32(kIpccSendOff, ipccId(client, sig));
+}
+
+static inline bool ipccReady()
+{
+    return gIpccW.va != nullptr;
+}
+
+static inline uint32_t ipccRecvRead()
+{
+    return gIpccW.va ? gIpccW.rd32(kIpccRecvIdOff) : kIpccRecvNone;
+}
+
+static inline void ipccRecvClear(uint32_t id)
+{
+    if (gIpccW.va) gIpccW.wr32(kIpccRecvClearOff, id);
+}
+
+static inline void ipccRecvEnable(uint32_t client, uint32_t sig)
+{
+    if (gIpccW.va) gIpccW.wr32(kIpccRecvEnableOff, ipccId(client, sig));
+}
+
+static inline void ipccRecvDisable(uint32_t client, uint32_t sig)
+{
+    if (gIpccW.va) gIpccW.wr32(kIpccRecvDisableOff, ipccId(client, sig));
 }
 
 static void kickAop(void *)       { kickIpcc(kIpccClientAop, kIpccSigGlink); }

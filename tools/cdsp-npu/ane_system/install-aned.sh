@@ -14,6 +14,15 @@ if [[ ! -x /usr/local/libexec/x1e-aned || ! -f "$PLIST_SRC" ]]; then
     exit 1
 fi
 plutil -lint "$PLIST_SRC"
+codesign --verify --strict /usr/local/libexec/x1e-aned
+if [[ ! -S /var/run/x1e-npud.sock ]] || ! /usr/local/bin/x1e-ane-stat | grep -E 'npud +: online .*hmx=1 '; then
+    echo "Start the matching x1e-npud and verify HMX first." >&2
+    exit 1
+fi
+if [[ -e $PLIST_DST || -e /private/var/db/x1e-ane-disabled ]]; then
+    echo 'Existing ANE installation or disable flag. Resolve it before switching services.' >&2
+    exit 1
+fi
 if [ ! -f "$DISABLED_BAK" ] && [ -f "$DISABLED_DB" ]; then
     sudo cp -p "$DISABLED_DB" "$DISABLED_BAK"
 fi
@@ -28,7 +37,9 @@ sudo launchctl bootout system/com.x1e.aned 2>/dev/null || true
 sudo cp "$PLIST_SRC" "$PLIST_DST"
 sudo chown root:wheel "$PLIST_DST"
 sudo chmod 644 "$PLIST_DST"
-sudo rm -f /private/var/db/x1e-ane-disabled
 sudo launchctl enable system/com.x1e.aned 2>/dev/null || true
 sudo launchctl bootstrap system "$PLIST_DST"
 sudo launchctl kickstart -k system/com.x1e.aned
+sleep 2
+sudo launchctl print system/com.x1e.aned | grep 'state = running'
+trap - ERR

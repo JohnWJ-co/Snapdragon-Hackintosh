@@ -64,7 +64,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 扬声器 / 麦克风 | ✅ | 四扬声器外放，内置麦克风录音 |
 | 电池 | ✅ | 电量、循环、健康度、最大容量和 PowerLog 记录。冷启动后恢复 80% 充电上限 |
 | OV02C10 前置摄像头 | ✅ | 可选驱动和 CMIO 扩展，Photo Booth 与 FaceTime 取流，物理开关控制传感器供电 |
-| Hexagon NPU | 🔧 | 实况文本 K1B `630 ms`、Super Resolution 整图卸载快 `2.4x`、Face Tracking VTCM 分块 `21.6 ms`，开启 `NM_V2_NPU_OFFLOAD=1` 时 Geekbench 7 Metal 达 **22,418** |
+| [Hexagon NPU](docs/zh-CN/npu.md) | 🔧 | 实况文本 K1B `630 ms`、Super Resolution 整图卸载快 `2.4x`、Face Tracking VTCM 分块 `21.6 ms`，开启 `NM_V2_NPU_OFFLOAD=1` 时 Geekbench 7 Metal 达 **22,418** |
 | 4K 视频硬件加速 | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解 |
 | 外接显示器（USB-C DP） | ✅ | 3 个 USB-C 口都能输出，最高 2560×1600 144 Hz；镜像或扩展桌面，60 / 120 / 144 Hz 切换，10 档 HiDPI |
 | 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |

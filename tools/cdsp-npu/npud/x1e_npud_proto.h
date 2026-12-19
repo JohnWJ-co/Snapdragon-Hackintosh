@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-#define X1E_NPUD_SOCK_PATH "/tmp/x1e-npud.sock"
+#define X1E_NPUD_SOCK_PATH "/var/run/x1e-npud.sock"
 #define X1E_NPUD_MAGIC     0x58314E44u /* "X1ND" */
 
 enum {
@@ -18,6 +18,8 @@ enum {
     X1E_NPUD_CMD_INVOKE       = 8u,
     X1E_NPUD_CMD_STATS        = 9u,
     X1E_NPUD_CMD_IMPORT_IOSURF = 10u,
+    X1E_NPUD_CMD_SURFACE_RW   = 11u,
+    X1E_NPUD_CMD_BATCH_EXEC   = 12u,
 };
 
 typedef struct __attribute__((packed, aligned(4))) {
@@ -61,6 +63,18 @@ typedef struct __attribute__((packed, aligned(4))) {
 } x1e_npud_import_iosurf_req_t;
 
 typedef struct __attribute__((packed, aligned(4))) {
+    uint32_t surface_id;
+    uint32_t is_write;
+    uint64_t offset;
+    uint64_t len;
+} x1e_npud_surface_rw_req_t;
+
+typedef struct __attribute__((packed, aligned(4))) {
+    uint64_t bytes_done;
+    uint64_t surface_cap;
+} x1e_npud_surface_rw_resp_t;
+
+typedef struct __attribute__((packed, aligned(4))) {
     uint32_t uri_len;
     uint32_t err_cap;
 } x1e_npud_mod_open_req_t;
@@ -98,6 +112,22 @@ typedef struct __attribute__((packed, aligned(4))) {
     int32_t  dsp_ret;
     uint32_t out_inline_bytes;
 } x1e_npud_invoke_resp_t;
+
+typedef struct __attribute__((packed, aligned(4))) {
+    uint32_t surface_id;
+    uint32_t arg_idx;
+    uint64_t size;          /* 0 = cross-process lookup size from kernel */
+    uint64_t reject_if_ge;  /* !=0: abort batch with -EAGAIN if aligned_size >= reject_if_ge */
+} x1e_npud_batch_surf_t;
+
+typedef struct __attribute__((packed, aligned(4))) {
+    uint32_t handle;
+    uint32_t sc;
+    uint32_t timeout_ms;
+    uint32_t n_args;
+    uint32_t n_surfs;
+    uint32_t reserved;
+} x1e_npud_batch_exec_req_t;
 
 #define X1E_NPUD_MAX_CLIENT_STATS 16u
 

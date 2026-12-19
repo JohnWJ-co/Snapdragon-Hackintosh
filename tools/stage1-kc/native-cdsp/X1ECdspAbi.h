@@ -23,6 +23,7 @@ enum {
     X1ECdspMethodPerfVote    = 7u,
     X1ECdspMethodAneDequeue  = 8u,
     X1ECdspMethodAneComplete = 9u,
+    X1ECdspMethodSurfaceRW   = 10u,
 };
 
 #define X1E_ANE_MAX_STRUCT 3584u
@@ -35,6 +36,8 @@ enum {
 
 #define X1E_CDSP_ATTR_UNSIGNED_MODULE (1u << 3)
 #define X1E_CDSP_MEM_FLAG_CONTIG      (1u << 0)
+#define X1E_CDSP_MEM_FLAG_STATIC_RO   (1u << 1)
+#define X1E_CDSP_MEM_FLAG_DSP_ONLY    (1u << 2)
 #define X1E_CDSP_IMPORT_IOSURFACE     (1u << 0)
 
 struct X1ECdspInfo {
@@ -123,6 +126,19 @@ struct X1ECdspInvokeOut {
 struct X1ECdspPerfVoteIn {
     uint32_t enable;      // 1 = boost NSP + DDR BW floor, 0 = release
     uint32_t nspLevel;    // 0 = max
+};
+
+struct X1ECdspSurfaceRWIn {
+    uint32_t surfaceId;
+    uint32_t op;          // 0 = read (IOSurface -> userVa), 1 = write (userVa -> IOSurface)
+    uint64_t offset;
+    uint64_t len;
+    uint64_t userVa;
+};
+
+struct X1ECdspSurfaceRWOut {
+    uint64_t bytesDone;
+    uint64_t surfaceCap;
 };
 
 struct X1ECdspAneDequeueIn {

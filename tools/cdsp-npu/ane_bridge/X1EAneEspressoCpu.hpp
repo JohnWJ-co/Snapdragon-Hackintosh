@@ -209,7 +209,7 @@ struct EspressoCpuPlan {
 
     size_t active_subplan_count() {
         std::lock_guard<std::mutex> lk(mu);
-        return shape_cache.size();
+        return shape_cache.size() + (plan != nullptr ? 1u : 0u);
     }
 
     ~EspressoCpuPlan() {
@@ -840,8 +840,8 @@ static inline size_t esp_align_up_4k(size_t n) {
 static inline bool esp_use_bpr64(size_t W, size_t rows, size_t raw_cap_bytes, size_t &out_bpr64) {
     out_bpr64 = ((W * 2u) + 63u) & ~63u;
     if (rows > 1u && W > 0u && ((W * 2u) % 64u) != 0u) {
-        size_t a64 = esp_align_up_4k(out_bpr64 * rows);
-        if (raw_cap_bytes >= a64) return true;
+        const size_t raw64 = out_bpr64 * rows;
+        if (raw_cap_bytes >= raw64) return true;
     }
     return false;
 }
@@ -1051,7 +1051,7 @@ static inline uint32_t resolve_espresso_width_for_surfaces(IOSurfaceRef in_srf,
 static inline bool run_espresso_cpu_surface_ids(const std::shared_ptr<EspressoCpuPlan> &ep,
                                                 const uint32_t *in_sids, size_t n_in,
                                                 const uint32_t *out_sids, size_t n_out,
-                                                const char **err_msg) {
+                                                const char **err_msg, RawOutputLayout *raw_layouts = nullptr) {
     if (err_msg) *err_msg = nullptr;
     if (!ep || !ep->ready) {
         if (err_msg) *err_msg = ep ? ep->fail_reason.c_str() : "espresso cpu plan not ready";
@@ -1140,11 +1140,15 @@ static inline bool run_espresso_cpu_surface_ids(const std::shared_ptr<EspressoCp
         } else {
             std::vector<uint8_t> bytes;
             write_esp_buf_to_raw_bytes(sp->outputs[j], out_caps[j], bytes);
-            if (!bytes.empty() && !dsp_write_iosurface_bytes(out_sids[j], bytes.data(), bytes.size())) {
+            const auto &spec = sp->outputs[j];
+            const size_t rows = size_t(spec.h) * spec.c * spec.n;
+            if (bytes.empty() || bytes.size() < rows * spec.w * 2u ||
+                !dsp_write_iosurface_bytes(out_sids[j], bytes.data(), bytes.size())) {
                 release_srfs();
                 if (err_msg) *err_msg = "espresso cpu cross-process output IOSurface write failed";
                 return false;
             }
+            if (raw_layouts) raw_layouts[j] = {size_t(spec.w), rows, bytes.size()};
         }
     }
     release_srfs();

@@ -64,7 +64,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | Speakers / microphone | ✅ | Four speakers, built-in mic recording |
 | Battery | ✅ | Charge, cycles, health, maximum capacity and PowerLog records. The 80% charge limit returned after a cold boot |
 | OV02C10 front camera | ✅ | Optional driver and CMIO extension. Photo Booth and FaceTime received frames. The shutter controls sensor power |
-| Hexagon NPU | 🔧 | Live Text K1B `630 ms`, Super Resolution whole-graph offload `2.4x` faster, Face Tracking VTCM tiling `21.6 ms`, opt-in Metal offload `22,418` (`NM_V2_NPU_OFFLOAD=1`) |
+| [Hexagon NPU](docs/en/npu.md) | 🔧 | Live Text K1B `630 ms`, Super Resolution whole-graph offload `2.4x` faster, Face Tracking VTCM tiling `21.6 ms`, opt-in Metal offload `22,418` (`NM_V2_NPU_OFFLOAD=1`) |
 | 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
 | External display (USB-C DP) | ✅ | All 3 USB-C ports, up to 2560×1600 144 Hz; mirror or extend, 60 / 120 / 144 Hz switching, 10 HiDPI scales |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |

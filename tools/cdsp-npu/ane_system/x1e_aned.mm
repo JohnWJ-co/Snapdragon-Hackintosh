@@ -123,8 +123,24 @@ static inline bool is_multiproc_npu(const DaemonProgram &p) {
     return p.npu_plan && p.npu_plan->supported && !p.npu_plan->procs.empty();
 }
 
+/* Lazy per-proc loading produces a sparse CpuMilProgram where only requested procs are loaded.
+ * Never let a sparse cpu_plan shadow npu_plan metadata, proc maps, or I/O counts. */
+static inline bool cpu_plan_is_complete(const std::shared_ptr<x1e_ane::CpuMilProgram> &cp) {
+    if (!cp || !cp->valid || cp->procs.empty()) return false;
+    for (const auto &p : cp->procs) {
+        if (!p.loaded) return false;
+    }
+    return true;
+}
+
+static std::mutex &g_cpuPlanMutateMu() {
+    static std::mutex *m = new std::mutex();
+    return *m;
+}
+
 static inline std::string proc_gate_key(const DaemonProgram &p, uint32_t procIdx) {
-    if (p.cpu_plan && procIdx < p.cpu_plan->procs.size() && !p.cpu_plan->procs[procIdx].name.empty()) {
+    if (p.cpu_plan && procIdx < p.cpu_plan->procs.size() &&
+        p.cpu_plan->procs[procIdx].loaded && !p.cpu_plan->procs[procIdx].name.empty()) {
         return p.model_hash + "#" + p.cpu_plan->procs[procIdx].name;
     }
     if (p.npu_plan && procIdx < p.npu_plan->procs.size() && !p.npu_plan->procs[procIdx].name.empty()) {
@@ -453,6 +469,33 @@ static GateDecision parse_gate_state(const std::string &s) {
     return GateDecision::PROBING;
 }
 
+/* NPU runtime errors caused by DSP/npud availability or buffer pressure rather
+ * than by the model's numerics. They must never be persisted as DEMOTED_CPU:
+ * the runtime fingerprint only changes with skel/compiler updates, so a
+ * persisted demotion from a transient DSP outage would keep the model on CPU
+ * across reboots (seen 2026-12-17 on cr_td: "alloc staging input buf failed").
+ * Deterministic failures (EXEC_GRAPH execution error, layout/capacity
+ * mismatches, numeric compare failures) keep the original demotion behaviour. */
+static bool is_transient_npu_error(const std::string &err) {
+    static const char *const kTransient[] = {
+        "alloc staging input buf failed",
+        "alloc staging output buf failed",
+        "alloc NPU procedure buffers failed",
+        "dsp re-prepare failed",
+        "npu output snapshot failed",
+        "cpu output snapshot failed",
+        "cross-process input IOSurface read failed",
+        "cross-process output IOSurface write failed",
+        "cross-process output IOSurface size query failed",
+        "cross-process multi-input IOSurfaceLookup unavailable",
+        "cross-process multi-output IOSurfaceLookup unavailable",
+    };
+    for (const char *t : kTransient) {
+        if (err == t) return true;
+    }
+    return false;
+}
+
 static std::string fnv1a_hex(const void *data, size_t len) {
     uint64_t h = 14695981039346656037ULL;
     const uint8_t *b = static_cast<const uint8_t *>(data);
@@ -484,10 +527,16 @@ static std::string current_runtime_fingerprint() {
     static std::mutex fpMu;
     static struct stat st0{}, st1{};
     static std::string cachedFp;
+    static uint64_t lastCheckMs = 0u;
+    const uint64_t nowMs = steady_now_ms();
+    std::lock_guard<std::mutex> lk(fpMu);
+    if (!cachedFp.empty() && nowMs >= lastCheckMs && (nowMs - lastCheckMs) < 2000u) {
+        return cachedFp;
+    }
+    lastCheckMs = nowMs;
     struct stat cur0{}, cur1{};
     (void)stat(kSkelPrimaryPath, &cur0);
     (void)stat(kSkelSecondaryPath, &cur1);
-    std::lock_guard<std::mutex> lk(fpMu);
     if (!cachedFp.empty() &&
         cur0.st_size == st0.st_size && cur0.st_mtimespec.tv_sec == st0.st_mtimespec.tv_sec &&
         cur0.st_mtimespec.tv_nsec == st0.st_mtimespec.tv_nsec &&
@@ -643,7 +692,7 @@ static GateEntry gate_lookup(const std::string &hash, const std::string &expecte
     const bool isEspEntry = (hash.compare(0u, 4u, "esp_") == 0);
     const bool needInv = (it->second.runtime_fp != curFp) &&
                          (it->second.state == GateDecision::PROMOTED_NPU ||
-                          (isEspEntry && it->second.state == GateDecision::DEMOTED_CPU));
+                          it->second.state == GateDecision::DEMOTED_CPU);
     if (needInv) {
         int lfd = open("/var/db/x1e-ane/gate_status.lock", O_CREAT | O_RDWR, 0644);
         if (lfd >= 0) flock(lfd, LOCK_EX);
@@ -651,7 +700,7 @@ static GateEntry gate_lookup(const std::string &hash, const std::string &expecte
         it = gc.map.find(hash);
         if (it != gc.map.end() && it->second.runtime_fp != curFp &&
             (it->second.state == GateDecision::PROMOTED_NPU ||
-             (isEspEntry && it->second.state == GateDecision::DEMOTED_CPU))) {
+             it->second.state == GateDecision::DEMOTED_CPU)) {
             std::string oldFp = it->second.runtime_fp.empty() ? "legacy" : it->second.runtime_fp;
             const char *oldSt = gate_state_str(it->second.state);
             std::string reason = std::string("invalidated ") + oldSt + " due to runtime/compiler change: " + oldFp + " -> " + curFp;
@@ -666,6 +715,30 @@ static GateEntry gate_lookup(const std::string &hash, const std::string &expecte
             write_gate_map_unlocked(gc.map);
             fprintf(stderr, "[x1e-aned] gate INVALIDATED (%s -> PROBING) hash=%s (%s)\n",
                     oldSt, hash.c_str(), reason.c_str());
+        }
+        if (lfd >= 0) { flock(lfd, LOCK_UN); close(lfd); }
+        return (it != gc.map.end()) ? it->second : def;
+    }
+    /* Heal demotions written by older builds for transient DSP errors. The
+     * entry goes back to PROBING with pass_cnt=0, so it still needs
+     * kRequiredProbePasses measured DualProbe passes before NpuOnly. */
+    if (it->second.state == GateDecision::DEMOTED_CPU && it->second.pass_cnt == 0u &&
+        is_transient_npu_error(it->second.note)) {
+        int lfd = open("/var/db/x1e-ane/gate_status.lock", O_CREAT | O_RDWR, 0644);
+        if (lfd >= 0) flock(lfd, LOCK_EX);
+        gc.map = read_gate_map_unlocked();
+        it = gc.map.find(hash);
+        if (it != gc.map.end() && it->second.state == GateDecision::DEMOTED_CPU &&
+            it->second.pass_cnt == 0u && is_transient_npu_error(it->second.note)) {
+            std::string reason = "re-probe after transient NPU error: " + it->second.note;
+            gate_append_history_unlocked("RECOVERED_TRANSIENT_DEMOTION", hash, "DEMOTED_CPU", "PROBING",
+                                         it->second.runtime_fp, 0u, 0.0, reason);
+            it->second.state = GateDecision::PROBING;
+            it->second.last_min_cos = 0.0;
+            it->second.note = reason;
+            write_gate_map_unlocked(gc.map);
+            fprintf(stderr, "[x1e-aned] gate RECOVERED (DEMOTED_CPU -> PROBING) hash=%s (%s)\n",
+                    hash.c_str(), reason.c_str());
         }
         if (lfd >= 0) { flock(lfd, LOCK_UN); close(lfd); }
         return (it != gc.map.end()) ? it->second : def;
@@ -715,6 +788,101 @@ static void gate_upsert(const GateEntry &entry) {
     if (lfd >= 0) { flock(lfd, LOCK_UN); close(lfd); }
 }
 
+static void gate_append_history_locked(const std::string &event, const std::string &hash,
+                                       const GateEntry &cur, const std::string &note) {
+    auto &gc = g_gate_cache();
+    std::lock_guard<std::mutex> gclk(gc.mu);
+    int lfd = open("/var/db/x1e-ane/gate_status.lock", O_CREAT | O_RDWR, 0644);
+    if (lfd >= 0) flock(lfd, LOCK_EX);
+    const char *st = gate_state_str(cur.state);
+    gate_append_history_unlocked(event, hash, st, st, cur.runtime_fp, cur.pass_cnt, cur.last_min_cos, note);
+    if (lfd >= 0) { flock(lfd, LOCK_UN); close(lfd); }
+}
+
+/* In-memory backoff for transient NPU runtime errors (never persisted). While a
+ * key is backing off, requests are served by the CPU reference without touching
+ * the gate state; once the window expires the next request tries the NPU again
+ * in its normal mode. Window: 2 s doubling per consecutive failure, capped at
+ * 300 s. A process restart clears it. */
+struct NpuBackoffEntry {
+    uint32_t fails = 0u;
+    std::chrono::steady_clock::time_point retry_at{};
+};
+
+struct NpuBackoffTable {
+    std::mutex mu;
+    std::unordered_map<std::string, NpuBackoffEntry> map;
+    std::atomic<uint32_t> active{0u};
+};
+
+static NpuBackoffTable &g_npu_backoff() {
+    static NpuBackoffTable *t = new NpuBackoffTable();
+    return *t;
+}
+
+static bool npu_backoff_active(const std::string &key) {
+    auto &t = g_npu_backoff();
+    if (t.active.load(std::memory_order_relaxed) == 0u) return false;
+    std::lock_guard<std::mutex> lk(t.mu);
+    auto it = t.map.find(key);
+    return it != t.map.end() && std::chrono::steady_clock::now() < it->second.retry_at;
+}
+
+static void npu_backoff_note_failure(const std::string &key, const GateEntry &cur, const std::string &err) {
+    auto &t = g_npu_backoff();
+    uint32_t fails = 0u;
+    uint32_t delay_s = 0u;
+    {
+        std::lock_guard<std::mutex> lk(t.mu);
+        auto ins = t.map.emplace(key, NpuBackoffEntry{});
+        if (ins.second) t.active.fetch_add(1u, std::memory_order_relaxed);
+        NpuBackoffEntry &e = ins.first->second;
+        e.fails += 1u;
+        fails = e.fails;
+        delay_s = (e.fails >= 9u) ? 300u : std::min<uint32_t>(300u, 2u << (e.fails - 1u));
+        e.retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(delay_s);
+    }
+    fprintf(stderr, "[x1e-aned] transient NPU error key=%s err=%s fails=%u retry_in=%us (gate %s unchanged)\n",
+            key.c_str(), err.c_str(), fails, delay_s, gate_state_str(cur.state));
+    char note[256];
+    snprintf(note, sizeof(note), "%s|fails=%u|retry_in=%us", err.c_str(), fails, delay_s);
+    gate_append_history_locked("TRANSIENT_NPU_FAIL", key, cur, note);
+}
+
+static void npu_backoff_clear(const std::string &key, const GateEntry &cur) {
+    auto &t = g_npu_backoff();
+    if (t.active.load(std::memory_order_relaxed) == 0u) return;
+    uint32_t fails = 0u;
+    {
+        std::lock_guard<std::mutex> lk(t.mu);
+        auto it = t.map.find(key);
+        if (it == t.map.end()) return;
+        fails = it->second.fails;
+        t.map.erase(it);
+        t.active.fetch_sub(1u, std::memory_order_relaxed);
+    }
+    fprintf(stderr, "[x1e-aned] NPU recovered key=%s after %u transient failure(s)\n", key.c_str(), fails);
+    gate_append_history_locked("TRANSIENT_NPU_RECOVERED", key, cur, "fails=" + std::to_string(fails));
+}
+
+/* Test hook: X1E_ANE_INJECT_TRANSIENT_NPU_ERR=<n> makes the first n NPU runs of
+ * this process fail with "alloc staging input buf failed" before touching the
+ * DSP. Only read from the environment; production launchd plists do not set it. */
+static bool npu_inject_transient_error() {
+    static std::atomic<int> remaining{[] {
+        const char *v = getenv("X1E_ANE_INJECT_TRANSIENT_NPU_ERR");
+        return v ? atoi(v) : 0;
+    }()};
+    int cur = remaining.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (remaining.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {
+            fprintf(stderr, "[x1e-aned] INJECTED transient NPU error (%d left)\n", cur - 1);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Raw byte image of an output surface (in-process lookup when possible, else the DSP byte bridge). */
 static bool snapshot_surface_bytes(uint32_t sid, std::vector<uint8_t> &out) {
     out.clear();
@@ -735,8 +903,33 @@ static bool snapshot_surface_bytes(uint32_t sid, std::vector<uint8_t> &out) {
 static x1e_ane::CompareSummary compare_surface_bytes(
     const std::vector<std::vector<uint8_t>> &npu_raw,
     const std::vector<std::vector<uint8_t>> &cpu_raw,
-    const std::vector<x1e_ane::CompareTensorSpec> &specs) {
-    return x1e_ane::compare_surface_bytes_strict(npu_raw, cpu_raw, specs);
+    const std::vector<x1e_ane::CompareTensorSpec> &specs,
+    bool allow_whitelisted_hdr = false) {
+    return x1e_ane::compare_surface_bytes_strict(npu_raw, cpu_raw, specs, allow_whitelisted_hdr);
+}
+
+static bool is_l0b1_hdr_whitelisted(const std::string &gateKey, const std::string &urlStr) {
+    /* L0b-1 validated production whitelist:
+     * - subject_lifting_gen1_rev5 seg0 (esp_a234f72e3a31f82e): IoU >= 0.9996 vs CPU, >= 0.9973 vs M1 Max */
+    if (gateKey == "esp_a234f72e3a31f82e") return true;
+    /* - VisionKit cr_td (x1e_24d1c2937c5aa630.mil): region_score HDR peak~4.98, plan=v16 max_abs=0.071 (1.42% peak <= 0.02*peak), OCR 0 diff */
+    if (urlStr.find("x1e_24d1c2937c5aa630.mil") != std::string::npos) return true;
+    /* - Vision Animals anodv4_drop6_fp16 (esp_07d3178eea035060): P3bbox_reg HDR peak~34.72, cos=0.9999992, rel_l2=0.00135, max_abs=0.1055 (0.304% peak <= 0.02*peak) */
+    if (gateKey == "esp_07d3178eea035060") return true;
+    const char *env = getenv("X1E_ANE_L0B1_WHITELIST");
+    if (!env || !*env) return false;
+    std::string list(env);
+    size_t start = 0u;
+    while (start <= list.size()) {
+        size_t comma = list.find(',', start);
+        std::string tok = (comma == std::string::npos) ? list.substr(start) : list.substr(start, comma - start);
+        if (!tok.empty() && (gateKey == tok || (!urlStr.empty() && urlStr.find(tok) != std::string::npos))) {
+            return true;
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1u;
+    }
+    return false;
 }
 
 static uint64_t sample_surface_input_sig(uint32_t sid) {
@@ -982,7 +1175,7 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
         if (outS) topOutSyms = outS;
         nameToId[@"main"] = @0;
         nameToId[@"main_ane"] = @0;
-    } else if (prog.cpu_plan && prog.cpu_plan->valid) {
+    } else if (cpu_plan_is_complete(prog.cpu_plan)) {
         for (size_t pi = 0; pi < prog.cpu_plan->procs.size(); ++pi) {
             const auto &cp = prog.cpu_plan->procs[pi];
             std::vector<std::string> inNames, outNames;
@@ -1016,6 +1209,26 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
             }
             if (!sp.name.empty()) nameToId[[NSString stringWithUTF8String:sp.name.c_str()]] = @(pi);
             for (const auto &al : sp.aliases) {
+                if (!al.empty()) nameToId[[NSString stringWithUTF8String:al.c_str()]] = @(pi);
+            }
+            nameToId[[NSString stringWithFormat:@"%zu@", pi]] = @(pi);
+        }
+        if (!nameToId[@"main"] && procsArr.count > 0) nameToId[@"main"] = @0;
+        if (!nameToId[@"main_ane"] && procsArr.count > 0) nameToId[@"main_ane"] = @0;
+    } else if (prog.cpu_plan && prog.cpu_plan->valid) {
+        for (size_t pi = 0; pi < prog.cpu_plan->procs.size(); ++pi) {
+            const auto &cp = prog.cpu_plan->procs[pi];
+            std::vector<std::string> inNames, outNames;
+            for (const auto &ps : cp.inputs) inNames.push_back(ps.name);
+            for (const auto &rn : cp.return_names) outNames.push_back(rn);
+            NSMutableArray *inS = nil, *outS = nil;
+            [procsArr addObject:make_proc_dict((uint32_t)pi, inNames, outNames, &inS, &outS)];
+            if (pi == 0u) {
+                if (inS) topInSyms = inS;
+                if (outS) topOutSyms = outS;
+            }
+            if (!cp.name.empty()) nameToId[[NSString stringWithUTF8String:cp.name.c_str()]] = @(pi);
+            for (const auto &al : cp.aliases) {
                 if (!al.empty()) nameToId[[NSString stringWithUTF8String:al.c_str()]] = @(pi);
             }
             nameToId[[NSString stringWithFormat:@"%zu@", pi]] = @(pi);
@@ -1125,12 +1338,12 @@ static void select_mode_from_gate(const std::shared_ptr<DaemonProgram> &prog, bo
         }
         return;
     }
-    const bool hasCpu = (prog->cpu_plan && prog->cpu_plan->valid);
+    const bool hasCpu = cpu_plan_is_complete(prog->cpu_plan);
     const bool hasLazyCpuUrl = !prog->url_str.empty();
     const bool canRefCpu = hasCpu || hasLazyCpuUrl;
     const bool npuSupported = (prog->npu_plan && prog->npu_plan->supported);
     if (!npuSupported) {
-        if (hasCpu) prog->mode = BackendMode::CpuMil;
+        if (prog->cpu_plan && prog->cpu_plan->valid) prog->mode = BackendMode::CpuMil;
         return;
     }
     if (prog->model_hash.empty()) {
@@ -1439,6 +1652,17 @@ static void release_handles_for_connection(uint64_t connId) {
     }
 }
 
+static void purge_all_malloc_zones() {
+    malloc_zone_pressure_relief(nullptr, 0);
+    vm_address_t *zones = nullptr;
+    unsigned int count = 0u;
+    if (malloc_get_all_zones(mach_task_self(), nullptr, &zones, &count) == KERN_SUCCESS && zones) {
+        for (unsigned int i = 0u; i < count; ++i) {
+            if (zones[i]) malloc_zone_pressure_relief(reinterpret_cast<malloc_zone_t *>(zones[i]), 0);
+        }
+    }
+}
+
 static uint64_t current_connection_id() {
     NSXPCConnection *conn = [NSXPCConnection currentConnection];
     if (!conn) return 0ULL;
@@ -1482,7 +1706,7 @@ static void write_memstats_snapshot(const char *tag) {
             }
         }
     }
-    FILE *fp = fopen("/tmp/x1e-aned.memstats.tmp", "w");
+    FILE *fp = fopen("/var/run/x1e-aned.memstats.tmp", "w");
     if (fp) {
         fprintf(fp,
                 "tag=%s\npid=%d\nrss_mib=%.2f\nphys_mib=%.2f\npeak_mib=%.2f\nfd_count=%d\n"
@@ -1496,7 +1720,7 @@ static void write_memstats_snapshot(const char *tag) {
                 cpu_cnt, esp_cnt, esp_sub_cnt,
                 (unsigned long long)g_reclaimEvictions.load(std::memory_order_relaxed));
         fclose(fp);
-        rename("/tmp/x1e-aned.memstats.tmp", "/tmp/x1e-aned.memstats");
+        rename("/var/run/x1e-aned.memstats.tmp", "/var/run/x1e-aned.memstats");
     }
 }
 
@@ -1535,7 +1759,7 @@ static void memory_reaper_loop() {
             }
         }
 
-        if (safeIdleReclaim) {
+        if (safeIdleReclaim && (now - lastAct) >= 120000ULL) {
             std::lock_guard<std::mutex> lk(g_programs().mu);
             for (auto &kv : g_programs().map) {
                 auto &prog = kv.second;
@@ -1548,6 +1772,9 @@ static void memory_reaper_loop() {
                     npusToRelease.push_back(prog->npu_plan);
                     prog->npu_resident = false;
                     didFree = true;
+                }
+                if (prog->esp_plan && prog->esp_plan->active_subplan_count() > 0u) {
+                    espsToEvict.push_back(prog->esp_plan);
                 }
             }
         }
@@ -1563,17 +1790,20 @@ static void memory_reaper_loop() {
                 if ((ageMs >= 12000ULL || safeIdleReclaim) && e.esp_plan && e.esp_plan->active_subplan_count() > 0u) {
                     espsToEvict.push_back(e.esp_plan);
                 }
-                if ((!inUse && ageMs >= 12000ULL) || (safeIdleReclaim && ageMs >= 12000ULL)) {
+                if ((!inUse && ageMs >= 120000ULL) || (safeIdleReclaim && ageMs >= 120000ULL)) {
                     if (e.cpu_plan) {
                         e.cpu_plan.reset();
                         didFree = true;
                     }
                 }
-                if ((daemonIdle && safeIdleReclaim && ageMs >= 18000ULL) ||
-                    (!inUse && daemonIdle && ageMs >= 20000ULL)) {
+                if ((daemonIdle && safeIdleReclaim && ageMs >= 12000ULL) ||
+                    (!inUse && daemonIdle && ageMs >= 15000ULL)) {
                     if (e.npu_prepared) {
                         npusToRelease.push_back(e.npu_prepared);
                         e.npu_prepared.reset();
+                        didFree = true;
+                    }
+                    if (e.esp_dyn_prepared) {
                         e.esp_dyn_prepared.reset();
                         didFree = true;
                     }
@@ -1605,6 +1835,7 @@ static void memory_reaper_loop() {
             ep->evict_idle_plans();
             didFree = true;
         }
+        espsToEvict.clear();
         if (daemonIdle) {
             size_t totalSubplans = 0u;
             {
@@ -1626,9 +1857,12 @@ static void memory_reaper_loop() {
                 st.release_plan_bufs(*np);
             }
         }
+        npusToRelease.clear();
         if (didFree) {
             g_reclaimEvictions.fetch_add(1u, std::memory_order_relaxed);
-            malloc_zone_pressure_relief(nullptr, 0);
+            purge_all_malloc_zones();
+        } else if (daemonIdle && safeIdleReclaim) {
+            purge_all_malloc_zones();
         }
         write_memstats_snapshot(didFree ? "reclaimed" : "tick");
     }
@@ -1689,12 +1923,15 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
     } else if (prog.npu_plan && prog.npu_plan->supported && prog.npu_plan->procs.empty()) {
         nIn = (uint32_t)prog.npu_plan->inputs.size();
         nOut = (uint32_t)prog.npu_plan->outputs.size();
-    } else if (prog.cpu_plan && prog.cpu_plan->valid && !prog.cpu_plan->procs.empty()) {
+    } else if (cpu_plan_is_complete(prog.cpu_plan)) {
         nIn = (uint32_t)prog.cpu_plan->procs[0].inputs.size();
         nOut = (uint32_t)prog.cpu_plan->procs[0].return_names.size();
     } else if (prog.npu_plan && prog.npu_plan->supported && !prog.npu_plan->procs.empty()) {
         nIn = (uint32_t)prog.npu_plan->procs[0].inputs.size();
         nOut = (uint32_t)prog.npu_plan->procs[0].outputs.size();
+    } else if (prog.cpu_plan && prog.cpu_plan->valid && !prog.cpu_plan->procs.empty()) {
+        nIn = (uint32_t)prog.cpu_plan->procs[0].inputs.size();
+        nOut = (uint32_t)prog.cpu_plan->procs[0].return_names.size();
     } else {
         nIn = 0u;
         nOut = 0u;
@@ -2067,8 +2304,13 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
             const uint32_t *surfIds = reinterpret_cast<const uint32_t *>(req.structIn + 0x024);
             const uint32_t *symIds = reinterpret_cast<const uint32_t *>(req.structIn + 0x420);
 
-            std::vector<uint32_t> orderedIn(numInputs, 0u);
-            std::vector<uint32_t> orderedOut(numOutputs, 0u);
+            uint32_t orderedInBuf[16] = {};
+            uint32_t orderedOutBuf[16] = {};
+            std::vector<uint32_t> orderedInVec, orderedOutVec;
+            uint32_t *orderedIn = orderedInBuf;
+            uint32_t *orderedOut = orderedOutBuf;
+            if (numInputs > 16u) { orderedInVec.assign(numInputs, 0u); orderedIn = orderedInVec.data(); }
+            if (numOutputs > 16u) { orderedOutVec.assign(numOutputs, 0u); orderedOut = orderedOutVec.data(); }
             for (uint32_t i = 0u; i < numInputs; ++i) {
                 uint32_t idx = symIds[i];
                 uint32_t slot = (idx < numInputs && orderedIn[idx] == 0u) ? idx : i;
@@ -2088,6 +2330,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
             reqProc = procIdx;
 
             auto ensure_cpu_mil_proc = [&](uint32_t targetIdx, const std::string *targetName) -> bool {
+                std::lock_guard<std::mutex> cmk(g_cpuPlanMutateMu());
                 if (prog->cpu_plan && prog->cpu_plan->valid &&
                     targetIdx < prog->cpu_plan->procs.size() &&
                     prog->cpu_plan->procs[targetIdx].loaded) {
@@ -2095,9 +2338,18 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 }
                 if (prog->url_str.empty()) return false;
                 NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:prog->url_str.c_str()]];
-                return x1e_ane::ensure_cpu_mil_proc_loaded(u, prog->cpu_plan, targetIdx, targetName);
+                bool okLoad = x1e_ane::ensure_cpu_mil_proc_loaded(u, prog->cpu_plan, targetIdx, targetName);
+                if (okLoad && prog->cpu_plan && !prog->cache_id.empty()) {
+                    std::lock_guard<std::mutex> lk(g_cache().mu);
+                    auto cit = g_cache().byId.find(prog->cache_id);
+                    if (cit != g_cache().byId.end() && !cit->second.cpu_plan) {
+                        cit->second.cpu_plan = prog->cpu_plan;
+                    }
+                }
+                return okLoad;
             };
             auto release_unused_cpu_mil_proc = [&](uint32_t targetIdx) {
+                std::lock_guard<std::mutex> cmk(g_cpuPlanMutateMu());
                 if (!prog->cpu_plan || targetIdx >= prog->cpu_plan->procs.size()) return;
                 prog->cpu_plan->procs[targetIdx].release_resources();
                 bool anyLoaded = false;
@@ -2117,8 +2369,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     fprintf(stderr, "[x1e-aned] req [%s] handle=0x%llx proc=%u in=%u out=%u\n",
                             reqMode, (unsigned long long)progHandle, procIdx, numInputs, numOutputs);
                 }
-                ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn.data(), numInputs,
-                                                            orderedOut.data(), numOutputs, &errMsg);
+                ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
+                                                            orderedOut, numOutputs, &errMsg);
             } else if (!isEsp && ((!isMulti && (prog->mode == BackendMode::CpuMil || procIdx != 0u)) ||
                                   (isMulti && !mappedNpu))) {
                 std::lock_guard<std::mutex> plk(prog->mu);
@@ -2135,8 +2387,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     errMsg = "cpu mil lazy load failed";
                     ok = false;
                 } else {
-                    ok = x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, effProc, orderedIn.data(), numInputs,
-                                                           orderedOut.data(), numOutputs, nullptr, &errMsg);
+                    ok = x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, effProc, orderedIn, numInputs,
+                                                           orderedOut, numOutputs, nullptr, &errMsg);
                 }
             } else {
                 std::lock_guard<std::mutex> plk(prog->mu);
@@ -2152,16 +2404,16 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                         fprintf(stderr, "[x1e-aned] esp ambiguous layout proc=%u -> EspressoCpu hash=%s\n",
                                 procIdx, prog->model_hash.c_str());
                         reqMode = "EspressoCpu";
-                        ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn.data(), numInputs,
-                                                                    orderedOut.data(), numOutputs, &errMsg);
+                        ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
+                                                                    orderedOut, numOutputs, &errMsg);
                         goto req_finish;
                     }
                     std::string derr;
                     int dpIdx = x1e_ane::ensure_espresso_proc_for_width(prog->esp_dyn, *prog->npu_plan, detectedDynW, derr);
                     if (dpIdx < 0) {
                         reqMode = "EspressoCpu";
-                        ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn.data(), numInputs,
-                                                                    orderedOut.data(), numOutputs, &errMsg);
+                        ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
+                                                                    orderedOut, numOutputs, &errMsg);
                         goto req_finish;
                     }
                     npuProcIdx = static_cast<uint32_t>(dpIdx);
@@ -2198,17 +2450,17 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                             reqMode, (unsigned long long)progHandle, procIdx, npuProcIdx, gateKey.c_str(), numInputs, numOutputs);
                 }
 
-                auto run_cpu_ref = [&]() -> bool {
+                auto run_cpu_ref = [&](x1e_ane::RawOutputLayout *layouts = nullptr) -> bool {
                     if (isEsp) {
-                        return x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn.data(), numInputs,
-                                                                     orderedOut.data(), numOutputs, &errMsg);
+                        return x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
+                                                                     orderedOut, numOutputs, &errMsg, layouts);
                     }
                     if (!ensure_cpu_mil_proc(cpuProcIdx, cpuProcName)) {
                         errMsg = "cpu mil lazy load failed";
                         return false;
                     }
-                    return x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, cpuProcIdx, orderedIn.data(), numInputs,
-                                                            orderedOut.data(), numOutputs, nullptr, &errMsg);
+                    return x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, cpuProcIdx, orderedIn, numInputs,
+                                                            orderedOut, numOutputs, nullptr, &errMsg);
                 };
 
                 auto ensure_dsp_ready = [&]() -> bool {
@@ -2230,22 +2482,39 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     return true;
                 };
 
-                if (activeMode == BackendMode::CpuMil || activeMode == BackendMode::EspressoCpu) {
+                /* Transient NPU error backoff: serve from CPU, leave the gate state alone. */
+                const bool npuBackoffCpu = cpuValid &&
+                    (activeMode == BackendMode::NpuOnly || activeMode == BackendMode::DualProbe) &&
+                    npu_backoff_active(gateKey);
+                if (npuBackoffCpu) reqMode = backend_mode_name(cpuFallbackMode);
+
+                if (npuBackoffCpu || activeMode == BackendMode::CpuMil || activeMode == BackendMode::EspressoCpu) {
                     ok = run_cpu_ref();
                 } else if (activeMode == BackendMode::NpuOnly) {
-                    ok = ensure_dsp_ready() &&
-                         x1e_ane::run_plan_with_surface_ids(prog->npu_plan, orderedIn.data(), numInputs,
-                                                            orderedOut.data(), numOutputs,
-                                                            &copyBytes, &errMsg, npuProcIdx);
-                    if (!ok && cpuValid) {
+                    if (npu_inject_transient_error()) {
+                        errMsg = "alloc staging input buf failed";
+                        ok = false;
+                    } else {
+                        ok = ensure_dsp_ready() &&
+                             x1e_ane::run_plan_with_surface_ids(prog->npu_plan, orderedIn, numInputs,
+                                                                orderedOut, numOutputs,
+                                                                &copyBytes, &errMsg, npuProcIdx);
+                    }
+                    if (ok) {
+                        npu_backoff_clear(gateKey, latest);
+                    } else if (cpuValid) {
                         const char *npuFail = errMsg ? errMsg : "npu eval failed";
                         fprintf(stderr, "[x1e-aned] NPU runtime fallback to CPU key=%s err=%s\n",
                                 gateKey.c_str(), npuFail);
                         ok = run_cpu_ref();
-                        activeMode = cpuFallbackMode;
                         reqMode = backend_mode_name(cpuFallbackMode);
-                        GateEntry ge{gateKey, GateDecision::DEMOTED_CPU, 0u, 0.0, npuFail, curFp};
-                        gate_upsert(ge);
+                        if (is_transient_npu_error(npuFail)) {
+                            npu_backoff_note_failure(gateKey, latest, npuFail);
+                        } else {
+                            activeMode = cpuFallbackMode;
+                            GateEntry ge{gateKey, GateDecision::DEMOTED_CPU, 0u, 0.0, npuFail, curFp};
+                            gate_upsert(ge);
+                        }
                     }
                 } else {
                     /* DualProbe: ensure lazy CPU proc exists before running; never promote without CPU ref */
@@ -2258,10 +2527,13 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     const uint64_t reqId = g_reqSeq.fetch_add(1u, std::memory_order_relaxed);
                     const uint64_t inSig = isEsp ? sample_surface_input_sig(orderedIn[0]) : 0u;
                     const char *npuErr = nullptr;
-                    bool npuOk = ensure_dsp_ready() &&
-                                 x1e_ane::run_plan_with_surface_ids(prog->npu_plan, orderedIn.data(), numInputs,
-                                                                    orderedOut.data(), numOutputs,
-                                                                    &copyBytes, &npuErr, npuProcIdx);
+                    std::vector<x1e_ane::RawOutputLayout> npuLayouts(isEsp ? numOutputs : 0);
+                    std::vector<x1e_ane::RawOutputLayout> cpuLayouts(isEsp ? numOutputs : 0);
+                    if (npu_inject_transient_error()) npuErr = "alloc staging input buf failed";
+                    bool npuOk = !npuErr && ensure_dsp_ready() &&
+                                 x1e_ane::run_plan_with_surface_ids(prog->npu_plan, orderedIn, numInputs,
+                                                                    orderedOut, numOutputs,
+                                                                    &copyBytes, &npuErr, npuProcIdx, isEsp ? npuLayouts.data() : nullptr);
                     if (!npuOk && !npuErr) npuErr = errMsg;
                     std::vector<std::vector<uint8_t>> npuRaw;
                     if (npuOk) {
@@ -2279,7 +2551,12 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                         }
                     }
 
-                    ok = run_cpu_ref();
+                    if (npuOk) npu_backoff_clear(gateKey, latest);
+                    ok = run_cpu_ref(isEsp ? cpuLayouts.data() : nullptr);
+                    if (!ok) {
+                        fprintf(stderr, "[x1e-aned] DualProbe CPU ref FAILED key=%s npuOk=%d err=%s\n",
+                                gateKey.c_str(), npuOk ? 1 : 0, errMsg ? errMsg : "(null)");
+                    }
                     if (ok) {
                         x1e_ane::CompareSummary cmp;
                         cmp.min_cos = 0.0;
@@ -2310,9 +2587,35 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                         uint32_t lw = (od.shape.size() >= 2u) ? od.shape.back() : 0u;
                                         uint32_t lrows = (lw > 0u) ? (od.elms / lw) : 0u;
                                         bool isF32 = (od.dtype == "fp32" || od.dtype == "float32");
-                                        specs.push_back({od.elms, lw, lrows, isF32});
+                                        uint32_t rowStride = 0u;
+                                        if (lw > 0u && lrows > 1u) {
+                                            const size_t rowBytes = static_cast<size_t>(lw) * (isF32 ? 4u : 2u);
+                                            if (isEsp && (npuLayouts[j].bytes || cpuLayouts[j].bytes)) {
+                                                const auto &npu = npuLayouts[j];
+                                                const auto &cpu = cpuLayouts[j];
+                                                if (isF32 || npu.width != lw || cpu.width != lw || npu.rows != lrows ||
+                                                    cpu.rows != lrows || npu.bytes != cpu.bytes || npu.bytes % lrows ||
+                                                    npu.bytes / lrows > UINT32_MAX) {
+                                                    cmp.note = "raw output layout mismatch out=" + std::to_string(j);
+                                                    break;
+                                                }
+                                                rowStride = static_cast<uint32_t>(npu.bytes / lrows);
+                                            } else if (IOSurfaceRef outSrf = IOSurfaceLookup(orderedOut[j])) {
+                                                const size_t bpr = IOSurfaceGetBytesPerRow(outSrf);
+                                                const size_t w = IOSurfaceGetWidth(outSrf);
+                                                const size_t h = IOSurfaceGetHeight(outSrf);
+                                                CFRelease(outSrf);
+                                                if (w == lw && h >= lrows && bpr >= rowBytes && bpr <= UINT32_MAX) {
+                                                    rowStride = static_cast<uint32_t>(bpr);
+                                                }
+                                            }
+                                        }
+                                        specs.push_back({od.elms, lw, lrows, isF32, rowStride});
                                     }
-                                    cmp = compare_surface_bytes(npuRaw, cpuRaw, specs);
+                                    if (specs.size() == numOutputs) {
+                                        const bool allowHdr = is_l0b1_hdr_whitelisted(gateKey, prog->url_str);
+                                        cmp = compare_surface_bytes(npuRaw, cpuRaw, specs, allowHdr);
+                                    }
                                 } else {
                                     cmp.ok = false;
                                     cmp.note = "output descriptor count mismatch";
@@ -2344,7 +2647,11 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                     cmp.worst_norm_ratio, (unsigned long long)copyBytes, cmp.note.c_str());
                         }
 
-                        if (cmp.ok) {
+                        if (!cmp.ok && is_transient_npu_error(cmp.note)) {
+                            /* DSP/npud availability problem, not a numeric verdict:
+                             * the CPU result is already in the output surfaces. */
+                            npu_backoff_note_failure(gateKey, latest, cmp.note);
+                        } else if (cmp.ok) {
                             if (inSig != 0u) prog->seen_probe_sigs[gateKey].insert(inSig);
                             const size_t uniq = prog->seen_probe_sigs[gateKey].size();
                             const bool reqDiv = (getenv("X1E_ANE_REQUIRE_DIVERSE_PROBE") &&
@@ -2370,6 +2677,20 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                             activeMode = cpuFallbackMode;
                             fprintf(stderr, "[x1e-aned] gate DEMOTED_CPU key=%s min_cos=%.7f reason=%s (%s)\n",
                                     gateKey.c_str(), cmp.min_cos, cmp.note.c_str(), prog->url_str.c_str());
+                            if (const char *dumpPath = getenv("X1E_ANE_DUMP_FAIL_IN")) {
+                                if (*dumpPath && numInputs > 0u) {
+                                    std::vector<uint8_t> inRaw;
+                                    if (x1e_ane::dsp_read_iosurface_bytes(orderedIn[0], inRaw) && !inRaw.empty()) {
+                                        if (FILE *df = fopen(dumpPath, "wb")) {
+                                            size_t wr = std::min<size_t>(inRaw.size(), 921600u);
+                                            fwrite(inRaw.data(), 1, wr, df);
+                                            fclose(df);
+                                            fprintf(stderr, "[x1e-aned] dumped fail_in %zu/%zu bytes to %s\n",
+                                                    wr, inRaw.size(), dumpPath);
+                                        }
+                                    }
+                                }
+                            }
                             GateEntry ge{gateKey, GateDecision::DEMOTED_CPU, 0u, cmp.min_cos, cmp.note, curFp};
                             gate_upsert(ge);
                         }

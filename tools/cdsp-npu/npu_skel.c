@@ -15,8 +15,8 @@
 #define VLEN_BYTES 128u
 #define MAX_THREADS 4u
 #define STACK_BYTES 16384u
-#define X1E_NPU_SKEL_ABI_VER  0x00010009u /* bump on every skel op/precision change */
-#define X1E_NPU_SKEL_TAG_HASH 0x76313069u /* "v10i" */
+#define X1E_NPU_SKEL_ABI_VER  0x00010017u /* bump on every skel op/precision change */
+#define X1E_NPU_SKEL_TAG_HASH 0x7631306Au /* "v10j" */
 #define ENABLE_WORKER_THREADS 1
 #define ENABLE_HAP_POWER 1
 #define ENABLE_HVX_RESERVE 1
@@ -565,7 +565,7 @@ static inline HVX_Vector hvx_f32_pair_to_f16(HVX_Vector sf_lo, HVX_Vector sf_hi)
 #endif
 
 __attribute__((minsize, noinline))
-static void gemm_f16_worker(uint32_t tid, uint32_t nt, void *vctx) {
+static __attribute__((noinline, minsize)) void gemm_f16_worker(uint32_t tid, uint32_t nt, void *vctx) {
     const gemm_f16_ctx_t *p = (const gemm_f16_ctx_t *)vctx;
     const uint32_t M = p->M, N = p->N, K = p->K;
     const __fp16 *A = p->A;
@@ -1034,7 +1034,7 @@ static void gemm_q4_0_worker(uint32_t tid, uint32_t nt, void *vctx) {
     }
 }
 
-static void pack_q4_f16_worker(uint32_t tid, uint32_t nt, void *vctx) {
+static __attribute__((noinline, minsize)) void pack_q4_f16_worker(uint32_t tid, uint32_t nt, void *vctx) {
     const pack_q4_f16_ctx_t *p = (const pack_q4_f16_ctx_t *)vctx;
     const uint32_t N = p->N, K = p->K;
     const uint32_t nb = K >> 5;
@@ -1086,7 +1086,7 @@ typedef struct {
 
 /* NCHW FP16 Conv2D parallelized across C_out * H_out with 64-wide HVX when stride==1 */
 __attribute__((minsize, noinline))
-static void conv2d_f16_worker(uint32_t tid, uint32_t nt, void *vctx) {
+static __attribute__((noinline, minsize)) void conv2d_f16_worker(uint32_t tid, uint32_t nt, void *vctx) {
     const conv2d_f16_ctx_t *p = (const conv2d_f16_ctx_t *)vctx;
     const uint32_t total = p->C_out * p->H_out;
     const uint32_t chunk = (total + nt - 1u) / nt;
@@ -1325,7 +1325,7 @@ static void pool_leave_busy(void) {
 
 /* ==================== FastRPC Dispatcher Entrypoint ==================== */
 
-int x1e_npu_skel_handle_invoke(uint64_t handle, uint32_t sc, dsp_remote_arg_t *pra) {
+__attribute__((minsize)) int x1e_npu_skel_handle_invoke(uint64_t handle, uint32_t sc, dsp_remote_arg_t *pra) {
     (void)handle;
     if ((sc & 0xFFFFFFFFu) == 0x00020001u) {
         if (!pra) return -1;
@@ -1612,12 +1612,41 @@ int x1e_npu_skel_handle_invoke(uint64_t handle, uint32_t sc, dsp_remote_arg_t *p
         pool_init_once();
         x1e_sync_hmx_rctx();
         if (!g_pool.vtcm_base) return -4;
+        g_x1e_vtcm_root = g_pool.vtcm_base;
+        g_x1e_vtcm_root_sz = g_pool.vtcm_size;
         pool_enter_busy();
         int rc = x1e_exec_graph(g_pool.vtcm_base, g_pool.vtcm_size, pool_run,
                                 (const uint8_t *)pra[0].buf.pv, pra[0].buf.nLen,
                                 pra, n_in + n_out);
         pool_leave_busy();
         return rc;
+    }
+
+    case 11u: { /* PROF_CTRL: in0=u32 cmd (0=off, 1=on+reset, 2=read out0=[nops, total_us, op_us...]) */
+        if (n_in < 1u || pra[0].buf.nLen < 4u) return -1;
+        uint32_t cmd = *(const uint32_t *)pra[0].buf.pv;
+        if (cmd == 0u) {
+            g_x1e_prof_en = 0u;
+            return 0;
+        }
+        if (cmd == 1u) {
+            g_x1e_prof_nops = 0u;
+            g_x1e_prof_total_us = 0u;
+            g_x1e_prof_en = 1u;
+            return 0;
+        }
+        if (cmd == 2u) {
+            if (n_out < 1u || pra[n_in].buf.nLen < 8u) return -2;
+            uint32_t *out = (uint32_t *)pra[n_in].buf.pv;
+            uint32_t cap = (pra[n_in].buf.nLen / 4u) - 2u;
+            uint32_t cnt = (g_x1e_prof_nops < cap) ? g_x1e_prof_nops : cap;
+            out[0] = g_x1e_prof_nops;
+            out[1] = g_x1e_prof_total_us;
+            for (uint32_t i = 0u; i < cnt; ++i) out[2u + i] = g_x1e_prof_op_us[i];
+            l2flush_range(out, (size_t)(2u + cnt) * 4u);
+            return 0;
+        }
+        return -3;
     }
 
     default:

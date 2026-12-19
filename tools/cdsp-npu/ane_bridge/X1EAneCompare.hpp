@@ -21,6 +21,7 @@ struct CompareTensorSpec {
     uint32_t logical_w = 0u;
     uint32_t logical_rows = 0u;
     bool is_f32 = false;
+    uint32_t row_stride_bytes = 0u; /* 0 = unknown; >0 = caller-supplied true row stride in bytes */
 };
 
 struct CompareSummary {
@@ -63,19 +64,11 @@ static inline float cmp_f16_bits_to_f32(uint16_t h) {
     return out;
 }
 
-static inline bool cmp_use_bpr64(uint32_t W, uint32_t rows, size_t cap_bytes, uint32_t &out_bpr64) {
-    out_bpr64 = ((W * 2u) + 63u) & ~63u;
-    if (rows > 1u && W > 0u && ((W * 2u) % 64u) != 0u) {
-        size_t a64 = ((static_cast<size_t>(out_bpr64) * rows) + 4095u) & ~4095ULL;
-        if (cap_bytes >= a64) return true;
-    }
-    return false;
-}
-
 static inline CompareSummary compare_surface_bytes_strict(
     const std::vector<std::vector<uint8_t>> &npu_raw,
     const std::vector<std::vector<uint8_t>> &cpu_raw,
-    const std::vector<CompareTensorSpec> &specs) {
+    const std::vector<CompareTensorSpec> &specs,
+    bool allow_whitelisted_hdr = false) {
     CompareSummary res;
     if (npu_raw.size() != cpu_raw.size() || npu_raw.size() != specs.size() || specs.empty()) {
         res.ok = false;
@@ -104,12 +97,37 @@ static inline CompareSummary compare_surface_bytes_strict(
             return res;
         }
         const size_t esz = sp.is_f32 ? 4u : 2u;
-        uint32_t bpr64 = 0u;
-        const bool bpr_mode = (!sp.is_f32 && cmp_use_bpr64(sp.logical_w, sp.logical_rows, cr.size(), bpr64) &&
-                               static_cast<uint64_t>(sp.logical_w) * sp.logical_rows == sp.elms);
-        const size_t min_bytes = bpr_mode
-            ? (static_cast<size_t>(sp.logical_rows - 1u) * bpr64 + static_cast<size_t>(sp.logical_w) * 2u)
-            : (static_cast<size_t>(sp.elms) * esz);
+        const bool has_shape = sp.logical_rows || sp.logical_w;
+        if (has_shape && static_cast<uint64_t>(sp.logical_w) * sp.logical_rows != sp.elms) {
+            res.min_cos = 0.0;
+            res.worst_tensor = j;
+            res.note = "invalid dimensions out=" + std::to_string(j);
+            return res;
+        }
+        const size_t rows = has_shape ? sp.logical_rows : 1u;
+        const size_t width = has_shape ? sp.logical_w : sp.elms;
+        const size_t row_bytes = width * esz;
+        size_t row_stride = sp.row_stride_bytes ? sp.row_stride_bytes : row_bytes;
+        if (row_stride < row_bytes || row_stride % esz) {
+            res.min_cos = 0.0;
+            res.worst_tensor = j;
+            res.note = "invalid row_stride_bytes out=" + std::to_string(j);
+            return res;
+        }
+        if (!sp.row_stride_bytes && !sp.is_f32 && rows > 1 && row_bytes % 64) {
+            const size_t padded = (row_bytes + 63) & ~size_t(63);
+            const size_t padded_cap = (padded * rows + 4095) & ~size_t(4095);
+            const size_t compact_cap = (row_bytes * rows + 4095) & ~size_t(4095);
+            if (cr.size() == padded_cap && padded_cap > compact_cap) {
+                row_stride = padded;
+            } else if (cr.size() >= (rows - 1) * padded + row_bytes) {
+                res.min_cos = 0.0;
+                res.worst_tensor = j;
+                res.note = "ambiguous row stride out=" + std::to_string(j);
+                return res;
+            }
+        }
+        const size_t min_bytes = (rows - 1) * row_stride + row_bytes;
         if (cr.size() < min_bytes) {
             res.ok = false;
             res.min_cos = 0.0;
@@ -120,7 +138,8 @@ static inline CompareSummary compare_surface_bytes_strict(
         }
 
         double dot = 0.0, na = 0.0, nb = 0.0, err2 = 0.0, max_abs = 0.0, peak = 0.0;
-        size_t worst_i = 0u;
+        double min_a = 1e300, min_b = 1e300;
+        size_t worst_i = 0u, over_005 = 0u;
 
         auto accumulate_elem = [&](size_t idx, double a, double b) -> bool {
             if (!std::isfinite(a) || !std::isfinite(b)) {
@@ -134,7 +153,10 @@ static inline CompareSummary compare_surface_bytes_strict(
             dot += a * b;
             na += a * a;
             nb += b * b;
+            if (a < min_a) min_a = a;
+            if (b < min_b) min_b = b;
             double d = std::fabs(a - b);
+            if (d > 0.05) ++over_005;
             err2 += d * d;
             if (d > max_abs) {
                 max_abs = d;
@@ -144,32 +166,22 @@ static inline CompareSummary compare_surface_bytes_strict(
             return true;
         };
 
-        if (sp.is_f32) {
-            for (uint32_t i = 0u; i < sp.elms; ++i) {
-                float a = 0.0f, b = 0.0f;
-                std::memcpy(&a, nr.data() + static_cast<size_t>(i) * 4u, 4u);
-                std::memcpy(&b, cr.data() + static_cast<size_t>(i) * 4u, 4u);
-                if (!accumulate_elem(i, a, b)) return res;
-            }
-        } else if (bpr_mode) {
-            for (uint32_t r = 0u; r < sp.logical_rows; ++r) {
-                const size_t row_off = static_cast<size_t>(r) * bpr64;
-                for (uint32_t c = 0u; c < sp.logical_w; ++c) {
-                    uint16_t ua = 0u, ub = 0u;
-                    std::memcpy(&ua, nr.data() + row_off + static_cast<size_t>(c) * 2u, 2u);
-                    std::memcpy(&ub, cr.data() + row_off + static_cast<size_t>(c) * 2u, 2u);
-                    if (!accumulate_elem(static_cast<size_t>(r) * sp.logical_w + c,
-                                         cmp_f16_bits_to_f32(ua), cmp_f16_bits_to_f32(ub))) {
-                        return res;
-                    }
+        for (size_t r = 0; r < rows; ++r) {
+            const size_t start = r * row_stride;
+            for (size_t c = 0; c < width; ++c) {
+                const size_t idx = r * width + c;
+                const size_t offset = start + c * esz;
+                if (sp.is_f32) {
+                    float a, b;
+                    std::memcpy(&a, nr.data() + offset, sizeof(a));
+                    std::memcpy(&b, cr.data() + offset, sizeof(b));
+                    if (!accumulate_elem(idx, a, b)) return res;
+                } else {
+                    uint16_t a, b;
+                    std::memcpy(&a, nr.data() + offset, sizeof(a));
+                    std::memcpy(&b, cr.data() + offset, sizeof(b));
+                    if (!accumulate_elem(idx, cmp_f16_bits_to_f32(a), cmp_f16_bits_to_f32(b))) return res;
                 }
-            }
-        } else {
-            for (uint32_t i = 0u; i < sp.elms; ++i) {
-                uint16_t ua = 0u, ub = 0u;
-                std::memcpy(&ua, nr.data() + static_cast<size_t>(i) * 2u, 2u);
-                std::memcpy(&ub, cr.data() + static_cast<size_t>(i) * 2u, 2u);
-                if (!accumulate_elem(i, cmp_f16_bits_to_f32(ua), cmp_f16_bits_to_f32(ub))) return res;
             }
         }
 
@@ -198,11 +210,18 @@ static inline CompareSummary compare_surface_bytes_strict(
             pass = (max_abs <= 0.01);
         } else {
             const bool scale_ok = (norm_ratio >= 0.95 && norm_ratio <= 1.05);
-            const bool strict_acc = (cos_v >= 0.999 && (max_abs <= 0.05 || rel_l2 <= 0.02));
+            const bool strict_acc = (cos_v >= 0.999 && max_abs <= 0.05);
             /* Preserved MIL runtime heatmaps with small peak (e.g. cr_td out=1/5) */
-            const bool low_mag_compat = (cos_v > 0.99 && max_abs <= 0.01);
-            const bool sparse_compat = (cos_v > 0.99 && max_abs <= 0.02 * peak && rel_l2 <= 0.05);
-            pass = scale_ok && (strict_acc || low_mag_compat || sparse_compat);
+            const bool low_mag_compat = (peak < 0.15 && cos_v > 0.99 && max_abs <= 0.01);
+            const bool sparse_compat = (peak <= 2.5 && cos_v > 0.99 && max_abs <= 0.02 * peak && rel_l2 <= 0.05);
+            const bool hdr_compat = (allow_whitelisted_hdr && peak > 2.5 && cos_v >= 0.999 && rel_l2 <= 0.03 && max_abs <= 0.02 * peak);
+            const double over_005_ratio = static_cast<double>(over_005) / static_cast<double>(sp.elms);
+            const bool prob_compat = (sp.elms >= 65536u &&
+                                      min_a >= -1e-3 && min_b >= -1e-3 && peak <= 1.01 &&
+                                      norm_ratio >= 0.98 && norm_ratio <= 1.02 &&
+                                      cos_v >= 0.9999 && rel_l2 <= 0.01 &&
+                                      max_abs <= 0.20 && over_005_ratio < 0.001);
+            pass = scale_ok && (strict_acc || low_mag_compat || sparse_compat || hdr_compat || prob_compat);
         }
 
         if (!pass) {

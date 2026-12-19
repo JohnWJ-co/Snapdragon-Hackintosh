@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <libproc.h>
 #include <poll.h>
 #include <pthread.h>
@@ -53,6 +54,8 @@ enum {
     DSP_JOB_MOD_OPEN,
     DSP_JOB_MOD_CLOSE,
     DSP_JOB_INVOKE,
+    DSP_JOB_BATCH_EXEC,
+    DSP_JOB_SURFACE_RW,
     DSP_JOB_SHUTDOWN,
 };
 
@@ -60,13 +63,21 @@ typedef struct dsp_job {
     int             op;
     pthread_mutex_t mu;
     pthread_cond_t  cv;
+    pthread_mutex_t *ext_mu;
+    pthread_cond_t  *ext_cv;
     int             done;
     int             rc;
+    int             dsp_ret;
 
     x1e_npu_info_t *info;
     void           *ptr;
     size_t          len;
+    uint32_t        mem_flags;
     uint32_t        surface_id;
+    int             surface_rw_write;
+    uint64_t        surface_rw_off;
+    uint64_t       *surface_rw_done;
+    uint64_t       *surface_rw_cap;
     x1e_npu_buf_t  *buf;
     const char     *uri;
     uint32_t       *handle_out;
@@ -76,6 +87,8 @@ typedef struct dsp_job {
     uint32_t        sc;
     const x1e_npu_arg_t *args;
     uint32_t        timeout_ms;
+    const x1e_npud_batch_surf_t *batch_surfs;
+    uint32_t        batch_n_surfs;
 
     struct dsp_job *next;
 } dsp_job_t;
@@ -100,6 +113,15 @@ static atomic_uint g_active_clients = 0u;
 static atomic_uint g_total_clients = 0u;
 static atomic_uint g_active_bufs = 0u;
 static volatile sig_atomic_t g_stop = 0;
+
+static uint32_t g_idle_unvote_sec = 10u;
+static int g_perf_voted = 0;
+static uint64_t g_last_dsp_active_sec = 0u;
+static atomic_uint g_perf_voted_stat = 0u;
+static atomic_uint_fast64_t g_perf_unvotes = 0;
+static atomic_uint_fast64_t g_perf_revotes = 0;
+static atomic_uint_fast64_t g_last_revote_us = 0;
+static atomic_uint_fast64_t g_max_revote_us = 0;
 
 #define NPUD_LAT_RING_CAP 1024u
 static pthread_mutex_t g_stat_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -162,19 +184,24 @@ static void write_npud_stats_file(void) {
 
     uint64_t model_to = (usr_to > total_to) ? usr_to : total_to;
     pthread_mutex_lock(&g_stats_file_mu);
-    FILE *fp = fopen("/tmp/x1e-npud.stats.tmp", "w");
+    FILE *fp = fopen("/var/run/x1e-npud.stats.tmp", "w");
     if (fp) {
         fprintf(fp,
                 "pid=%d listener_to=%llu model_to=%llu session_to=%llu job_to=%llu model_err=%llu "
-                "total_invokes=%llu exec_graphs=%llu active_clients=%u active_bufs=%u\n",
+                "total_invokes=%llu exec_graphs=%llu active_clients=%u active_bufs=%u "
+                "perf_voted=%u perf_unvotes=%llu perf_revotes=%llu last_revote_us=%llu max_revote_us=%llu\n",
                 getpid(), (unsigned long long)lst_to, (unsigned long long)model_to,
                 (unsigned long long)usr_to, (unsigned long long)total_to,
                 (unsigned long long)total_err, (unsigned long long)total_inv,
                 (unsigned long long)total_eg, atomic_load(&g_active_clients),
-                atomic_load(&g_active_bufs));
+                atomic_load(&g_active_bufs), atomic_load(&g_perf_voted_stat),
+                (unsigned long long)atomic_load(&g_perf_unvotes),
+                (unsigned long long)atomic_load(&g_perf_revotes),
+                (unsigned long long)atomic_load(&g_last_revote_us),
+                (unsigned long long)atomic_load(&g_max_revote_us));
         fclose(fp);
-        chmod("/tmp/x1e-npud.stats.tmp", 0644);
-        rename("/tmp/x1e-npud.stats.tmp", "/tmp/x1e-npud.stats");
+        chmod("/var/run/x1e-npud.stats.tmp", 0644);
+        rename("/var/run/x1e-npud.stats.tmp", "/var/run/x1e-npud.stats");
     }
     pthread_mutex_unlock(&g_stats_file_mu);
 }
@@ -270,9 +297,15 @@ static void on_signal(int sig) {
     g_stop = 1;
 }
 
-static int submit_dsp_job(dsp_job_t *j) {
-    pthread_mutex_init(&j->mu, NULL);
-    pthread_cond_init(&j->cv, NULL);
+static int submit_dsp_job_sync(dsp_job_t *j, pthread_mutex_t *ext_mu, pthread_cond_t *ext_cv) {
+    pthread_mutex_t *mu = ext_mu ? ext_mu : &j->mu;
+    pthread_cond_t  *cv = ext_cv ? ext_cv : &j->cv;
+    if (!ext_mu) {
+        pthread_mutex_init(&j->mu, NULL);
+        pthread_cond_init(&j->cv, NULL);
+    }
+    j->ext_mu = mu;
+    j->ext_cv = cv;
     j->done = 0;
     j->next = NULL;
 
@@ -283,20 +316,63 @@ static int submit_dsp_job(dsp_job_t *j) {
     pthread_cond_signal(&g_job_cv);
     pthread_mutex_unlock(&g_job_mu);
 
-    pthread_mutex_lock(&j->mu);
-    while (!j->done) pthread_cond_wait(&j->cv, &j->mu);
-    pthread_mutex_unlock(&j->mu);
+    pthread_mutex_lock(mu);
+    while (!j->done) pthread_cond_wait(cv, mu);
+    pthread_mutex_unlock(mu);
 
-    pthread_cond_destroy(&j->cv);
-    pthread_mutex_destroy(&j->mu);
+    if (!ext_mu) {
+        pthread_cond_destroy(&j->cv);
+        pthread_mutex_destroy(&j->mu);
+    }
     return j->rc;
+}
+
+static int submit_dsp_job(dsp_job_t *j) {
+    return submit_dsp_job_sync(j, NULL, NULL);
+}
+
+static void ensure_perf_voted_on_worker(void) {
+    if (g_perf_voted || !g_sess) return;
+    uint64_t t0 = mono_us();
+    if (x1e_npu_perf_vote(g_sess, 1, 0) == 0) {
+        uint64_t dt = mono_us() - t0;
+        g_perf_voted = 1;
+        atomic_store(&g_perf_voted_stat, 1u);
+        atomic_fetch_add(&g_perf_revotes, 1);
+        atomic_store(&g_last_revote_us, (uint_fast64_t)dt);
+        uint64_t prev = atomic_load(&g_max_revote_us);
+        while (dt > prev && !atomic_compare_exchange_weak(&g_max_revote_us, &prev, (uint_fast64_t)dt)) {}
+    }
 }
 
 static void *dsp_worker_main(void *arg) {
     (void)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     for (;;) {
         pthread_mutex_lock(&g_job_mu);
-        while (!g_job_head) pthread_cond_wait(&g_job_cv, &g_job_mu);
+        while (!g_job_head) {
+            if (g_idle_unvote_sec > 0u && g_perf_voted && g_sess) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_sec += 1;
+                int trc = pthread_cond_timedwait(&g_job_cv, &g_job_mu, &ts);
+                if (trc == ETIMEDOUT && !g_job_head && g_perf_voted && g_sess) {
+                    uint64_t now_s = mono_sec();
+                    if (now_s >= g_last_dsp_active_sec &&
+                        (now_s - g_last_dsp_active_sec) >= (uint64_t)g_idle_unvote_sec) {
+                        pthread_mutex_unlock(&g_job_mu);
+                        if (x1e_npu_perf_vote(g_sess, 0, 0) == 0) {
+                            g_perf_voted = 0;
+                            atomic_store(&g_perf_voted_stat, 0u);
+                            atomic_fetch_add(&g_perf_unvotes, 1);
+                        }
+                        pthread_mutex_lock(&g_job_mu);
+                    }
+                }
+            } else {
+                pthread_cond_wait(&g_job_cv, &g_job_mu);
+            }
+        }
         dsp_job_t *j = g_job_head;
         g_job_head = j->next;
         if (!g_job_head) g_job_tail = NULL;
@@ -309,7 +385,11 @@ static void *dsp_worker_main(void *arg) {
                 rc = -1;
                 break;
             }
-            (void)x1e_npu_perf_vote(g_sess, 1, 0);
+            if (x1e_npu_perf_vote(g_sess, 1, 0) == 0) {
+                g_perf_voted = 1;
+                atomic_store(&g_perf_voted_stat, 1u);
+                g_last_dsp_active_sec = mono_sec();
+            }
             char dlerr[256] = {0};
             if (x1e_npu_module_open(g_sess,
                     "file:///libx1e_npu_skel.so?x1e_npu_skel_handle_invoke&_modver=1.0",
@@ -339,10 +419,15 @@ static void *dsp_worker_main(void *arg) {
             rc = x1e_npu_get_info(g_sess, j->info);
             break;
         case DSP_JOB_IMPORT:
-            rc = x1e_npu_import(g_sess, j->ptr, j->len, j->buf);
+            rc = x1e_npu_import_flags(g_sess, j->ptr, j->len, j->mem_flags, j->buf);
             break;
         case DSP_JOB_IMPORT_IOSURF:
             rc = x1e_npu_import_iosurface(g_sess, j->surface_id, j->len, j->buf);
+            break;
+        case DSP_JOB_SURFACE_RW:
+            rc = x1e_npu_surface_rw(g_sess, j->surface_id, j->surface_rw_write,
+                                    j->surface_rw_off, (uint64_t)j->len, j->ptr,
+                                    j->surface_rw_done, j->surface_rw_cap);
             break;
         case DSP_JOB_FREE:
             x1e_npu_free(g_sess, j->buf);
@@ -355,12 +440,62 @@ static void *dsp_worker_main(void *arg) {
             rc = x1e_npu_module_close(g_sess, j->handle);
             break;
         case DSP_JOB_INVOKE:
+            ensure_perf_voted_on_worker();
             rc = x1e_npu_invoke(g_sess, j->handle, j->sc, j->args, j->timeout_ms);
+            g_last_dsp_active_sec = mono_sec();
             break;
+        case DSP_JOB_BATCH_EXEC: {
+            ensure_perf_voted_on_worker();
+            uint32_t total = ((j->sc >> 16) & 0xFFu) + ((j->sc >> 8) & 0xFFu) +
+                             ((j->sc >> 4) & 0xFu) + (j->sc & 0xFu);
+            if (total > X1E_CDSP_MAX_INVOKE_ARGS || j->batch_n_surfs > X1E_CDSP_MAX_INVOKE_ARGS) {
+                rc = -EINVAL;
+                break;
+            }
+            x1e_npu_buf_t imp[X1E_CDSP_MAX_INVOKE_ARGS];
+            memset(imp, 0, sizeof(imp));
+            x1e_npu_arg_t kargs[X1E_CDSP_MAX_INVOKE_ARGS];
+            memset(kargs, 0, sizeof(kargs));
+            if (total > 0u && j->args) memcpy(kargs, j->args, (size_t)total * sizeof(x1e_npu_arg_t));
+
+            int import_ok = 1;
+            for (uint32_t k = 0u; k < j->batch_n_surfs; ++k) {
+                const x1e_npud_batch_surf_t *bs = &j->batch_surfs[k];
+                if (bs->arg_idx >= total || bs->surface_id == 0u ||
+                    x1e_npu_import_iosurface(g_sess, bs->surface_id, (size_t)bs->size, &imp[k]) != 0 ||
+                    imp[k].buf_id == 0u ||
+                    (bs->reject_if_ge != 0ULL && imp[k].aligned_size >= bs->reject_if_ge)) {
+                    for (uint32_t m = k + 1u; m > 0u; --m) {
+                        if (imp[m - 1u].buf_id != 0u) x1e_npu_free(g_sess, &imp[m - 1u]);
+                    }
+                    import_ok = 0;
+                    break;
+                }
+                kargs[bs->arg_idx].ptr = NULL;
+                kargs[bs->arg_idx].len = (size_t)imp[k].aligned_size;
+                kargs[bs->arg_idx].buf_id = imp[k].buf_id;
+                kargs[bs->arg_idx].offset = 0u;
+            }
+            if (!import_ok) {
+                rc = -EAGAIN;
+                break;
+            }
+            j->dsp_ret = x1e_npu_invoke(g_sess, j->handle, j->sc, total ? kargs : NULL, j->timeout_ms);
+            for (uint32_t m = j->batch_n_surfs; m > 0u; --m) {
+                if (imp[m - 1u].buf_id != 0u) x1e_npu_free(g_sess, &imp[m - 1u]);
+            }
+            g_last_dsp_active_sec = mono_sec();
+            rc = 0;
+            break;
+        }
         case DSP_JOB_SHUTDOWN:
             if (g_sess) {
                 if (g_builtin_mod) (void)x1e_npu_module_close(g_sess, g_builtin_mod);
-                (void)x1e_npu_perf_vote(g_sess, 0, 0);
+                if (g_perf_voted) {
+                    (void)x1e_npu_perf_vote(g_sess, 0, 0);
+                    g_perf_voted = 0;
+                    atomic_store(&g_perf_voted_stat, 0u);
+                }
                 x1e_npu_close(g_sess);
                 g_sess = NULL;
                 g_builtin_mod = 0u;
@@ -371,10 +506,12 @@ static void *dsp_worker_main(void *arg) {
 
         int is_sd = (j->op == DSP_JOB_SHUTDOWN);
         j->rc = rc;
-        pthread_mutex_lock(&j->mu);
+        pthread_mutex_t *mu = j->ext_mu ? j->ext_mu : &j->mu;
+        pthread_cond_t  *cv = j->ext_cv ? j->ext_cv : &j->cv;
+        pthread_mutex_lock(mu);
         j->done = 1;
-        pthread_cond_signal(&j->cv);
-        pthread_mutex_unlock(&j->mu);
+        pthread_cond_signal(cv);
+        pthread_mutex_unlock(mu);
         if (is_sd) break;
     }
     return NULL;
@@ -477,6 +614,11 @@ static void *client_thread(void *arg) {
         return NULL;
     }
 
+    pthread_mutex_t cli_mu;
+    pthread_cond_t  cli_cv;
+    pthread_mutex_init(&cli_mu, NULL);
+    pthread_cond_init(&cli_cv, NULL);
+
     for (;;) {
         x1e_npud_hdr_t hdr;
         int rx_fd = -1;
@@ -536,8 +678,16 @@ static void *client_thread(void *arg) {
                 send_resp(cfd, hdr.cmd, -ENOMEM, NULL, 0u);
                 break;
             }
+            const uint32_t mem_flags = (uint32_t)hdr.flags & (X1E_NPU_MEM_STATIC_RO | X1E_NPU_MEM_DSP_ONLY);
             volatile uint8_t *vp = (volatile uint8_t *)ptr;
-            for (size_t off = 0u; off < map_len; off += 4096u) vp[off] = vp[off];
+            if (mem_flags & X1E_NPU_MEM_DSP_ONLY) {
+                for (size_t off = 0u; off < map_len; off += 4096u) {
+                    uint8_t sink = vp[off];
+                    (void)sink;
+                }
+            } else {
+                for (size_t off = 0u; off < map_len; off += 4096u) vp[off] = vp[off];
+            }
 
             x1e_npu_buf_t dbuf;
             dsp_job_t j;
@@ -545,6 +695,7 @@ static void *client_thread(void *arg) {
             j.op = DSP_JOB_IMPORT;
             j.ptr = ptr;
             j.len = map_len;
+            j.mem_flags = mem_flags;
             j.buf = &dbuf;
             int rc = submit_dsp_job(&j);
             if (rc != 0) {
@@ -560,6 +711,63 @@ static void *client_thread(void *arg) {
 
             x1e_npud_alloc_resp_t resp = { dbuf.buf_id, 0u, dbuf.aligned_size, dbuf.dsp_iova };
             send_resp(cfd, hdr.cmd, 0, &resp, sizeof(resp));
+            break;
+        }
+
+        case X1E_NPUD_CMD_SURFACE_RW: {
+            if (rx_fd >= 0) close(rx_fd);
+            if (hdr.payload_len < sizeof(x1e_npud_surface_rw_req_t)) {
+                send_resp(cfd, hdr.cmd, -EINVAL, NULL, 0u);
+                break;
+            }
+            const x1e_npud_surface_rw_req_t *req = (const x1e_npud_surface_rw_req_t *)io_buf;
+            const uint64_t rlen = req->len;
+            if (!req->surface_id || rlen > io_cap - sizeof(x1e_npud_surface_rw_resp_t) ||
+                (req->is_write && hdr.payload_len < sizeof(*req) + rlen)) {
+                send_resp(cfd, hdr.cmd, -EINVAL, NULL, 0u);
+                break;
+            }
+            uint8_t *resp_buf = NULL;
+            void *rw_ptr = NULL;
+            if (req->is_write) {
+                rw_ptr = (rlen > 0ULL) ? (io_buf + sizeof(*req)) : NULL;
+            } else {
+                resp_buf = (uint8_t *)malloc(sizeof(x1e_npud_surface_rw_resp_t) + (size_t)rlen);
+                if (!resp_buf) {
+                    send_resp(cfd, hdr.cmd, -ENOMEM, NULL, 0u);
+                    break;
+                }
+                rw_ptr = (rlen > 0ULL) ? (resp_buf + sizeof(x1e_npud_surface_rw_resp_t)) : NULL;
+            }
+            uint64_t bytes_done = 0ULL, surf_cap = 0ULL;
+            dsp_job_t j;
+            memset(&j, 0, sizeof(j));
+            j.op = DSP_JOB_SURFACE_RW;
+            j.surface_id = req->surface_id;
+            j.surface_rw_write = req->is_write ? 1 : 0;
+            j.surface_rw_off = req->offset;
+            j.len = (size_t)rlen;
+            j.ptr = rw_ptr;
+            j.surface_rw_done = &bytes_done;
+            j.surface_rw_cap = &surf_cap;
+            int rc = submit_dsp_job(&j);
+            if (rc != 0) {
+                if (resp_buf) free(resp_buf);
+                send_resp(cfd, hdr.cmd, rc, NULL, 0u);
+                break;
+            }
+            if (req->is_write) {
+                x1e_npud_surface_rw_resp_t resp = { bytes_done, surf_cap };
+                send_resp(cfd, hdr.cmd, 0, &resp, sizeof(resp));
+            } else {
+                x1e_npud_surface_rw_resp_t *resp = (x1e_npud_surface_rw_resp_t *)resp_buf;
+                resp->bytes_done = bytes_done;
+                resp->surface_cap = surf_cap;
+                uint64_t out_bytes = (bytes_done <= rlen) ? bytes_done : rlen;
+                send_resp(cfd, hdr.cmd, 0, resp_buf,
+                          (uint32_t)(sizeof(x1e_npud_surface_rw_resp_t) + out_bytes));
+                free(resp_buf);
+            }
             break;
         }
 
@@ -783,13 +991,15 @@ static void *client_thread(void *arg) {
             j.args = req->n_args ? kargs : NULL;
             j.timeout_ms = req->timeout_ms ? req->timeout_ms : 15000u;
             uint64_t t0 = mono_us();
-            int dsp_ret = submit_dsp_job(&j);
+            int dsp_ret = submit_dsp_job_sync(&j, &cli_mu, &cli_cv);
             uint64_t dur = mono_us() - t0;
             uint32_t method = (req->sc >> 24) & 0x1Fu;
             record_invoke_stat(peer_name, method, dur, dsp_ret != 0, dsp_ret == -ETIMEDOUT);
             if (dsp_ret != 0) write_npud_stats_file();
 
-            uint8_t *out_pkt = (uint8_t *)malloc(sizeof(x1e_npud_invoke_resp_t) + total_out_bytes);
+            const size_t out_sz = sizeof(x1e_npud_invoke_resp_t) + total_out_bytes;
+            uint8_t stack_out[4096];
+            uint8_t *out_pkt = (out_sz <= sizeof(stack_out)) ? stack_out : (uint8_t *)malloc(out_sz);
             if (!out_pkt) {
                 for (uint32_t i = 0u; i < req->n_args; ++i) free(tmp_allocs[i]);
                 send_resp(cfd, hdr.cmd, -ENOMEM, NULL, 0u);
@@ -806,7 +1016,136 @@ static void *client_thread(void *arg) {
                 }
             }
             send_resp(cfd, hdr.cmd, 0, out_pkt, (uint32_t)ooff);
-            free(out_pkt);
+            if (out_pkt != stack_out) free(out_pkt);
+            break;
+        }
+
+        case X1E_NPUD_CMD_BATCH_EXEC: {
+            if (rx_fd >= 0) close(rx_fd);
+            if (hdr.payload_len < sizeof(x1e_npud_batch_exec_req_t)) {
+                send_resp(cfd, hdr.cmd, -EINVAL, NULL, 0u);
+                break;
+            }
+            const x1e_npud_batch_exec_req_t *req = (const x1e_npud_batch_exec_req_t *)io_buf;
+            size_t min_sz = sizeof(*req) +
+                            (size_t)req->n_surfs * sizeof(x1e_npud_batch_surf_t) +
+                            (size_t)req->n_args * sizeof(x1e_npud_arg_desc_t);
+            if (req->n_args > X1E_CDSP_MAX_INVOKE_ARGS ||
+                req->n_surfs > X1E_CDSP_MAX_INVOKE_ARGS ||
+                hdr.payload_len < min_sz) {
+                send_resp(cfd, hdr.cmd, -EINVAL, NULL, 0u);
+                break;
+            }
+            const x1e_npud_batch_surf_t *sdescs = (const x1e_npud_batch_surf_t *)(io_buf + sizeof(*req));
+            uint8_t is_surf_arg[X1E_CDSP_MAX_INVOKE_ARGS];
+            memset(is_surf_arg, 0, sizeof(is_surf_arg));
+            int sbad = 0;
+            for (uint32_t k = 0u; k < req->n_surfs; ++k) {
+                uint32_t idx = sdescs[k].arg_idx;
+                if (sdescs[k].surface_id == 0u || idx >= req->n_args || is_surf_arg[idx]) {
+                    sbad = -EINVAL;
+                    break;
+                }
+                is_surf_arg[idx] = 1u;
+            }
+            if (sbad != 0) {
+                send_resp(cfd, hdr.cmd, sbad, NULL, 0u);
+                break;
+            }
+
+            const x1e_npud_arg_desc_t *descs = (const x1e_npud_arg_desc_t *)(io_buf + sizeof(*req) +
+                                                (size_t)req->n_surfs * sizeof(x1e_npud_batch_surf_t));
+            size_t in_cursor = min_sz;
+
+            x1e_npu_arg_t kargs[X1E_CDSP_MAX_INVOKE_ARGS];
+            void *tmp_allocs[X1E_CDSP_MAX_INVOKE_ARGS];
+            memset(kargs, 0, sizeof(kargs));
+            memset(tmp_allocs, 0, sizeof(tmp_allocs));
+            size_t total_out_bytes = 0u;
+            int bad = 0;
+
+            for (uint32_t i = 0u; i < req->n_args; ++i) {
+                if (is_surf_arg[i]) continue;
+                kargs[i].len = descs[i].len;
+                if (descs[i].buf_id != 0u) {
+                    int owns = 0;
+                    for (int s = 0; s < (int)MAX_SHM_PER_CLIENT; ++s) {
+                        uint64_t cap = shms[s].map_len ? (uint64_t)shms[s].map_len : shms[s].npu_buf.aligned_size;
+                        if (shms[s].used && shms[s].npu_buf.buf_id == descs[i].buf_id &&
+                            (uint64_t)descs[i].offset + descs[i].len <= cap) {
+                            owns = 1;
+                            break;
+                        }
+                    }
+                    if (!owns) { bad = -EACCES; break; }
+                    kargs[i].buf_id = descs[i].buf_id;
+                    kargs[i].offset = descs[i].offset;
+                    kargs[i].ptr = NULL;
+                } else if (descs[i].len > 0u) {
+                    if (descs[i].is_inline_in) {
+                        if (in_cursor + descs[i].len > hdr.payload_len) { bad = -EINVAL; break; }
+                        kargs[i].ptr = (void *)(io_buf + in_cursor);
+                        in_cursor += descs[i].len;
+                    } else if (descs[i].is_inline_out) {
+                        tmp_allocs[i] = calloc(1u, descs[i].len);
+                        if (!tmp_allocs[i]) { bad = -ENOMEM; break; }
+                        kargs[i].ptr = tmp_allocs[i];
+                        total_out_bytes += descs[i].len;
+                    }
+                }
+            }
+
+            if (bad != 0 || sizeof(x1e_npud_invoke_resp_t) + total_out_bytes > io_cap) {
+                for (uint32_t i = 0u; i < req->n_args; ++i) free(tmp_allocs[i]);
+                send_resp(cfd, hdr.cmd, bad ? bad : -E2BIG, NULL, 0u);
+                break;
+            }
+
+            dsp_job_t j;
+            memset(&j, 0, sizeof(j));
+            j.op = DSP_JOB_BATCH_EXEC;
+            j.handle = req->handle;
+            j.sc = req->sc;
+            j.args = req->n_args ? kargs : NULL;
+            j.timeout_ms = req->timeout_ms ? req->timeout_ms : 15000u;
+            j.batch_surfs = req->n_surfs ? sdescs : NULL;
+            j.batch_n_surfs = req->n_surfs;
+            j.dsp_ret = -1;
+
+            uint64_t t0 = mono_us();
+            int jrc = submit_dsp_job_sync(&j, &cli_mu, &cli_cv);
+            uint64_t dur = mono_us() - t0;
+            if (jrc != 0) {
+                for (uint32_t i = 0u; i < req->n_args; ++i) free(tmp_allocs[i]);
+                send_resp(cfd, hdr.cmd, jrc, NULL, 0u);
+                break;
+            }
+
+            int dsp_ret = j.dsp_ret;
+            uint32_t method = (req->sc >> 24) & 0x1Fu;
+            record_invoke_stat(peer_name, method, dur, dsp_ret != 0, dsp_ret == -ETIMEDOUT);
+            if (dsp_ret != 0) write_npud_stats_file();
+
+            const size_t out_sz = sizeof(x1e_npud_invoke_resp_t) + total_out_bytes;
+            uint8_t stack_out[4096];
+            uint8_t *out_pkt = (out_sz <= sizeof(stack_out)) ? stack_out : (uint8_t *)malloc(out_sz);
+            if (!out_pkt) {
+                for (uint32_t i = 0u; i < req->n_args; ++i) free(tmp_allocs[i]);
+                send_resp(cfd, hdr.cmd, -ENOMEM, NULL, 0u);
+                break;
+            }
+            x1e_npud_invoke_resp_t r = { dsp_ret, (uint32_t)total_out_bytes };
+            memcpy(out_pkt, &r, sizeof(r));
+            size_t ooff = sizeof(r);
+            for (uint32_t i = 0u; i < req->n_args; ++i) {
+                if (tmp_allocs[i]) {
+                    memcpy(out_pkt + ooff, tmp_allocs[i], descs[i].len);
+                    ooff += descs[i].len;
+                    free(tmp_allocs[i]);
+                }
+            }
+            send_resp(cfd, hdr.cmd, 0, out_pkt, (uint32_t)ooff);
+            if (out_pkt != stack_out) free(out_pkt);
             break;
         }
 
@@ -848,6 +1187,8 @@ static void *client_thread(void *arg) {
             atomic_fetch_sub(&g_active_bufs, 1u);
         }
     }
+    pthread_cond_destroy(&cli_cv);
+    pthread_mutex_destroy(&cli_mu);
     free(io_buf);
     close(cfd);
     atomic_fetch_sub(&g_active_clients, 1u);
@@ -855,7 +1196,19 @@ static void *client_thread(void *arg) {
 }
 
 int main(void) {
+    // Privileged IOSurface requests must not be exposed to all local accounts.
+    struct group *admin = getgrnam("admin");
+    if (geteuid() != 0 || !admin) {
+        fputs("Run x1e-npud as root on a dedicated macOS test machine.\n", stderr);
+        return 1;
+    }
+    gid_t admin_gid = admin->gr_gid;
+    umask(0077);
     setenv("X1E_NPU_DAEMON", "0", 1);
+    const char *unvote_env = getenv("X1E_NPUD_IDLE_UNVOTE_SEC");
+    if (unvote_env && unvote_env[0]) {
+        g_idle_unvote_sec = (uint32_t)strtoul(unvote_env, NULL, 10);
+    }
     g_start_mono_sec = mono_sec();
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
@@ -895,13 +1248,20 @@ int main(void) {
         close(lsock);
         return 4;
     }
-    chmod(X1E_NPUD_SOCK_PATH, 0666);
+    if (chown(X1E_NPUD_SOCK_PATH, 0, admin_gid) || chmod(X1E_NPUD_SOCK_PATH, 0660)) {
+        perror("x1e-npud socket permissions");
+        close(lsock);
+        unlink(X1E_NPUD_SOCK_PATH);
+        return 4;
+    }
     write_npud_stats_file();
 
     fprintf(stderr, "[x1e-npud] READY pid=%d arch=0x%x hvx=%u vtcm=%uKB hmx_flags=0x%x hmx_lock=%d mhz=%u mod=0x%x\n",
             getpid(), g_arch, g_hvx, g_vtcm_kb, g_hmx_flags, g_hmx_lock_rc, g_hmx_mhz, g_builtin_mod);
     fflush(stderr);
 
+    uint64_t last_stats_sec = mono_sec();
+    uint64_t last_stats_inv = 0u;
     while (!g_stop) {
         struct pollfd pfd = { lsock, POLLIN, 0 };
         int prc = poll(&pfd, 1, 500);
@@ -909,7 +1269,15 @@ int main(void) {
             if (errno == EINTR) continue;
             break;
         }
-        write_npud_stats_file();
+        uint64_t now_s = mono_sec();
+        pthread_mutex_lock(&g_stat_mu);
+        uint64_t cur_inv = g_total_invokes;
+        pthread_mutex_unlock(&g_stat_mu);
+        if (cur_inv != last_stats_inv || (now_s >= last_stats_sec && now_s - last_stats_sec >= 2u)) {
+            write_npud_stats_file();
+            last_stats_inv = cur_inv;
+            last_stats_sec = now_s;
+        }
         if (prc == 0) continue;
         int cfd = accept(lsock, NULL, NULL);
         if (cfd < 0) {

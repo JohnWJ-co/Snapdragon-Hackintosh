@@ -17,6 +17,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <numeric>
 
 namespace x1e_ane {
@@ -65,8 +66,20 @@ struct CpuProcAst {
     std::unordered_map<std::string, CpuTensor> consts;
     std::vector<MilCall> calls;
     bool loaded = false;
+    struct BnnsConvCache {
+        std::mutex mu;
+        std::unordered_map<uint64_t, BNNSFilter> filters;
+        std::vector<std::vector<float>> free_f32_pool;
+        std::vector<float> conv_col_scratch;
+        ~BnnsConvCache() { clear(); }
+        void clear();
+    };
+    mutable std::shared_ptr<BnnsConvCache> bnns_cache = std::make_shared<BnnsConvCache>();
+
+    void clear_bnns_cache() const;
 
     void release_resources() {
+        clear_bnns_cache();
         consts.clear();
         consts.rehash(0);
         calls.clear();
@@ -95,6 +108,81 @@ using CpuLayerTraceFn = std::function<void(size_t op_idx,
                                            size_t count)>;
 
 namespace cpu_detail {
+
+struct BnnsMemPool {
+    std::mutex mu;
+    std::unordered_map<void *, std::pair<size_t, size_t>> live;
+    std::vector<std::tuple<void *, size_t, size_t>> freelist;
+
+    static BnnsMemPool &inst() {
+        static BnnsMemPool *p = new BnnsMemPool();
+        return *p;
+    }
+
+    int alloc(void **memptr, size_t alignment, size_t size) {
+        if (!memptr) return EINVAL;
+        size_t align = std::max<size_t>(alignment, sizeof(void *));
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (size_t i = 0; i < freelist.size(); ++i) {
+                void *p = std::get<0>(freelist[i]);
+                size_t cap = std::get<1>(freelist[i]);
+                size_t al = std::get<2>(freelist[i]);
+                if (cap >= size && cap <= std::max<size_t>(size * 2u, 4096u) && al >= align && ((uintptr_t)p % align) == 0) {
+                    freelist[i] = freelist.back();
+                    freelist.pop_back();
+                    live[p] = {cap, al};
+                    *memptr = p;
+                    return 0;
+                }
+            }
+        }
+        void *p = nullptr;
+        int rc = posix_memalign(&p, align, std::max<size_t>(size, 1u));
+        if (rc != 0) return rc;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            live[p] = {size, align};
+        }
+        *memptr = p;
+        return 0;
+    }
+
+    void dealloc(void *p) {
+        if (!p) return;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = live.find(p);
+        if (it == live.end()) {
+            ::free(p);
+            return;
+        }
+        auto meta = it->second;
+        live.erase(it);
+        if (freelist.size() < 512u) {
+            freelist.emplace_back(p, meta.first, meta.second);
+        } else {
+            ::free(p);
+        }
+    }
+
+    void purge() {
+        std::vector<void *> to_free;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            to_free.reserve(freelist.size());
+            for (auto &t : freelist) to_free.push_back(std::get<0>(t));
+            freelist.clear();
+        }
+        for (void *p : to_free) ::free(p);
+    }
+};
+
+static int bnns_pool_alloc_cb(void **memptr, size_t alignment, size_t size) {
+    return BnnsMemPool::inst().alloc(memptr, alignment, size);
+}
+static void bnns_pool_free_cb(void *memptr) {
+    BnnsMemPool::inst().dealloc(memptr);
+}
 
 static inline bool has_zero_dim(const std::vector<uint32_t> &sh) {
     for (uint32_t d : sh) if (d == 0u) return true;
@@ -488,7 +576,7 @@ static bool build_cpu_proc_ast(const ParsedMilFunc &fn,
                 return std::min(pidx, pt.f32.size() - 1u);
             };
             CpuTensor om;
-            om.dtype = "fp32";
+            om.dtype = mc.out_dtype.empty() ? "fp32" : mc.out_dtype;
             om.shape = mc.out_shape;
             om.is_const = true;
             om.f32.resize(nelm);
@@ -497,6 +585,11 @@ static bool build_cpu_proc_ast(const ParsedMilFunc &fn,
                 float sc = sct.f32[block_idx(sct, i)];
                 float ov = has_off ? oft.f32[block_idx(oft, i)] : 0.0f;
                 om.f32[i] = (dv - ov) * sc;
+            }
+            // Materialize a declared fp16 constant at its MIL precision before
+            // widening for BNNS. Keep the convolution accumulation in float.
+            if (om.dtype == "fp16") {
+                for (float &value : om.f32) value = (float)(__fp16)value;
             }
             proc.consts[mc.out_name] = std::move(om);
             continue;
@@ -633,12 +726,13 @@ static inline void par_sgemm(bool ta, bool tb, int M, int N, int K,
     });
 }
 
-static void exec_conv_im2col_sgemm(const float *x, uint32_t Nb, uint32_t Ci, uint32_t Hi, uint32_t Wi,
+static inline void exec_conv_im2col_sgemm(const float *x, uint32_t Nb, uint32_t Ci, uint32_t Hi, uint32_t Wi,
                                    const float *w, uint32_t Co, uint32_t KH, uint32_t KW,
                                    const float *bias,
                                    uint32_t sh, uint32_t sw, uint32_t pt, uint32_t pb, uint32_t pl, uint32_t pr,
                                    uint32_t dh, uint32_t dw, uint32_t groups,
-                                   uint32_t Ho, uint32_t Wo, float *y) {
+                                   uint32_t Ho, uint32_t Wo, float *y,
+                                   std::vector<float> *scratch_col = nullptr) {
     (void)pb;
     (void)pr;
     const uint32_t ci_g = Ci / groups;
@@ -680,8 +774,92 @@ static void exec_conv_im2col_sgemm(const float *x, uint32_t Nb, uint32_t Ci, uin
 
     const size_t K = (size_t)ci_g * KH * KW;
     const bool fast_1x1 = (KH == 1u && KW == 1u && sh == 1u && sw == 1u && pt == 0u && pl == 0u && Hi == Ho && Wi == Wo);
-    std::vector<float> col;
-    if (!fast_1x1) col.resize(K * out_hw);
+
+    auto fill_im2col_ic = [&](const float *xic, float *col_ic) {
+        for (uint32_t kh = 0u; kh < KH; ++kh) {
+            for (uint32_t kw = 0u; kw < KW; ++kw) {
+                float *crow = col_ic + ((size_t)kh * KW + kw) * out_hw;
+                const int32_t iw_off = (int32_t)(kw * dw) - (int32_t)pl;
+                for (uint32_t oh = 0u; oh < Ho; ++oh) {
+                    const int32_t ih = (int32_t)(oh * sh + kh * dh) - (int32_t)pt;
+                    float *drow = crow + (size_t)oh * Wo;
+                    if (ih < 0 || (uint32_t)ih >= Hi) {
+                        memset(drow, 0, (size_t)Wo * sizeof(float));
+                        continue;
+                    }
+                    const float *srow = xic + (size_t)ih * Wi;
+                    if (sw == 1u) {
+                        const int32_t ow0 = (iw_off < 0) ? -iw_off : 0;
+                        const int32_t ow1 = ((int32_t)Wi - iw_off < (int32_t)Wo) ? ((int32_t)Wi - iw_off) : (int32_t)Wo;
+                        if (ow0 >= ow1) {
+                            memset(drow, 0, (size_t)Wo * sizeof(float));
+                        } else {
+                            if (ow0 > 0) memset(drow, 0, (size_t)ow0 * sizeof(float));
+                            memcpy(drow + ow0, srow + (iw_off + ow0), (size_t)(ow1 - ow0) * sizeof(float));
+                            if (ow1 < (int32_t)Wo) memset(drow + ow1, 0, (size_t)((int32_t)Wo - ow1) * sizeof(float));
+                        }
+                    } else if (sw == 2u) {
+                        const int32_t ow0 = (iw_off < 0) ? ((-iw_off + 1) / 2) : 0;
+                        const int32_t max_ow = ((int32_t)Wi - iw_off + 1) / 2;
+                        const int32_t ow1 = (max_ow < (int32_t)Wo) ? max_ow : (int32_t)Wo;
+                        if (ow0 >= ow1) {
+                            memset(drow, 0, (size_t)Wo * sizeof(float));
+                        } else {
+                            if (ow0 > 0) memset(drow, 0, (size_t)ow0 * sizeof(float));
+                            int32_t iw = iw_off + ow0 * 2;
+                            for (int32_t ow = ow0; ow < ow1; ++ow, iw += 2) drow[ow] = srow[iw];
+                            if (ow1 < (int32_t)Wo) memset(drow + ow1, 0, (size_t)((int32_t)Wo - ow1) * sizeof(float));
+                        }
+                    } else {
+                        for (uint32_t ow = 0u; ow < Wo; ++ow) {
+                            int32_t iw = iw_off + (int32_t)(ow * sw);
+                            drow[ow] = (iw >= 0 && (uint32_t)iw < Wi) ? srow[(size_t)iw] : 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (groups >= 2u) {
+        const size_t g_chunks = cpu_par_chunks((double)Nb * groups * co_g * out_hw * K, 1.0e5, (size_t)Nb * groups);
+        if (g_chunks > 1u) {
+            cpu_par_for((size_t)Nb * groups, g_chunks, [&](size_t q0, size_t q1) {
+                std::vector<float> col_local;
+                if (!fast_1x1) col_local.resize(K * out_hw);
+                for (size_t q = q0; q < q1; ++q) {
+                    const uint32_t n = (uint32_t)(q / groups);
+                    const uint32_t g = (uint32_t)(q % groups);
+                    const float *xg = x + ((size_t)n * Ci + (size_t)g * ci_g) * in_hw;
+                    const float *wg = w + (size_t)g * co_g * K;
+                    float *yg = y + ((size_t)n * Co + (size_t)g * co_g) * out_hw;
+                    const float *matB = xg;
+                    if (!fast_1x1) {
+                        for (uint32_t ic = 0u; ic < ci_g; ++ic) {
+                            fill_im2col_ic(xg + (size_t)ic * in_hw, col_local.data() + (size_t)ic * KH * KW * out_hw);
+                        }
+                        matB = col_local.data();
+                    }
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                (int)co_g, (int)out_hw, (int)K, 1.0f, wg, (int)K, matB, (int)out_hw, 0.0f, yg, (int)out_hw);
+                    if (bias) {
+                        for (uint32_t oc = 0u; oc < co_g; ++oc) {
+                            float bv = bias[g * co_g + oc];
+                            if (bv != 0.0f) {
+                                float *yo = yg + (size_t)oc * out_hw;
+                                vDSP_vsadd(yo, 1, &bv, yo, 1, (vDSP_Length)out_hw);
+                            }
+                        }
+                    }
+                }
+            });
+            return;
+        }
+    }
+
+    std::vector<float> col_fallback;
+    std::vector<float> &col = scratch_col ? *scratch_col : col_fallback;
+    if (!fast_1x1 && col.size() < K * out_hw) col.resize(K * out_hw);
 
     for (uint32_t n = 0u; n < Nb; ++n) {
         for (uint32_t g = 0u; g < groups; ++g) {
@@ -694,27 +872,9 @@ static void exec_conv_im2col_sgemm(const float *x, uint32_t Nb, uint32_t Ci, uin
                 const size_t ic_chunks = cpu_par_chunks((double)K * out_hw, 1.5e5, ci_g);
                 float *colp = col.data();
                 cpu_par_for(ci_g, ic_chunks, [&](size_t ic0, size_t ic1) {
-                for (uint32_t ic = (uint32_t)ic0; ic < (uint32_t)ic1; ++ic) {
-                    const float *xic = xg + (size_t)ic * in_hw;
-                    for (uint32_t kh = 0u; kh < KH; ++kh) {
-                        for (uint32_t kw = 0u; kw < KW; ++kw) {
-                            float *crow = colp + (((size_t)ic * KH + kh) * KW + kw) * out_hw;
-                            for (uint32_t oh = 0u; oh < Ho; ++oh) {
-                                int32_t ih = (int32_t)(oh * sh + kh * dh) - (int32_t)pt;
-                                float *drow = crow + (size_t)oh * Wo;
-                                if (ih < 0 || (uint32_t)ih >= Hi) {
-                                    memset(drow, 0, (size_t)Wo * sizeof(float));
-                                    continue;
-                                }
-                                const float *srow = xic + (size_t)ih * Wi;
-                                for (uint32_t ow = 0u; ow < Wo; ++ow) {
-                                    int32_t iw = (int32_t)(ow * sw + kw * dw) - (int32_t)pl;
-                                    drow[ow] = (iw >= 0 && (uint32_t)iw < Wi) ? srow[(size_t)iw] : 0.0f;
-                                }
-                            }
-                        }
+                    for (uint32_t ic = (uint32_t)ic0; ic < (uint32_t)ic1; ++ic) {
+                        fill_im2col_ic(xg + (size_t)ic * in_hw, colp + (size_t)ic * KH * KW * out_hw);
                     }
-                }
                 });
                 matB = colp;
             }
@@ -736,6 +896,22 @@ static void exec_conv_im2col_sgemm(const float *x, uint32_t Nb, uint32_t Ci, uin
 }
 
 } // namespace cpu_detail
+
+inline void CpuProcAst::BnnsConvCache::clear() {
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto &kv : filters) {
+        if (kv.second) BNNSFilterDestroy(kv.second);
+    }
+    filters.clear();
+    free_f32_pool.clear();
+    free_f32_pool.shrink_to_fit();
+    conv_col_scratch.clear();
+    conv_col_scratch.shrink_to_fit();
+    cpu_detail::BnnsMemPool::inst().purge();
+}
+inline void CpuProcAst::clear_bnns_cache() const {
+    if (bnns_cache) bnns_cache->clear();
+}
 
 static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
         NSURL *url, const std::string *only_proc_name = nullptr, int32_t only_proc_idx = -1) {
@@ -916,7 +1092,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
     using prof_clock = std::chrono::steady_clock;
     const auto prof_t0 = prof_clock::now();
     std::unordered_map<std::string, std::pair<double, uint32_t>> prof_ops;
-    std::unordered_map<std::string, CpuTensor> env = proc.consts;
+    std::unordered_map<std::string, CpuTensor> env;
     for (size_t i = 0; i < inputs.size(); ++i) {
         env[proc.inputs[i].name] = inputs[i];
     }
@@ -924,10 +1100,103 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
 
     auto get_t = [&](const std::string &nm) -> const CpuTensor * {
         auto it = env.find(nm);
-        return (it != env.end()) ? &it->second : nullptr;
+        if (it != env.end()) return &it->second;
+        auto cit = proc.consts.find(nm);
+        return (cit != proc.consts.end()) ? &cit->second : nullptr;
     };
 
     const size_t n_ops = std::min(proc.calls.size(), stop_after_op);
+    std::unordered_map<std::string, size_t> last_use;
+    last_use.reserve(n_ops * 2u);
+    auto mark_tokens = [&](const std::string &s, size_t idx) {
+        size_t i = 0, len = s.size();
+        while (i < len) {
+            unsigned char ch = (unsigned char)s[i];
+            if (isalnum(ch) || ch == '_') {
+                size_t j = i + 1;
+                while (j < len && (isalnum((unsigned char)s[j]) || s[j] == '_')) ++j;
+                last_use[s.substr(i, j - i)] = idx;
+                i = j;
+            } else {
+                ++i;
+            }
+        }
+    };
+    for (size_t ci = 0; ci < n_ops; ++ci) {
+        for (const auto &kv : proc.calls[ci].args) mark_tokens(kv.second, ci);
+    }
+    for (const auto &rn : proc.return_names) last_use[rn] = n_ops;
+
+    std::vector<std::vector<float>> free_f32;
+    std::vector<float> conv_col_scratch;
+    if (proc.bnns_cache) {
+        std::lock_guard<std::mutex> lk(proc.bnns_cache->mu);
+        free_f32.swap(proc.bnns_cache->free_f32_pool);
+        conv_col_scratch.swap(proc.bnns_cache->conv_col_scratch);
+    }
+    struct ScratchReturnGuard {
+        std::shared_ptr<CpuProcAst::BnnsConvCache> cache;
+        std::vector<std::vector<float>> &pool;
+        std::vector<float> &col;
+        ~ScratchReturnGuard() {
+            if (!cache) return;
+            std::lock_guard<std::mutex> lk(cache->mu);
+            for (auto &v : pool) {
+                if (cache->free_f32_pool.size() >= 64u) break;
+                if (v.capacity() >= 1024u && v.capacity() <= (16u << 20)) {
+                    cache->free_f32_pool.push_back(std::move(v));
+                }
+            }
+            if (col.capacity() <= (16u << 20) && col.capacity() > cache->conv_col_scratch.capacity()) {
+                cache->conv_col_scratch = std::move(col);
+            }
+        }
+    } scratch_guard{proc.bnns_cache, free_f32, conv_col_scratch};
+    auto alloc_f32 = [&](std::vector<float> &v, size_t need) {
+        size_t best_idx = SIZE_MAX;
+        size_t best_cap = SIZE_MAX;
+        for (size_t k = 0; k < free_f32.size(); ++k) {
+            size_t cap = free_f32[k].capacity();
+            if (cap >= need && cap <= std::max<size_t>(need * 2u, 4096u) && cap < best_cap) {
+                best_cap = cap;
+                best_idx = k;
+            }
+        }
+        if (best_idx != SIZE_MAX) {
+            v = std::move(free_f32[best_idx]);
+            free_f32[best_idx] = std::move(free_f32.back());
+            free_f32.pop_back();
+            v.resize(need);
+        } else {
+            v.resize(need);
+        }
+    };
+    auto recycle_dead_inputs = [&](size_t ci) {
+        if (stop_after_op < proc.calls.size()) return;
+        for (const auto &kv : proc.calls[ci].args) {
+            const std::string &s = kv.second;
+            size_t i = 0, len = s.size();
+            while (i < len) {
+                unsigned char ch = (unsigned char)s[i];
+                if (isalnum(ch) || ch == '_') {
+                    size_t j = i + 1;
+                    while (j < len && (isalnum((unsigned char)s[j]) || s[j] == '_')) ++j;
+                    std::string tok = s.substr(i, j - i);
+                    auto lit = last_use.find(tok);
+                    if (lit != last_use.end() && lit->second == ci) {
+                        auto eit = env.find(tok);
+                        if (eit != env.end()) {
+                            if (eit->second.f32.capacity() >= 1024u) free_f32.push_back(std::move(eit->second.f32));
+                            env.erase(eit);
+                        }
+                    }
+                    i = j;
+                } else {
+                    ++i;
+                }
+            }
+        }
+    };
     for (size_t ci = 0; ci < n_ops; ++ci) {
         const MilCall &c = proc.calls[ci];
         const std::string &op = c.op_name;
@@ -1156,18 +1425,28 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                 for (int64_t k = 0; k < ax; ++k) outer *= nsh[(size_t)k];
                 for (size_t k = (size_t)ax + 1; k < nsh.size(); ++k) inner *= nsh[k];
                 size_t tot = (size_t)outer * sum_ax * inner;
-                out.f32.resize(tot);
+                alloc_f32(out.f32, tot);
                 bool has_i = !pvec[0]->i64.empty();
                 if (has_i) out.i64.resize(tot);
                 uint32_t c_off = 0u;
                 for (auto *pt : pvec) {
                     uint32_t ck = pt->shape[(size_t)ax];
-                    for (uint32_t o = 0u; o < outer; ++o) {
-                        for (uint32_t x = 0u; x < (size_t)ck * inner; ++x) {
-                            size_t si = (size_t)o * ck * inner + x;
-                            size_t di = (size_t)(o * sum_ax + c_off) * inner + x;
-                            out.f32[di] = pt->at_f(si);
-                            if (has_i) out.i64[di] = pt->at_i(si);
+                    const bool fast_f32 = (!has_i && pt->f32.size() >= (size_t)outer * ck * inner);
+                    const size_t blk = (size_t)ck * inner;
+                    if (fast_f32) {
+                        const float *sp = pt->f32.data();
+                        float *dp = out.f32.data();
+                        for (uint32_t o = 0u; o < outer; ++o) {
+                            memcpy(dp + (size_t)(o * sum_ax + c_off) * inner, sp + (size_t)o * blk, blk * sizeof(float));
+                        }
+                    } else {
+                        for (uint32_t o = 0u; o < outer; ++o) {
+                            for (uint32_t x = 0u; x < blk; ++x) {
+                                size_t si = (size_t)o * blk + x;
+                                size_t di = (size_t)(o * sum_ax + c_off) * inner + x;
+                                out.f32[di] = pt->at_f(si);
+                                if (has_i) out.i64[di] = pt->at_i(si);
+                            }
                         }
                     }
                     c_off += ck;
@@ -1333,17 +1612,87 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             uint32_t Ho = 1u, Wo = 1u, pt = 0u, pb = 0u, pl = 0u, pr = 0u;
             cpu_detail::compute_conv_pad(Hi, Wi, KH, KW, sh, sw, dh, dw, ptype, pvec, Ho, Wo, pt, pb, pl, pr);
             out.shape = is_1d ? std::vector<uint32_t>{Nb, Co, Wo} : std::vector<uint32_t>{Nb, Co, Ho, Wo};
-            out.f32.resize((size_t)Nb * Co * Ho * Wo);
+            alloc_f32(out.f32, (size_t)Nb * Co * Ho * Wo);
+            bool fuse_relu = false;
+            if (!is_1d && stop_after_op >= proc.calls.size() && !trace_fn && ci + 1u < n_ops &&
+                proc.calls[ci + 1u].op_name == "relu" &&
+                cpu_detail::get_call_arg(proc.calls[ci + 1u], "x") == c.out_name) {
+                auto lit = last_use.find(c.out_name);
+                if (lit != last_use.end() && lit->second == ci + 1u) fuse_relu = true;
+            }
             if (kProf) {
                 char kb[96];
                 snprintf(kb, sizeof(kb), "conv[%u>%u k%ux%u s%u g%u %ux%u]", Ci, Co, KH, KW, sw, groups, Ho, Wo);
                 prof_key = kb;
             }
-            cpu_detail::exec_conv_im2col_sgemm(x->f32.data(), Nb, Ci, Hi, Wi,
-                                               w->f32.data(), Co, KH, KW,
-                                               b ? b->f32.data() : nullptr,
-                                               sh, sw, pt, pb, pl, pr, dh, dw, groups,
-                                               Ho, Wo, out.f32.data());
+            BNNSFilter bflt = nullptr;
+            const bool can_bnns = (w->is_const && x->f32.size() >= (size_t)Nb * Ci * Hi * Wi);
+            if (can_bnns) {
+                uint64_t fkey = ((uint64_t)ci << 40) ^ ((uint64_t)Hi << 28) ^ ((uint64_t)Wi << 16) ^
+                                ((uint64_t)Ho << 8) ^ ((uint64_t)Wo << 1) ^ (fuse_relu ? 1ULL : 0ULL);
+                if (!proc.bnns_cache) proc.bnns_cache = std::make_shared<CpuProcAst::BnnsConvCache>();
+                std::lock_guard<std::mutex> lk(proc.bnns_cache->mu);
+                auto fit = proc.bnns_cache->filters.find(fkey);
+                if (fit != proc.bnns_cache->filters.end()) {
+                    bflt = fit->second;
+                } else {
+                    BNNSLayerParametersConvolution lp = {};
+                    lp.i_desc.layout = BNNSDataLayoutImageCHW;
+                    lp.i_desc.size[0] = Wi; lp.i_desc.size[1] = Hi; lp.i_desc.size[2] = Ci;
+                    lp.i_desc.data_type = BNNSDataTypeFloat32;
+                    lp.o_desc.layout = BNNSDataLayoutImageCHW;
+                    lp.o_desc.size[0] = Wo; lp.o_desc.size[1] = Ho; lp.o_desc.size[2] = Co;
+                    lp.o_desc.data_type = BNNSDataTypeFloat32;
+                    lp.w_desc.layout = BNNSDataLayoutConvolutionWeightsOIHW;
+                    lp.w_desc.size[0] = KW; lp.w_desc.size[1] = KH; lp.w_desc.size[2] = Ci / groups; lp.w_desc.size[3] = Co;
+                    lp.w_desc.data_type = BNNSDataTypeFloat32;
+                    lp.w_desc.data = (void *)w->f32.data();
+                    if (b && !b->f32.empty()) {
+                        lp.bias.layout = BNNSDataLayoutVector;
+                        lp.bias.size[0] = Co;
+                        lp.bias.data_type = BNNSDataTypeFloat32;
+                        lp.bias.data = (void *)b->f32.data();
+                    }
+                    lp.activation.function = fuse_relu ? BNNSActivationFunctionRectifiedLinear : BNNSActivationFunctionIdentity;
+                    lp.x_stride = sw; lp.y_stride = sh;
+                    lp.x_dilation_stride = dw; lp.y_dilation_stride = dh;
+                    lp.groups = groups;
+                    lp.pad[0] = pl; lp.pad[1] = pr; lp.pad[2] = pt; lp.pad[3] = pb;
+                    BNNSFilterParameters fp = {};
+                    fp.alloc_memory = cpu_detail::bnns_pool_alloc_cb;
+                    fp.free_memory = cpu_detail::bnns_pool_free_cb;
+                    bflt = BNNSFilterCreateLayerConvolution(&lp, &fp);
+                    proc.bnns_cache->filters[fkey] = bflt;
+                }
+            }
+            if (bflt) {
+                if (Nb == 1u) {
+                    BNNSFilterApply(bflt, x->f32.data(), out.f32.data());
+                } else {
+                    BNNSFilterApplyBatch(bflt, Nb, x->f32.data(), (size_t)Ci * Hi * Wi,
+                                         out.f32.data(), (size_t)Co * Ho * Wo);
+                }
+                if (fuse_relu) {
+                    const std::string &relu_out = proc.calls[ci + 1u].out_name;
+                    out.dtype = proc.calls[ci + 1u].out_dtype.empty() ? "fp32" : proc.calls[ci + 1u].out_dtype;
+                    env[relu_out] = std::move(out);
+                    recycle_dead_inputs(ci);
+                    if (kProf) {
+                        auto &pe = prof_ops[prof_key];
+                        pe.first += std::chrono::duration<double, std::milli>(prof_clock::now() - prof_op_t0).count();
+                        pe.second += 1u;
+                    }
+                    ++ci;
+                    continue;
+                }
+            } else {
+                fuse_relu = false;
+                cpu_detail::exec_conv_im2col_sgemm(x->f32.data(), Nb, Ci, Hi, Wi,
+                                                   w->f32.data(), Co, KH, KW,
+                                                   b ? b->f32.data() : nullptr,
+                                                   sh, sw, pt, pb, pl, pr, dh, dw, groups,
+                                                   Ho, Wo, out.f32.data(), &conv_col_scratch);
+            }
         } else if (op == "linear") {
             const CpuTensor *x = get_t(arg("x"));
             const CpuTensor *w = get_t(arg("weight"));
@@ -1402,7 +1751,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             out.shape = cpu_detail::broadcast_shape(x->shape, y->shape);
             size_t tot = 1u;
             for (uint32_t d : out.shape) tot *= d;
-            out.f32.resize(tot);
+            alloc_f32(out.f32, tot);
             bool is_cmp = (op == "equal" || op == "greater" || op == "greater_equal" || op == "less");
             if (is_cmp) { out.dtype = "bool"; out.i64.resize(tot); }
             auto sx = cpu_detail::compute_strides(x->shape);
@@ -1504,7 +1853,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             if (!x) { if (err_out) *err_out = "cpu ref: unary missing x"; return false; }
             out.shape = x->shape;
             size_t tot = x->elms();
-            out.f32.resize(tot);
+            alloc_f32(out.f32, tot);
             float cmin = 0.0f, cmax = 6.0f;
             if (op == "clip") {
                 const CpuTensor *at = get_t(arg("alpha"));
@@ -1614,7 +1963,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             for (size_t k = 0; k < norm_start; ++k) if (is_norm[k]) tail_contig = false;
             out.shape = x->shape;
             size_t tot = x->elms();
-            out.f32.resize(tot);
+            alloc_f32(out.f32, tot);
             if (tail_contig) {
                 size_t norm_elms = 1u;
                 for (size_t k = norm_start; k < rank; ++k) norm_elms *= x->shape[k];
@@ -1845,10 +2194,16 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                     for (size_t o = o0; o < o1; ++o) {
                         float *acc = os + o * inner;
                         const float *src = xs + o * red_cnt * inner;
-                        for (size_t r = 0; r < red_cnt; ++r) {
-                            const float *row = src + r * inner;
-                            if (is_max) { for (size_t i = 0; i < inner; ++i) if (row[i] > acc[i]) acc[i] = row[i]; }
-                            else { for (size_t i = 0; i < inner; ++i) acc[i] += row[i]; }
+                        if (inner == 1u && !is_max) {
+                            float s = 0.0f;
+                            vDSP_sve(src, 1, &s, (vDSP_Length)red_cnt);
+                            *acc = s;
+                        } else {
+                            for (size_t r = 0; r < red_cnt; ++r) {
+                                const float *row = src + r * inner;
+                                if (is_max) { for (size_t i = 0; i < inner; ++i) if (row[i] > acc[i]) acc[i] = row[i]; }
+                                else { for (size_t i = 0; i < inner; ++i) acc[i] += row[i]; }
+                            }
                         }
                     }
                 });
@@ -1895,8 +2250,10 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             uint32_t Wo = (!cpu_detail::has_zero_dim(c.out_shape) && c.out_shape.size() >= 4u)
                               ? c.out_shape[3] : (uint32_t)floorf((float)Wi * sfw + 1e-5f);
             out.shape = {Nb, C, Ho, Wo};
-            out.f32.resize((size_t)Nb * C * Ho * Wo);
+            alloc_f32(out.f32, (size_t)Nb * C * Ho * Wo);
             const bool is_nearest = (op == "upsample_nearest_neighbor");
+            std::vector<uint32_t> y0t(Ho), y1t(Ho), x0t(Wo), x1t(Wo);
+            std::vector<float> dyt(Ho), dxt(Wo);
             for (uint32_t oh = 0u; oh < Ho; ++oh) {
                 float fy = (ac && Ho > 1u) ? ((float)oh * (float)(Hi - 1u) / (float)(Ho - 1u))
                          : is_nearest      ? ((float)oh * (float)Hi / (float)Ho)
@@ -1904,33 +2261,49 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                 if (fy < 0.0f) fy = 0.0f;
                 if (fy > (float)(Hi - 1u)) fy = (float)(Hi - 1u);
                 uint32_t y0 = (uint32_t)fy;
-                uint32_t y1 = (y0 + 1u < Hi) ? (y0 + 1u) : y0;
-                float dy = fy - (float)y0;
-                for (uint32_t ow = 0u; ow < Wo; ++ow) {
-                    float fx = (ac && Wo > 1u) ? ((float)ow * (float)(Wi - 1u) / (float)(Wo - 1u))
-                             : is_nearest      ? ((float)ow * (float)Wi / (float)Wo)
-                                               : (((float)ow + 0.5f) * (float)Wi / (float)Wo - 0.5f);
-                    if (fx < 0.0f) fx = 0.0f;
-                    if (fx > (float)(Wi - 1u)) fx = (float)(Wi - 1u);
-                    uint32_t x0 = (uint32_t)fx;
-                    uint32_t x1 = (x0 + 1u < Wi) ? (x0 + 1u) : x0;
-                    float dx = fx - (float)x0;
-                    for (uint32_t n = 0u; n < Nb; ++n) {
-                        for (uint32_t ci_v = 0u; ci_v < C; ++ci_v) {
-                            const float *xp = x->f32.data() + ((size_t)n * C + ci_v) * Hi * Wi;
-                            float *yp = out.f32.data() + ((size_t)n * C + ci_v) * Ho * Wo;
-                            if (is_nearest) {
-                                yp[(size_t)oh * Wo + ow] = xp[(size_t)y0 * Wi + x0];
-                            } else {
-                                float v00 = xp[(size_t)y0 * Wi + x0], v01 = xp[(size_t)y0 * Wi + x1];
-                                float v10 = xp[(size_t)y1 * Wi + x0], v11 = xp[(size_t)y1 * Wi + x1];
-                                yp[(size_t)oh * Wo + ow] = (1.0f - dy) * ((1.0f - dx) * v00 + dx * v01) +
-                                                           dy * ((1.0f - dx) * v10 + dx * v11);
+                y0t[oh] = y0;
+                y1t[oh] = (y0 + 1u < Hi) ? (y0 + 1u) : y0;
+                dyt[oh] = fy - (float)y0;
+            }
+            for (uint32_t ow = 0u; ow < Wo; ++ow) {
+                float fx = (ac && Wo > 1u) ? ((float)ow * (float)(Wi - 1u) / (float)(Wo - 1u))
+                         : is_nearest      ? ((float)ow * (float)Wi / (float)Wo)
+                                           : (((float)ow + 0.5f) * (float)Wi / (float)Wo - 0.5f);
+                if (fx < 0.0f) fx = 0.0f;
+                if (fx > (float)(Wi - 1u)) fx = (float)(Wi - 1u);
+                uint32_t x0 = (uint32_t)fx;
+                x0t[ow] = x0;
+                x1t[ow] = (x0 + 1u < Wi) ? (x0 + 1u) : x0;
+                dxt[ow] = fx - (float)x0;
+            }
+            const size_t in_hw = (size_t)Hi * Wi;
+            const size_t out_hw = (size_t)Ho * Wo;
+            const size_t n_planes = (size_t)Nb * C;
+            const size_t u_chunks = cpu_detail::cpu_par_chunks((double)n_planes * out_hw * (is_nearest ? 1.0 : 8.0), 1.5e5, n_planes);
+            cpu_detail::cpu_par_for(n_planes, u_chunks, [&](size_t p0, size_t p1) {
+                for (size_t pl = p0; pl < p1; ++pl) {
+                    const float *xp = x->f32.data() + pl * in_hw;
+                    float *yp = out.f32.data() + pl * out_hw;
+                    for (uint32_t oh = 0u; oh < Ho; ++oh) {
+                        const uint32_t y0 = y0t[oh], y1 = y1t[oh];
+                        const float dy = dyt[oh], w0 = 1.0f - dy;
+                        const float *r0 = xp + (size_t)y0 * Wi;
+                        const float *r1 = xp + (size_t)y1 * Wi;
+                        float *dyr = yp + (size_t)oh * Wo;
+                        if (is_nearest) {
+                            for (uint32_t ow = 0u; ow < Wo; ++ow) dyr[ow] = r0[x0t[ow]];
+                        } else {
+                            for (uint32_t ow = 0u; ow < Wo; ++ow) {
+                                const uint32_t x0 = x0t[ow], x1 = x1t[ow];
+                                const float dx = dxt[ow], wx0 = 1.0f - dx;
+                                const float v0 = wx0 * r0[x0] + dx * r0[x1];
+                                const float v1 = wx0 * r1[x0] + dx * r1[x1];
+                                dyr[ow] = w0 * v0 + dy * v1;
                             }
                         }
                     }
                 }
-            }
+            });
         } else {
             if (err_out) *err_out = "cpu ref: unsupported MIL op " + op;
             return false;
@@ -1940,6 +2313,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             trace_fn(ci, op, c.out_name, out.shape, out.f32.data(), out.f32.size());
         }
         env[c.out_name] = std::move(out);
+        recycle_dead_inputs(ci);
         if (kProf) {
             auto &pe = prof_ops[prof_key.empty() ? op : prof_key];
             pe.first += std::chrono::duration<double, std::milli>(prof_clock::now() - prof_op_t0).count();
