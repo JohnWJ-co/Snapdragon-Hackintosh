@@ -8,7 +8,7 @@
 
 class X1EHandleIndex final {
 public:
-    static constexpr uint32_t kCapacity = 8192u;  // 2x kMaxClientBos (4096), load <= 0.5
+    static constexpr uint32_t kCapacity = 16384u;  // 2x kMaxClientBos, load <= 0.5
     static constexpr uint32_t kMask = kCapacity - 1u;
     static constexpr uint32_t kEmptySlot = 0xFFFFFFFFu;
 

@@ -11184,7 +11184,79 @@ diff --color -ruN nm-base/rust/backend-xnu-adreno/src/lib.rs nm-src/rust/backend
      pub fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
          if ptr == 0 {
              return None;
-@@ -1479,6 +1543,11 @@
+@@ -690,6 +754,7 @@
+         sub: &NativeAdrenoAbiSubmit,
+         imports: &[(u64, u32, bool, u64)],
+         imports_all_valid: bool,
++        leases: &[ScopedImportAccess],
+         rep: &mut NativeAdrenoAbiSubmitReply,
+     ) -> Option<Result<usize, XnuAdrenoError>> {
+         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+@@ -710,10 +775,53 @@
+         } else {
+             imports.len()
+         };
++        // Method 21 alone has room for coherent shared reads. Keep the original
++        // access list intact for fallback, even if the kernel refuses this call.
++        // Pass 1 already validated all tokens and reserved mandatory entries.
++        static SHARED_READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let mut readers: Vec<(u64, u32, bool, u64)> = Vec::new();
++        if imports_all_valid && imports.len() <= max_accesses && leases.len() > imports.len()
++            && *SHARED_READS.get_or_init(|| std::env::var("X1E_MANIFEST_SHARED_READS").as_deref() != Ok("0"))
++        {
++            for entry in leases {
++                if entry.is_write {
++                    continue;
++                }
++                let Some(bo) = self.bos.get(&entry.token.id) else {
++                    reasons |= manifest_flags::REASON_UNRESOLVED_LEASE;
++                    break;
++                };
++                let vis = &bo.descriptor.visibility;
++                if !bo.is_imported
++                    || vis.capability_flags & visibility_flags::EXTERNAL_SHARED == 0
++                    || vis.coherency_mode != CoherencyMode::OwnedCoherent as u32
++                    || vis.gpu_access_mask & (map_perm::READ | map_perm::WRITE) != map_perm::READ
++                    || imports.iter().any(|e| e.0 == bo.handle)
++                {
++                    continue;
++                }
++                if let Some(prev) = readers.iter_mut().find(|e| e.0 == bo.handle) {
++                    if prev.3 != entry.cpu_tag {
++                        prev.3 = 0;
++                    }
++                    continue;
++                }
++                if n_acc + readers.len() == max_accesses {
++                    reasons |= manifest_flags::REASON_TOO_MANY_ACCESSES;
++                    continue;
++                }
++                let pages = bo.size_bytes.saturating_add(4095) >> 12;
++                if pages == 0 || pages > u64::from(access_flags::PAGE_COUNT_MASK) {
++                    reasons |= manifest_flags::REASON_UNRESOLVED_LEASE;
++                    continue;
++                }
++                readers.push((bo.handle, pages as u32, false, entry.cpu_tag));
++            }
++        }
+         self.manifest_seq = self.manifest_seq.wrapping_add(1);
+         let hdr = NativeAdrenoAbiSubmitManifestFlexHdr {
+             buffer_count: n_ib as u32,
+-            access_count: n_acc as u32,
++            access_count: (n_acc + readers.len()) as u32,
+             manifest_flags: manifest_flags::HAS_MANIFEST
+                 | if reasons == 0 { manifest_flags::COMPLETE } else { 0 }
+                 | manifest_flags::HAS_CPU_TAGS
+@@ -735,7 +843,7 @@
+         for b in &sub.buffers[..n_ib] {
+             put(as_bytes(b));
+         }
+-        for &(handle, pages, is_write, cpu_tag) in &imports[..n_acc] {
++        for &(handle, pages, is_write, cpu_tag) in imports[..n_acc].iter().chain(readers.iter()) {
+             put(as_bytes(&NativeAdrenoAbiSubmitAccess {
+                 handle,
+                 offset_pages: 0,
+@@ -1479,6 +1587,11 @@
      }
  
      fn alloc_iova(&mut self, size: u64, align: u64) -> Result<u64, XnuAdrenoError> {
@@ -11196,7 +11268,26 @@ diff --color -ruN nm-base/rust/backend-xnu-adreno/src/lib.rs nm-src/rust/backend
          match self.iova_alloc.alloc(size, align) {
              Ok(va) => Ok(va),
              Err(XnuAdrenoError::VaSpaceExhausted)
-@@ -2695,12 +2764,18 @@
+@@ -1930,6 +2043,7 @@
+
+         // Resolve deduplicated host-imported BO handles (+ page count & cpu_tag) once.
+         // Entry tuple: (kernel_handle, page_count, is_write, cpu_tag).
++        // Pass 1 reserves mandatory entries for every ABI. Method 21 adds shared readers later.
+         // Skip coherent `import ro` BOs (`OwnedCoherent` + `!(gpu_access_mask & WRITE)` + `!entry.is_write`):
+         // kernel `NativeAdrenoVm.cpp:561-566,678` assigns `WorkSubmit=0, WorkComplete=0`, kernel `preflight`
+         // forbids same-VM `import ro`+`import rw` physical aliasing, and `surfaceFenceProgress` only tracks
+@@ -2379,7 +2493,9 @@
+         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+         let flex_res = if use_manifest {
+-            self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
++            self.try_submit_manifest_flex(
++                &sub, &resolved_imports, imports_all_valid, scoped_imports.unwrap_or_default(), &mut rep,
++            )
+         } else {
+             None
+         };
+@@ -2695,12 +2811,18 @@
                  // while preserving explicit ARM64 dc cvac / dc civac coherency flags!
                  // Block-compressed (BC1-BC7) surfaces are never scanout candidates.
                  let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
@@ -11218,7 +11309,7 @@ diff --color -ruN nm-base/rust/backend-xnu-adreno/src/lib.rs nm-src/rust/backend
                  let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
                  if req.width > 0
                      && req.height > 0
-@@ -2871,7 +2946,10 @@
+@@ -2871,7 +2993,10 @@
          };
          let want_gpu_ro =
              is_imported && (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
@@ -11230,6 +11321,115 @@ diff --color -ruN nm-base/rust/backend-xnu-adreno/src/lib.rs nm-src/rust/backend
          let shareability = if writeback != 0 {
              map_perm::SHARE_INNER
          } else {
+@@ -4330,6 +4455,108 @@
+         out
+     }
+
++    fn import_read_surfaces91(
++        backend: &mut XnuAdrenoBackend<MockXnuTransport>,
++        pages: &mut [Box<[u8; 8192]>],
++        n: usize,
++    ) -> Vec<ScopedImportAccess> {
++        let mut out = Vec::new();
++        for p in pages.iter_mut().take(n) {
++            let base = (p.as_mut_ptr() as u64 + 4095) & !4095;
++            let req = ResourceAllocRequest {
++                kind: ResourceKind::Texture2D as u16,
++                size_bytes: 4096,
++                align_bytes: 4096,
++                layout: ImageLayout::Linear as u16,
++                pixel_format: PixelFormat::Bgra8Unorm as u16,
++                width: 32,
++                height: 32,
++                stride_bytes: 128,
++                visibility: NmVisibilityContract {
++                    coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
++                    cpu_access_mask: 3,
++                    gpu_access_mask: map_perm::READ,
++                    capability_flags: 0,
++                },
++                external_handle: Some(base),
++            };
++            let d = backend.allocate_or_import(&req).unwrap();
++            out.push(ScopedImportAccess { token: d.token, is_write: false, cpu_tag: (1u64 << 63) | 9 });
++        }
++        out
++    }
++
++    #[test]
++    fn manifest91_shared_reads_with_priority_tags_truncation_and_fallback() {
++        let nop = [0x7010_0001u32, 0u32];
++        let mut pages: Vec<_> = (0..162).map(|_| Box::new([0u8; 8192])).collect();
++        let mut tr = MockXnuTransport::default();
++        tr.params_flags |= params_flags::SUBMIT_MANIFEST | params_flags::SUBMIT_MANIFEST_SEED
++            | params_flags::SUBMIT_MANIFEST_FLEX;
++        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
++        let mut ro = import_read_surfaces91(&mut b, &mut pages, 160);
++        let mut rw = import_written_surfaces(&mut b, &mut pages[160..], 2);
++        rw[1].is_write = true;
++        let enabled = std::env::var("X1E_MANIFEST_SHARED_READS").as_deref() != Ok("0");
++        let ids = [&rw[0], &rw[1], &ro[0]].map(|a| b.bos[&a.token.id].handle);
++        let submit = |b: &mut XnuAdrenoBackend<MockXnuTransport>, reads: &[ScopedImportAccess], n: usize| {
++            let leases = [reads, &rw[..]].concat();
++            b.submit_ibs_with_manifest(&vec![&nop[..]; n], &leases, None, 5_000_000_000).unwrap();
++            let t = b.transport();
++            let v = &t.last_manifest_accesses;
++            assert_eq!(v[0], (ids[0], 0, 1 | access_flags::READ, rw[0].cpu_tag));
++            assert_eq!(v[1], (ids[1], 0, 1 | access_flags::READ | access_flags::WRITE, rw[1].cpu_tag));
++            (v.len(), t.last_manifest_flags)
++        };
++        let (count, flags) = submit(&mut b, &ro[..45], 1);
++        assert_eq!(b.transport().manifest_flex_submit_calls, 1);
++        assert_eq!(count, if enabled {47} else {2});
++        assert_ne!(flags & manifest_flags::COMPLETE, 0);
++        if enabled {
++            assert_eq!(b.transport().last_manifest_accesses[2],
++                       (ids[2], 0, 1 | access_flags::READ, ro[0].cpu_tag));
++        }
++        let mut duplicate = ro[0];
++        duplicate.cpu_tag += 1;
++        let (count, flags) = submit(&mut b, &[ro[0], ro[0], duplicate], 1);
++        assert_eq!(count, if enabled {3} else {2});
++        assert_ne!(flags & manifest_flags::COMPLETE, 0);
++        if enabled { assert_eq!(b.transport().last_manifest_accesses[2].3, 0); }
++        for (reads, ibs, max, overflow) in [(158, 1, 160, false), (159, 1, 160, true),
++                                            (134, 32, 136, false), (135, 32, 136, true)] {
++            let (count, flags) = submit(&mut b, &ro[..reads], ibs);
++            assert_eq!(count, if enabled {max} else {2});
++            assert_eq!(flags & manifest_flags::COMPLETE == 0, enabled && overflow);
++            assert_eq!((flags >> manifest_flags::REASON_SHIFT) & manifest_flags::REASON_MASK,
++                if enabled && overflow {manifest_flags::REASON_TOO_MANY_ACCESSES} else {0});
++        }
++        // Duplicate after reaching capacity must not cause false truncation.
++        ro[158] = ro[0];
++        let (_, flags) = submit(&mut b, &ro[..159], 1);
++        assert_ne!(flags & manifest_flags::COMPLETE, 0);
++        ro[0].cpu_tag = 0;
++        b.bos.get_mut(&ro[1].token.id).unwrap().descriptor.visibility.capability_flags
++            &= !visibility_flags::EXTERNAL_SHARED;
++        b.bos.get_mut(&ro[2].token.id).unwrap().is_imported = false;
++        assert_eq!(submit(&mut b, &ro[..3], 1).0, if enabled {3} else {2});
++        if enabled { assert_eq!(b.transport().last_manifest_accesses[2].3, 0); }
++        b.bos.get_mut(&ro[2].token.id).unwrap().is_imported = true;
++        let size = b.bos[&ro[3].token.id].size_bytes;
++        b.bos.get_mut(&ro[3].token.id).unwrap().size_bytes = 0;
++        let (count, flags) = submit(&mut b, &ro[3..4], 1);
++        assert_eq!(count, 2);
++        assert_eq!(flags & manifest_flags::COMPLETE == 0, enabled);
++        assert_eq!((flags >> manifest_flags::REASON_SHIFT) & manifest_flags::REASON_MASK,
++            if enabled {manifest_flags::REASON_UNRESOLVED_LEASE} else {0});
++        b.bos.get_mut(&ro[3].token.id).unwrap().size_bytes = size;
++        assert_eq!(submit(&mut b, &ro[..45], 33).0, 2);
++        b.transport.reject_manifest_flex = true;
++        assert_eq!(submit(&mut b, &ro[..45], 1).0, 2);
++        assert!(!b.manifest_flex_active());
++        assert_eq!(submit(&mut b, &ro[..45], 1).0, 2);
++        assert_eq!(b.transport().manifest_submit_calls, 3);
++    }
++
+     #[test]
+     fn method21_flex_manifest_carries_up_to_160_accesses_and_falls_back_to_method19() {
+         let nop = [0x7010_0001u32, 0u32];
 diff --color -ruN nm-base/rust/metal-plan/src/batch_builder.rs nm-src/rust/metal-plan/src/batch_builder.rs
 --- a/rust/metal-plan/src/batch_builder.rs	2026-12-05 16:52:55.000000000 -0400
 +++ b/rust/metal-plan/src/batch_builder.rs	2026-12-13 21:41:57.000000000 -0400

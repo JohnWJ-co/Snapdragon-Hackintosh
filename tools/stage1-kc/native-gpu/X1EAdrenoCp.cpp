@@ -27,6 +27,7 @@
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
+#include "X1ERingDeps.h"
 
 extern "C" {
 extern const uint8_t x1e_sqe_fw[];
@@ -260,6 +261,18 @@ struct GpuBuf {
     }
 };
 
+static uint32_t gRawEnabled = 1u;
+static uint64_t gRawBatches = 0, gRawWaits[2]{}, gRawUs = 0, gRawErrors = 0, gRawIncomplete = 0;
+static uint64_t gR1Lease = 0;
+static X1ER1Stats gR1Stats{};
+static X1ERawDiag gRawDiag{};
+static inline void rawCount(uint64_t &v) { __atomic_add_fetch(&v,1ULL,__ATOMIC_RELAXED); }
+static inline IOReturn rawReject(uint64_t &reason, IOReturn code)
+{
+    rawCount(reason);
+    rawCount(gRawErrors);
+    return code;
+}
 static volatile int32_t gX1EGpu2mPages = 1;
 static volatile int32_t gX1EGpuLlcc = 1;
 static volatile int32_t gX1EGpuPtWb = 1;
@@ -508,6 +521,7 @@ static void updateSharedStatus()
     if (gCp.preemptAllocated && gCp.dualRing) {
         gCp.dualRing->retireUpTo(0u, r0);
         gCp.dualRing->retireUpTo(1u, r1);
+        __atomic_store_n(&gR1Stats.depth,gCp.dualRing->pendingDepth(1u),__ATOMIC_RELAXED);
         r0 = gCp.dualRing->ringRetired(0u);
         r1 = gCp.dualRing->ringRetired(1u);
         globalRet = gCp.dualRing->globalRetired();
@@ -1952,6 +1966,7 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
                         volatile uint32_t *gpuVa,
                         volatile uint32_t *gmuCoreVa)
 {
+    PE_parse_boot_argn("x1e-gpu-raw", &gRawEnabled, sizeof(gRawEnabled));
     uint32_t preemptArg = 0u;
     PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
     if (preemptArg > 3u)
@@ -2254,12 +2269,162 @@ void x1eGpuFlushPendingTlb()
         releaseDrainedTlbEntries(drained, drainedN);
 }
 
+// Temporary pacing must stop even if the diagnostic shell never returns.
+// One atomic snapshot: expiry in uptime milliseconds, pace byte, depth byte.
+// A zero word is the normal fast path. Reads and submits never renew it.
+static constexpr uint32_t kR1Default = 4u << 8;
+static inline uint32_t r1Settings()
+{
+    uint64_t value = __atomic_load_n(&gR1Lease,__ATOMIC_ACQUIRE);
+    if (!value) return kR1Default;
+    if (nowUs()/1000ULL < (value >> 16)) return uint32_t(value & 0xffffu);
+    // Expiry must not clear a concurrent operator update.
+    __atomic_compare_exchange_n(&gR1Lease,&value,0ULL,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
+    return kR1Default;
+}
+
+static void setR1Field(uint32_t mask, uint32_t field)
+{
+    uint64_t old = __atomic_load_n(&gR1Lease,__ATOMIC_RELAXED);
+    for (;;) {
+        const uint64_t now = nowUs()/1000ULL;
+        const uint32_t current = now < (old >> 16) ? uint32_t(old & 0xffffu) : kR1Default;
+        const uint32_t next = (current & ~mask) | field;
+        const uint64_t value = next == kR1Default ? 0ULL : ((now + 90000ULL) << 16) | next;
+        if (__atomic_compare_exchange_n(&gR1Lease,&old,value,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
+            return;
+    }
+}
+
+uint32_t x1eGpuGetR1PaceMs()
+{
+    return r1Settings() >> 8;
+}
+void x1eGpuSetR1PaceMs(uint32_t ms)
+{
+    if (ms == 4u || ms == 16u || ms == 40u)
+        setR1Field(0xff00u,ms << 8);
+}
+uint32_t x1eGpuGetR1DepthLimit()
+{
+    return r1Settings() & 0xffu;
+}
+void x1eGpuSetR1DepthLimit(uint32_t limit)
+{
+    if (limit <= 64u) setR1Field(0xffu,limit);
+}
+
+void x1eGpuGetR1Stats(X1ER1Stats *out)
+{
+    auto load = [](const uint64_t *v) { return __atomic_load_n(v,__ATOMIC_RELAXED); };
+    *out = X1ER1Stats{load(&gR1Stats.depth),load(&gR1Stats.peak),load(&gR1Stats.samples),
+                      load(&gR1Stats.depthSum),load(&gR1Stats.waits),load(&gR1Stats.us),
+                      load(&gR1Stats.peakUs),load(&gR1Stats.pending),load(&gR1Stats.changed)};
+}
+
+// The command stream and all writer metadata are already visible to readers.
+// Hold neither the client lock nor a GPU lock while waiting. Never chase a
+// newer fence or turn a pacing miss into a failed or repeated submission.
+void x1eGpuPaceR1(const X1ER1Pace &pace)
+{
+    auto valid = [&]() {
+        return pace.limit && x1eGpuGetR1PaceMs() == pace.ms && x1eGpuGetR1DepthLimit() == pace.limit &&
+               __atomic_load_n(&gCp.preemptMode,__ATOMIC_ACQUIRE) == 3u &&
+               __atomic_load_n(&gCp.recoveryEpoch,__ATOMIC_ACQUIRE) == pace.epoch &&
+               __atomic_load_n(&gCp.ready,__ATOMIC_ACQUIRE) &&
+               __atomic_load_n(&gCp.preemptReady,__ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gCp.preempt.dead,__ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gCp.systemSleepBlocked,__ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gCp.slumbering,__ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gCp.poisoned,__ATOMIC_ACQUIRE);
+    };
+    auto pending = [&]() {
+        return static_cast<int32_t>(gCp.memptrs[1].cpu[1]-pace.oldest) < 0;
+    };
+    if (!valid() || !pending()) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(pace.ms,NSEC_PER_MSEC,&deadline);
+    const uint64_t start = nowUs();
+    rawCount(gR1Stats.waits);
+    while (valid() && pending() && mach_absolute_time() < deadline) {
+        if (!__atomic_load_n(&gCp.irqEnabled,__ATOMIC_ACQUIRE)) {
+            IOSleep(1);
+            continue;
+        }
+        uint64_t slice = 0;
+        clock_interval_to_deadline(4u,NSEC_PER_MSEC,&slice);
+        if (slice > deadline) slice = deadline;
+        assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)),
+                             THREAD_UNINT,slice);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (!valid() || !pending()) {
+            clear_wait(current_thread(),THREAD_AWAKENED);
+            break;
+        }
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+    const uint64_t elapsed = nowUs()-start;
+    __atomic_add_fetch(&gR1Stats.us,elapsed,__ATOMIC_RELAXED);
+    uint64_t peak = __atomic_load_n(&gR1Stats.peakUs,__ATOMIC_RELAXED);
+    while (elapsed > peak && !__atomic_compare_exchange_n(&gR1Stats.peakUs,&peak,
+           elapsed,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    // Same lock as dualRing->onSubmit / retireUpTo. No CP mutex acquisition.
+    IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
+    if (!valid()) {
+        rawCount(gR1Stats.changed);
+    } else {
+        const uint32_t done = gCp.memptrs[1].cpu[1];
+        gCp.dualRing->retireUpTo(1u,done);
+        __atomic_store_n(&gR1Stats.depth,gCp.dualRing->pendingDepth(1u),__ATOMIC_RELAXED);
+        if (static_cast<int32_t>(done-pace.oldest) < 0) rawCount(gR1Stats.pending);
+    }
+    IOSimpleLockUnlockEnableInterrupt(gCp.statusLock,ist);
+}
+
+// Allocation is a boot-time property. Keep tracking ring 0 writes when
+// the runtime mode is temporarily zero: the next submit can change rings.
+bool x1eGpuTracksRingDeps() { return gRawEnabled && gCp.preemptAllocated; }
+void x1eGpuCountIncompleteManifest() { __atomic_add_fetch(&gRawIncomplete,1ULL,__ATOMIC_RELAXED); }
+void x1eGpuGetRawStats(X1ERawStats *out)
+{
+    auto load = [](const uint64_t *v) { return __atomic_load_n(v,__ATOMIC_RELAXED); };
+    *out = X1ERawStats{load(&gRawBatches),load(&gRawWaits[0]),load(&gRawWaits[1]),
+                       load(&gRawUs),load(&gRawErrors),load(&gRawIncomplete),{}};
+    out->diag.ledgerFull = load(&gRawDiag.ledgerFull);
+    out->diag.compareLimit = load(&gRawDiag.compareLimit);
+    out->diag.compareFallback = load(&gRawDiag.compareFallback);
+    out->diag.compareFallbackTimeout = load(&gRawDiag.compareFallbackTimeout);
+    out->diag.waitTimeout = load(&gRawDiag.waitTimeout);
+    out->diag.waitOther = load(&gRawDiag.waitOther);
+    out->diag.stateChanged = load(&gRawDiag.stateChanged);
+    out->diag.chase = load(&gRawDiag.chase);
+    out->diag.chaseBudget = load(&gRawDiag.chaseBudget);
+    out->diag.spinLimit = load(&gRawDiag.spinLimit);
+    out->diag.timeoutChased = load(&gRawDiag.timeoutChased);
+    out->diag.timeoutProgress = load(&gRawDiag.timeoutProgress);
+    out->diag.timeoutLoaded = load(&gRawDiag.timeoutLoaded);
+    out->diag.timeoutArmed = load(&gRawDiag.timeoutArmed);
+    out->diag.kicks = load(&gRawDiag.kicks);
+    out->diag.slices = load(&gRawDiag.slices);
+    out->diag.extensions = load(&gRawDiag.extensions);
+    out->diag.extendedSuccess = load(&gRawDiag.extendedSuccess);
+    out->diag.waitPeakUs = load(&gRawDiag.waitPeakUs);
+}
+
+static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t knownRing, uint64_t rawLimit);
 IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                          uint32_t count, uint64_t *outFence,
                          uint64_t queueId, int32_t effPriority,
                          uint32_t *outRing, const uint64_t *writePages,
-                         uint32_t writeCount, bool writesComplete)
+                         uint32_t writeCount, bool writesComplete,
+                         const x1e_raw::Batch *batch, X1ER1Pace *pace)
 {
+    if (pace) pace->limit = 0;
+    x1e_raw::Reap reap;
+    uint64_t rawDeadlineUs = 0, rawLimit = 0;
+    uint64_t previousRawTarget = 0;
+    uint64_t fallbackEndUs = 0, fallbackLimit = 0;
+    bool chased = false;
     if (!gCp.ready || !iovas || !dwords || !count || !outFence)
         return kIOReturnBadArgument;
 
@@ -2290,6 +2455,7 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         return kIOReturnNoSpace;
     }
 
+    if (batch) __atomic_add_fetch(&gRawBatches,1ULL,__ATOMIC_RELAXED);
     // Wait for ring space WITHOUT holding gCp.lock across sleep/delay so preemptCallThunk can switch rings!
     for (unsigned spin = 0; ; ++spin) {
         const uint32_t mode = usePreempt ? __atomic_load_n(&gCp.preemptMode, __ATOMIC_ACQUIRE) : 0u;
@@ -2300,8 +2466,130 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         }
         uint32_t rptr = gCp.memptrs[r].cpu[0];
         uint32_t used = (gCp.wptr[r] - rptr) & (kRingDwords - 1u);
-        if (kRingDwords - 1u - used >= needed)
-            break;
+        if (kRingDwords - 1u - used >= needed) {
+            if (!batch) break;
+            if (!batch->ledger) { IOLockUnlock(gCp.lock); return kIOReturnBadArgument; }
+            if (__atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE)) {
+                IOLockUnlock(gCp.lock);
+                if (previousRawTarget)
+                    return rawReject(gRawDiag.stateChanged,kIOReturnNotReady);
+                return kIOReturnNotReady;
+            }
+            // The chosen ring can differ from priorityToRing. Use the actual
+            // queue binding, including a previous binding that has not drained.
+            const uint32_t other = r ^ 1u;
+            batch->ledger->retire(0, gCp.memptrs[0].cpu[1], reap);
+            batch->ledger->retire(1, gCp.memptrs[1].cpu[1], reap);
+            uint64_t target = 0;
+            if (!batch->ledger->room(r,*batch)) {
+                IOLockUnlock(gCp.lock);
+                return rawReject(gRawDiag.ledgerFull,kIOReturnNoResources);
+            }
+            bool conservative = false;
+            if (!batch->ledger->dependency(r,*batch,target,&conservative) ||
+                (conservative && (!target || target > gCp.seqno))) {
+                IOLockUnlock(gCp.lock);
+                return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
+            }
+            if (!target) break;
+            // Sample scheduler state while locked. Progress is observed on
+            // this specific ring; never substitute the global retirement value.
+            uint32_t before = gCp.memptrs[other].cpu[1];
+            bool wasLoaded = gCp.preempt.loadedRing == other;
+            bool wasArmed = gCp.preempt.armed;
+            IOLockUnlock(gCp.lock);
+            // Only this first dependency may extend. Keep the original deadline
+            // intact for all later dependency checks, even on the same ring.
+            constexpr uint64_t windowUs = 80000ULL;
+            const bool first = !previousRawTarget;
+            if (first)
+                clock_interval_to_deadline(240u,NSEC_PER_MSEC,&rawLimit);
+            const uint64_t start = nowUs();
+            if (first) rawDeadlineUs = start + windowUs;
+            if (previousRawTarget && target > previousRawTarget) {
+                rawCount(gRawDiag.chase);
+                chased = true;
+            }
+            previousRawTarget = target;
+            // Unknown overlap: allow at most four 4 ms review slices total
+            // across all speculative waits. Release gCp.lock as usual, and
+            // never enqueue a hardware wait behind a possible signaler.
+            if (conservative && !fallbackEndUs) {
+                fallbackEndUs = start + 16000ULL;
+                clock_interval_to_deadline(16u, NSEC_PER_MSEC, &fallbackLimit);
+            }
+            const uint64_t endUs = conservative && fallbackEndUs < rawDeadlineUs ?
+                                   fallbackEndUs : rawDeadlineUs;
+            if (start >= endUs)
+                return rawReject(gRawDiag.chaseBudget,kIOReturnTimeout);
+            if (spin >= 2000u)
+                return rawReject(gRawDiag.spinLimit,kIOReturnTimeout);
+            uint64_t windowStart = start;
+            for (unsigned attempt = 0; ; ++attempt) {
+                const uint64_t end = endUs + windowUs * attempt;
+                const uint64_t left = end - windowStart;
+                if (attempt) rawCount(gRawDiag.extensions);
+                if (conservative) rawCount(gRawDiag.compareFallback);
+                rawCount(gRawWaits[other]);
+                const IOReturn rc = waitFenceImpl(target,(left < windowUs ? left : windowUs)*1000ULL,
+                                                  other,conservative && fallbackLimit < rawLimit ?
+                                                  fallbackLimit : rawLimit);
+                const uint64_t finish = nowUs();
+                __atomic_add_fetch(&gRawUs,finish-windowStart,__ATOMIC_RELAXED);
+                const uint64_t elapsed = finish - (rawDeadlineUs-windowUs);
+                uint64_t peak = __atomic_load_n(&gRawDiag.waitPeakUs,__ATOMIC_RELAXED);
+                while (elapsed > peak && !__atomic_compare_exchange_n(&gRawDiag.waitPeakUs,
+                       &peak,elapsed,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+                if (rc != kIOReturnSuccess && rc != kIOReturnTimeout)
+                    return rawReject(gRawDiag.waitOther,rc);
+                IOLockLock(gCp.lock);
+                if (!gCp.ready || __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != epoch ||
+                    usePreempt != (gCp.preemptReady && !gCp.preempt.dead)) {
+                    IOLockUnlock(gCp.lock);
+                    return rawReject(gRawDiag.stateChanged,kIOReturnNotReady);
+                }
+                const uint32_t done = gCp.memptrs[other].cpu[1];
+                if (rc == kIOReturnSuccess && static_cast<int32_t>(done-uint32_t(target)) >= 0 &&
+                    (!conservative || (nowUs() < endUs && mach_absolute_time() < fallbackLimit))) {
+                    if (attempt) rawCount(gRawDiag.extendedSuccess);
+                    break; // Lock held: repeat ring selection and the full ledger check.
+                }
+                const bool progress = static_cast<int32_t>(done-before) > 0;
+                if (conservative) rawCount(gRawDiag.compareFallbackTimeout);
+                if (rc == kIOReturnTimeout && !conservative && first && attempt < 2u && progress &&
+                    usePreempt && __atomic_load_n(&gCp.preemptMode,__ATOMIC_ACQUIRE) == mode &&
+                    static_cast<int32_t>(done-uint32_t(target)) < 0) {
+                    uint64_t latest = 0;
+                    bool uncertain = false;
+                    if (!batch->ledger->dependency(r,*batch,latest,&uncertain)) {
+                        IOLockUnlock(gCp.lock);
+                        return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
+                    }
+                    if (!uncertain && latest == target) {
+                        windowStart = nowUs();
+                        if (windowStart < end + windowUs && mach_absolute_time() < rawLimit) {
+                            before = done;
+                            wasLoaded = gCp.preempt.loadedRing == other;
+                            wasArmed = gCp.preempt.armed;
+                            IOLockUnlock(gCp.lock);
+                            continue;
+                        }
+                    }
+                }
+                IOLockUnlock(gCp.lock);
+                if (chased) rawCount(gRawDiag.timeoutChased);
+                if (wasLoaded) rawCount(gRawDiag.timeoutLoaded);
+                if (wasArmed) rawCount(gRawDiag.timeoutArmed);
+                if (progress) rawCount(gRawDiag.timeoutProgress);
+                return rawReject(gRawDiag.waitTimeout,kIOReturnTimeout);
+            }
+            // A writer could have submitted while unlocked. Recheck room,
+            // ring selection and the live dependency set before emitting PM4.
+            continue;
+        }
         if (spin >= 2000u) {
             IOLockUnlock(gCp.lock);
             return kIOReturnTimeout;
@@ -2411,9 +2699,24 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         if (gCp.statusLock && gCp.dualRing) {
             IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
             gCp.dualRing->onSubmit(r, f32);
+            if (r == 1u && __atomic_load_n(&gCp.preemptMode,__ATOMIC_ACQUIRE) == 3u) {
+                gCp.dualRing->retireUpTo(1u,gCp.memptrs[1].cpu[1]);
+                uint32_t oldest = 0;
+                const uint32_t depth = gCp.dualRing->pendingDepth(1u,&oldest);
+                __atomic_store_n(&gR1Stats.depth,depth,__ATOMIC_RELAXED);
+                if (depth > __atomic_load_n(&gR1Stats.peak,__ATOMIC_RELAXED))
+                    __atomic_store_n(&gR1Stats.peak,depth,__ATOMIC_RELAXED);
+                rawCount(gR1Stats.samples);
+                __atomic_add_fetch(&gR1Stats.depthSum,depth,__ATOMIC_RELAXED);
+                const uint32_t limit = x1eGpuGetR1DepthLimit();
+                if (limit && depth > limit && pace && !previousRawTarget &&
+                    x1e_gpu::priorityToRing(3u,effPriority) == 1u)
+                    *pace = X1ER1Pace{oldest,epoch,limit,x1eGpuGetR1PaceMs()};
+            }
             IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
         }
     }
+    if (batch) batch->ledger->record(r,*batch,fence);
     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
     if (usePreempt) {
@@ -2460,12 +2763,21 @@ static inline uint32_t readDoneForFence(uint32_t target, uint32_t *outRing)
 
 IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
 {
+    return waitFenceImpl(fence,timeoutNs,2u,0);
+}
+
+static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t knownRing, uint64_t rawLimit)
+{
     if (!gCp.ready) return kIOReturnNotReady;
     uint32_t target = static_cast<uint32_t>(fence);
-    uint32_t ringIdx = 0u;
+    uint32_t ringIdx = knownRing < 2u ? knownRing : 0u;
+    // Explicit dependencies retain their ring even after FenceRingMap wraps.
+    auto readDone = [&]() -> uint32_t {
+        return knownRing < 2u ? gCp.memptrs[knownRing].cpu[1] : readDoneForFence(target,&ringIdx);
+    };
 
     // Fast path: already completed
-    uint32_t done = readDoneForFence(target, &ringIdx);
+    uint32_t done = readDone();
     if (static_cast<int32_t>(done - target) >= 0)
         return kIOReturnSuccess;
     if (timeoutNs == 0)
@@ -2476,11 +2788,34 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
     clock_interval_to_deadline(static_cast<uint32_t>(capNs / 1000ULL ? capNs / 1000ULL : 1ULL),
                                NSEC_PER_USEC, &deadline);
 
+    if (rawLimit && deadline > rawLimit) deadline = rawLimit;
+
+    // Only the cross-ring dependency path supplies a known ring. The
+    // submitter has released gCp.lock. Request ordinary scheduler service,
+    // never force a ring switch or re-arm hardware from the waiting thread.
+    const bool raw = knownRing < 2u;
+    uint64_t reviewAt = 0;
+    auto review = [&](uint64_t now) {
+        if (!raw || now >= deadline || now < reviewAt) return;
+        if (reviewAt) rawCount(gRawDiag.slices);
+        clock_interval_to_deadline(4u,NSEC_PER_MSEC,&reviewAt);
+        if (gCp.preemptCall && gCp.preemptReady &&
+            !__atomic_load_n(&gCp.preempt.dead,__ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&gCp.systemSleepBlocked,__ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&gCp.slumbering,__ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&gCp.poisoned,__ATOMIC_ACQUIRE) &&
+            static_cast<int32_t>(readDone()-target) < 0) {
+            rawCount(gRawDiag.kicks);
+            thread_call_enter(gCp.preemptCall);
+        }
+    };
+    if (raw) review(mach_absolute_time());
+
     // G2: Interrupt-driven wait path (x1e-gpu-irq=1)
     if (__atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE)) {
         // Brief 50 us spin for very short submissions before sleeping
         for (unsigned spin = 0; spin < 10u; spin++) {
-            done = readDoneForFence(target, &ringIdx);
+            done = readDone();
             if (static_cast<int32_t>(done - target) >= 0)
                 return kIOReturnSuccess;
             if (mach_absolute_time() >= deadline)
@@ -2489,7 +2824,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
         }
 
         while (__atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE)) {
-            done = readDoneForFence(target, &ringIdx);
+            done = readDone();
             if (static_cast<int32_t>(done - target) >= 0)
                 return kIOReturnSuccess;
             if (mach_absolute_time() >= deadline) {
@@ -2533,8 +2868,13 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
             // gCp.preemptTimerCall so heavy compute kernels don't churn 10 ms wakeups and lock contention.
             uint64_t sliceDeadline = deadline;
             uint64_t maxSlice = 0;
-            const uint32_t sliceMs = 50u;
-            clock_interval_to_deadline(sliceMs, NSEC_PER_MSEC, &maxSlice);
+            if (raw) {
+                // A stream of unrelated IRQs must not postpone the review.
+                review(mach_absolute_time());
+                maxSlice = reviewAt;
+            } else {
+                clock_interval_to_deadline(50u, NSEC_PER_MSEC, &maxSlice);
+            }
             bool sliced = false;
             if (sliceDeadline > maxSlice) {
                 sliceDeadline = maxSlice;
@@ -2545,7 +2885,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
             assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gCp.irqEpoch)),
                                  THREAD_UNINT, sliceDeadline);
             __asm__ volatile("dsb sy" ::: "memory");
-            done = readDoneForFence(target, &ringIdx);
+            done = readDone();
             if (static_cast<int32_t>(done - target) >= 0) {
                 clear_wait(current_thread(), THREAD_AWAKENED);
                 return kIOReturnSuccess;
@@ -2553,6 +2893,9 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
             __atomic_add_fetch(&gCp.irqWaitSleeps, 1ULL, __ATOMIC_RELAXED);
             wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
             if (wr == THREAD_TIMED_OUT) {
+                // Count 4 ms reviews separately from legacy 50 ms missed-IRQ
+                // diagnostics. Recheck completion and deadline before a kick.
+                if (raw) continue;
                 if (sliced) {
                     const uint64_t irqAfter = __atomic_load_n(&gCp.irqTotal, __ATOMIC_RELAXED);
                     if (irqAfter == irqBefore && !x1eGpuRingBusy()) {
@@ -2572,7 +2915,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
     // Fallback polling path (x1e-gpu-irq=0 or after storm fallback)
     uint64_t waitedUs = 0;
     for (;;) {
-        done = readDoneForFence(target, &ringIdx);
+        done = readDone();
         if (static_cast<int32_t>(done - target) >= 0)
             return kIOReturnSuccess;
         if (mach_absolute_time() >= deadline) {
@@ -2602,6 +2945,7 @@ IOReturn x1eGpuWaitFence(uint64_t fence, uint64_t timeoutNs)
             }
             return kIOReturnTimeout;
         }
+        if (raw) review(mach_absolute_time());
         if (waitedUs < 250ULL) {
             IODelay(5);
             waitedUs += 5ULL;
