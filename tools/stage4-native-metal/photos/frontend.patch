@@ -372,7 +372,7 @@
      NMV2Heap *_heap; // Non-nil when sub-allocated from NMV2Heap (Layer 6C)
      NSUInteger _heapOffset;
 @@ -9701,6 +9843,7 @@
-     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
+     BOOL _writesDirectSurface;
      uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
      uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
 +    photos_receipt::StagingBudget _xrStaging;
@@ -663,7 +663,7 @@
      BOOL hasAnyPresent = NO;
 +    BOOL xrSyncStore=NO;
      BOOL hasShadowedPresent = NO;
-     NMV2DeviceState *st = nm_v2_state(_device);
+     NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);
      uint64_t submittedFence = 0;
 @@ -20995,7 +21272,7 @@
                          segResHeld = (mergedSegSyncs.count > 0);

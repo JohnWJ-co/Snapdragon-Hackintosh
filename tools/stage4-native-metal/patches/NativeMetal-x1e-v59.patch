@@ -11056,7 +11056,7 @@ diff --color -ruN nm-base/rust/backend-xnu-adreno/src/abi.rs nm-src/rust/backend
      pub const STATUS_PAGE: u32 = 32;
      /// Method 21 (`NativeAdrenoAbiSubmitManifestFlexHdr` + packed IBs and accesses) accepted.
      pub const SUBMIT_MANIFEST_FLEX: u32 = 64;
-+    pub const SCANOUT_UBWC: u32 = 128;
++    pub const SCANOUT_UBWC: u32 = 1024;
  }
  
  pub mod manifest_flags {
