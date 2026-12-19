@@ -13,6 +13,7 @@
 #include "X1EAdrenoPreempt.h"
 #include "X1EAdrenoService.h"
 #include "X1EGpuPageTable.h"
+#include "X1EGpuPtRecycle.h"
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
 #include "X1EPlatformShared.h"
@@ -349,7 +350,7 @@ struct GpuPtArena {
 
 struct CpState {
     GpuPtArena<32>   kernPt;   // TTBR1: kernel SQE / Rings[2] / Memptrs[2] / Pwrup / Scratch / SmmuInfo[2] / PreemptRec[2]
-    GpuPtArena<8192> clientPt; // TTBR0: client BOs (up to ~16 GiB mapped across clients; 2026-12-04: was 4096, slices grew to 4 GiB)
+    x1e_gpu_pt::ClientArena<GpuPtArena<8192>, 8192> clientPt; // TTBR0: client BOs (up to ~16 GiB mapped across clients; 2026-12-04: was 4096, slices grew to 4 GiB)
     GpuBuf sqe, ring[2], memptrs[2], pwrup, scratch, smmuInfo[2], preemptRec[2];
     volatile uint32_t *smmu = nullptr;
     volatile uint32_t *gpu  = nullptr;
@@ -599,7 +600,7 @@ static void gpuIrqHandler(void *)
     }
 }
 
-static inline void syncCb0TlbWaitLocked()
+static inline bool syncCb0TlbWaitLocked()
 {
     wr32(gCp.smmu, gCp.cb0Off + 0x7F0u, 0xFFFFFFFFu); // TLBSYNC
     uint64_t polls = 0ULL;
@@ -615,13 +616,26 @@ static inline void syncCb0TlbWaitLocked()
                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
         }
     }
+    return polls < 10000ULL;
 }
 
-static void syncCb0TlbAllLocked()
+static bool syncCb0TlbAllLocked()
 {
     wr32(gCp.smmu, gCp.cb0Off + 0x618u, 0u);          // TLBIALL
-    syncCb0TlbWaitLocked();
+    const bool done = syncCb0TlbWaitLocked();
     __atomic_add_fetch(&gCp.tlbAllCount, 1ULL, __ATOMIC_RELAXED);
+    return done;
+}
+
+// Only called with ptLock, before the mapper has cached any table pointers.
+// Do not drain deferred descriptors here or dispose any IOKit objects in-lock.
+static bool recycleSyncLocked()
+{
+    if (!gCp.smmu) return false;
+    const uint32_t ctl = rd32(gCp.smmu, gCp.cb0Off);
+    if (ctl == UINT32_MAX || !(ctl & 1u) || !syncCb0TlbAllLocked())
+        return false;
+    return rd32(gCp.smmu, gCp.cb0Off) == ctl;
 }
 
 // Per-VA invalidation via ARM SMMUv2 CB0_TLBIVA (+0x600, AArch64 Stage-1 64-bit format:
@@ -716,6 +730,15 @@ static uint32_t flushTlbBatchLocked(TlbBatchEntry *outDrained, uint32_t cap)
 static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
 {
     const bool ptWb = (__atomic_load_n(&gX1EGpuPtWb, __ATOMIC_ACQUIRE) != 0);
+    // CPU-only scratch has the same lifetime as the boot GPU arena. Keep
+    // the 48 KiB workspace out of the fixed-size KC __DATA segment.
+    if (!gCp.clientPt.idle) {
+        auto *workspace = static_cast<uint32_t *>(IOMallocZero(8192u * (sizeof(uint32_t) + sizeof(uint16_t))));
+        if (!workspace) return false;
+        gCp.clientPt.owner = workspace;
+        gCp.clientPt.idle = reinterpret_cast<uint16_t *>(workspace + 8192u);
+    }
+    gCp.clientPt.count = 0;
     if (!gCp.kernPt.init(ptWb) || !gCp.clientPt.init(ptWb)) {
         IOLog("[x1e-gpu] GPU CB0 PT init failed\n");
         return false;
@@ -2085,16 +2108,21 @@ IOReturn x1eGpuMapClientPages(uint64_t iova, IOMemoryDescriptor *md, uint64_t by
     const bool allow2m = (__atomic_load_n(&gX1EGpu2mPages, __ATOMIC_RELAXED) != 0);
     TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
     uint32_t drainedN = 0u;
+    IoMdSegProvider segs{md};
     IOLockLock(gCp.ptLock);
+    if (!gCp.clientPt.prepare(segs, iova, bytes, allow2m, recycleSyncLocked)) {
+        IOLockUnlock(gCp.ptLock);
+        return kIOReturnNoMemory;
+    }
     if (gCp.tlbBatch.overlaps(iova, bytes)) {
         drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
         if (drainedN)
             __atomic_add_fetch(&gCp.tlbBatchOverlapFlushes, 1ULL, __ATOMIC_RELAXED);
     }
-    bool ok = gCp.clientPt.mapDescriptor(iova, md, bytes, writeback, shareability, true, readOnly, allow2m);
+    bool ok = x1e_gpu_pt::mapRange(gCp.clientPt, segs, iova, bytes, writeback, shareability, true, readOnly, allow2m);
     if (!ok) {
         IOLog("[x1e-gpu] clientPt mapDescriptor failed: used=%u iova=%#llx bytes=%#llx\n",
-              gCp.clientPt.used, static_cast<unsigned long long>(iova),
+              gCp.clientPt.inUse(), static_cast<unsigned long long>(iova),
               static_cast<unsigned long long>(bytes));
     }
     IOLockUnlock(gCp.ptLock);
@@ -2113,13 +2141,18 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
     const bool allow2m = (__atomic_load_n(&gX1EGpu2mPages, __ATOMIC_RELAXED) != 0);
     TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
     uint32_t drainedN = 0u;
+    IoMdSegProvider segs{md};
     IOLockLock(gCp.ptLock);
+    if (!gCp.clientPt.prepare(segs, iova, bytes, allow2m, recycleSyncLocked)) {
+        IOLockUnlock(gCp.ptLock);
+        return kIOReturnNoMemory;
+    }
     if (gCp.tlbBatch.overlaps(iova, bytes)) {
         drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
         if (drainedN)
             __atomic_add_fetch(&gCp.tlbBatchOverlapFlushes, 1ULL, __ATOMIC_RELAXED);
     }
-    const bool ok = gCp.clientPt.mapDescriptor(iova, md, bytes, /*writeback=*/false,
+    const bool ok = x1e_gpu_pt::mapRange(gCp.clientPt, segs, iova, bytes, /*writeback=*/false,
                                                /*shareability=*/2u, /*user=*/true, /*readOnly=*/false,
                                                allow2m);
     if (ok)
@@ -2727,7 +2760,7 @@ void x1eGpuGetPtStats(uint32_t *outUsed, uint32_t *outMax, uint64_t *outL2Blocks
     if (gCp.ptLock)
         IOLockLock(gCp.ptLock);
     if (outUsed)
-        *outUsed = gCp.clientPt.used;
+        *outUsed = gCp.clientPt.inUse();
     if (outMax)
         *outMax = 8192u;
     if (outL2Blocks)
