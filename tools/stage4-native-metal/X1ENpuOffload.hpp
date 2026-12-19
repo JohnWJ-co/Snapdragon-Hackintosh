@@ -369,12 +369,12 @@ static std::atomic<uint32_t> gNextGraphRecId{1};
 }
 @end
 
-@interface NSObject (X1EMpsTensorDataHook)
+@interface X1EMpsGraphRecBox (X1EMpsTensorDataHook)
 - (id)initX1eWithMTLBuffer:(id<MTLBuffer>)buf shape:(id)shape dataType:(uint32_t)dt;
 - (id)initX1eWithMTLBuffer:(id<MTLBuffer>)buf shape:(id)shape dataType:(uint32_t)dt rowBytes:(NSUInteger)rb;
 @end
 
-@implementation NSObject (X1EMpsTensorDataHook)
+@implementation X1EMpsGraphRecBox (X1EMpsTensorDataHook)
 - (id)initX1eWithMTLBuffer:(id<MTLBuffer>)buf shape:(id)shape dataType:(uint32_t)dt {
     id res = [self initX1eWithMTLBuffer:buf shape:shape dataType:dt];
     if (res && buf) {
@@ -1054,7 +1054,17 @@ static void x1e_mps_nd_matmul_encode(id self, SEL _cmd, id cmdBuf, id srcs, id d
 
 #include "X1EMpsGraphNpuCompiler.hpp"
 
+// A synchronous MPSGraph run can forward to another run selector while the
+// verification path owns rec->mu. Only the outer call performs routing/tracing.
+static thread_local unsigned x1e_mps_run_depth = 0;
+struct MpsRunScope {
+    bool top = x1e_mps_run_depth++ == 0;
+    ~MpsRunScope() { --x1e_mps_run_depth; }
+};
+
 static void x1e_mps_graph_run(id self, SEL _cmd, id queue, id feeds, id targetOps, id resultsDict) {
+    MpsRunScope runScope;
+    if (!runScope.top) { orig_mps_graph_run(self, _cmd, queue, feeds, targetOps, resultsDict); return; }
     if (offload_enabled()) {
         NpuOffloadCtx::instance().mpsgraph_seen.fetch_add(1u, std::memory_order_relaxed);
         auto origCall = [&]() {
@@ -1077,6 +1087,8 @@ static void x1e_mps_graph_run(id self, SEL _cmd, id queue, id feeds, id targetOp
 }
 
 static id x1e_mps_graph_run_tensors(id self, SEL _cmd, id queue, id feeds, id targetTensors, id targetOps) {
+    MpsRunScope runScope;
+    if (!runScope.top) return orig_mps_graph_run_tensors(self, _cmd, queue, feeds, targetTensors, targetOps);
     if (offload_enabled()) {
         NpuOffloadCtx::instance().mpsgraph_seen.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -1091,6 +1103,8 @@ static id x1e_mps_graph_run_tensors(id self, SEL _cmd, id queue, id feeds, id ta
 }
 
 static void x1e_mps_graph_run_async(id self, SEL _cmd, id queue, id feeds, id targetOps, id resultsDict, id execDesc) {
+    MpsRunScope runScope;
+    if (!runScope.top) { orig_mps_graph_run_async(self, _cmd, queue, feeds, targetOps, resultsDict, execDesc); return; }
     if (offload_enabled()) {
         NpuOffloadCtx::instance().mpsgraph_seen.fetch_add(1u, std::memory_order_relaxed);
         auto origCall = [&]() {
@@ -1113,6 +1127,8 @@ static void x1e_mps_graph_run_async(id self, SEL _cmd, id queue, id feeds, id ta
 }
 
 static id x1e_mps_graph_run_async_tensors(id self, SEL _cmd, id queue, id feeds, id targetTensors, id targetOps, id execDesc) {
+    MpsRunScope runScope;
+    if (!runScope.top) return orig_mps_graph_run_async_tensors(self, _cmd, queue, feeds, targetTensors, targetOps, execDesc);
     if (offload_enabled()) {
         NpuOffloadCtx::instance().mpsgraph_seen.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -1127,6 +1143,7 @@ static id x1e_mps_graph_run_async_tensors(id self, SEL _cmd, id queue, id feeds,
 }
 
 static id (*orig_b_placeholder)(id, SEL, id, id) = nullptr;
+static id (*orig_b_placeholder_typed)(id, SEL, id, uint32_t, id) = nullptr;
 static id (*orig_b_const_data)(id, SEL, id, id, uint32_t) = nullptr;
 static id (*orig_b_const_scalar)(id, SEL, double, uint32_t) = nullptr;
 static id (*orig_b_conv2d)(id, SEL, id, id, id, id) = nullptr;
@@ -1182,6 +1199,18 @@ struct MpsBuilderScope {
 static id x1e_b_placeholder(id self, SEL _cmd, id shape, id name) {
     MpsBuilderScope bs;
     id out = orig_b_placeholder ? orig_b_placeholder(self, _cmd, shape, name) : nil;
+    if (out && bs.top) {
+        RecordedOp rop{}; rop.kind = MpsOpKind::Placeholder; rec_fill_out_tensor(rop, out);
+        rec_push_op(self, std::move(rop));
+    }
+    return out;
+}
+
+// MPSGraph exposes both default-FP32 and explicit-datatype placeholders.
+// Nested forwarding between those selectors must produce only one graph node.
+static id x1e_b_placeholder_typed(id self, SEL _cmd, id shape, uint32_t dt, id name) {
+    MpsBuilderScope bs;
+    id out = orig_b_placeholder_typed ? orig_b_placeholder_typed(self, _cmd, shape, dt, name) : nil;
     if (out && bs.top) {
         RecordedOp rop{}; rop.kind = MpsOpKind::Placeholder; rec_fill_out_tensor(rop, out);
         rec_push_op(self, std::move(rop));
@@ -1462,7 +1491,7 @@ static inline void x1e_npu_offload_install_once(CmdBufCleanFn cleanFn) {
                 SEL oSel = sel_registerName(origName);
                 SEL hSel = sel_registerName(hookName);
                 Method oM = class_getInstanceMethod(td, oSel);
-                IMP hImp = class_getMethodImplementation([NSObject class], hSel);
+                IMP hImp = class_getMethodImplementation([X1EMpsGraphRecBox class], hSel);
                 if (oM && hImp) {
                     class_addMethod(td, hSel, hImp, method_getTypeEncoding(oM));
                     Method hM = class_getInstanceMethod(td, hSel);
@@ -1483,6 +1512,7 @@ static inline void x1e_npu_offload_install_once(CmdBufCleanFn cleanFn) {
             swz("runAsyncWithMTLCommandQueue:feeds:targetTensors:targetOperations:executionDescriptor:", orig_mps_graph_run_async_tensors, (IMP)x1e_mps_graph_run_async_tensors);
 
             swz("placeholderWithShape:name:", orig_b_placeholder, (IMP)x1e_b_placeholder);
+            swz("placeholderWithShape:dataType:name:", orig_b_placeholder_typed, (IMP)x1e_b_placeholder_typed);
             swz("constantWithData:shape:dataType:", orig_b_const_data, (IMP)x1e_b_const_data);
             swz("constantWithScalar:dataType:", orig_b_const_scalar, (IMP)x1e_b_const_scalar);
             swz("convolution2DWithSourceTensor:weightsTensor:descriptor:name:", orig_b_conv2d, (IMP)x1e_b_conv2d);
