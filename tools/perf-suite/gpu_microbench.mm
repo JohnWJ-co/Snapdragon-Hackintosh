@@ -192,10 +192,61 @@ static void runOpenCLInfo() {
     }
 }
 
-int main() {
+// Separate host-side encode, commit and completion wait. These are elapsed
+// times at Metal API boundaries, not GPU timestamps. Keep the normal suite
+// independent of this warm-up and verify the RAW dependency on every batch.
+static int profileDispatch(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib) {
+    constexpr int warmups = 3, samples = 30, dispatches = 500, lanes = 64;
+    auto pso = makePSO(dev, lib, @"small_noop");
+    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    if (!q || !pso || !buf.contents) return 1;
+    auto *words = static_cast<uint32_t *>(buf.contents);
+    memset(words, 0, buf.length);
+    printf("phase,trial,encode_ms,commit_ms,wait_ms,total_ms\n");
+    for (int i = 0; i < warmups + samples; ++i) {
+        @autoreleasepool {
+            double start = now_ms();
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:buf offset:0 atIndex:0];
+            for (int n = 0; n < dispatches; ++n) {
+                [enc dispatchThreads:MTLSizeMake(lanes, 1, 1) threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
+            }
+            [enc endEncoding];
+            double encoded = now_ms();
+            [cb commit];
+            double submitted = now_ms();
+            [cb waitUntilCompleted];
+            double end = now_ms();
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "Batch %d did not complete\n", i + 1);
+                return 1;
+            }
+            for (int j = 0; j < lanes; ++j) {
+                if (words[j] != static_cast<uint32_t>((i + 1) * dispatches)) {
+                    fprintf(stderr, "RAW mismatch at batch %d, lane %d: %u\n", i + 1, j, words[j]);
+                    return 1;
+                }
+            }
+            printf("%s,%d,%.6f,%.6f,%.6f,%.6f\n", i < warmups ? "warmup" : "warm",
+                   i < warmups ? i + 1 : i + 1 - warmups, encoded - start, submitted - encoded,
+                   end - submitted, end - start);
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { fprintf(stderr, "No Metal device\n"); return 1; }
+        if (argc == 2 && strcmp(argv[1], "--dispatch-profile") == 0) {
+            NSError *error = nil;
+            id<MTLLibrary> lib = [dev newLibraryWithSource:kMetalSource options:nil error:&error];
+            if (!lib) { fprintf(stderr, "Compile failed: %s\n", error.localizedDescription.UTF8String); return 1; }
+            return profileDispatch(dev, [dev newCommandQueue], lib);
+        }
         printf("METAL_DEVICE: name=\"%s\" maxWS=%.2fGiB maxBuf=%.2fMiB tgMem=%zuKiB unified=%d\n",
                dev.name.UTF8String,
                (double)dev.recommendedMaxWorkingSetSize / (1024.0*1024.0*1024.0),

@@ -17,11 +17,59 @@ The [December 18 measurements](benchmarks.md#dec18) span several builds. Record 
 
 This branch includes later routing and tiling changes. K1B used a DSP module with SHA-256 prefix `207d7d97`. The original images are not distributed. Use the procedure to check behavior and compare runs on your machine. Scores vary. The GPU-only peak of 20,999 came from a separate run.
 
+<a id="startup-retest"></a>
+
+## Startup and GPU dispatch follow-up
+
+**Boot measurements.** The old local job started CDSP two seconds after detecting WindowServer. The npud wrapper launched even after its 60-second wait expired. Waiting for the VPU and checking again three seconds later still resulted in two unexpected reboots. Both logs reached the CDSP Root PD listener without a clear panic.
+
+With [delayed startup](#boot-guard), the same `f1ea160` kernel and matching components completed **3/3** consecutive one-shot boots from Windows into macOS without manual service starts. All 95 loaded entries matched each time. CDSP, `npud` and `aned` each ran once per boot. HMX was ready, GPU resets and `invErr` were zero and all 6/6 transcripts matched across the two images. Pixel results remained 19/21 by default and 21/21 with 4× MSAA and matched icon input. Output matched the previous run.
+
+After restoring 565, the original runtime and the Metal bundle, we kept the new wrappers. Nine original file hashes matched the backup. Automatic startup and both transcript checks passed again.
+
+**Limits.** This timing mitigation delays NPU availability by at least a minute. The underlying reset cause remains unknown. The checks cover one Yoga and warm restarts only. Existing installations need a separate wrapper upgrade. Pulling the code leaves system services unchanged.
+
+### GPU dispatch crossover
+
+On AC at 90 Hz after at least five minutes idle, we alternated the `ff6354d` and `f1ea160` Metal bundles with offload disabled. Each run used the same binary in a fresh process. We used ABBA or BAAB blocks. Values are median `DISPATCH_RAW_500` times in ms. At each clock setting we ran each bundle six times on 565 and extended the initial six runs to 30 on the candidate kernel. The original 565 kernel is a separate control from `main`.
+
+| Kernel / GPU clock | Main bundle | Candidate bundle |
+| --- | ---: | ---: |
+| `565` / DCVS | 1.665 | 1.605 |
+| `565` / OPP11 | 1.360 | 1.395 |
+| `f1ea160` / DCVS | 1.475 | 1.525 |
+| `f1ea160` / OPP11 | 1.510 | 1.500 |
+
+**Full configurations.** Medians use the three previously completed suite runs on `main` and three new runs with delayed startup. Kernel, services and bundle all vary here. We repeated the GPU microbenchmarks and window drag without additional Geekbench uploads.
+
+| DCVS / OPP11 | `ff6354d` | `f1ea160` |
+| --- | ---: | ---: |
+| DISPATCH_RAW_500 (ms) | 1.50 / 1.97 | 1.45 / 1.96 |
+| DISPATCH_INDEP_500 (ms) | 1.36 / 2.22 | 1.48 / 2.12 |
+| BW_VEC4 (GB/s) | 70.98 / 70.59 | 68.80 / 71.18 |
+| BLUR3K_6PASS (ms) | 1.15 / 1.17 | 1.17 / 1.14 |
+| Safari FPS / 1% low | 90.01 / 87.10 | 90.00 / 85.96 |
+
+**Measured differences.** On the candidate kernel the first six runs per bundle gave 1.485 → 1.720 ms with DCVS and 1.505 → 1.710 ms with OPP11. After 30 runs per bundle the differences were +0.050 ms and −0.010 ms. At each clock setting the candidate bundle had a slower mean in 9 blocks and a faster mean in 6. In the three full-suite runs, independent-buffer dispatch took 8.8% longer with DCVS and bandwidth fell 3.1%. These differences narrowed to +1.4% and −0.6% in the 30-run crossover.
+
+**Phase timings.** Build the [microbenchmark](../../tools/perf-suite/gpu_microbench.mm) and run `NM_V2_NPU_OFFLOAD=0 ./gpu_microbench --dispatch-profile` on the Yoga. Each process runs 3 warmup and 30 measured batches of 500 dispatches to the same buffer and checks 64 accumulated values per batch. Each row pools 180 warm batches across six processes on the candidate kernel. Columns are independently calculated host API elapsed times in ms.
+
+| Bundle / clock | Encode p50 | Commit p50 | Wait p50 | Total p50 | Total p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ff6354d` / DCVS | 0.120 | 0.004 | 0.413 | 0.538 | 0.721 |
+| `f1ea160` / DCVS | 0.120 | 0.004 | 0.413 | 0.538 | 0.722 |
+| `ff6354d` / OPP11 | 0.120 | 0.004 | 0.414 | 0.539 | 0.555 |
+| `f1ea160` / OPP11 | 0.120 | 0.004 | 0.413 | 0.538 | 0.547 |
+
+**Interpretation.** All 720 warm batches passed the value checks. Median differences in each API phase were under 0.002 ms. The suite times a single same-buffer batch after bandwidth and arithmetic work. The profile instead uses consecutive batches, so the absolute times are not directly comparable. The apparent doubling did not persist. The original outlier remains unexplained. Scheduling policy is unchanged.
+
+[Crossover](../measurements/npu-f1ea160/dispatch-cross.csv) · [Suite results](../measurements/npu-f1ea160/dispatch-suite.csv) · [Phase samples](../measurements/npu-f1ea160/dispatch-phases.csv)
+
 <a id="kernel-ab"></a>
 
 ## Single run with rebuilt kernels
 
-**Merge on hold.** With the existing CDSP startup jobs, the candidate rebooted into Windows twice within a minute of reaching the desktop. The original 565 build also rebooted unexpectedly once after restoration. None of the three logs showed a clear panic. We could not establish a common cause. On the third candidate boot we waited for VPU `READY` with CDSP PAS still at 0, then started CDSP and `x1e-npud` manually in that order. This allowed the measurements below. One successful boot leaves both the cause and the reliability of delayed startup unresolved.
+**Initial boot results.** With the existing CDSP startup jobs, the candidate rebooted into Windows twice within a minute of reaching the desktop. The original 565 build also rebooted unexpectedly once after restoration. None of the three logs showed a clear panic. We could not establish a common cause. On the third candidate boot we waited for VPU `READY` with CDSP PAS still at 0, then started CDSP and `x1e-npud` manually in that order. This allowed the measurements below. One successful boot leaves both the cause and the reliability of delayed startup unresolved.
 
 We rebuilt the 26C60 kernel collection (KC) for each commit and used its matching runtime, services, DSP module and Metal bundle. Both builds reused local dependencies and the 565 trust cache. The running kernel and 95 loaded entries matched each KC. The respective KC SHA-256 prefixes were `b171b9b368ac9ca8` and `d182bcd8bdf35b8f`.
 
@@ -123,7 +171,7 @@ Check that `com.apple.ane.iokit-user-access` is true and the library path is `/u
 
 ## 3. Start CDSP under macOS on the Yoga
 
-**Boot risk.** The [candidate rebooted twice](#kernel-ab) with the existing CDSP startup jobs enabled. Keep a known-good kernel available and leave automatic CDSP startup disabled for this experiment.
+**First installation.** Follow the foreground procedure below and keep a working recovery kernel. For a Yoga with existing startup jobs see [the upgrade procedure](#boot-guard) first. Avoid starting two sets of services.
 
 Use matching firmware from your own 83ED driver package. Copy `qccdsp8380.mbn`, `cdsp_dtbs.elf` and the entire `dsp/` directory including `fastrpc_shell_unsigned_3` and dependencies to the path below. Do not mix in generic firmware or upload any of these files. Back up the system and service configuration. Roll back any previous installation with its original tools first. Check that no custom npud or aned starts automatically and that both stock Apple services are enabled.
 
@@ -267,3 +315,13 @@ sudo sysctl debug.x1e_cdsp_irq=0
 sudo sysctl debug.x1e_cdsp_coherent=0
 sudo bash tools/cdsp-npu/runtime.sh restore
 ```
+
+<a id="boot-guard"></a>
+
+## Updating existing startup jobs and rolling back
+
+Use this only on an 83ED running 26C60 with a working VPU driver and matching NPU services already installed. Verify that `org.x1e.cdsp-npu` runs `x1e-cdsp-npu-boot.sh` once at load and `com.x1e.npud` runs `x1e-npud-launch.sh`. Keep the original boot entry and a recovery kernel. Use this procedure separately from the foreground steps in section 3.
+
+Run `sudo bash tools/cdsp-npu/manage-boot.sh install`. It backs up both wrappers in `/private/var/db/x1e-cdsp-boot.previous` and replaces them for the next boot. The plists and enabled states stay intact. To roll back, run `sudo bash tools/cdsp-npu/manage-boot.sh restore`. The Yoga passed installation, duplicate rejection, hash-checked rollback and reinstallation.
+
+Inspect `sysctl debug.x1e_vpu_status debug.x1e_cdsp_stats` and `/usr/local/bin/x1e-ane-stat`. The boot job sleeps 60 seconds, waits up to 90 seconds for WindowServer and the VPU (`st=20 err=0` and `sysErr=0`), then rechecks after three seconds. Only PAS 0 permits a single initialization request. The npud wrapper requires firmware mode 1, `stage=11 glinkUp=1`, `rootPdStage=5`, IRQ and coherency. If the VPU stays idle or the checks time out, the NPU can remain unavailable. Inspect the logs and roll back instead of retrying PAS.

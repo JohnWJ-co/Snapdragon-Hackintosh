@@ -24,7 +24,7 @@ CPU results were measured on December 12. Pure-GPU scores are individual best ru
 
 The [branch retest](npu.md#retest) used three alternating pairs on one bundle. Median GPU-only → assisted scores were **20,848 → 22,610 (+8.45%)**.
 
-In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Two unexpected reboots with automatic CDSP startup put the merge on hold. Testing completed after a delayed manual start. A similar reboot occurred after restoring build 565. The cause is unknown.
+In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
 
 <a id="dec18"></a>
 

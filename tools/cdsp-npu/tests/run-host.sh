@@ -14,3 +14,4 @@ clang++ -std=c++17 "${flags[@]}" "$cdsp/test_cdsp_host.cpp" "$tmp/cdsp.o" "$tmp/
 clang++ -std=c++17 "${flags[@]}" test_compare.cpp -o "$tmp/compare"
 "$tmp/compare"
 python3 test_measure.py
+python3 test_boot.py
