@@ -53,8 +53,22 @@ def order_surface_callbacks(text):
             !_queue->_rtCallbackExecutor && !hasAnyPresent && !hasExistingError &&
             commitRc == NM_V2_OK && st && st->_dev && submittedFence &&
             !tailReservationsHeld && !tailExplicitShadowSyncs.count && !segs.count &&
-            !_hasEventWaits && !_pendingEventSignals.count && !waits.count) {
-            if (!_scheduledHandlers.count && _writesDirectSurface) {
+            !_hasEventWaits && !waits.count) {
+            // A direct writer can also notify its consumer from this very
+            // command buffer. Arm only the private callback/completion pair.
+            // Neither worker waits for a Metal event or a client callback.
+            if (_pendingEventSignals.count) {
+                if (_writesDirectSurface && _scheduledHandlers.count && !st->_useRealtimeExecutors &&
+                    !_error && allSubmittedFencesRetired && !hasShadowedPresent && !mergedTailShadowSyncs.count) {
+                    for (NMV2PendingEventOp *op in _pendingEventSignals) {
+                        if (op && [op->_event isKindOfClass:[NMV2SharedEvent class]]) {
+                            callbackFence = submittedFence;
+                            x1e_surface::arm(&_surfaceWait);
+                            break;
+                        }
+                    }
+                }
+            } else if (!_scheduledHandlers.count && _writesDirectSurface) {
                 _queue->_surfaceWriterSeq = _submitSeq;
                 _queue->_surfaceWriterFence = submittedFence;
             } else if (_scheduledHandlers.count && precedingFence && !_hasGpuCommands &&
@@ -78,7 +92,11 @@ def order_surface_callbacks(text):
         if (producer) {
             NMV2DeviceState *state = self->_deviceState ?: nm_v2_state(self->_device);
             const int32_t rc = state && state->_dev
-                ? nm_v2_wait_fence(state->_dev, producer, nm_v2_fence_wait_timeout_ns())
+                ? x1e_surface::wait(&self->_surfaceWait,
+                    self->_deviceState == state && self->_fenceValue == producer,
+                    nm_v2_fence_wait_timeout_ns(), [&](uint64_t budget) {
+                        return nm_v2_wait_fence(state->_dev, producer, budget);
+                    })
                 : NM_V2_ERR_BACKEND;
             static const bool trace = [] {
                 const char *opt = getenv("NATIVE_METAL_SURFACE_TRACE");
@@ -550,6 +568,7 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
     lib->_metallibData = compactData;
     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
     for (uint32_t i = 0; i < count; ++i) {
+        if (!funcs[i].name || !funcs[i].name[0]) continue;
         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];
@@ -584,6 +603,7 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
     lib->_metallibData = compactData;
     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
     for (uint32_t i = 0; i < count; ++i) {
+        if (!funcs[i].name || !funcs[i].name[0]) continue;
         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];

@@ -2,12 +2,12 @@
 # Lay out ~/x1e-native-metal on an Apple Silicon Mac so build-bundle-on-mac.sh can build
 # NativeAdrenoMetalV2.bundle (v59, Geekbench 7 Metal 20,619 / OpenCL 15,427 on the Yoga Slim 7x).
 #
-#   src/                 UniXNU/NativeMetal f884d7e (MIT) + patches/NativeMetal-x1e-v59.patch
+#   src/                 UniXNU/NativeMetal f884d7e (MIT) + v59 + compat (see LICENSE.NativeMetal)
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
 #   venv/                Python with meson's mako dependency
 #
-# The two patches are cumulative: they replace x1e-native-metal-all.patch, x1e-wave1-16-gpu-opt.patch,
+# The v59 and Mesa patches are cumulative: they replace x1e-native-metal-all.patch, x1e-wave1-16-gpu-opt.patch,
 # trackA-rt-pass-opt.patch, ui-smoothness-6layer-b1-b4.patch and air-absdiff-and-opencl.patch, which are kept
 # only as history in history/.
 #
@@ -20,7 +20,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,mesa-85fda3b-x1e-ir3.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,mesa-85fda3b-x1e-ir3.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -32,6 +32,13 @@ if [ ! -d src ]; then
   git clone -q https://github.com/UniXNU/NativeMetal.git src
   git -C src checkout -q f884d7ea60213e366d6b3da4d3427ac151b41ad2
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-v59.patch"
+  git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-compat.patch"
+fi
+
+# Keep an old source directory intact if it lacks the paired API changes.
+if ! git -C src apply -R --check "$WORK/patches/NativeMetal-x1e-compat.patch"; then
+  echo "Source tree needs a refresh. Save any local changes before preparing again with --force." >&2
+  exit 1
 fi
 
 if [ ! -d mesa ]; then
@@ -63,5 +70,5 @@ if [ ! -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a ]; then
     src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
     src/util/libmesa_util.a src/util/libmesa_util_simd.a
 fi
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59, Mesa 85fda3b + ir3 fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + compat, Mesa 85fda3b + ir3 fixes"
 REMOTE_EOF
