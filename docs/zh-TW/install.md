@@ -18,6 +18,7 @@
 5. [產生本機設定（序號與磁碟）](#5-產生本機設定序號與磁碟)
 6. [建置開機程式與核心](#6-建置開機程式與核心)
    - [6.2 靈動島按需顯示](#dynamic-island)
+   - [6.3 壓低選單列](#compact-menubar)
 7. [部署並開機](#7-部署並開機)
 8. [進入桌面後的設定](#8-進入桌面後的設定)
 9. [還原與疑難排解](#9-還原與疑難排解)
@@ -291,6 +292,59 @@ pgrep -x MenuBarAgent
 ```
 
 啟動螢幕共享，確認活動卡片出現。中斷連線後等至少 15 秒，在內建螢幕觀察閒置狀態。若選單列消失或想恢復常駐顯示，請離線還原同版原始 `MenuBarAgent.app`，還原配套的原信任快取（或移除此模組的 `--extra` 後重建），再依第 7 步部署。升級系統後請勿沿用舊修補程式或模組。
+
+<a id="compact-menubar"></a>
+
+### 6.3 選配：壓低選單列並保留靈動島（僅限 26C60）
+
+**實測**（Yoga Slim 7x，macOS 27.3 26C60，預設機型 `Mac17,11`，1472×920 HiDPI）：選單列從 45 pt 降到 35 pt，靈動島仍在。活動卡片約 57×28 pt，上方留約 4 pt 空隙。實測期間 WindowServer 和 MenuBarAgent 沒有新增當機。本節只替換一個資源檔，不改執行檔，也不必重新產生信任快取。與第 6.2 節一起使用的情況尚未實測。
+
+**原理**。WindowServer 從 `SystemAppearance.bundle/Contents/Resources/Assets.car` 裡的向量圖 `Eraserhead_1986` 讀取螢幕形狀：
+- 只有靈動島時，選單列固定約 92 個實體像素（45 pt）；
+- 有瀏海時，選單列高度為瀏海高度加 1 pt。
+
+[腳本](../../tools/macos/compact_menubar.py)在這張圖裡加一個約 10.6×7.5 mm 的瀏海，藏在靈動島的位置；同時把靈動島縮到原來的 85%，並上移到新選單列以內。腳本只讀取你本機的 `Assets.car`，先以 SHA-256 核對其中的原始向量圖，再於副本中原位替換這一個資料區塊，並確認其餘資料逐位元組不變。結果寫入 `build/compact-menubar/`。儲存庫不含任何 Apple 檔案，產物也只留在本機。macOS 內建 `compression_tool`，腳本用它做 LZFSE 編解碼。
+
+**在 Mac 上製作映像（第 4.2 步寫入磁碟前）**。仿照第 6.2 節，掛接 `build/mac.img` 副本，並以讀寫方式掛載 System 卷宗，然後執行以下指令。也可以與第 6.2 節共用同一個掛載點。
+
+```bash
+SYS="$PWD/build/menubar-system"
+mkdir -p "$SYS" &&
+sudo mount -t apfs -o rw,nobrowse /dev/diskXsY "$SYS" &&
+python3 tools/macos/compact_menubar.py --system "$SYS"
+```
+
+```bash
+car=System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "${SYS:?}/$car" &&
+sudo umount "$SYS" && hdiutil detach /dev/diskN
+```
+
+**已安裝的機器（在 Yoga 的 macOS 終端機裡）**。需要 Python 3（命令列工具內附）。先在系統卷宗上產生產物，再備份原檔、替換並重新開機。實測本專案的開機方式下，`mount -uw /` 可以暫時改寫系統卷宗，重新開機後系統卷宗恢復唯讀。若這條指令報錯，改走上面的映像流程。
+
+```bash
+python3 tools/macos/compact_menubar.py --system /
+```
+
+```bash
+car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo mkdir -p /var/root/SystemAppearance-26C60-orig &&
+sudo cp -p "$car" /var/root/SystemAppearance-26C60-orig/ &&
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
+sudo reboot
+```
+
+**驗證與回退**。重新開機後選單列應明顯變矮。發起螢幕共享或 AirDrop，確認靈動島活動卡片仍會出現。`shasum -a 256` 的結果應與 `build/compact-menubar/SHA256SUMS` 中 `Assets.car` 一行一致。對已修改的系統再執行腳本會回報 `already patched`，不會疊加修改。要恢復原狀，用備份覆蓋回去，然後重新開機：
+
+```bash
+car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C60-orig/Assets.car "$car" &&
+sudo reboot
+```
+
+恢復後的雜湊應與 `SHA256SUMS` 中 `original/Assets.car` 一行一致。升級系統後腳本會拒絕新版本，請勿重複使用舊產物。`--island-scale`、`--depth` 等參數可以微調形狀，但只有預設值經過實測。
 
 ## 7. 部署並開機
 

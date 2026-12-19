@@ -18,6 +18,7 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
 5. [Per-machine config (serial and disk)](#5-per-machine-config-serial-and-disk)
 6. [Build the bootloader and kernel](#6-build-the-bootloader-and-kernel)
    - [6.2 On-demand Dynamic Island](#dynamic-island)
+   - [6.3 Lower menu bar](#compact-menubar)
 7. [Deploy and boot](#7-deploy-and-boot)
 8. [After you reach the desktop](#8-after-you-reach-the-desktop)
 9. [Recovery and troubleshooting](#9-recovery-and-troubleshooting)
@@ -303,6 +304,70 @@ pgrep -x MenuBarAgent
 ```
 
 Start Screen Sharing and check for the activity. Disconnect, wait at least 15 seconds and check the built-in display for the idle state. If the menu bar disappears or you want the idle pill back, restore the original matching `MenuBarAgent.app` offline and restore its original trust cache (or rebuild without this module's `--extra`). Redeploy as in step 7. After an OS update, discard the old patch and module.
+
+<a id="compact-menubar"></a>
+
+### 6.3 Optional: lower the menu bar and keep the Dynamic Island (26C60 only)
+
+**Measured** on the Yoga Slim 7x (macOS 27.3 26C60, default model `Mac17,11`, 1472×920 HiDPI): the menu bar drops from 45 pt to 35 pt and the Dynamic Island stays. The active card is about 57×28 pt, with about 4 pt of space above it. No new WindowServer or MenuBarAgent crashes appeared during testing. This step replaces one resource file. It changes no executables and needs no new trust cache. Using it together with step 6.2 has not been tested.
+
+**How it works.** WindowServer reads the screen shape from the vector image `Eraserhead_1986` in `SystemAppearance.bundle/Contents/Resources/Assets.car`:
+- With only an island, the menu bar is fixed at about 92 physical pixels (45 pt).
+- With a notch, the menu bar is the notch height plus 1 pt.
+
+The [script](../../tools/macos/compact_menubar.py) adds a notch of about 10.6×7.5 mm to that image, hidden where the island sits. It also shrinks the island to 85% and moves it up inside the new menu bar.
+
+The script reads only your own `Assets.car`. It checks the original vector image by SHA-256, then replaces that one data block in place in a copy. It confirms every other byte is unchanged and writes the result to `build/compact-menubar/`. The repository contains no Apple files, and the output stays local. The script uses macOS's built-in `compression_tool` for LZFSE.
+
+**On the Mac, while preparing the image (before writing the disk in step 4.2).** Attach the `build/mac.img` copy and mount its System volume read-write as in step 6.2, then run the commands below. You can share one mount point with step 6.2.
+
+```bash
+SYS="$PWD/build/menubar-system"
+mkdir -p "$SYS" &&
+sudo mount -t apfs -o rw,nobrowse /dev/diskXsY "$SYS" &&
+python3 tools/macos/compact_menubar.py --system "$SYS"
+```
+
+```bash
+car=System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "${SYS:?}/$car" &&
+sudo umount "$SYS" && hdiutil detach /dev/diskN
+```
+
+**On an installed machine (in the Yoga's macOS Terminal).** This needs Python 3, which comes with the Command Line Tools. Build the output from the running system, back up the original, replace it and reboot.
+
+With this project's boot setup, `mount -uw /` makes the system volume writable until the next reboot (measured); it is read-only again after the reboot. If that command fails, use the image steps above instead.
+
+```bash
+python3 tools/macos/compact_menubar.py --system /
+```
+
+```bash
+car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo mkdir -p /var/root/SystemAppearance-26C60-orig &&
+sudo cp -p "$car" /var/root/SystemAppearance-26C60-orig/ &&
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
+sudo reboot
+```
+
+**Check and roll back.**
+1. After the reboot, the menu bar should be visibly shorter.
+2. Start screen sharing or AirDrop and confirm the island's activity card still appears.
+3. Run `shasum -a 256` on `$car`. The hash should match the `Assets.car` line in `build/compact-menubar/SHA256SUMS`.
+
+Running the script again on a patched system reports `already patched` and changes nothing.
+
+To restore the original, copy the backup back and reboot:
+
+```bash
+car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C60-orig/Assets.car "$car" &&
+sudo reboot
+```
+
+The restored hash should match the `original/Assets.car` line in `SHA256SUMS`. After a system upgrade the script refuses the new build, so do not reuse old output. Options such as `--island-scale` and `--depth` adjust the shape, but only the defaults have been tested.
 
 ## 7. Deploy and boot
 
