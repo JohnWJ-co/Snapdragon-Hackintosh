@@ -47,7 +47,7 @@ for f in libcdsprpc.dylib x1e-npud x1e-ane-stat x1e-aned; do
 done
 ent=$(mktemp)
 trap 'rm -f "$ent"' EXIT
-codesign -d --entitlements :- "$out/x1e-aned" >"$ent"
+codesign -d --entitlements - --xml "$out/x1e-aned" >"$ent"
 [[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.ane.iokit-user-access' "$ent") == true ]] || fail 'Missing ANE entitlement.'
 mkdir -m 700 "$backup" || fail 'Previous backup exists. Restore it first.'
 for dst in "${files[@]}"; do

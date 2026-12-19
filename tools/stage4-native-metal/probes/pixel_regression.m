@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 13-item Metal + CoreImage + CARenderer pixel regression suite for macOS 27 (arm64e).
+// 21-item Metal + CoreImage + CARenderer pixel regression suite for macOS 27 (arm64e).
 // Compares target Adreno X1-85 (NativeAdrenoMetalV2) output against mac-builder golden reference.
 #import <AppKit/AppKit.h>
 #import <CoreImage/CoreImage.h>
@@ -179,8 +179,58 @@ static id<MTLTexture> makeSmallBgraPattern(id<MTLDevice> dev, int w, int h, uint
     return tex;
 }
 
+// Capture source pixels before Metal touches them. System icons can vary by OS build.
+static void captureIcons(uint8_t icons[16][24 * 24 * 4]) {
+    NSArray<NSString *> *paths = @[
+        @"/System/Library/CoreServices/Finder.app",
+        @"/System/Applications/Utilities/Activity Monitor.app",
+        @"/System/Applications/Safari.app",
+        @"/System/Applications/System Settings.app",
+        @"/bin/zsh",
+        @"/System/Library/CoreServices/Dock.app",
+        @"/System/Applications/Utilities/Terminal.app",
+        @"/System/Applications/Preview.app",
+        @"/System/Applications/Notes.app",
+        @"/System/Applications/Mail.app",
+        @"/System/Applications/Calendar.app",
+        @"/System/Applications/Reminders.app",
+        @"/System/Applications/Photos.app",
+        @"/System/Applications/Messages.app",
+        @"/System/Applications/Music.app",
+        @"/System/Applications/Utilities/Console.app"
+    ];
+    for (NSUInteger i = 0; i < 16; i++) {
+        uint8_t *iconBuf = icons[i];
+        NSImage *img = [[NSWorkspace sharedWorkspace] iconForFile:paths[i]];
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:24 pixelsHigh:24
+                       bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:0
+                         bytesPerRow:24 * 4 bitsPerPixel:32];
+        NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:gc];
+        [[NSColor clearColor] set];
+        NSRectFill(NSMakeRect(0, 0, 24, 24));
+        [img drawInRect:NSMakeRect(0, 0, 24, 24) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1.0];
+        [gc flushGraphics];
+        [NSGraphicsContext restoreGraphicsState];
+        const uint8_t *src = [rep bitmapData];
+        for (int k = 0; k < 24 * 24; k++) {
+            iconBuf[k * 4 + 0] = src[k * 4 + 2];
+            iconBuf[k * 4 + 1] = src[k * 4 + 1];
+            iconBuf[k * 4 + 2] = src[k * 4 + 0];
+            iconBuf[k * 4 + 3] = src[k * 4 + 3];
+        }
+    }
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc > 3) {
+            fprintf(stderr, "usage: pixels [output-directory [13-icon-input.bgra]]\n");
+            return 2;
+        }
         NSString *outDir = (argc > 1) ? [NSString stringWithUTF8String:argv[1]] : @"/tmp/pixel-reg";
         [[NSFileManager defaultManager] createDirectoryAtPath:outDir
                                   withIntermediateDirectories:YES attributes:nil error:nil];
@@ -574,28 +624,26 @@ int main(int argc, const char *argv[]) {
             }
         }
 
-        // 13_small_system_icons_composite (16 real system icons rendered via CIContext -> Metal 24x24 textures -> 128x128)
+        // 13_small_system_icons_composite (AppKit -> Metal 24x24 textures -> 128x128)
         {
+            uint8_t icons[16][24 * 24 * 4];
+            if (argc == 3) {
+                NSData *input = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[2]]];
+                if (input.length != sizeof(icons)) {
+                    fprintf(stderr, "Missing or invalid 16-icon BGRA input\n");
+                    return 1;
+                }
+                memcpy(icons, input.bytes, sizeof(icons));
+            } else {
+                captureIcons(icons);
+            }
+            NSString *fixture = [outDir stringByAppendingPathComponent:@"13-icon-input.bgra"];
+            if (![[NSData dataWithBytes:icons length:sizeof(icons)] writeToFile:fixture atomically:YES]) {
+                fprintf(stderr, "Cannot save icon input\n");
+                return 1;
+            }
             id<MTLTexture> rt = makeRT(dev, W, H, MTLPixelFormatBGRA8Unorm, 1);
             id<MTLRenderPipelineState> pso = makeRPS(dev, lib, @"v_quad", @"f_tex_rgba", MTLPixelFormatBGRA8Unorm, 1, &err);
-            NSArray<NSString *> *paths = @[
-                @"/System/Library/CoreServices/Finder.app",
-                @"/System/Applications/Utilities/Activity Monitor.app",
-                @"/System/Applications/Safari.app",
-                @"/System/Applications/System Settings.app",
-                @"/bin/zsh",
-                @"/System/Library/CoreServices/Dock.app",
-                @"/System/Applications/Utilities/Terminal.app",
-                @"/System/Applications/Preview.app",
-                @"/System/Applications/Notes.app",
-                @"/System/Applications/Mail.app",
-                @"/System/Applications/Calendar.app",
-                @"/System/Applications/Reminders.app",
-                @"/System/Applications/Photos.app",
-                @"/System/Applications/Messages.app",
-                @"/System/Applications/Music.app",
-                @"/System/Applications/Utilities/Console.app"
-            ];
             id<MTLCommandBuffer> cb = [q commandBuffer];
             MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
             rpd.colorAttachments[0].texture = rt;
@@ -605,29 +653,9 @@ int main(int argc, const char *argv[]) {
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
             [enc setRenderPipelineState:pso];
             [enc setFragmentSamplerState:nearSamp atIndex:0];
-            uint8_t iconBuf[24 * 24 * 4];
+            // Check the 1:1 nearest-sampled texels independently of the reference GPU.
             for (NSUInteger i = 0; i < 16; i++) {
-                NSImage *img = [[NSWorkspace sharedWorkspace] iconForFile:paths[i]];
-                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-                    initWithBitmapDataPlanes:NULL pixelsWide:24 pixelsHigh:24
-                               bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
-                              colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:0
-                                 bytesPerRow:24 * 4 bitsPerPixel:32];
-                NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-                [NSGraphicsContext saveGraphicsState];
-                [NSGraphicsContext setCurrentContext:gc];
-                [[NSColor clearColor] set];
-                NSRectFill(NSMakeRect(0, 0, 24, 24));
-                [img drawInRect:NSMakeRect(0, 0, 24, 24) fromRect:NSZeroRect operation:NSCompositingOperationCopy fraction:1.0];
-                [gc flushGraphics];
-                [NSGraphicsContext restoreGraphicsState];
-                const uint8_t *src = [rep bitmapData];
-                for (int k = 0; k < 24 * 24; k++) {
-                    iconBuf[k * 4 + 0] = src[k * 4 + 2];
-                    iconBuf[k * 4 + 1] = src[k * 4 + 1];
-                    iconBuf[k * 4 + 2] = src[k * 4 + 0];
-                    iconBuf[k * 4 + 3] = src[k * 4 + 3];
-                }
+                uint8_t *iconBuf = icons[i];
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:24 height:24 mipmapped:NO];
                 td.usage = MTLTextureUsageShaderRead;
                 id<MTLTexture> itex = [dev newTextureWithDescriptor:td];
@@ -643,6 +671,17 @@ int main(int argc, const char *argv[]) {
             [cb waitUntilCompleted];
             [rt getBytes:buf.mutableBytes bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
             saveBGRA8(buf.bytes, W, H, outDir, @"13_small_system_icons_composite");
+            const uint8_t *output = buf.bytes;
+            for (int i = 0; i < 16; i++) {
+                for (int y = 0; y < 24; y++) {
+                    int offset = ((i / 4 * 32 + 4 + y) * W + i % 4 * 32 + 4) * 4;
+                    if (memcmp(output + offset, icons[i] + y * 24 * 4, 24 * 4) != 0) {
+                        fprintf(stderr, "Icon %d row %d differs from source input\n", i, y);
+                        return 1;
+                    }
+                }
+            }
+            printf("  [pass] 16 icon interiors match source bytes\n");
         }
 
         // 14_ubwc_private_b2t_bgra8_32x32 (MTLStorageModePrivate UBWC 4.0 + copyFromBuffer:toTexture:)
@@ -821,6 +860,14 @@ int main(int argc, const char *argv[]) {
             uint8_t *sp = (uint8_t *)sbuf.contents;
             for (int i = 0; i < 64 * 128; i++) { sp[i*4+0] = 220; sp[i*4+1] = 160; sp[i*4+2] = 40; sp[i*4+3] = 255; }
             id<MTLCommandBuffer> cb = [q commandBuffer];
+            // Only the left half is overwritten. A fresh private texture has no
+            // defined contents, so make the untouched half a preservation check.
+            MTLRenderPassDescriptor *init = [MTLRenderPassDescriptor renderPassDescriptor];
+            init.colorAttachments[0].texture = reused;
+            init.colorAttachments[0].loadAction = MTLLoadActionClear;
+            init.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+            init.colorAttachments[0].storeAction = MTLStoreActionStore;
+            [[cb renderCommandEncoderWithDescriptor:init] endEncoding];
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             [blit copyFromBuffer:sbuf sourceOffset:0 sourceBytesPerRow:64 * 4 sourceBytesPerImage:64 * 128 * 4
                       sourceSize:MTLSizeMake(64, 128, 1) toTexture:reused destinationSlice:0 destinationLevel:0

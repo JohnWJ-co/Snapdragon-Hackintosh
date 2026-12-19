@@ -17,7 +17,7 @@ if args.count == 3 && args[1] == "--sample" {
     let lines = ["Snapdragon X Elite   2026", "Live Text    中英文识别测试", "Yoga Slim 7x   Hexagon v73",
                  "会议时间   12 月 18 日  10:30", "Meeting room   A 103", "请携带电脑和充电器"]
     for (i, line) in lines.enumerated() {
-        (line as NSString).draw(at: NSPoint(x: 72, y: CGFloat(630 - i * 108)), attributes: [
+        (line as NSString).draw(at: NSPoint(x: 72, y: CGFloat(630 - i * 108)), withAttributes: [
             .font: NSFont.systemFont(ofSize: 52), .foregroundColor: NSColor.black])
     }
     image.unlockFocus()

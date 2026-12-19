@@ -1,0 +1,7 @@
+pair,offload,gpu_score,elapsed_s,npud_graphs,upload_succeeded,public_result_id,invErr_delta,invTo_delta,gpu_resets_delta,sampled_max_temp_c,blur_verify,face_verify,face_gpu_ms,face_npu_ms,face_route,sr_verify,sr_gpu_ms,sr_npu_ms,sr_route
+1,0,20848,186.27,0,1,,0,75,0,67.3,,,,,,,,,
+1,1,22788,172.55,1179,1,,0,70,0,68.0,FAIL,PASS,26.17,23.27,NPU,PASS,25.63,9.36,NPU
+2,0,20865,184.31,0,1,,0,73,0,67.3,,,,,,,,,
+2,1,22610,172.97,1179,1,,0,68,0,62.9,FAIL,PASS,26.31,23.65,NPU,PASS,25.70,9.36,NPU
+3,0,20779,184.63,0,1,,0,75,0,63.3,,,,,,,,,
+3,1,22561,172.77,1179,1,,0,69,0,60.9,FAIL,PASS,25.82,23.28,NPU,PASS,25.72,9.32,NPU

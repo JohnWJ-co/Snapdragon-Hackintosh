@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/npu.md) · [繁體中文](../zh-TW/npu.md) · **English**
 
-Use a spare Yoga Slim 7x 83ED with 32 GB, macOS 27.3 (26C60), a trusted administrator account and a [working recovery path](install.md). The procedure below follows the code. The integrated public build still needs a hardware retest. Run commands from the repository root at the same commit on each machine. Stop on error.
+Use a spare Yoga Slim 7x 83ED with 32 GB, macOS 27.3 (26C60), a trusted administrator account and a [working recovery path](install.md). Run commands from the repository root at the same commit on each machine. Stop on error.
 
 ## Measured baselines and limitations
 
@@ -16,6 +16,43 @@ The [December 18 measurements](benchmarks.md#dec18) span several builds. Record 
 | Face Tracking | About 21.6 ms | DSP time with later VTCM tiling. Best warm time including transfers was about 23.1 ms. The GPU can still win |
 
 This branch includes later routing and tiling changes. K1B used a DSP module with SHA-256 prefix `207d7d97`. The original images are not distributed. Use the procedure to check behavior and compare runs on your machine. Scores vary. The GPU-only peak of 20,999 came from a separate run.
+
+<a id="retest"></a>
+
+## Yoga hardware retest
+
+**Measured scope.** We built `5ccaedf` with the Swift sample generator corrected to use `withAttributes:`. We built and verified signatures on an M1 Max with Xcode 27.3 and existing Mesa dependencies. On the Yoga we replaced the runtime, daemons, DSP module and Metal bundle. We kept the running 26C60 kernel and CDSP driver with IRQ and hardware coherency enabled. This run did not cover a kernel collection rebuild or an installation from scratch.
+
+### Live Text
+
+The installed K1B control already used the NPU. Both builds ran on the same Yoga with identical images and reference transcripts. Entries show K1B → branch in milliseconds. The [individual timings](../measurements/npu-5ccaedf/live-text.csv) include three warmups, 30 timed calls and five fresh processes. Warm p95 is the 29th sorted measurement.
+
+| Image | Warm median | Warm p95 | Fresh process median |
+| --- | ---: | ---: | ---: |
+| Bilingual | 623.45 → 628.89 | 655.95 → 653.34 | 685.58 → 757.99 |
+| Card | 644.14 → 646.50 | 656.43 → 657.36 | 714.14 → 765.59 |
+
+After reconnecting the client, all 38 transcripts per image per build matched the reference byte for byte. Each set executed 456 graphs with zero npud invoke errors. Warm medians increased by 0.87% and 0.37%. Fresh process medians increased by **10.56% and 7.20%**. This checks agreement with K1B. It does not remeasure the original K1 → K1B gain. A separate run on the generated sample in section 4 took 581.72 ms at the warm median with 418 graph executions.
+
+### Geekbench 7.1.0 Metal
+
+**Measured.** We ran three alternating pairs on the same candidate bundle, first with `NM_V2_NPU_OFFLOAD` off and then on. The Yoga was on AC at 88% charge and 90 Hz with five idle minutes before the series. We kept default sampling and stopped `x1e-aned` while leaving `x1e-npud` running. The two score medians were **20,848 → 22,610 (+8.45%)**. All three assisted runs exceeded the earlier single score of 22,418. This measures the switch on this build. It does not compare this branch with `main`.
+
+| Pair | GPU only | Assisted | Gain | Assisted graph executions | Face Tracking warm ms | Super Resolution warm ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 20,848 | 22,788 | +9.31% | 1179 | 26.17 → 23.27 | 25.63 → 9.36 |
+| 2 | 20,865 | 22,610 | +8.36% | 1179 | 26.31 → 23.65 | 25.70 → 9.36 |
+| 3 | 20,779 | 22,561 | +8.58% | 1179 | 25.82 → 23.28 | 25.72 → 9.32 |
+
+Both latency columns show GPU → NPU samples taken during routing in each assisted process. Both graphs passed verification and selected the NPU in all three runs. Background Blur failed verification each time and restored GPU output. All GPU controls executed zero NPU graphs. Across [six runs](../measurements/npu-5ccaedf/metal.csv), `invErr`, npud invoke errors and GPU resets stayed at zero. Kernel `invTo` increased even during GPU controls, so this was not a zero-timeout run. We sampled TSENS every ten seconds starting partway through the first run, with a maximum observed value of 68.0 °C. The CLI reported six successful uploads but returned only ID 0. No public result page could be verified.
+
+### Pixel checks and rollback
+
+**Measured.** The M1 Max reference ran macOS 27.2.1. The original probe passed 18/21 with default settings. All 21 outputs matched byte for byte between the installed and candidate Yoga bundles and between the candidate’s offload modes. All 8,192 differing pixels in test 17 fell in the uninitialized right half of the texture. The revised probe initializes the background and keeps tolerance 2.
+
+With that fix, default sampling and local icons passed **19/21**. Test 4 differed at 236 edge pixels and passed with 4× MSAA preserved. In test 13 the two AppKit inputs already differed at 195 pixels before Metal, with a maximum channel difference of 22. Each machine reproduced its own icon bytes exactly. Changing either condition alone yielded 20/21. Preserving 4× MSAA and replaying the same icon input together yielded **21/21**. Toggling NPU offload changed zero pixels in all four configurations. The scores above use default settings for performance comparison only.
+
+This Yoga already ran custom services. We restored the original bundle, runtime, services, cache and proxy settings, checked nine file digests against the SHA-256 backup manifest and reverified both transcripts. The Apple service rollback in section 6 applies only if those services were originally enabled.
 
 ## 1. Linux build and offline tests
 
@@ -42,7 +79,7 @@ cd build/cdsp-npu
 for f in libcdsprpc.dylib x1e-npud x1e-aned x1e-ane-stat live-text; do
   codesign --verify --strict "$f" || exit 1
 done
-codesign -d --entitlements :- x1e-aned
+codesign -d --entitlements - --xml x1e-aned
 otool -L x1e-npud
 shasum -a 256 libcdsprpc.dylib x1e-npud x1e-aned x1e-ane-stat live-text
 cd ../..
@@ -106,6 +143,14 @@ The daemon compares CPU and NPU outputs before promoting a model to `PROMOTED_NP
 
 Each group discards three warmups, times 30 calls and runs five more calls in separate processes. Report both medians. Fresh processes may share system caches. A changed transcript, missing text, daemon restart or invoke error fails the run. Comparing K1B requires a saved K1 control. With only the current build, toggle the two sysctls together between runs and label this an IRQ/coherency comparison.
 
+**Missing text after switching daemons.** Our first two calls returned `No text` and the logs showed XPC 4099. Stop timing and check that npud and `com.x1e.aned` are running. Restarting media analysis interrupts active jobs, so let those finish first. Run the commands below from the logged-in graphical session. Recheck the reference transcript and roll back if it still fails. Our first successful check took 6.57 seconds and was excluded from the timed series.
+
+```bash
+sudo launchctl kickstart -kp "gui/$(id -u)/com.apple.mediaanalysisd"
+sleep 3
+build/cdsp-npu/live-text build/cdsp-npu/sample.png 1 build/cdsp-npu/reference.txt
+```
+
 ## 5. Metal offload and performance checks
 
 Restore stock ANE services first using step 1 of section 6. Close other NPU clients. Prepare the Mac builder SSH alias, Xcode, Rust nightly and Mesa toolchain per [installation](install.md) step 8. Run these commands on Linux with your SSH destinations. Preserve a working plugin and safe boot entry first. Record the backup path printed during installation.
@@ -121,6 +166,8 @@ The installer signs and verifies the bundle. Use a fresh process to check that i
 
 Compile the pixel probe on both the reference Mac and Yoga. Run only the reference test on the Mac and copy its output directory to the same path on the Yoga. Run the loop on the Yoga. Use fresh output directories.
 
+Test 13 captures the 16 system icons in `13-icon-input.bgra` before Metal sees them. The commands below replay those inputs across machines. Test 17 clears the texture first and checks that updating the left half preserves the right half. Regenerate the references and keep tolerance 2. Keep icons and images private. The `[ok]` lines mark output attempts. Use the comparator for pass counts.
+
 ```bash
 clang -O2 -fobjc-arc tools/stage4-native-metal/probes/pixel_regression.m \
   -framework Foundation -framework AppKit -framework CoreImage -framework QuartzCore \
@@ -130,18 +177,28 @@ build/cdsp-npu/pixels build/pixels-ref
 # Yoga
 test "$(find build/pixels-ref -name '*.rgba8' | wc -l)" -eq 21 || exit 1
 for mode in 0 1; do
-  NM_V2_NPU_OFFLOAD=$mode build/cdsp-npu/pixels "build/pixels-$mode" || exit 1
+  NATIVE_METAL_SINGLE_SAMPLE=0 NM_V2_NPU_OFFLOAD=$mode X1E_NPU_DAEMON=1 \
+    build/cdsp-npu/pixels "build/pixels-$mode" build/pixels-ref/13-icon-input.bgra || exit 1
   python3 tools/stage4-native-metal/probes/compare_pixels.py build/pixels-ref "build/pixels-$mode" || exit 1
 done
+python3 tools/stage4-native-metal/probes/compare_pixels.py build/pixels-0 build/pixels-1 0
 ```
+
+`NATIVE_METAL_SINGLE_SAMPLE=0` preserves 4× MSAA for the pixel probe only. Also run in new directories without this setting and without the icon file argument to check default sampling and local icons. Report both results. Keep default sampling for Geekbench and avoid exporting the probe override.
 
 Require 21/21 passes in both modes. Follow the [benchmark protocol](benchmarks.md) on AC, above 80% charge, 90 Hz, after five idle minutes. Use the same Geekbench 7.1 version and confirm you allow online result submission. Point to the actual arm64 executable. The runner alternates three pairs, preserves logs and compares medians. Use a new log directory each time.
 
+Keep raw logs local because they can include private claim links. If the runner prints `uploaded, no public result ID`, report that the public page could not be verified. Omit links with ID 0.
+
 ```bash
+unset NATIVE_METAL_SINGLE_SAMPLE
 gb='/Applications/Geekbench 7.app/Contents/Resources/geekbench_aarch64'
+sysctl debug.x1e_cdsp_stats debug.x1e_tsens_max_mc
+ioreg -lw0 | grep '"X1EGpuResets"'
 python3 tools/cdsp-npu/tests/measure.py metal "$gb" build/metal-ab
 grep -hE 'VERIFY GRAPH|ROUTE GRAPH|GPU Score' build/metal-ab/*.log
-sysctl debug.x1e_cdsp_stats
+sysctl debug.x1e_cdsp_stats debug.x1e_tsens_max_mc
+ioreg -lw0 | grep '"X1EGpuResets"'
 ```
 
 `NM_V2_NPU_OFFLOAD` defaults to 0. The runner toggles 0/1 for the test process only and enables statistics and first-frame DualCheck. Look for `VERIFY ... PASS` followed by `ROUTE ... -> NPU` for the same graph. By default the warm NPU time must be at most 95% of the GPU time. Incorrect or slow graphs fall back to GPU, as observed with Background Blur. The runner rejects missing verified routes or graph activity in the control. Check that `invErr` and GPU resets do not increase. Record raw scores, result URLs and temperatures. Report graph latency, overall score and GPU-only scores separately.

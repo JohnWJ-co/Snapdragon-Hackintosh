@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/npu.md) · **繁體中文** · [English](../en/npu.md)
 
-適用範圍為 Yoga Slim 7x 83ED、32 GB、macOS 27.3 (26C60)。先建立可回退的 [macOS 環境](install.md)。在備用機上使用受信任的管理員賬戶。以下為依據原始碼整理的實驗流程，整套公開版本仍需實機複測。除特別說明，命令從同一提交的倉庫根目錄執行，遇錯即停。
+適用範圍為 Yoga Slim 7x 83ED、32 GB、macOS 27.3 (26C60)。先建立可回退的 [macOS 環境](install.md)。在備用機上使用受信任的管理員賬戶。除特別說明，命令從同一提交的倉庫根目錄執行，遇錯即停。
 
 ## 實測基線和限制
 
@@ -16,6 +16,43 @@
 | 人臉跟蹤 | 約 21.6 ms | 後續 VTCM 分塊版本的 DSP 耗時。含傳輸的熱態最好約 23.1 ms，仍可能選擇 GPU |
 
 此分支使用後續動態選路和分塊程式碼。K1B 當時使用摘要以 `207d7d97` 開頭的 DSP 模組，原始圖片未隨倉庫分發。下面能複測方法和正確性，無法保證相同分數。純 GPU 最高分 20,999 屬於另一輪測試。
+
+<a id="retest"></a>
+
+## Yoga 實機複測
+
+**實測範圍**　從 `5ccaedf` 建置，修正樣張產生器的 Swift 參數名稱 `withAttributes:`。在 M1 Max 上使用 Xcode 27.3 與既有的 Mesa 相依套件建置並驗證簽章，在 Yoga 上替換執行階段程式庫、服務、DSP 模組與 Metal 外掛。沿用已啟動的 26C60 核心與 CDSP 驅動程式，IRQ 和硬體一致性均已開啟。本次未重新建置核心集合或從空白環境安裝。
+
+### 原況文字
+
+原有的 K1B 也使用 NPU。兩次測試使用同一部機器、相同圖片與參考文字。表中為 K1B → 本分支，單位為毫秒。[逐次耗時](../measurements/npu-5ccaedf/live-text.csv)包含 3 次預熱、30 次熱態與 5 次新程序呼叫，熱態 p95 取排序後第 29 個值。
+
+| 圖片 | 熱態中位數 | 熱態 p95 | 新程序中位數 |
+| --- | ---: | ---: | ---: |
+| 中英文 | 623.45 → 628.89 | 655.95 → 653.34 | 685.58 → 757.99 |
+| 卡片 | 644.14 → 646.50 | 656.43 → 657.36 | 714.14 → 765.59 |
+
+恢復用戶端連線後，每個版本每張圖均有 38/38 次辨識與參考文字逐位元組一致，執行 456 次運算圖，npud 呼叫錯誤為 0。熱態中位數分別增加 0.87% 和 0.37%，新程序耗時分別增加 **10.56% 和 7.20%**。本次只能驗證與 K1B 的一致性，未複測 K1 → K1B 的加速幅度。第 4 節產生的樣張另測得熱態中位數 581.72 ms、418 次運算圖執行。
+
+### Geekbench 7.1.0 Metal
+
+**實測**　同一個候選外掛，依關閉 → 開啟 `NM_V2_NPU_OFFLOAD` 的順序交替三組。接電，電量 88%，90 Hz，首輪前靜置 5 分鐘，使用預設取樣設定。測試期間停用 `x1e-aned`，僅保留 `x1e-npud`。兩欄總分的中位數為 **20,848 → 22,610 (+8.45%)**，三次協同得分均超過歷史單次 22,418。這裡只比較開關效果，沒有測量 `main` 與本分支的差異。
+
+| 組 | 純 GPU | NPU 協同 | 提升 | 協同組運算圖執行次數 | 人臉追蹤熱態 ms | 超解析度熱態 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 20,848 | 22,788 | +9.31% | 1179 | 26.17 → 23.27 | 25.63 → 9.36 |
+| 2 | 20,865 | 22,610 | +8.36% | 1179 | 26.31 → 23.65 | 25.70 → 9.36 |
+| 3 | 20,779 | 22,561 | +8.58% | 1179 | 25.82 → 23.28 | 25.72 → 9.32 |
+
+兩項耗時均為同一協同程序選路時的 GPU → NPU 取樣。三次均通過精度驗證並選擇 NPU。背景模糊三次均未通過驗證，恢復 GPU 輸出。純 GPU 組運算圖執行增量均為 0。[六次記錄](../measurements/npu-5ccaedf/metal.csv)中 `invErr`、npud 呼叫錯誤與 GPU 重設均無新增。核心 `invTo` 在純 GPU 組也持續增加，不能據此宣稱零逾時。每 10 秒取樣一次 TSENS，首輪開始後才開始取樣，最高讀數 68.0 °C。六次命令列均回報上傳成功，但只傳回編號 0，未取得可核實的公開成績頁。
+
+### 畫素驗證與回退
+
+**實測**　M1 Max 參考機執行 macOS 27.2.1。舊測試在預設設定下為 18/21。逐位元組比較 Yoga 上的原版與候選外掛，以及候選外掛關閉與開啟 NPU 的輸出，21 項均一致。第 17 項的 8,192 個差異畫素全部位於未初始化的右半張紋理。測試現已先寫入已知底色，保持容差 2。
+
+修正後，預設取樣和本機圖示為 **19/21**。第 4 項有 236 個邊緣畫素不同，保留 4× MSAA 後通過。第 13 項有 195 個畫素在送入 Metal 前就不同，最大通道差為 22。兩部機器均逐位元組還原了各自的圖示輸入。只改變其中一個條件均為 20/21，同時保留 4× MSAA 並重播同一份圖示輸入後為 **21/21**。四種條件下開關 NPU 均為零畫素差。上述跑分使用預設設定，僅作為效能對照。
+
+本機原先已有自訂服務。測試後恢復原外掛、執行階段程式庫、服務、快取與代理伺服器設定，9 個檔案的 SHA-256 均與備份記錄一致，兩張圖的辨識結果再次通過驗證。第 6 節的 Apple 服務恢復步驟只適用於原先啟用了這些服務的機器。
 
 ## 1. Linux 編譯與離線驗證
 
@@ -42,7 +79,7 @@ cd build/cdsp-npu
 for f in libcdsprpc.dylib x1e-npud x1e-aned x1e-ane-stat live-text; do
   codesign --verify --strict "$f" || exit 1
 done
-codesign -d --entitlements :- x1e-aned
+codesign -d --entitlements - --xml x1e-aned
 otool -L x1e-npud
 shasum -a 256 libcdsprpc.dylib x1e-npud x1e-aned x1e-ane-stat live-text
 cd ../..
@@ -106,6 +143,14 @@ sudo tail -20 /var/db/x1e-ane/gate_status.tsv
 
 每組預熱 3 次、計時 30 次，再開 5 個獨立程序各測一次。分別報告兩個中位數，新程序不等於清空系統快取。辨識結果逐位元組不同、無文字、服務重啟或呼叫錯誤均判失敗。K1B 的對照需要儲存的 K1 建置。只有當前建置時，可分別關閉和開啟上述兩個 sysctl 做核心對照，記錄為 IRQ 與一致性實驗。
 
+**切換服務後沒有文字**　實測前兩次呼叫傳回 `No text`，日誌中出現 XPC 4099。先確認 npud 和 `com.x1e.aned` 均正常，停止本輪計時。在目前的圖形工作階段重新啟動媒體分析服務會中斷進行中的分析。等其他工作結束後執行以下命令。重新核對參考文字，仍失敗則回退。此次恢復後第一次驗證耗時 6.57 秒，未計入正式樣本。
+
+```bash
+sudo launchctl kickstart -kp "gui/$(id -u)/com.apple.mediaanalysisd"
+sleep 3
+build/cdsp-npu/live-text build/cdsp-npu/sample.png 1 build/cdsp-npu/reference.txt
+```
+
 ## 5. Metal 協同和效能驗證
 
 先按第 6 節第一步恢復 Apple 服務，關閉其他 NPU 客戶端。按[安裝指南](install.md)第 8 節準備好 Mac 建置機的 SSH 別名、Xcode、Rust nightly 和 Mesa 工具鏈。下列命令在 Linux 維護機執行，替換兩個 SSH 目標。安裝前保留可用的舊外掛程式和安全啟動項，記下指令碼輸出的備份路徑。
@@ -121,6 +166,8 @@ TARGET=user@yoga.local bash tools/macos/install-native-metal.sh
 
 先在參考 Mac 和 Yoga 上分別編譯畫素測試。參考 Mac 僅執行第一條測試，將輸出目錄複製到 Yoga 的相同位置。Yoga 執行迴圈，每輪都用新目錄。
 
+第 13 項將送入 Metal 之前的 16 張系統圖示存到 `13-icon-input.bgra`。下例讓兩部機器使用同一份輸入。第 17 項先清除紋理，再檢查左半邊更新後右半邊是否保留原值。重新產生參考圖，保留原始容差 2。不要提交圖示或測試圖片。`[ok]` 只表示測試走到輸出步驟，請以比較器結果為準。
+
 ```bash
 clang -O2 -fobjc-arc tools/stage4-native-metal/probes/pixel_regression.m \
   -framework Foundation -framework AppKit -framework CoreImage -framework QuartzCore \
@@ -130,18 +177,28 @@ build/cdsp-npu/pixels build/pixels-ref
 # Yoga
 test "$(find build/pixels-ref -name '*.rgba8' | wc -l)" -eq 21 || exit 1
 for mode in 0 1; do
-  NM_V2_NPU_OFFLOAD=$mode build/cdsp-npu/pixels "build/pixels-$mode" || exit 1
+  NATIVE_METAL_SINGLE_SAMPLE=0 NM_V2_NPU_OFFLOAD=$mode X1E_NPU_DAEMON=1 \
+    build/cdsp-npu/pixels "build/pixels-$mode" build/pixels-ref/13-icon-input.bgra || exit 1
   python3 tools/stage4-native-metal/probes/compare_pixels.py build/pixels-ref "build/pixels-$mode" || exit 1
 done
+python3 tools/stage4-native-metal/probes/compare_pixels.py build/pixels-0 build/pixels-1 0
 ```
+
+上述 `NATIVE_METAL_SINGLE_SAMPLE=0` 只對畫素測試程序生效，保留 4× MSAA。另用新目錄移除該設定和圖示檔案參數，可測試預設取樣與本機圖示。記錄兩種結果。跑分時維持外掛的預設取樣設定，勿沿用畫素測試的環境變數。
 
 確認兩組均為 21/21，再按[基準規範](benchmarks.md)接電、保持電量超過 80%、90 Hz、靜置 5 分鐘。使用同版本 Geekbench 7.1，確認允許其聯網提交成績。用實際的 arm64 執行檔路徑。指令碼會交替測三對，保留每次輸出並計算中位數。每次指定新的日誌目錄。
 
+原始日誌可能含有私密認領連結，僅保留在本機。若顯示 `uploaded, no public result ID`，請註明無法核實公開頁面，不要分享編號為 0 的連結。
+
 ```bash
+unset NATIVE_METAL_SINGLE_SAMPLE
 gb='/Applications/Geekbench 7.app/Contents/Resources/geekbench_aarch64'
+sysctl debug.x1e_cdsp_stats debug.x1e_tsens_max_mc
+ioreg -lw0 | grep '"X1EGpuResets"'
 python3 tools/cdsp-npu/tests/measure.py metal "$gb" build/metal-ab
 grep -hE 'VERIFY GRAPH|ROUTE GRAPH|GPU Score' build/metal-ab/*.log
-sysctl debug.x1e_cdsp_stats
+sysctl debug.x1e_cdsp_stats debug.x1e_tsens_max_mc
+ioreg -lw0 | grep '"X1EGpuResets"'
 ```
 
 `NM_V2_NPU_OFFLOAD` 預設為 0。指令碼只對測試程序切換 0/1，啟用統計和首幀 DualCheck。同一張圖應先出現 `VERIFY ... PASS` 再出現 `ROUTE ... -> NPU`。預設要求熱態 NPU 耗時不超過 GPU 的 95%。校驗失敗或提速不足時回到 GPU，曾觀察到背景虛化回退。指令碼拒絕無有效路由或對照組出現圖呼叫的結果。核對 `invErr` 和 GPU 重置沒有增加，記錄原始成績、連結和溫度。單項耗時、總分和純 GPU 成績分開報告。

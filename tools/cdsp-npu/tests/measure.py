@@ -41,26 +41,47 @@ def live(args):
             raise SystemExit('Invalid timing data')
         return samples
     start = stats()
-    warm = run(33)[3:]
+    samples = run(33)
+    warm = samples[3:]
     cold = [run(1)[0] for _ in range(5)]
     graphs = delta(start, stats())
     print(json.dumps(dict(image_sha256=hashlib.sha256(args.image.read_bytes()).hexdigest(),
-                          warm_ms=warm, fresh_process_ms=cold, graphs=graphs,
-                          warm_p50=median(warm), fresh_process_p50=median(cold))))
+                          warmup_ms=samples[:3], warm_ms=warm, fresh_process_ms=cold, graphs=graphs,
+                          warm_p50=median(warm), warm_p95=sorted(warm)[math.ceil(.95 * len(warm)) - 1],
+                          fresh_process_p50=median(cold))))
     if not graphs:
         raise SystemExit('No NPU graph activity during Live Text')
 
 
 def score(log, enabled):
-    scores = re.findall(r'^\s*GPU Score\s+([\d,]+)\s*$', log, re.M)
+    scores = re.findall(r'^[ \t]*GPU Score[ \t]+([1-9]\d*(?:,\d{3})*)\s*$', log, re.M)
     if len(scores) != 1 or 'EXEC_FAIL' in log:
         raise SystemExit('Missing or ambiguous GPU score, or graph execution failed')
-    if enabled:
-        passed = set(re.findall(r'VERIFY GRAPH#(\d+) .* -> PASS', log))
-        routed = set(re.findall(r'ROUTE GRAPH#(\d+) .* -> NPU', log))
-        if not passed.intersection(routed):
-            raise SystemExit('No verified graph routed to NPU')
+    verified = set()
+    routed = False
+    for line in log.splitlines():
+        check = re.search(r'VERIFY GRAPH#(\d+) .* -> (PASS|FAIL)\b', line)
+        if check:
+            if check[2] == 'PASS':
+                verified.add(check[1])
+            else:
+                verified.discard(check[1])
+        route = re.search(r'ROUTE GRAPH#(\d+) .* -> NPU\b', line)
+        if route:
+            if not enabled or route[1] not in verified:
+                raise SystemExit('Unexpected or unverified NPU route')
+            routed = True
+    if enabled and not routed:
+        raise SystemExit('No verified graph routed to NPU')
     return int(scores[0].replace(',', ''))
+
+
+def online_result(log):
+    # The CLI can print /0, followed by a private claim link. Never forward it.
+    if 'Upload succeeded.' not in log:
+        return 'upload unconfirmed'
+    url = re.search(r'^\s*(https://browser\.geekbench\.com/v7/gpu/[1-9]\d*)\s*$', log, re.M)
+    return url[1] if url else 'uploaded, no public result ID'
 
 
 def metal(args):
@@ -79,11 +100,12 @@ def metal(args):
                                stdout=log, stderr=subprocess.STDOUT)
                 elapsed = time.monotonic() - start
             graphs = delta(before, stats())
-            value = score(path.read_text(errors='replace'), enabled)
+            output = path.read_text(errors='replace')
+            value = score(output, enabled)
             if bool(graphs) != bool(enabled):
                 raise SystemExit('Unexpected graph activity. Close background clients and retry.')
             scores[enabled].append(value)
-            print(path.name, value, f'{elapsed:.2f}s', f'graphs={graphs}', flush=True)
+            print(path.name, value, f'{elapsed:.2f}s', f'graphs={graphs}', online_result(output), flush=True)
     gpu, npu = map(median, scores)
     print(f'GPU median {gpu}, assisted median {npu}, gain {100*(npu/gpu-1):+.2f}%')
 

@@ -22,6 +22,8 @@ CPU results were measured on December 12. Pure-GPU scores are individual best ru
 
 [**Build, deploy and benchmark the Hexagon NPU**](npu.md)
 
+The [branch retest](npu.md#retest) used three alternating pairs on one bundle. Median GPU-only → assisted scores were **20,848 → 22,610 (+8.45%)**.
+
 <a id="dec18"></a>
 
 ### Hardware results from December 18
