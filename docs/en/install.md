@@ -245,6 +245,8 @@ For the control, set `profile` to `26C60-control` and repeat both commands with 
 
 <a id="dynamic-island"></a>
 
+**Experimental GPU dependency tracking** is off by default. Page-table recycling and the larger buffer limit work without it. For cross-ring diagnostics only, add `x1e-gpu-raw=1` to a separate test entry. Heavy concurrent work can cause the dependency wait to time out and reject a submission. Check `X1EGpuRawWaitTimeout` in IORegistry. Remove the option and reboot to restore the normal path. Explicit fences remain active in both modes.
+
 ### 6.2 Optional on-demand Dynamic Island (26C60 only)
 
 **Previously measured** on the Yoga Slim 7x with macOS 27.3 and the default `Mac17,11` identity. The small black pill disappears at idle. Activities such as AirDrop and Screen Sharing still appear. Keep the default boot arguments. `x1e-notch-mode` changes panel geometry only. In screenshots from builds 4.95 and 4.96, the number of black pixels protruding above the active pill fell from 48 to 0 (center 145 pixels at `y=16`, all RGB channels below 10).

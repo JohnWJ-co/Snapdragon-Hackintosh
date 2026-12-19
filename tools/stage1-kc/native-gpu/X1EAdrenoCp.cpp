@@ -261,7 +261,10 @@ struct GpuBuf {
     }
 };
 
-static uint32_t gRawEnabled = 1u;
+// Experimental cross-ring dependency waits can time out under load,
+// rejecting otherwise valid submissions. Require x1e-gpu-raw=1 to opt in.
+// Explicit submit fences and scanout synchronization remain independent.
+static bool gRawEnabled = false;
 static uint64_t gRawBatches = 0, gRawWaits[2]{}, gRawUs = 0, gRawErrors = 0, gRawIncomplete = 0;
 static uint64_t gR1Lease = 0;
 static X1ER1Stats gR1Stats{};
@@ -1966,7 +1969,8 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
                         volatile uint32_t *gpuVa,
                         volatile uint32_t *gmuCoreVa)
 {
-    PE_parse_boot_argn("x1e-gpu-raw", &gRawEnabled, sizeof(gRawEnabled));
+    uint32_t rawArg = 0u;
+    gRawEnabled = PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) && rawArg == 1u;
     uint32_t preemptArg = 0u;
     PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
     if (preemptArg > 3u)

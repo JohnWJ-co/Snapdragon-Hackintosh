@@ -20,6 +20,8 @@ enabled = true
 # Optional OV02C10 build only: append x1e-camera=3 to the chosen desktop entry to allow streaming.
 # x1e-camera-auto and x1e-camera-opts are bring-up diagnostics (default 0).
 # 26C60 CDSP diagnostics: x1e-cdsp=0, x1e-cdsp-fw selects the local firmware source.
+# Experimental only, default off. x1e-gpu-raw=1 enables cross-ring dependency waits.
+# Under load these waits can time out and reject a submission. Use a separate test entry.
 # Full desktop: native Adreno Metal (needs NativeAdrenoMetalV2.bundle installed), 90 Hz, Wi-Fi, BT, audio, battery.
 [[entry]]
 id = "macos"
