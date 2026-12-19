@@ -17,6 +17,40 @@ The [December 18 measurements](benchmarks.md#dec18) span several builds. Record 
 
 This branch includes later routing and tiling changes. K1B used a DSP module with SHA-256 prefix `207d7d97`. The original images are not distributed. Use the procedure to check behavior and compare runs on your machine. Scores vary. The GPU-only peak of 20,999 came from a separate run.
 
+<a id="kernel-ab"></a>
+
+## Single run with rebuilt kernels
+
+**Merge on hold.** With the existing CDSP startup jobs, the candidate rebooted into Windows twice within a minute of reaching the desktop. The original 565 build also rebooted unexpectedly once after restoration. None of the three logs showed a clear panic. We could not establish a common cause. On the third candidate boot we waited for VPU `READY` with CDSP PAS still at 0, then started CDSP and `x1e-npud` manually in that order. This allowed the measurements below. One successful boot leaves both the cause and the reliability of delayed startup unresolved.
+
+We rebuilt the 26C60 kernel collection (KC) for each commit and used its matching runtime, services, DSP module and Metal bundle. Both builds reused local dependencies and the 565 trust cache. The running kernel and 95 loaded entries matched each KC. The respective KC SHA-256 prefixes were `b171b9b368ac9ca8` and `d182bcd8bdf35b8f`.
+
+We tested `main` first on the same Yoga, on AC at 89% and 91% respectively, at 90 Hz after five minutes idle. Only the first pass per build is shown. The different startup sequences and single runs limit repeatability and attribution.
+
+| Measurement | `main` (`ff6354d`) | `f1ea160` |
+| --- | ---: | ---: |
+| CPU single / multi | 2,167 / 16,048 | 2,173 / 16,167 |
+| Metal / OpenCL (GPU only) | 20,732 / 15,500 | 20,689 / 15,751 |
+| Metal + NPU | — | 22,671 |
+| BW_VEC4 DCVS / OPP11 (GB/s) | 69.21 / 70.08 | 77.74 / 73.42 |
+| DISPATCH_RAW_500 DCVS / OPP11 (ms) | 1.46 / 1.47 | 3.43 / 3.48 |
+| Safari drag mean / 1% low (FPS) | 90.00 / 86.00 | 90.02 / 85.65 |
+| Bilingual warm p50 / p95 (ms) | 792.85 / 842.78 | 629.54 / 652.29 |
+| Card warm p50 / p95 (ms) | 797.51 / 810.38 | 645.59 / 651.20 |
+| Fresh process p50, bilingual / card (ms) | 925.25 / 921.58 | 754.23 / 775.67 |
+
+**Geekbench 7.1.0** on the candidate recorded a **9.58%** increase in Metal score with `NM_V2_NPU_OFFLOAD=1` and 1179 additional graph executions. We did not test assisted Metal on `main`. All seven runs shown reported successful uploads without verifiable public IDs. Neither build showed new `invErr` events or GPU resets. `invTo` increased even on GPU-only runs.
+
+Face Tracking and Super Resolution passed verification and ran on the NPU. Warm routing samples (GPU → NPU) were 27.64 → 23.00 ms and 25.72 → 9.35 ms, respectively. Background Blur failed verification and fell back to the GPU.
+
+**Follow-up needed.** The time for 500 dispatches to the same buffer more than doubled at both clock settings. Neither 15-second Safari drag had a frame over 16 ms. Both builds passed 19/21 reference checks by default (cases 4 and 13 differed) and 21/21 with 4× MSAA and identical icon input at tolerance 2. Under matching conditions, outputs were byte-identical across builds and offload settings.
+
+**Live Text.** Both builds matched the reference text for each image in all 3 warmups, 30 warm calls and 5 fresh processes. Warm medians fell by 20.60% on the bilingual image and 19.05% on the card. This baseline is `ff6354d`. The K1B comparison below used a different combination of kernel and software.
+
+**Recovery check.** On the next boot of 565, the kernel, boot configuration and nine files matched their original values. Boot order was unchanged. The original services started automatically and both images matched the reference transcripts again.
+
+[Geekbench](../measurements/npu-f1ea160/geekbench.csv) · [Microbenchmarks](../measurements/npu-f1ea160/micro.csv) · [Frame intervals](../measurements/npu-f1ea160/safari.csv) · [Pixel checks](../measurements/npu-f1ea160/metal-pixels.csv) · [Live Text](../measurements/npu-f1ea160/live-text.csv)
+
 <a id="retest"></a>
 
 ## Yoga hardware retest
@@ -88,6 +122,8 @@ cd ../..
 Check that `com.apple.ane.iokit-user-access` is true and the library path is `/usr/local/lib/libcdsprpc.dylib`. Transfer these five files and the Linux-built `libx1e_npu_skel.so` to `build/cdsp-npu/` in the Yoga macOS checkout. Preserve executable permissions and compare hashes. Keep the kernel, RPC library, services, DSP module and Metal plugin together as a set.
 
 ## 3. Start CDSP under macOS on the Yoga
+
+**Boot risk.** The [candidate rebooted twice](#kernel-ab) with the existing CDSP startup jobs enabled. Keep a known-good kernel available and leave automatic CDSP startup disabled for this experiment.
 
 Use matching firmware from your own 83ED driver package. Copy `qccdsp8380.mbn`, `cdsp_dtbs.elf` and the entire `dsp/` directory including `fastrpc_shell_unsigned_3` and dependencies to the path below. Do not mix in generic firmware or upload any of these files. Back up the system and service configuration. Roll back any previous installation with its original tools first. Check that no custom npud or aned starts automatically and that both stock Apple services are enabled.
 

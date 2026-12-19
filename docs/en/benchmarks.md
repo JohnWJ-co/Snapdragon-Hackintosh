@@ -4,7 +4,7 @@
 
 This page records current performance, what the major optimizations gained, and the **standard test method**. Every PR must be measured this way and include before/after numbers (see [CONTRIBUTING.en.md](../../CONTRIBUTING.en.md)).
 
-## Best results to date (as of 2026-12-18, macOS 27.3 26C60)
+## Mainline best results (as of 2026-12-18, macOS 27.3 26C60)
 
 Test machine: Lenovo Yoga Slim 7x 83ED, X1E-78-100, 32 GB LPDDR5X-8448, on AC power, 90 Hz.
 
@@ -23,6 +23,8 @@ CPU results were measured on December 12. Pure-GPU scores are individual best ru
 [**Build, deploy and benchmark the Hexagon NPU**](npu.md)
 
 The [branch retest](npu.md#retest) used three alternating pairs on one bundle. Median GPU-only → assisted scores were **20,848 → 22,610 (+8.45%)**.
+
+In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Two unexpected reboots with automatic CDSP startup put the merge on hold. Testing completed after a delayed manual start. A similar reboot occurred after restoring build 565. The cause is unknown.
 
 <a id="dec18"></a>
 

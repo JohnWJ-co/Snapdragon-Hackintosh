@@ -1,0 +1,8 @@
+commit,test,single,multi,score,seconds,graphs,invTo_delta,invErr_delta,resets,peak_c,refresh_mhz,public_url
+ff6354d,cpu,2167,16048,,271.73,0,109,0,0,90.4,89999,
+ff6354d,metal,,,20732,186.59,0,74,0,0,64.9,89999,
+ff6354d,opencl,,,15500,202.01,0,80,0,0,63.3,89999,
+f1ea160,cpu,2173,16167,,271.42,0,108,0,0,86.7,89999,
+f1ea160,metal,,,20689,186.36,0,75,0,0,78.3,89999,
+f1ea160,opencl,,,15751,196.72,0,79,0,0,64.5,89999,
+f1ea160,assisted,,,22671,172.37,1179,69,0,0,67.7,89999,
