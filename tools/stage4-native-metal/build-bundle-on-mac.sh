@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Build arm64e NativeAdrenoMetalV2.bundle (zero Vulkan / zero metal2vulkan / zero libLLVM)
-# adapted for Qualcomm Adreno X1-85 (0x43050c01, a7xx_gen2) on an Apple Silicon Mac ($MAC_HOST).
+# adapted for Qualcomm Adreno X1-85 (0x43050c01, a7xx_gen2) on an Apple Silicon or Intel x86_64 Mac ($MAC_HOST).
 # Uses MIT-licensed UniXNU/NativeMetal (preserving SPDX headers) + pinned Mesa 85fda3b36405 static compiler archives.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT_LOCAL="$ROOT/build/stage4-native-metal"
-MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of an Apple Silicon Mac (Xcode, Rust nightly, Homebrew llvm@22 + bison)
+MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Intel x86_64; Xcode, Rust nightly, Homebrew llvm@22 + bison)
 mkdir -p "$OUT_LOCAL"
 
 scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp} "$MAC_HOST":~/x1e-native-metal/
@@ -26,7 +26,8 @@ case "${X1E_PHOTOS_XR:-0}" in
 esac
 ssh "$MAC_HOST" "X1E_PHOTOS_XR=${X1E_PHOTOS_XR:-0} X1E_PHOTOS_XR_TRACE=${X1E_PHOTOS_XR_TRACE:-0} SKIP_RUST=${SKIP_RUST:-0} RUST_OPT_LEVEL=${RUST_OPT_LEVEL:-3} bash -s" <<'REMOTE_EOF'
 set -eu
-export PATH="$HOME/x1e-native-metal/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
+BREW_PREFIX="$(brew --prefix 2>/dev/null || ([ -x /opt/homebrew/bin/brew ] && echo /opt/homebrew || echo /usr/local))"
+export PATH="$HOME/x1e-native-metal/venv/bin:$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/bin:$HOME/.cargo/bin:$PATH"
 WORK="$HOME/x1e-native-metal"
 SRC="$WORK/src"
 MESA_SRC="$WORK/mesa"
@@ -34,7 +35,11 @@ MESA_BLD="$WORK/build-mesa-arm64e"
 OBJ="$WORK/build-bundle/obj"
 BUNDLE="$WORK/build-bundle/NativeAdrenoMetalV2.bundle"
 SDK=$(xcrun --sdk macosx --show-sdk-path)
-OBJCOPY="/opt/homebrew/opt/llvm@22/bin/llvm-objcopy"
+if [ -x "$BREW_PREFIX/opt/llvm@22/bin/llvm-objcopy" ]; then
+  OBJCOPY="$BREW_PREFIX/opt/llvm@22/bin/llvm-objcopy"
+else
+  OBJCOPY="$BREW_PREFIX/opt/llvm/bin/llvm-objcopy"
+fi
 
 if [ "${SKIP_RUST:-0}" != "1" ]; then
   echo "==> [0/5] Compiling Rust arm64e libnative_metal_v2_ffi.a (opt-level=${RUST_OPT_LEVEL:-3})..."
