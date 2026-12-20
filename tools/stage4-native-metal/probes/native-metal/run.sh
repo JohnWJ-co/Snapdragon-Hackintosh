@@ -8,7 +8,17 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 cp "$probe"/{air-test.cpp,pm-test.cpp,fence.cpp,pso.mm} .
-cp "$WORK/X1ESurfaceFence.hpp" .
+cp "$WORK/X1ESurfaceFence.hpp" "$WORK/X1EThreadgroup.hpp" .
+xcrun clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$probe/../threadgroup_layout.cpp" -o layout
+./layout
+# The standalone AIR probe links the compiler without the Metal frontend.
+cat > layout-slot.cpp <<'EOF'
+#include "X1EThreadgroup.hpp"
+x1e_tg::Request *&x1e_tg::current() {
+    static thread_local Request *slot = nullptr;
+    return slot;
+}
+EOF
 SRC="$WORK/src"
 MESA_SRC="$WORK/mesa"
 MESA_BLD="$WORK/build-mesa-arm64e"
@@ -61,7 +71,7 @@ xcrun clang++ -std=c++20 -fobjc-arc -O1 -g -fsanitize=address,undefined -fno-san
 X1E_PSO_LRU=0 ./pso
 xcrun clang++ "${PM4_FLAGS[@]}" -UNDEBUG pm-test.cpp "$OBJ"/pm4_*.o -o pm
 ./pm
-xcrun clang++ "${AIR_FLAGS[@]}" -UNDEBUG -I"$SRC/cpp/air-to-nir/tests" air-test.cpp "$OBJ"/air_*.o \
+xcrun clang++ "${AIR_FLAGS[@]}" -UNDEBUG -I"$SRC/cpp/air-to-nir/tests" air-test.cpp layout-slot.cpp "$OBJ"/air_*.o \
   "$MESA_BLD/src/freedreno/ir3/libfreedreno_ir3.a" \
   "$MESA_BLD/src/freedreno/isa/libir3encode.a" \
   "$MESA_BLD/src/freedreno/isa/libir3decode.a" \

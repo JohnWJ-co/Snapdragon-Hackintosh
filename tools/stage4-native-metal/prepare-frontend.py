@@ -4,6 +4,95 @@ import argparse
 from pathlib import Path
 
 
+def dynamic_threadgroup_source(text):
+    # Keep one TLS definition in the bundle. Scope restores nested compiles.
+    prefix = """#include "X1EThreadgroup.hpp"
+namespace x1e_tg {
+Request *&current() {
+    static thread_local Request *slot = nullptr;
+    return slot;
+}
+}
+"""
+    cache = "    NSMutableDictionary<NSString *, id> *_tpgSpecCache;"
+    text = replace_once(text, cache, """    BOOL _exactTgLayout;
+    NSCache<NSData *, id> *_tgVariants;
+""" + cache)
+    # The v59 disk and seed keys have no dynamic layout field.
+    text = replace_once(text, "if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {",
+                        "if (!x1e_tg::current() && !captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {")
+    text = replace_once(text, "hasAirSource && (hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||",
+                        "hasAirSource && (x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||")
+    text = replace_once(text, "!hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&",
+                        "!x1e_tg::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&")
+    update = "        CC_SHA256_Update(&lctx, layoutWords, (CC_LONG)sizeof(layoutWords));"
+    text = replace_once(text, update, update + """
+        if (auto *request = x1e_tg::current())
+            CC_SHA256_Update(&lctx, &request->layout, (CC_LONG)sizeof(request->layout));""")
+    text = replace_once(text, "    pso->_isTpgSpecialized = hasLocalOverride;",
+                        """    pso->_exactTgLayout = x1e_tg::current() && x1e_tg::current()->applied;
+    pso->_isTpgSpecialized = hasLocalOverride;""")
+    text = replace_once(text, "        if (_pipeline->_dynTgSlotCount >= 1u) {",
+                        "        if (!_pipeline->_exactTgLayout && _pipeline->_dynTgSlotCount >= 1u) {")
+    emit = "    if (_lastEmittedComputePso != targetPipe) {"
+    text = replace_once(text, emit, """    if (targetPipe && targetPipe->_hasBindingReflection && targetPipe->_dynTgSlotCount > 1u) {
+        static_assert(kNMV2MaxComputeBufferSlots == x1e_tg::slots);
+        x1e_tg::Key key{};
+        uint32_t sum = 0;
+        const auto plan = x1e_tg::plan(targetPipe->_dynTgSlots, targetPipe->_dynTgSlotCount,
+                                       _threadgroupMemLengths, targetPipe->_sharedSizeBytes,
+                                       key.layout, sum);
+        if (plan == x1e_tg::Plan::Invalid) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error)
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid dynamic threadgroup allocation");
+            }
+            return;
+        }
+        if (plan == x1e_tg::Plan::Exact) {
+            key.dims[0] = (uint32_t)threadsPerThreadgroup.width;
+            key.dims[1] = (uint32_t)threadsPerThreadgroup.height;
+            key.dims[2] = (uint32_t)threadsPerThreadgroup.depth;
+            key.globalMask = wantGaMask;
+            NSData *cacheKey = [NSData dataWithBytes:&key length:sizeof(key)];
+            NSCache<NSData *, id> *cache = nil;
+            NMV2_LOCK(origPipe) {
+                if (!origPipe->_tgVariants) {
+                    origPipe->_tgVariants = [NSCache new];
+                    origPipe->_tgVariants.countLimit = 16;
+                }
+                cache = origPipe->_tgVariants;
+            }
+            NMV2ComputePipelineState *variant = [cache objectForKey:cacheKey];
+            if (!variant) {
+                NSError *err = nil;
+                x1e_tg::Request request{key.layout, false};
+                {
+                    x1e_tg::Scope scope(request);
+                    variant = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)origPipe->_device
+                        _newComputePipelineStateWithFunction:origPipe->_function
+                        linkedFunctions:origPipe->_linkedFunctionsDescriptor preloadedLibraries:nil
+                        label:origPipe->_label localSizeOverride:key.dims globalAddrBufferMask:wantGaMask
+                        uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr error:&err];
+                }
+                if (!variant || !variant->_exactTgLayout || variant->_sharedSizeBytes < sum ||
+                    variant->_sharedSizeBytes > x1e_tg::limit) {
+                    NMV2_LOCK(_cmdBuf) {
+                        if (!_cmdBuf->_error)
+                            _cmdBuf->_error = err ?: nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                                  @"cannot construct threadgroup memory layout");
+                    }
+                    return;
+                }
+                [cache setObject:variant forKey:cacheKey];
+            }
+            targetPipe = variant;
+        }
+    }
+""" + emit)
+    return prefix + text
+
+
 def order_surface_callbacks(text):
     """Keep adjacent IOSurface handoffs ordered on the built-in callback queue."""
     marker = "    uint64_t _issuedSubmitSeq;"
@@ -632,7 +721,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     x1e_metal_npu::x1e_npu_offload_install_once(nm_v2_x1e_cmdbuf_clean);""")
-    output.write_text(text)
+    output.write_text(dynamic_threadgroup_source(text))
 
 
 if __name__ == "__main__":
