@@ -37,7 +37,28 @@ def test_boundary_1023_vs_1024():
         assert "edge-bad" in errors[0] and "1024 bytes" in errors[0]
 
 
+def test_darwinboot_encoding_and_fallback():
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "args.toml"
+        for bad in ("测试", r"\u0000"):
+            path.write_text(f'[[entry]]\nargs = "{bad}"\n', encoding="utf-8")
+            try:
+                assert MOD.check_file(path)[2]
+            except ValueError:  # older Python refuses escaped strings
+                assert bad == r"\u0000"
+    text = (ROOT / "config" / "unixnu.toml").read_text(encoding="utf-8")
+    assert MOD.parse_simple_entries(text) == MOD.parse_entries(text)
+    assert MOD.parse_simple_entries('[[entry]] # test\nargs = "a#b" # note') == [("entry-1", "a#b")]
+    for bad in ('args = 1', 'args = "a"\nargs = "b"', 'args = """a"""'):
+        try:
+            MOD.parse_simple_entries('[[entry]]\n' + bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
 if __name__ == "__main__":
     test_repo_unixnu_toml()
     test_boundary_1023_vs_1024()
+    test_darwinboot_encoding_and_fallback()
     print("test_check_bootargs_len: PASS")

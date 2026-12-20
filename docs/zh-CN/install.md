@@ -348,6 +348,8 @@ sudo reboot
 
 ## 7. 部署并启动
 
+部署脚本在写入 ESP 前会检查各启动项的参数。按 [DarwinBoot 源码](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c)，参数只能用 ASCII，含空格最多 1023 字节。可先运行 `python3 tools/check-bootargs-len.py`。`macos-dp` 只剩 14 字节，临时扩容请在 `macos` 项追加 `x1e-apfs-grow=1`，扩容后移除。
+
 ```bash
 sudo tools/deploy-esp.sh
 ```
