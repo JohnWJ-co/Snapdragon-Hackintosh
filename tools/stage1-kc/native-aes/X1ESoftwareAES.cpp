@@ -1,6 +1,6 @@
 // Clean-room software IOAESAccelerator kext for Snapdragon X Elite (X1E80100)
 // Satisfies AppleImage4 IOResources/IOAESAccelerator dependency on macOS 27 (including nonce key selector 2212)
-// using XNU's standard libkern AES-CBC routines.
+// using XNU's standard libkern AES-CBC routines, with ECB/CTR for caller-provided keys.
 
 #include "IOAESAcceleratorABI.h"
 
@@ -74,8 +74,11 @@ int runAesCbcChunk(const uint8_t *inBuf, uint8_t *outBuf, size_t len,
 
 } // namespace
 
+#include "X1EBlockModes.hpp"
+
 class X1ESoftwareAES : public IOAESAccelerator {
     OSDeclareDefaultStructors(X1ESoftwareAES)
+    bool _modesReady = false;
 
 public:
     bool start(IOService *provider) override;
@@ -88,7 +91,7 @@ public:
     bool isKeySupported(unsigned /*selector*/) override {
         return true;
     }
-    unsigned getSupportedOptions() override { return 1; }
+    unsigned getSupportedOptions() override { return _modesReady ? 5U : 1U; }
 
     IOReturn performAES(void *srcAddr, void *dstAddr, task_t task,
                         uint64_t byteCount, IOAESIV *iv,
@@ -111,6 +114,10 @@ bool X1ESoftwareAES::start(IOService *provider) {
     if (!IOService::start(provider)) {
         return false;
     }
+    // Self-test software keys before publishing extra modes. On failure keep
+    // the original CBC-only ABI available to existing boot clients.
+    _modesReady = x1eBlockModesKAT();
+    setProperty("X1EBlockModesSelfTestPassed", _modesReady);
     setProperty("NativeAESSoftwareKeysOnly", true);
     registerService();
     IOLog("[x1e-aes] X1ESoftwareAES registered (AES-CBC + selector %u)\n", kImage4NonceSelector);
@@ -122,13 +129,17 @@ IOReturn X1ESoftwareAES::performAES(IOMemoryDescriptor *srcDesc, IOMemoryDescrip
                                     IOAESOperation op, IOAESKeyData *key,
                                     uint64_t srcOffset, uint64_t dstOffset,
                                     IOAESCompletion completion, void *refcon) {
-    if (!srcDesc || !dstDesc || !iv || !key || byteCount == 0 || (byteCount & 15u) != 0) {
+    if (!srcDesc || !dstDesc || !key || byteCount == 0 || (byteCount & 15u) != 0) {
         return kIOReturnBadArgument;
     }
     if (key->bits != 128 && key->bits != 192 && key->bits != 256) {
         return kIOReturnBadArgument;
     }
-    if (op != kX1EAESEncrypt && op != kX1EAESDecrypt) {
+    // Only explicit software keys use the new modes and nullable IV.
+    // Preserve the ABI and supported operations of existing device clients.
+    const unsigned mode = static_cast<unsigned>(op);
+    if ((!_modesReady || key->selector != 0) && !iv) return kIOReturnBadArgument;
+    if (mode > 5U || ((!_modesReady || key->selector != 0) && mode > 1U)) {
         return kIOReturnUnsupported;
     }
 
@@ -168,14 +179,14 @@ IOReturn X1ESoftwareAES::performAES(IOMemoryDescriptor *srcDesc, IOMemoryDescrip
         return kr;
     }
 
-    uint8_t ivState[16];
-    memcpy(ivState, iv->bytes, sizeof(ivState));
+    uint8_t ivState[16] = {};
+    if (iv) memcpy(ivState, iv->bytes, sizeof(ivState));
 
     uint64_t offset = 0;
     while (offset < byteCount) {
         const size_t step = static_cast<size_t>((byteCount - offset > kChunkBytes) ? kChunkBytes : (byteCount - offset));
         if (srcDesc->readBytes(srcOffset + offset, scratch, step) != step ||
-            runAesCbcChunk(scratch, scratch, step, ivState, *activeKey, op) != 0 ||
+            runAES(scratch, scratch, step, ivState, *activeKey, mode) != 0 ||
             dstDesc->writeBytes(dstOffset + offset, scratch, step) != step) {
             kr = kIOReturnIOError;
             break;
@@ -183,7 +194,7 @@ IOReturn X1ESoftwareAES::performAES(IOMemoryDescriptor *srcDesc, IOMemoryDescrip
         offset += step;
     }
 
-    if (kr == kIOReturnSuccess) {
+    if (kr == kIOReturnSuccess && iv && (mode < 2U || mode >= 4U)) {
         memcpy(iv->bytes, ivState, sizeof(ivState));
     }
 

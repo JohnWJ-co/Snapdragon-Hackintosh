@@ -6,6 +6,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <kern/thread.h>
 #include <libkern/OSByteOrder.h>
 #include <mach/kmod.h>
@@ -106,6 +108,46 @@ extern "C" IOReturn x1e_ean_swap(void *, uint32_t a, uint32_t b)
 extern "C" uint32_t x1e_sealed_register_update(void *, const uint8_t *, uint64_t, const uint8_t *, size_t length)
 {
     return length <= 512;
+}
+
+// The platform stand-in used by yzddmr6/onepluspad-2pro-macos (79fa7fe)
+// documents this read-only MobileGestalt service contract. X1E uses an
+// independent IOResources match and only its existing empty ADT record.
+class AppleDiagnosticDataAccessReadOnly : public IOService {
+    OSDeclareDefaultStructors(AppleDiagnosticDataAccessReadOnly)
+public:
+    bool start(IOService *provider) override;
+};
+
+OSDefineMetaClassAndStructors(AppleDiagnosticDataAccessReadOnly, IOService)
+
+bool AppleDiagnosticDataAccessReadOnly::start(IOService *provider)
+{
+    if (!IOService::start(provider))
+        return false;
+
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (!chosen)
+        return false;
+    OSObject *record = chosen->copyProperty("syscfg-v2-data");
+    chosen->release();
+
+    // build_x1e_adt.py supplies 24 erased bytes. Never expose a board's
+    // populated SysCfg if another boot source provides a different value.
+    OSData *data = OSDynamicCast(OSData, record);
+    constexpr unsigned kEmptySize = 24;
+    const uint8_t *bytes = data && data->getLength() == kEmptySize
+        ? static_cast<const uint8_t *>(data->getBytesNoCopy()) : nullptr;
+    bool empty = bytes != nullptr;
+    for (unsigned i = 0; empty && i < kEmptySize; ++i)
+        empty = bytes[i] == 0xff;
+
+    const bool ready = empty && setProperty("AppleDiagnosticDataSysCfg", data);
+    OSSafeReleaseNULL(record);
+    if (!ready)
+        return false;
+    registerService();
+    return true;
 }
 
 class X1EEAN : public IOService {
