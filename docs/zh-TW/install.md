@@ -387,9 +387,11 @@ sudo tools/deploy-esp.sh
 | **音訊 / 感測器韌體** | 把 `/lib/firmware/qcom/x1e80100/LENOVO/83ED/` 複製到 macOS 的 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/` |
 | **音訊 HAL / 影片硬體加速** | 在 Mac 上分別執行 `tools/stage1-kc/native-audio/hal/build-hal-on-mac.sh` 與 `tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh` |
 | **守護替身與 Apple 帳號（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 會將 `mobileactivationd`、`ospredictiond`、`dasd`、`watchdogd` 重新導向至 `/usr/local/libexec/x1e-absentd`（立即關閉其 Mach 服務連線）。在 Mac 或 Yoga 上執行 `tools/stage4-absentd/build.sh`，安裝已簽署的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若沿用的舊系統碟曾在 `launchd` 停用過 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需執行 `sudo launchctl enable` 重新啟用（否則登入 Apple 帳號時 `akd` 會在同步 XPC 等待 `mobileactivationd` 上每次卡滿 60s × 3 逾時轉圈） |
+| **共享 Metal 著色器 / PCM 快取** | 選用：在 macOS 上執行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 預熱 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒程序唯讀復用），並用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 快取 |
 
 ## 9. 還原與疑難排解
 
+- **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
 - **「照片」啟動退出或圖庫縮圖空白（[社群實測 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主線已合入 Photos/Color XR 像素與色域修復（PR #10，`b7acd86`），選用 `X1E_PHOTOS_XR=1` 建置現已同時修復 Color LCD 下「所有照片 / 月 / 年」圖庫縮圖空白與 NEON 554 寫回（詳見 [Photos XR 說明](../../tools/stage4-native-metal/photos/README.zh-TW.md)；預設仍為 `X1E_PHOTOS_XR=0`）。若仍在使用舊版或紀錄出現 `unsupported extended range format`，可將內建螢幕色彩描述檔從 Color LCD 暫時切為 sRGB IEC61966-2.1，再開啟「照片」，遇到回復提示選擇不重新開啟視窗。
 - **16 GiB 記憶體版 83ED 配置（[社群實測 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)）**。社群實測顯示 16 GiB 版 Yoga Slim 7x（83ED）的 `dram-base` 同為 `0x880000000`，僅實體 DRAM 區間為 `0x800000000 .. 0xC00000000`（32 GiB 為 `0x800000000 .. 0x1000000000`）；移植時需依實際容量調整視窗終點並在實機驗證。
 - **其他機型（[移植討論 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下執行 `python3 tools/board-info.py` 讀取板型、CPU 拓撲、NVMe 控制器和內建螢幕模式。目前 ADT 固定為 83ED 的 12 核三叢集和 32 GiB DRAM 配置，X1P-42-100 與 16 GiB 機型適配歡迎於 #7 彙整。
