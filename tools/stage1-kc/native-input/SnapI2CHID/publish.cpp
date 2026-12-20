@@ -280,7 +280,8 @@ IOReturn SnapI2CHIDBus::gatedStop(OSObject *owner, void *, void *, void *, void 
         /* Teardown barrier under leaf gGeniBusLock: waits for any in-flight request()
          * to finish before marking fDev/fBus stopped and freeing fDev in releaseAll(). */
         GeniBusLockGuard busGuard;
-        self->fPendingCount = 0;
+        if (self->fPendingReports)
+            self->fPendingReports->count = 0;
         i2c_hid_stop(self->fDev);
         if (self->fBus.started && !self->fBus.wedged)
             (void)geni_i2c_stop(&self->fBus);    /* restore lengths and IRQ enables */
@@ -365,10 +366,9 @@ void SnapI2CHIDBus::releaseAll()
     fBase = nullptr;
     fAttention = nullptr;
     if (fPendingReports) {
-        IOFree(fPendingReports, kPendingReportCap * sizeof(PendingReport));
+        IOFree(fPendingReports, sizeof(*fPendingReports));
         fPendingReports = nullptr;
     }
-    fPendingCount = 0;
     if (fDev) {
         IOFree(fDev, sizeof(*fDev));
         fDev = nullptr;

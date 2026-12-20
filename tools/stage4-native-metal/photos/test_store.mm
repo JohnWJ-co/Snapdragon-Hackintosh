@@ -170,6 +170,40 @@ static void linear() {
          "mismatch");
 }
 
+static void linearPresentation() {
+    using namespace photos_policy;
+    auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10_XR
+                                                              width:2400 height:1398 mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModeManaged;
+    auto s = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+        (id)kIOSurfaceWidth:@2400, (id)kIOSurfaceHeight:@1398, (id)kIOSurfaceBytesPerElement:@4,
+        (id)kIOSurfaceBytesPerRow:@9728, (id)kIOSurfacePixelFormat:@(0x77333072),
+        (id)kIOSurfaceAllocSize:@(9728*1398)});
+    assert(s && linearDrawable(Mode::Photos, true, d, s));
+    assert(!linearDrawable(Mode::Consumer, true, d, s));
+    assert(!linearDrawable(Mode::Original, true, d, s));
+    assert(!linearDrawable(Mode::Photos, false, d, s));
+    auto packed = makeSurface();
+    assert(!linearDrawable(Mode::Photos, true, d, packed));
+    CFRelease(packed);
+    d.width--;
+    assert(!linearDrawable(Mode::Photos, true, d, s));
+    d.width++;
+    d.usage = MTLTextureUsageShaderRead;
+    assert(!linearDrawable(Mode::Photos, true, d, s));
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModeShared;
+    assert(!linearDrawable(Mode::Photos, true, d, s));
+    uint32_t seed=0;
+    uint64_t generation=0;
+    assert(!photos_receipt::verifyRead(s,9728,554,seed,generation));
+    assert(photos_receipt::publishLinear(s,9728,554,IOSurfaceGetSeed(s)));
+    assert(photos_receipt::verifyRead(s,9728,554,seed,generation));
+    CFRelease(s);
+    puts("PASS zero-plane CA drawable, managed 554 eligibility and publication before read");
+}
+
 static void budget() {
     using namespace photos_receipt;
     assert(fitsShadow(4096, 4096) && fitsShadow(2944, 1570));
@@ -189,6 +223,7 @@ int main() {
         cancelledWrites();
         failures();
         linear();
+        linearPresentation();
         budget();
         using namespace photos_store;
         auto s = makeSurface();

@@ -8,6 +8,9 @@
 //      and produce zero lock-order inversions under TSan / ASan / UBSan.
 //   3. Teardown / suspend barriers (fStopping / fSystemSuspended) safely reject requests
 //      and drain in-flight transfers before fDev destruction.
+//   4. Reentry and simultaneous wake/IRQ producers share a single FIFO consumer.
+#include "SnapI2CHID/ReportQueue.h"
+
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -15,17 +18,10 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 namespace {
 
-constexpr uint32_t kMaxInput = 64;
-constexpr uint32_t kPendingCap = 32;
-
-struct PendingReport {
-    uint16_t len;
-    uint8_t data[kMaxInput];
-};
+constexpr uint32_t kPendingCap = SnapHIDReportQueue::kCapacity;
 
 // Mirrors SnapI2CHIDBus locking & pending-report delivery model.
 struct MockHidBus {
@@ -33,9 +29,8 @@ struct MockHidBus {
     std::mutex wlLock;              // per-bus WL_i (IOWorkLoop)
     std::mutex hidLock;             // L_hid (IOHIDDevice / DriverKit interface)
 
-    PendingReport pending[kPendingCap] = {};
-    uint32_t pendingCount = 0;
-    uint32_t pendingDrops = 0;
+    SnapHIDReportQueue pending{};
+    uint64_t generated = 0;          // global enqueue order under geniLock
     std::atomic<bool> stopping{false};
     std::atomic<bool> suspended{false};
     std::atomic<bool> devAlive{true};
@@ -46,40 +41,31 @@ struct MockHidBus {
     uint64_t lastSeq = 0;
     bool checkSeq = false;
     bool reenterLedOnDeliver = false;
+    bool reenterStepOnDeliver = false;
 
     explicit MockHidBus(std::recursive_mutex &sharedLeaf) : geniLock(sharedLeaf) {}
 
-    // Called from i2c_hid_step() while holding WL_i and leaf geniLock.
-    void deliverLocked(const uint8_t *report, uint32_t len)
-    {
-        if (!report || !len || len > kMaxInput)
-            return;
-        if (pendingCount < kPendingCap) {
-            PendingReport &slot = pending[pendingCount++];
-            slot.len = static_cast<uint16_t>(len);
-            std::memcpy(slot.data, report, len);
-        } else {
-            pendingDrops++;
-        }
-    }
-
-    // Called on WL_i AFTER releasing leaf geniLock.
+    // The caller won beginFlush() under geniLock.
     void flushPendingReports()
     {
-        const uint32_t count = pendingCount;
-        pendingCount = 0;
-        if (!count || stopping.load(std::memory_order_acquire))
-            return;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (stopping.load(std::memory_order_acquire))
-                break;
+        SnapHIDReportQueue::Report report;
+        for (;;) {
+            {
+                std::lock_guard<std::recursive_mutex> busGuard(geniLock);
+                if (!pending.next(report, stopping.load(std::memory_order_acquire)))
+                    return;
+            }
+            if (reenterStepOnDeliver) {
+                reenterStepOnDeliver = false;
+                transportStep(1);
+            }
             std::lock_guard<std::mutex> hidGuard(hidLock); // WL_i -> L_hid
             if (checkSeq) {
-                uint64_t seq = 0;
-                assert(pending[i].len == sizeof(seq));
-                std::memcpy(&seq, pending[i].data, sizeof(seq));
-                assert(seq == lastSeq + 1);
-                lastSeq = seq;
+                uint64_t pair[2];
+                assert(report.len == sizeof(pair));
+                std::memcpy(pair, report.data, sizeof(pair));
+                assert(pair[0] == lastSeq + 1 && pair[1] == ~pair[0]);
+                lastSeq = pair[0];
             }
             deliveredCount.fetch_add(1, std::memory_order_relaxed);
             if (reenterLedOnDeliver) {
@@ -90,21 +76,28 @@ struct MockHidBus {
         }
     }
 
-    // Simulated poll step on WL_i.
-    void pollStep(uint64_t seqStart, uint32_t batch)
+    void transportStep(uint32_t batch)
+    {
+        bool flush;
+        {
+            std::lock_guard<std::recursive_mutex> busGuard(geniLock);
+            if (stopping.load(std::memory_order_acquire) || suspended.load(std::memory_order_acquire))
+                return;
+            for (uint32_t i = 0; i < batch; ++i) {
+                ++generated;
+                const uint64_t pair[] = {generated, ~generated};
+                pending.enqueue(reinterpret_cast<const uint8_t *>(pair), sizeof(pair));
+            }
+            flush = pending.beginFlush();
+        }
+        if (flush)
+            flushPendingReports();
+    }
+
+    void pollStep(uint32_t batch)
     {
         std::lock_guard<std::mutex> wlGuard(wlLock);
-        if (stopping.load(std::memory_order_acquire) ||
-            suspended.load(std::memory_order_acquire))
-            return;
-        {
-            std::lock_guard<std::recursive_mutex> busGuard(geniLock); // WL_i -> geniLock
-            for (uint32_t i = 0; i < batch; ++i) {
-                uint64_t s = seqStart + i;
-                deliverLocked(reinterpret_cast<const uint8_t *>(&s), sizeof(s));
-            }
-        }
-        flushPendingReports();
+        transportStep(batch);
     }
 
     // Direct leaf-lock request path (no fGate->runAction()).
@@ -138,14 +131,14 @@ struct MockHidBus {
         std::lock_guard<std::mutex> wlGuard(wlLock);
         suspended.store(true, std::memory_order_release);
         std::lock_guard<std::recursive_mutex> busGuard(geniLock);
-        pendingCount = 0;
+        pending.count = 0;
     }
 
-    void postWake()
+    void postWake(uint32_t batch = 0)
     {
         std::lock_guard<std::mutex> wlGuard(wlLock);
-        std::lock_guard<std::recursive_mutex> busGuard(geniLock);
         suspended.store(false, std::memory_order_release);
+        transportStep(batch);
     }
 
     void stopBus()
@@ -153,7 +146,7 @@ struct MockHidBus {
         stopping.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> wlGuard(wlLock);
         std::lock_guard<std::recursive_mutex> busGuard(geniLock);
-        pendingCount = 0;
+        pending.count = 0;
         devAlive.store(false, std::memory_order_relaxed);
     }
 };
@@ -165,20 +158,90 @@ void testFifoAndOverflow()
     bus.checkSeq = true;
 
     // Queue 40 reports in one burst -> first 32 kept in strict FIFO, 8 dropped.
-    bus.pollStep(1, 40);
+    bus.pollStep(40);
     assert(bus.deliveredCount.load() == kPendingCap);
-    assert(bus.pendingDrops == 8);
+    assert(bus.pending.drops == 8);
     assert(bus.lastSeq == kPendingCap);
 
     // Invalid lengths ignored cleanly.
     {
         std::lock_guard<std::recursive_mutex> g(sharedLeaf);
-        uint8_t dummy[kMaxInput + 4] = {};
-        bus.deliverLocked(nullptr, 8);
-        bus.deliverLocked(dummy, 0);
-        bus.deliverLocked(dummy, kMaxInput + 1);
+        uint8_t dummy[I2C_HID_MAX_INPUT + 1] = {};
+        bus.pending.enqueue(nullptr, 8);
+        bus.pending.enqueue(dummy, 0);
+        bus.pending.enqueue(dummy, sizeof(dummy));
     }
-    assert(bus.pendingCount == 0);
+    assert(bus.pending.count == 0);
+}
+
+void testReentrantFlush()
+{
+    std::recursive_mutex sharedLeaf;
+    MockHidBus bus(sharedLeaf);
+    bus.checkSeq = true;
+    // Reuse slot 0 while its first report is still being dispatched. The
+    // original owner must deliver the new report last, with no later poll.
+    bus.reenterStepOnDeliver = true;
+    bus.pollStep(kPendingCap);
+    assert(bus.lastSeq == kPendingCap + 1);
+    assert(bus.pending.drops == 0 && !bus.pending.count && !bus.pending.flushing);
+}
+
+void testSleepDuringFlush()
+{
+    std::recursive_mutex sharedLeaf;
+    MockHidBus bus(sharedLeaf);
+    bus.checkSeq = true;
+    // Pause the owner after beginFlush. Sleep discards the old payload,
+    // but the wake callback must leave delivery to the existing owner.
+    {
+        std::lock_guard<std::recursive_mutex> g(sharedLeaf);
+        const uint8_t stale = 0;
+        bus.pending.enqueue(&stale, sizeof(stale));
+        const bool claimed = bus.pending.beginFlush();
+        assert(claimed);
+    }
+    bus.preSleep();
+    bus.postWake(1);
+    assert(bus.deliveredCount.load() == 0);
+    bus.flushPendingReports();
+    assert(bus.lastSeq == 1 && !bus.pending.count && !bus.pending.flushing);
+}
+
+void testConcurrentWakeAndIrq()
+{
+    std::recursive_mutex sharedLeaf;
+    MockHidBus bus(sharedLeaf);
+    bus.checkSeq = true;
+    bus.reenterLedOnDeliver = true;
+    constexpr uint32_t rounds = 20000;
+    constexpr uint32_t batch = kPendingCap / 2;
+    std::atomic<uint32_t> start{0}, done{0};
+
+    // Deliberately bypass WL_i on the IRQ side to stress the queue even if
+    // the work loop normally serializes these callbacks. Bound each pair of
+    // bursts to capacity so no gap can be explained by overflow or sleep.
+    std::thread irq([&] {
+        for (uint32_t i = 1; i <= rounds; ++i) {
+            while (start.load() != i || bus.suspended.load())
+                std::this_thread::yield();
+            bus.transportStep(batch);
+            done.store(i);
+        }
+    });
+    for (uint32_t i = 1; i <= rounds; ++i) {
+        bus.preSleep();
+        start.store(i);
+        bus.postWake(batch);
+        while (done.load() != i)
+            std::this_thread::yield();
+        assert(!bus.pending.count && !bus.pending.flushing);
+    }
+    irq.join();
+    assert(bus.pending.drops == 0);
+    assert(bus.lastSeq == rounds * 2 * batch);
+    assert(bus.deliveredCount.load() == bus.lastSeq);
+    assert(bus.requestOkCount.load() == bus.lastSeq);
 }
 
 void testSharedBusConcurrencyAndAbbaFree()
@@ -194,11 +257,11 @@ void testSharedBusConcurrencyAndAbbaFree()
 
     std::thread tKbdPoll([&] {
         for (uint64_t i = 1; i <= kIters; ++i)
-            keyboard.pollStep(i, 1);
+            keyboard.pollStep(1);
     });
     std::thread tTpPoll([&] {
         for (uint64_t i = 1; i <= kIters; ++i)
-            touchpad.pollStep(i, 1);
+            touchpad.pollStep(1);
     });
     std::thread tCapsLed([&] {
         for (uint64_t i = 0; i < kIters * 2; ++i)
@@ -231,9 +294,8 @@ void testSleepAndStopBarriers()
             (void)bus.externalSetReport();
     });
     std::thread tPoll([&] {
-        uint64_t seq = 1;
         while (!done.load(std::memory_order_acquire))
-            bus.pollStep(seq++, 1);
+            bus.pollStep(1);
     });
 
     for (int i = 0; i < 50; ++i) {
@@ -254,6 +316,9 @@ void testSleepAndStopBarriers()
 int main()
 {
     testFifoAndOverflow();
+    testReentrantFlush();
+    testSleepDuringFlush();
+    testConcurrentWakeAndIrq();
     testSharedBusConcurrencyAndAbbaFree();
     testSleepAndStopBarriers();
     std::printf("test_hid_lock_order: PASS\n");

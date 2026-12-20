@@ -1005,7 +1005,7 @@ static void smmuTlbiAll()
 {
     smmuTlbiCb();
     if (!gVpu.smmu.va) return;
-    gVpu.smmu.wr32(0x78u, 0xFFFFFFFFu);          /* Global TLBIALLNSNH */
+    gVpu.smmu.wr32(0x68u, 0xFFFFFFFFu);          /* Global TLBIALLNSNH */
     gVpu.smmu.wr32(0x70u, 0xFFFFFFFFu);          /* Global TLBGSYNC */
     for (int i = 0; i < 1000 && (gVpu.smmu.rd32(0x74u) & 1u); ++i)
         IODelay(1);

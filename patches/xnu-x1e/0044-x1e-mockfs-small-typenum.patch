@@ -1,0 +1,22 @@
+Subject: [PATCH] x1e: bound getvfsbyname scans with mockfs enabled (#24)
+
+vfs_init sets the exclusive enumeration limit to the largest built-in
+type plus one. Give mockfs the next small type and keep it registered
+for the Stage 1 RAMDisk. The dynamic allocator only tracks loadable
+filesystems in its bitmap, so skip 24 when mockfs is present.
+
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -112,7 +112,11 @@ enum fs_type_num {
+-	FT_MOCKFS  = 0x6D6F636B
++	FT_MOCKFS = 24
+ };
+
++#if MOCKFS
++int fstypenumstart = FT_MOCKFS + 1;
++#else
+ int fstypenumstart = FT_BINDFS + 1;
++#endif
+ /*
+  * Set up the filesystem operations for vnodes.
+  */

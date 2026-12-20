@@ -25,6 +25,58 @@ static void testSchedule()
     assert(schedule.nextCheckUs == 5001000000ull);
 }
 
+// Issue #23. A synthetic vendor collection followed by a minimal one-finger PTP.
+static void testVendorFeature(uint8_t usage, uint16_t count)
+{
+    const uint8_t descriptor[] = {
+        0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, // Vendor application
+        0x85, 0x0c, 0x09, usage, 0x75, 8,
+        0x96, uint8_t(count), uint8_t(count >> 8), 0xb1, 2, 0xc0,
+
+        0x05, 0x0d, 0x09, 0x05, 0xa1, 1, 0x85, 0x54, // Touch Pad
+        0x09, 0x22, 0xa1, 2, 0x95, 1,               // Finger
+        0x09, 0x42, 0x25, 1, 0x81, 2,               // Tip Switch
+        0x05, 1, 0x75, 16, 0x26, 0xff, 0x0f,        // Desktop, 0..4095
+        0x65, 0x11, 0x55, 0x0f,                     // SI linear, 0.1 cm
+        0x09, 0x30, 0x46, 132, 0, 0x81, 2,          // X, 132 mm
+        0x09, 0x31, 0x45, 77, 0x81, 2, 0xc0,        // Y, 77 mm
+        0x06, 0x00, 0xff, 0x09, 0xc5, 0x85, 6,      // Certification blob
+        0x75, 8, 0x96, 0, 1, 0xb1, 2, 0xc0,
+
+        0x05, 0x0d, 0x09, 0x0e, 0xa1, 1,            // Device Configuration
+        0x09, 0x52, 0x85, 3, 0x75, 16, 0x95, 1, 0xb1, 2, 0xc0, // Input Mode
+    };
+    struct hid_ptp_layout layout = {};
+    assert(hid_ptp_layout(descriptor, sizeof(descriptor), &layout) == HID_PTP_OK);
+    assert(layout.report_id == 0x54 && layout.fingers == 1);
+    assert(layout.blob.report_id == 6 && layout.blob.report_bytes == 257);
+    assert(layout.input_mode.report_id == 3 && layout.input_mode.report_bytes == 3);
+
+    uint8_t mode = 0;
+    const hid_ptp_io io = {
+        &mode,
+        [](void *ctx, uint8_t id, uint8_t *buf, uint32_t cap, uint32_t *got) {
+            assert(id == 6 || id == 3); // Never request the vendor report.
+            *got = id == 6 ? 257 : 3;
+            assert(*got <= cap);
+            buf[0] = id;
+            buf[1] = *static_cast<uint8_t *>(ctx);
+            buf[2] = 0;
+            return 0;
+        },
+        [](void *ctx, const uint8_t *report, uint32_t len) {
+            assert(len == 3 && report[0] == 3 && report[2] == 0);
+            *static_cast<uint8_t *>(ctx) = report[1];
+            return 0;
+        },
+    };
+    uint8_t scratch[264] = {};
+    hid_ptp_setup setup = {};
+    assert(hid_ptp_enable(&layout, &io, scratch, sizeof(scratch), &setup) == HID_PTP_ENABLED);
+    assert(setup.blob_read && setup.blob_bytes == 257 && setup.requests == 4);
+    assert(setup.mode_before_read && !setup.mode_before && setup.mode_after == HID_PTP_MODE_TOUCHPAD);
+}
+
 static struct hid_ptp_layout makeLayout()
 {
     struct hid_ptp_layout layout = {};
@@ -143,7 +195,9 @@ static void testFourFingerSwipe(bool interrupt)
 int main()
 {
     testSchedule();
+    testVendorFeature(0xc6, 1280); // Unrelated oversized feature
+    testVendorFeature(0xc5, 4);    // Same usage as the blob, outside Touch Pad
     testFourFingerSwipe(false);
     testFourFingerSwipe(true);
-    puts("trackpad PASS: idle handover, bounded kicks, four-finger PTP merge, MT stages, interrupted release");
+    puts("trackpad PASS: idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
 }

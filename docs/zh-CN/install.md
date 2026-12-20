@@ -18,6 +18,7 @@
 5. [生成本机配置（序列号与磁盘）](#5-生成本机配置序列号与磁盘)
 6. [构建引导器与内核](#6-构建引导器与内核)
    - [6.2 灵动岛按需显示](#dynamic-island)
+   - [6.3 压低菜单栏](#compact-menubar)
 7. [部署并启动](#7-部署并启动)
 8. [进入桌面后的设置](#8-进入桌面后的设置)
 9. [恢复与排错](#9-恢复与排错)
@@ -294,6 +295,59 @@ pgrep -x MenuBarAgent
 
 发起屏幕共享，确认活动卡片出现。断开后等至少 15 秒，在内屏观察空闲状态。若菜单栏消失或要恢复常驻显示，离线恢复同版原始 `MenuBarAgent.app`，恢复配套的原信任缓存（或去掉本模块的 `--extra` 后重建），再按第 7 步部署。升级系统后不要复用旧补丁或模块。
 
+<a id="compact-menubar"></a>
+
+### 6.3 可选：压低菜单栏并保留灵动岛（仅限 26C60）
+
+**实测**（Yoga Slim 7x，macOS 27.3 26C60，默认机型 `Mac17,11`，1472×920 HiDPI）：菜单栏从 45 pt 降到 35 pt，灵动岛仍在。活动卡片约 57×28 pt，上方留约 4 pt 空隙。实测期间 WindowServer 和 MenuBarAgent 没有新增崩溃。这一节只替换一个资源文件，不改可执行文件，也不用重新生成信任缓存。与第 6.2 节一起使用的情况尚未实测。
+
+**原理**。WindowServer 从 `SystemAppearance.bundle/Contents/Resources/Assets.car` 里的矢量图 `Eraserhead_1986` 读取屏幕形状：
+- 只有灵动岛时，菜单栏固定约 92 个物理像素（45 pt）；
+- 有刘海时，菜单栏高度为刘海高度加 1 pt。
+
+[脚本](../../tools/macos/compact_menubar.py)在这张图里加一个约 10.6×7.5 mm 的刘海，藏在灵动岛的位置；同时把灵动岛缩到原来的 85%，并上移到新菜单栏以内。脚本只读取你本机的 `Assets.car`，先用 SHA-256 核对其中的原始矢量图，再在副本中原位替换这一个数据块，并确认其余数据逐字节不变。结果写入 `build/compact-menubar/`。仓库不包含任何 Apple 文件，产物也只留在本地。macOS 自带 `compression_tool`，脚本用它做 LZFSE 编解码。
+
+**在 Mac 上制作镜像（第 4.2 步写盘前）**。仿照第 6.2 节，挂接 `build/mac.img` 副本，并以读写方式挂载 System 卷，然后执行以下命令。也可以与第 6.2 节共用同一个挂载点。
+
+```bash
+SYS="$PWD/build/menubar-system"
+mkdir -p "$SYS" &&
+sudo mount -t apfs -o rw,nobrowse /dev/diskXsY "$SYS" &&
+python3 tools/macos/compact_menubar.py --system "$SYS"
+```
+
+```bash
+car=System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "${SYS:?}/$car" &&
+sudo umount "$SYS" && hdiutil detach /dev/diskN
+```
+
+**已安装的机器（在 Yoga 的 macOS 终端里）**。需要 Python 3（命令行工具自带）。先在系统卷上生成产物，再备份原文件、替换并重启。实测本项目的引导方式下，`mount -uw /` 可以临时改写系统卷，重启后系统卷恢复只读。若这条命令报错，改走上面的镜像流程。
+
+```bash
+python3 tools/macos/compact_menubar.py --system /
+```
+
+```bash
+car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo mkdir -p /var/root/SystemAppearance-26C60-orig &&
+sudo cp -p "$car" /var/root/SystemAppearance-26C60-orig/ &&
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
+sudo reboot
+```
+
+**验证与回退**。重启后菜单栏应明显变矮。发起屏幕共享或隔空投送，确认灵动岛活动卡片仍会出现。`shasum -a 256` 的结果应与 `build/compact-menubar/SHA256SUMS` 中 `Assets.car` 一行一致。对已改过的系统再运行脚本会报 `already patched`，不会叠加修改。要恢复原样，用备份覆盖回去，然后重启：
+
+```bash
+car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+sudo mount -uw / &&
+sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C60-orig/Assets.car "$car" &&
+sudo reboot
+```
+
+恢复后的哈希应与 `SHA256SUMS` 中 `original/Assets.car` 一行一致。升级系统后脚本会拒绝新版本，不要复用旧产物。`--island-scale`、`--depth` 等参数可以微调形状，但只有默认值经过实测。
+
 ## 7. 部署并启动
 
 ```bash
@@ -326,7 +380,7 @@ sudo tools/deploy-esp.sh
 
 ## 9. 恢复与排错
 
-- **“照片”启动退出（[社区实测 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主线已合入 Photos/Color XR 像素与色域修复（PR #10，`b7acd86`）。若仍在使用旧版或日志出现 `unsupported extended range format`，可将内屏颜色描述文件从 Color LCD 临时切为 sRGB IEC61966-2.1，再打开“照片”，遇到恢复提示选“不重新打开”。
+- **“照片”启动退出或图库缩略图空白（[社区实测 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主线已合入 Photos/Color XR 像素与色域修复（PR #10，`b7acd86`），可选 `X1E_PHOTOS_XR=1` 构建现已同时修复 Color LCD 下“所有照片 / 月 / 年”图库缩略图空白与 NEON 554 写回（详见 [Photos XR 说明](../../tools/stage4-native-metal/photos/README.md)；默认仍为 `X1E_PHOTOS_XR=0`）。若仍在使用旧版或日志出现 `unsupported extended range format`，可将内屏颜色描述文件从 Color LCD 临时切为 sRGB IEC61966-2.1，再打开“照片”，遇到恢复提示选“不重新打开”。
 - **16 GiB 内存版 83ED 布局（[社区实测 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)）**。社区实测表明 16 GiB 版 Yoga Slim 7x（83ED）的 `dram-base` 同为 `0x880000000`，仅物理 DRAM 区间为 `0x800000000 .. 0xC00000000`（32 GiB 为 `0x800000000 .. 0x1000000000`）；移植时需按实际容量调整窗口终点并在真机验证。
 - **其他机型（[移植讨论 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下运行 `python3 tools/board-info.py` 读取板型、CPU 拓扑、NVMe 控制器和内屏模式。当前 ADT 固定为 83ED 的 12 核三簇和 32 GiB DRAM 布局，X1P-42-100 与 16 GiB 机型适配欢迎在 #7 汇总。
 

@@ -4,7 +4,7 @@
 
 This page records current performance, what the major optimizations gained, and the **standard test method**. Every PR must be measured this way and include before/after numbers (see [CONTRIBUTING.en.md](../../CONTRIBUTING.en.md)).
 
-## Mainline best results (as of 2026-12-18, macOS 27.3 26C60)
+## Mainline best results (as of 2026-12-19, macOS 27.3 26C60)
 
 Test machine: Lenovo Yoga Slim 7x 83ED, X1E-78-100, 32 GB LPDDR5X-8448, on AC power, 90 Hz.
 
@@ -25,6 +25,15 @@ CPU results were measured on December 12. Pure-GPU scores are individual best ru
 The [branch retest](npu.md#retest) used three alternating pairs on one bundle. Median GPU-only → assisted scores were **20,848 → 22,610 (+8.45%)**.
 
 In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
+
+<a id="dec19"></a>
+
+### Hardware results from December 19
+
+- **Photos (XR) and Color LCD compatibility**. Fixed blank All Photos / Months / Years thumbnails on the zero-plane 554 path under Color LCD (publish the linear receipt before scheduling, restrict writers per batch, trigger the gallery scan, and speed up ARM64 NEON 554 writeback to ~2.2–2.4 ms). On 26C60, both the trace and release builds passed three cold starts, 30 Library/Collections round trips, single-asset viewing, edit, and full HDR toggle with `0` GPU resets. `X1E_PHOTOS_XR=0` remains the default; please visually verify short-frame flicker and HDR color accuracy on the physical OLED panel. See [Photos XR notes](../../tools/stage4-native-metal/photos/README.en.md).
+- **Compact menu bar with Dynamic Island (`compact_menubar.py`)**. Patches the `Eraserhead_1986` vector shape in the user's own `SystemAppearance.bundle/Contents/Resources/Assets.car` in place, lowering the menu bar from `45 pt` to `35 pt` while keeping the active Dynamic Island (`57×28 pt`, `4 pt` below the top edge). No executables or trust cache changes are needed (see [install guide §6.3](install.md#compact-menubar)).
+- **Thunderbolt / USB4 (experimental milestone, not yet in the daily KC)**. Completed cold boot of all three Host Routers (10,000 control reads with 0 errors; System Information shows `Qualcomm 0x05C6:0x0938`), eliminated CL0 hard resets, achieved bidirectional XDomain discovery with an M1 Max MacBook Pro (enumerating `Qualcomm / Yoga Slim 7x` and `Internet Protocol`), and brought up the ThunderboltIP bridge `en5` (`ping` 10/10 0% loss; 64 MiB TCP Yoga→Mac **380.13 MiB/s / 3.189 Gbps**). Mac→Yoga RX 4096 B TSO fragment reassembly, x2 20 Gb/s bonding, PCIe/USB3/DP tunneling, and dynamic hot-plug remain in progress.
+- **Community fixes (`6ba03ad`, `#21/#22/#23/#24`)**. Lowered `FT_MOCKFS` to `24` (`vfs.generic.maxtypenum` `1836016492 → 29`, `lsvfs` `0.00s`), fixed 6 SMMU GR0 `TLBIALLNSNH` offsets (`0x78 → 0x68`), added ELAN `0x04f3:0x3303` touchpad descriptor support, and hardened `SnapI2CHID` with the leaf-locked `SnapHIDReportQueue` ring buffer. Verified on 83ED `26C60` with zero watchdogs, zero GPU resets, and zero new crashes.
 
 <a id="dec18"></a>
 

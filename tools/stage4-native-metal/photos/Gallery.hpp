@@ -144,6 +144,8 @@ static bool write(CAMetalLayer *v, bool on) {
             }
         [trans commit];
     }
+    XR_EVENT("gallery", ok ? (on ? "edr-on" : "edr-off") : "edr-fail", previous.pixels.width,
+             previous.pixels.height, on);
     return ok;
 }
 enum State : unsigned {
@@ -269,15 +271,17 @@ static void forget() {
     owner = nil;
     ours = false;
 }
-static void withdraw(CAMetalLayer *v, State, bool terminal) {
+static void withdraw(CAMetalLayer *v, [[maybe_unused]] State reason, bool terminal) {
     invalidateHints();
     if (ours && v && v.wantsExtendedDynamicRangeContent) {
+        XR_EVENT("gallery", "edr-withdraw", reason, terminal);
         bool ok = write(v, false);
         if (!ok && v == watched && v.wantsExtendedDynamicRangeContent) {
             // Only undo the request placed on this same layer; never write
             // any other property, even when the owner changed its color space.
             v.wantsExtendedDynamicRangeContent = NO;
             ok = !v.wantsExtendedDynamicRangeContent;
+            XR_EVENT("gallery", ok ? "edr-off" : "edr-fail", 0, 0, 0, 1);
         }
         if (!ok)
             terminal = true;
@@ -526,6 +530,7 @@ static void closeGallery() {
     targetDevice.store(0);
     dimensions.store(0);
     phase.store(Idle);
+    XR_SUMMARY();
 }
 
 static bool visible(CALayer *layer, CALayer *root) {
@@ -546,16 +551,20 @@ static bool shape(CAMetalLayer *v, const Request &req) {
 static unsigned match(NSArray<CALayer *> *roots, const Request &req, CAMetalLayer *previous,
                       CAMetalLayer *__autoreleasing *result) {
     *result = nil;
-    if (![NSThread isMainThread] || !roots.count)
+    if (![NSThread isMainThread] || !roots.count) {
+        XR_EVENT("gallery", "match0", req.width, req.height);
         return 0;
+    }
     NSMutableArray<CALayer *> *todo = [roots mutableCopy];
     NSHashTable<CALayer *> *seen =
         [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
     Class cls = NSClassFromString(@"CAMetalLayer");
     CAMetalLayer *found = nil;
     while (todo.count) {
-        if (todo.count > 8192 || seen.count >= 8192)
+        if (todo.count > 8192 || seen.count >= 8192) {
+            XR_EVENT("gallery", "match3", req.width, req.height);
             return 3;
+        }
         CALayer *l = todo.lastObject;
         [todo removeLastObject];
         if ([seen containsObject:l])
@@ -565,23 +574,47 @@ static unsigned match(NSArray<CALayer *> *roots, const Request &req, CAMetalLaye
             continue;
         if ([l isKindOfClass:cls]) {
             auto v = (CAMetalLayer *)l;
-            if (v == previous)
+#if X1E_PHOTOS_XR_TRACE
+            auto space = v.colorspace;
+            XR_EVENT("gallery", "scan-layer", v.pixelFormat,v.drawableSize.width,v.drawableSize.height,
+                     v.framebufferOnly,v.opaque,space && CFEqual(CGColorSpaceGetName(space) ?: CFSTR(""), kCGColorSpaceDisplayP3));
+#endif
+            if (v == previous) {
+                XR_EVENT("gallery", "match4", req.width, req.height);
                 return 4; // Never override the app reclaiming its own layer.
+            }
             if (req.matches(v)) {
-                if (found)
+                if (found) {
+                    XR_EVENT("gallery", "match2", req.width, req.height);
                     return 2;
-                if (!shape(v, req))
+                }
+                if (!shape(v, req)) {
+                    XR_EVENT("gallery", "match5", req.width, req.height);
                     return 5;
+                }
                 found = v;
             } else if (v.device == req.device && v.pixelFormat == MTLPixelFormatRGBA16Float &&
-                       v.drawableSize.width == req.width && v.drawableSize.height == req.height)
+                       v.drawableSize.width == req.width && v.drawableSize.height == req.height) {
+                XR_EVENT("gallery", "match6", req.width, req.height);
                 return 6;
+            }
         }
         if (l.sublayers.count)
             [todo addObjectsFromArray:l.sublayers];
     }
     *result = found;
+#if X1E_PHOTOS_XR_TRACE
+    traceLayer(found ? "match1" : "match0", found, req);
+#endif
     return found ? 1 : 0;
+}
+// Linear CA drawables have no packed Ticket. A completed, independently
+// verifiable receipt is required before they may request a gallery scan.
+static bool linearStore(IOSurfaceRef surface, size_t stride, uint32_t seed, bool ca, bool writeOnly) {
+    uint32_t observed = 0;
+    uint64_t generation = 0;
+    return ca && writeOnly && photos_receipt::acceptLinear(surface, stride, 554, observed, generation) &&
+           seed == observed;
 }
 static bool current(uint64_t generation, CAMetalLayer *v) {
     return generation == currentGeneration && v && v == selected && phase.load() == Changed;
