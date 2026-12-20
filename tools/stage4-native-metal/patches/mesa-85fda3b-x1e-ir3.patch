@@ -1,8 +1,8 @@
 diff --git a/src/freedreno/ir3/ir3_lower_subgroups.c b/src/freedreno/ir3/ir3_lower_subgroups.c
-index c354289..3f87691 100644
+index c354289..8343bea 100644
 --- a/src/freedreno/ir3/ir3_lower_subgroups.c
 +++ b/src/freedreno/ir3/ir3_lower_subgroups.c
-@@ -6,6 +6,131 @@
+@@ -6,6 +6,133 @@
  #include "ir3.h"
  #include "ir3_nir.h"
  #include "util/ralloc.h"
@@ -18,11 +18,13 @@ index c354289..3f87691 100644
 +nm_fuse_reduce_enabled(void)
 +{
 +   static int s_en = -1;
-+   if (s_en < 0) {
++   int v = __atomic_load_n(&s_en, __ATOMIC_RELAXED);
++   if (v < 0) {
 +      const char *e = getenv("NM_IR3_FUSE_REDUCE_CLUSTERS");
-+      s_en = (!e || !e[0] || e[0] != '0') ? 1 : 0;
++      v = (!e || !e[0] || e[0] != '0') ? 1 : 0;
++      __atomic_store_n(&s_en, v, __ATOMIC_RELAXED);
 +   }
-+   return s_en == 1;
++   return v == 1;
 +}
 +
 +static bool
@@ -134,7 +136,7 @@ index c354289..3f87691 100644
  
  /* Lower several macro-instructions needed for shader subgroup support that
   * must be turned into if statements. We do this after RA and post-RA
-@@ -282,6 +407,106 @@ lower_instr(struct ir3 *ir, struct ir3_block **block, struct ir3_instruction *in
+@@ -282,6 +409,106 @@ lower_instr(struct ir3 *ir, struct ir3_block **block, struct ir3_instruction *in
        return false;
     }
  
@@ -242,10 +244,29 @@ index c354289..3f87691 100644
     struct ir3_block *after_block = split_block(ir, before_block, instr);
  
 diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
-index c7430bd..95d2ec4 100644
+index c7430bd..f0859da 100644
 --- a/src/freedreno/ir3/ir3_nir.c
 +++ b/src/freedreno/ir3/ir3_nir.c
-@@ -696,6 +696,595 @@ ir3_nir_min_lod_workaround(nir_shader *shader)
+@@ -318,11 +318,14 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+       progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
+ 
+       static int gcm = -1;
+-      if (gcm == -1)
+-         gcm = debug_get_num_option("GCM", 0);
+-      if (gcm == 1)
++      int gcm_val = __atomic_load_n(&gcm, __ATOMIC_RELAXED);
++      if (gcm_val == -1) {
++         gcm_val = (int)debug_get_num_option("GCM", 0);
++         __atomic_store_n(&gcm, gcm_val, __ATOMIC_RELAXED);
++      }
++      if (gcm_val == 1)
+          progress |= OPT(s, nir_opt_gcm, true);
+-      else if (gcm == 2)
++      else if (gcm_val == 2)
+          progress |= OPT(s, nir_opt_gcm, false);
+       nir_opt_peephole_select_options peephole_select_options = {
+          .limit = 16,
+@@ -696,6 +699,595 @@ ir3_nir_min_lod_workaround(nir_shader *shader)
        nir_metadata_control_flow, NULL);
  }
  
@@ -841,7 +862,7 @@ index c7430bd..95d2ec4 100644
  void
  ir3_finalize_nir(struct ir3_compiler *compiler,
                   const struct ir3_shader_nir_options *options,
-@@ -1644,6 +2233,9 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+@@ -1644,6 +2236,9 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
     if (progress)
        ir3_optimize_loop(so->compiler, &optimize_options, s);
  
