@@ -613,6 +613,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     x1e_metal_npu::x1e_npu_offload_install_once(nm_v2_x1e_cmdbuf_clean);""")
     text = sandbox_cache_and_ro_pcm(text)
+    text = air_compiler_pool(text)
     output.write_text(text)
 
 def sandbox_cache_and_ro_pcm(text):
@@ -1256,6 +1257,452 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                 }
                 return lib;
             }""",
+    )
+    return text
+
+def air_compiler_pool(text):
+    """Enable bounded parallel NmAirCompiler pool and deadlock-free VS || FS compilation."""
+    text = replace_once(
+        text,
+        '#include "X1EMetalPackCache.hpp"\n#include <os/log.h>',
+        '#include "X1EMetalPackCache.hpp"\n#include "X1EAirCompilerPool.hpp"\n#include <os/log.h>',
+    )
+    text = replace_once(
+        text,
+        "    NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`",
+        """#if !NM_V2_HAS_AIR_COMPILER
+    NMV2Lock _airCompilerLock; // fallback lock when AIR compiler is compiled out
+#endif""",
+    )
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    NmAirCompiler *_airCompiler;
+    uint64_t _airCompilerLastUseNs;       // guarded by NMV2_AIR_COMPILER_LOCK
+    BOOL _airCompilerTeardownPending;     // guarded by NMV2_AIR_COMPILER_LOCK
+#endif""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    x1e_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+#endif""",
+    )
+    text = replace_once(
+        text,
+        """// Serializes nm_air_compile() on the device's single NmAirCompiler. A cold compile takes tens to hundreds of
+// milliseconds, so it holds its own lock rather than the device-state lock (`NMV2_LOCK(st)`), which every
+// submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
+#define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)""",
+        """#if NM_V2_HAS_AIR_COMPILER
+// Lock-striped bounded pool of independent NmAirCompiler handles (default 4, env
+// NATIVE_METAL_AIR_COMPILER_WORKERS=1..8). Cold compiles run outside both `_lock` and the
+// pool mutex so concurrent pipeline creations and VS || FS stages overlap cleanly.
+static inline uint32_t nm_v2_air_compiler_workers_from_env(void) {
+    return x1e_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(
+        getenv("NATIVE_METAL_AIR_COMPILER_WORKERS"));
+}
+static bool nm_v2_air_pool_create_cb(uint32_t chipId, NmAirCompiler **outCompiler, void * /*ctx*/) {
+    return nm_air_compiler_create(chipId, outCompiler) == NM_AIR_OK && (*outCompiler != nullptr);
+}
+static void nm_v2_air_pool_destroy_cb(NmAirCompiler *compiler, void * /*ctx*/) {
+    if (compiler) nm_air_compiler_destroy(compiler);
+}
+#else
+#define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
+#endif""",
+    )
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    _airCompilerLastUseNs = 0ULL;
+    _airCompilerTeardownPending = NO;
+#endif""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    (void)_airCompilerPool.init(nm_v2_air_compiler_workers_from_env(),
+                                &nm_v2_air_pool_create_cb,
+                                &nm_v2_air_pool_destroy_cb,
+                                nullptr);
+#endif""",
+    )
+    text = replace_once(
+        text,
+        """        BOOL destroyed = NO;
+        uint64_t rearmDelayNs = 0ULL;
+        NMV2_AIR_COMPILER_LOCK(strongSelf) {
+            const uint64_t curNs = nm_v2_uptime_ns();
+            const uint64_t lastNs = strongSelf->_airCompilerLastUseNs;
+            if (strongSelf->_airCompiler && lastNs != 0ULL && curNs >= lastNs && (curNs - lastNs) < idleNs) {
+                rearmDelayNs = idleNs - (curNs - lastNs);
+            } else {
+                if (strongSelf->_airCompiler) {
+                    nm_air_compiler_destroy(strongSelf->_airCompiler);
+                    strongSelf->_airCompiler = nullptr;
+                    destroyed = YES;
+                }
+                strongSelf->_airCompilerTeardownPending = NO;
+            }
+        }
+        if (rearmDelayNs > 0ULL) {
+            [strongSelf _armAirCompilerTeardownWithDelayNs:rearmDelayNs];
+            return;
+        }
+        if (destroyed) {
+            malloc_zone_pressure_relief(nullptr, 0);
+        }""",
+        """        uint64_t rearmDelayNs = 0ULL;
+        const uint32_t destroyed = strongSelf->_airCompilerPool.teardownIdle(
+            nm_v2_uptime_ns(), idleNs, &rearmDelayNs);
+        if (destroyed > 0u) {
+            malloc_zone_pressure_relief(nullptr, 0);
+        }
+        if (rearmDelayNs > 0ULL) {
+            [strongSelf _armAirCompilerTeardownWithDelayNs:rearmDelayNs];
+        }""",
+    )
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    if (_airCompiler) {
+        nm_air_compiler_destroy(_airCompiler);
+        _airCompiler = nullptr;
+    }
+#endif""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    _airCompilerPool.shutdown();
+#endif""",
+    )
+    text = replace_once(
+        text,
+        """// Bounded async shader/PSO compile helper: dispatches on the caller's QoS queue (capped at
+// USER_INITIATED via nm_v2_async_compile_queue) while capping concurrent compilations to 3 so
+// cold-start / AAA streaming compile storms never starve foreground render/submit threads.
+static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+    if (!block) return;
+    static dispatch_semaphore_t sCompileSem = nil;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sCompileSem = dispatch_semaphore_create(3);
+    });""",
+        """// Bounded async shader/PSO compile helper: dispatches on the caller's QoS queue (capped at
+// USER_INITIATED via nm_v2_async_compile_queue) while capping concurrent compilations to 4 so
+// all 4 AIR compiler pool slots stay fed without starving foreground render/submit threads.
+static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+    if (!block) return;
+    static dispatch_semaphore_t sCompileSem = nil;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sCompileSem = dispatch_semaphore_create(4);
+    });""",
+    )
+    # Replace BOTH single-compiler acquire blocks in nm_v2_compile_air_function_ex (cached & non-cached #else)
+    text = replace_once(
+        text,
+        """                BOOL needArmTeardown = NO;
+                NMV2_AIR_COMPILER_LOCK(st) {
+                    if (!st->_airCompiler) {
+                        const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+                        (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+                    }
+                    if (st->_airCompiler) {
+                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                        ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+                        st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                        if (!st->_airCompilerTeardownPending) {
+                            st->_airCompilerTeardownPending = YES;
+                            needArmTeardown = YES;
+                        }
+                    } else {
+                        ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                    }
+                }""",
+        """                bool needArmTeardown = false;
+                const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+                auto airLease = st->_airCompilerPool.acquire(airChipId, nm_v2_uptime_ns());
+                if (airLease.valid()) {
+                    ast = nm_air_compile(airLease.compiler, &req, &compiled);
+                    st->_airCompilerPool.release(airLease, nm_v2_uptime_ns(), &needArmTeardown);
+                } else {
+                    ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                }""",
+    )
+    text = replace_once(
+        text,
+        """            BOOL needArmTeardown = NO;
+            NMV2_AIR_COMPILER_LOCK(st) {
+                if (!st->_airCompiler) {
+                    const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+                    (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+                }
+                if (st->_airCompiler) {
+                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                    ast = nm_air_compile(st->_airCompiler, &req, &compiled);
+                    st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+                    if (!st->_airCompilerTeardownPending) {
+                        st->_airCompilerTeardownPending = YES;
+                        needArmTeardown = YES;
+                    }
+                } else {
+                    ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                }
+            }""",
+        """            bool needArmTeardown = false;
+            const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+            auto airLease = st->_airCompilerPool.acquire(airChipId, nm_v2_uptime_ns());
+            if (airLease.valid()) {
+                ast = nm_air_compile(airLease.compiler, &req, &compiled);
+                st->_airCompilerPool.release(airLease, nm_v2_uptime_ns(), &needArmTeardown);
+            } else {
+                ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+            }""",
+    )
+    # Deadlock-free VS || FS compile overlap in newRenderPipelineStateWithDescriptor:
+    text = replace_once(
+        text,
+        """    const BOOL vsHasAirSource = fnHasAirSource(vsFn);
+    if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
+        NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+            nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
+                            vsFn->_name.UTF8String ?: "",
+                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+            return nil;
+        }
+        vsFn = linkedVs;
+    } else if (vsHasAirSource) {
+        // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
+        if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+            nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
+                            vsFn->_name.UTF8String ?: "",
+                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+            nm_v2_diag_logf("newRenderPipelineState -> nil (vs compile failed vs=%s err=%s)",
+                            vsFn->_name.UTF8String ?: "",
+                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+            return nil;
+        }
+    }
+    if (!synthesizedEmptyDepthFs) {
+        const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+        const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+        if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+            NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+            if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+                                               NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
+                nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
+                                fsFn->_name.UTF8String ?: "", pipelineSamples,
+                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                return nil;
+            }
+            fsFn = specializedFs;
+        } else if (fsHasAirSource) {
+            if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
+                                               NO, YES, nullptr, error, 1u, fsPreloaded)) {
+                nm_v2_oslog_err("newRenderPSO -> nil (fs compile failed fs=%s err=%s)",
+                                fsFn->_name.UTF8String ?: "",
+                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                nm_v2_diag_logf("newRenderPipelineState -> nil (fs compile failed fs=%s err=%s)",
+                                fsFn->_name.UTF8String ?: "",
+                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                return nil;
+            }
+        }
+    }""",
+        """    const BOOL vsHasAirSource = fnHasAirSource(vsFn);
+    const BOOL vsNeedLinkedClone = (vsResolvedLinked.count > 0 && vsMissingLinked == 0);
+    const BOOL fsHasAirSource = (!synthesizedEmptyDepthFs) ? fnHasAirSource(fsFn) : NO;
+    const uint32_t pipelineSamples = (!synthesizedEmptyDepthFs)
+        ? (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount)
+        : 1u;
+    const BOOL needSampleClone = (!synthesizedEmptyDepthFs) && (pipelineSamples == 2u || pipelineSamples == 4u);
+    const BOOL fsNeedSpecialClone = (!synthesizedEmptyDepthFs) &&
+        ((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone);
+
+    auto fnNeedsColdCompile = [](NMV2Function *fn, BOOL needsClone) -> BOOL {
+        if (!fn) return NO;
+        if (needsClone) return YES;
+        BOOL alreadyCompiled = NO;
+        NMV2_LOCK(fn) {
+            alreadyCompiled = (fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0);
+        }
+        return !alreadyCompiled;
+    };
+
+    BOOL stagesCompiled = NO;
+    if (vsHasAirSource && fsHasAirSource &&
+        st->_airCompilerPool.maxWorkers() > 1u &&
+        fnNeedsColdCompile(vsFn, vsNeedLinkedClone) &&
+        fnNeedsColdCompile(fsFn, fsNeedSpecialClone)) {
+        NMV2Function *vsTarget = vsNeedLinkedClone ? nm_v2_clone_function_for_compile(vsFn) : vsFn;
+        NMV2Function *fsTarget = fsNeedSpecialClone ? nm_v2_clone_function_for_compile(fsFn) : fsFn;
+        if (vsTarget != fsTarget) {
+            const uint32_t fsSamples = fsNeedSpecialClone ? pipelineSamples : 1u;
+            MTLLinkedFunctions *fsLinked = descriptor.fragmentLinkedFunctions;
+            __block BOOL fsOk = NO;
+            __block NSError *fsErr = nil;
+            dispatch_group_t grp = dispatch_group_create();
+            // Dispatch FS directly onto nm_v2_async_compile_queue() (NEVER via sCompileSem) so
+            // overlapping VS || FS inside bounded async PSO compiles is strictly deadlock-free.
+            dispatch_group_async(grp, nm_v2_async_compile_queue(), ^{
+                @autoreleasepool {
+                    NSError *localErr = nil;
+                    fsOk = nm_v2_compile_air_function_ex(st, fsTarget, nil, fsLinked,
+                                                         NO, YES, nullptr, &localErr, fsSamples, fsPreloaded);
+                    fsErr = localErr;
+                }
+            });
+            NSError *vsErr = nil;
+            const BOOL vsOk = nm_v2_compile_air_function(st, vsTarget, nil, descriptor.vertexLinkedFunctions,
+                                                         &vsErr, vsPreloaded);
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            if (!vsOk) {
+                if (error) *error = vsErr;
+                if (vsNeedLinkedClone) {
+                    nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
+                                    vsFn->_name.UTF8String ?: "",
+                                    vsErr ? vsErr.localizedDescription.UTF8String : "unknown");
+                } else {
+                    nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
+                                    vsFn->_name.UTF8String ?: "",
+                                    vsErr ? vsErr.localizedDescription.UTF8String : "unknown");
+                    nm_v2_diag_logf("newRenderPipelineState -> nil (vs compile failed vs=%s err=%s)",
+                                    vsFn->_name.UTF8String ?: "",
+                                    vsErr ? vsErr.localizedDescription.UTF8String : "unknown");
+                }
+                return nil;
+            }
+            if (!fsOk) {
+                if (error) *error = fsErr;
+                if (fsNeedSpecialClone) {
+                    nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
+                                    fsFn->_name.UTF8String ?: "", pipelineSamples,
+                                    fsErr ? fsErr.localizedDescription.UTF8String : "unknown");
+                } else {
+                    nm_v2_oslog_err("newRenderPSO -> nil (fs compile failed fs=%s err=%s)",
+                                    fsFn->_name.UTF8String ?: "",
+                                    fsErr ? fsErr.localizedDescription.UTF8String : "unknown");
+                    nm_v2_diag_logf("newRenderPipelineState -> nil (fs compile failed fs=%s err=%s)",
+                                    fsFn->_name.UTF8String ?: "",
+                                    fsErr ? fsErr.localizedDescription.UTF8String : "unknown");
+                }
+                return nil;
+            }
+            vsFn = vsTarget;
+            fsFn = fsTarget;
+            stagesCompiled = YES;
+        }
+    }
+
+    if (!stagesCompiled) {
+        if (vsNeedLinkedClone && vsHasAirSource) {
+            NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
+            if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+                nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
+                                vsFn->_name.UTF8String ?: "",
+                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                return nil;
+            }
+            vsFn = linkedVs;
+        } else if (vsHasAirSource) {
+            // P0-2: Always synchronize via nm_v2_compile_air_function fast-path on shared MTLFunctions.
+            if (!nm_v2_compile_air_function(st, vsFn, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+                nm_v2_oslog_err("newRenderPSO -> nil (vs compile failed vs=%s err=%s)",
+                                vsFn->_name.UTF8String ?: "",
+                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                nm_v2_diag_logf("newRenderPipelineState -> nil (vs compile failed vs=%s err=%s)",
+                                vsFn->_name.UTF8String ?: "",
+                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                return nil;
+            }
+        }
+        if (!synthesizedEmptyDepthFs) {
+            if (fsNeedSpecialClone && fsHasAirSource) {
+                NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+                if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+                                                   NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
+                    nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
+                                    fsFn->_name.UTF8String ?: "", pipelineSamples,
+                                    (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                    return nil;
+                }
+                fsFn = specializedFs;
+            } else if (fsHasAirSource) {
+                if (!nm_v2_compile_air_function_ex(st, fsFn, nil, descriptor.fragmentLinkedFunctions,
+                                                   NO, YES, nullptr, error, 1u, fsPreloaded)) {
+                    nm_v2_oslog_err("newRenderPSO -> nil (fs compile failed fs=%s err=%s)",
+                                    fsFn->_name.UTF8String ?: "",
+                                    (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                    nm_v2_diag_logf("newRenderPipelineState -> nil (fs compile failed fs=%s err=%s)",
+                                    fsFn->_name.UTF8String ?: "",
+                                    (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                    return nil;
+                }
+            }
+        }
+    }""",
+    )
+    # NM_V2_HOST_TEST helpers
+    text = replace_once(
+        text,
+        """    NMV2_AIR_COMPILER_LOCK(st) {
+        if (acquired) acquired();
+        usleep(holdUs);
+    }""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    st->_airCompilerPool.holdAllSlots([&]() {
+        if (acquired) acquired();
+        usleep(holdUs);
+    });
+#else
+    NMV2_AIR_COMPILER_LOCK(st) {
+        if (acquired) acquired();
+        usleep(holdUs);
+    }
+#endif""",
+    )
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    BOOL alive = NO;
+    NMV2_AIR_COMPILER_LOCK(st) {
+        alive = (st->_airCompiler != nullptr);
+    }
+    return alive;
+#else""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    return st->_airCompilerPool.hasAnyAlive() ? YES : NO;
+#else""",
+    )
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_COMPILER
+    BOOL alive = NO;
+    BOOL needArmTeardown = NO;
+    NMV2_AIR_COMPILER_LOCK(st) {
+        if (!st->_airCompiler) {
+            const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+            (void)nm_air_compiler_create(airChipId, &st->_airCompiler);
+        }
+        if (st->_airCompiler) {
+            st->_airCompilerLastUseNs = nm_v2_uptime_ns();
+            if (!st->_airCompilerTeardownPending) {
+                st->_airCompilerTeardownPending = YES;
+                needArmTeardown = YES;
+            }
+            alive = YES;
+        }
+    }
+    if (needArmTeardown) {
+        [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+    }
+    return alive;
+#else""",
+        """#if NM_V2_HAS_AIR_COMPILER
+    bool needArmTeardown = false;
+    const uint32_t airChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+    const bool alive = st->_airCompilerPool.touch(airChipId, nm_v2_uptime_ns(), &needArmTeardown);
+    if (needArmTeardown) {
+        [st _armAirCompilerTeardownWithDelayNs:nm_v2_air_compiler_idle_teardown_ns()];
+    }
+    return alive ? YES : NO;
+#else""",
     )
     return text
 
