@@ -40,6 +40,7 @@ sources=("$EFI_OUT/UniXNU.efi" "$EFI_OUT/DarwinBoot.efi" "${payloads[@]/#/$KC_OU
 for f in "${sources[@]}"; do
   [ -s "$f" ] || { echo "missing or empty $f (build it first)" >&2; exit 1; }
 done
+python3 "$ROOT/tools/check-bootargs-len.py" "$ROOT/config/unixnu.toml"
 TOTAL=$(du -cb "${sources[@]}" | tail -1 | cut -f1)
 FREE=$(( $(stat -f -c '%a*%S' "$ESP") ))
 echo "ESP $ESP: need $((TOTAL / 1048576)) MiB, free $((FREE / 1048576)) MiB"
