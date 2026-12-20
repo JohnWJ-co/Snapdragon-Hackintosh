@@ -27,7 +27,7 @@ The baseline is macOS-DroidVM's k27 tree (xnu-12377, commit `2681bf7`); patches 
 | CPU bring-up and SMP | 0001 (16 CPUs, 3 clusters via Aff2), 0008, 0031 (cache geometry), 0032 (SSBS) |
 | Console and diagnostics | 0003, 0004, 0011–0014, 0018, 0019 (NVMe log ring) |
 | Memory | 0005, 0027 (16K user VA alignment), 0035 (memory outside DRAM, 48-bit page tables) |
-| macOS 27 compatibility | 0015, 0016, 0017, 0022, 0030, 0036, 0039, 0040 (ANE), 0041 (26C60), 0042 (VOLFS) |
+| macOS 27 compatibility | 0015, 0016, 0017, 0022, 0030, 0036, 0039, 0040 (ANE), 0041 (26C60), 0042 (VOLFS), 0043 (no-assert), 0044 (mockfs=24) |
 | Power | 0002, 0020 (reset trace), 0028, 0029 (boot-hang watchdog), 0038 (S2Idle) |
 | Performance | 0024 (UI-critical thread groups), 0025 (hot-path caching and idle), 0033, 0037 |
 
@@ -50,7 +50,9 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
 | `native-aes/` | X1ESoftwareAES, X1EEAN | AES and platform stand-ins |
 
-The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/`.
+The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`).
+
+Experimental USB4 / Thunderbolt 4 tunneling (3-port Host Router cold boot, CL0 stability, bidirectional XDomain discovery and ThunderboltIP bridge `en5` at **3.189 Gbps** TX) is currently verified on standalone builds and is not yet merged into the default daily KC; PCIe/USB3/DP tunneling, RX 4096 B TSO reassembly, x2 20G bonding and dynamic hot-plug remain in progress.
 
 ## Safety design
 

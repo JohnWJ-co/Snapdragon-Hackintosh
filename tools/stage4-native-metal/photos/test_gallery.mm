@@ -29,8 +29,38 @@ int main() {
         assert(photos_policy::select("Photos", path, "other", "26C60") == Mode::Original);
         assert(photos_policy::select("Photos", "other", "com.apple.Photos", "26C60") == Mode::Original);
         assert(photos_policy::mode() == Mode::Original);
+        assert(photos_policy::select("Safari", "/Applications/Safari.app/Contents/MacOS/Safari",
+                                     "com.apple.Safari", "26C60") == Mode::Original);
+        assert(photos_policy::select("Preview", "/System/Applications/Preview.app/Contents/MacOS/Preview",
+                                     "com.apple.Preview", "26C60") == Mode::Original);
         assert(!edr::chosen(@NO, @YES) && edr::chosen(nil, @YES));
 
+        auto surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (id)kIOSurfaceWidth:@240, (id)kIOSurfaceHeight:@96, (id)kIOSurfaceBytesPerElement:@4,
+            (id)kIOSurfaceBytesPerRow:@1024, (id)kIOSurfacePixelFormat:@(0x77333072),
+            (id)kIOSurfaceAllocSize:@(1024*96)});
+        assert(surface);
+        uint32_t seed = IOSurfaceGetSeed(surface);
+        assert(!linearStore(surface,1024,seed,true,true));
+        assert(photos_receipt::publishLinear(surface,1024,554,seed));
+        photos_policy::LinearWriters writers{}, otherWriter{};
+        assert(!writers.onlyCA());
+        writers.add(true);
+        writers.add(true);
+        assert(linearStore(surface,1024,seed,writers.onlyCA(),true));
+        otherWriter.add(false);
+        assert(!otherWriter.onlyCA());
+        writers.merge(otherWriter);
+        assert(!linearStore(surface,1024,seed,writers.onlyCA(),true));
+        otherWriter.add(true);
+        assert(!otherWriter.onlyCA());
+        assert(!linearStore(surface,1024,seed,false,true));
+        assert(!linearStore(surface,1024,seed,true,false));
+        assert(!linearStore(surface,1024,seed+1,true,true));
+        assert(!linearStore(surface,960,seed,true,true));
+        assert(!IOSurfaceLock(surface,0,nullptr) && !IOSurfaceUnlock(surface,0,nullptr));
+        assert(!linearStore(surface,1024,seed,true,true));
+        CFRelease(surface);
         auto device = MTLCreateSystemDefaultDevice();
         assert(device);
         const Request req{device, 240, 96};

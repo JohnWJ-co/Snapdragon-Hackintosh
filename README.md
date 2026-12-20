@@ -34,7 +34,7 @@ Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X Elite laptop**,
 Stock Insyde UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + native drivers
 ```
 
-The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C60` profile uses matching 27.3 drivers. `26C60-control` uses the 27.2 drivers for comparison. See [Hardware results from December 18](docs/en/benchmarks.md#dec18) ([December 16](docs/en/benchmarks.md#dec16)).
+The kernel is based on Apple's open-source XNU 12377.121.6. The default `legacy` build pairs 27.2 (26B123) vma2 drivers with the 27.3 system disk. The experimental `26C60` profile uses matching 27.3 drivers. `26C60-control` uses the 27.2 drivers for comparison. See [Hardware results from December 19](docs/en/benchmarks.md#dec19) ([December 18](docs/en/benchmarks.md#dec18), [December 16](docs/en/benchmarks.md#dec16)).
 
 ## Benchmarks (Geekbench 7 best results, same Yoga Slim 7x 32 GB)
 
@@ -53,7 +53,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | Feature | Status | Notes |
 | --- | :---: | --- |
 | Oryon CPU (3 clusters, 12 cores) | ✅ | All-core SMP, per-cluster DVFS, TSENS thermal control |
-| Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute |
+| Adreno X1-85 GPU | ✅ | Native Metal desktop compositing, OpenCL compute, optional [Photos XR / Color LCD compatibility](tools/stage4-native-metal/photos/README.en.md) (`X1E_PHOTOS_XR=1`, off by default; All Photos / Months / Years thumbnails fixed) |
 | Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone, [On-demand Dynamic Island](docs/en/install.md#dynamic-island) (optional), [lower menu bar with the island](docs/en/install.md#compact-menubar) (optional) |
 | NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
 | Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
@@ -68,7 +68,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
 | External display (USB-C DP) | ✅ | All 3 USB-C ports, up to 2560×1600 144 Hz; mirror or extend, 60 / 120 / 144 Hz switching, 10 HiDPI scales |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
-| Thunderbolt / USB4 tunneling | 🔧 | In progress |
+| Thunderbolt / USB4 tunneling | 🔧 | Experimental standalone build (not yet in the daily KC): 3-port Host Router cold boot & System Information enumeration, stable CL0 link, bidirectional XDomain discovery with a MacBook Pro, and ThunderboltIP `en5` bridge (ping 0% loss, Yoga→Mac **3.189 Gbps**); RX 4096 B TSO reassembly, x2 20G, PCIe/USB3/DP tunneling & hot-plug in progress |
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 

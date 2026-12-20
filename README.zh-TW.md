@@ -34,7 +34,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 原廠 Insyde UEFI → UniXNU 開機選單 → DarwinBoot → XNU（EL1，Gunyah 位於 EL2）+ 原生驅動程式
 ```
 
-核心以 Apple 開源的 XNU 12377.121.6 為基礎。預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。見 [12 月 18 日實機進度](docs/zh-TW/benchmarks.md#dec18)（[12 月 16 日](docs/zh-TW/benchmarks.md#dec16)）。
+核心以 Apple 開源的 XNU 12377.121.6 為基礎。預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。見 [12 月 19 日實機進度](docs/zh-TW/benchmarks.md#dec19)（[12 月 18 日](docs/zh-TW/benchmarks.md#dec18)、[12 月 16 日](docs/zh-TW/benchmarks.md#dec16)）。
 
 ## 跑分（Geekbench 7 歷史最高，同一台 Yoga Slim 7x 32 GB）
 
@@ -53,8 +53,8 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | 功能 | 狀態 | 說明 |
 | --- | :---: | --- |
 | Oryon CPU（3 叢集 12 核） | ✅ | 全核 SMP，依叢集調頻，TSENS 溫控 |
-| Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 運算 |
-| 內建 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 段 HiDPI，自動亮度，原彩顯示，[靈動島按需顯示](docs/zh-TW/install.md#dynamic-island)（選配） |
+| Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 運算，選用 [Photos XR / Color LCD 相容修補](tools/stage4-native-metal/photos/README.zh-TW.md)（`X1E_PHOTOS_XR=1`，預設關閉；已修復「所有照片/月/年」三視圖縮圖） |
+| 內建 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 段 HiDPI，自動亮度，原彩顯示，[靈動島按需顯示](docs/zh-TW/install.md#dynamic-island)（選配），[壓低選單列、保留靈動島](docs/zh-TW/install.md#compact-menubar)（選配） |
 | NVMe SSD / APFS | ✅ | 從內建 SSD 開機，APFS 讀寫，附 LBA 寫入保護白名單 |
 | 鍵盤 / 觸控板 / 觸控螢幕 | ✅ | 原生多指手勢，觸控螢幕綁定內建顯示器 |
 | USB（xHCI） | ✅ | USB 2/3 周邊 |
@@ -68,7 +68,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | 4K 影片硬體加速 | ✅ | H.264 / HEVC 硬體編解碼，VP9 / AV1 硬體解碼 |
 | 外接顯示器（USB-C DP） | ✅ | 3 個 USB-C 埠都能輸出，最高 2560×1600 144 Hz；鏡像或延伸桌面，60 / 120 / 144 Hz 切換，10 檔 HiDPI |
 | 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |
-| Thunderbolt / USB4 通道 | 🔧 | 除錯中 |
+| Thunderbolt / USB4 通道 | 🔧 | 實驗性獨立建置（尚未合入日用 KC）：三埠 Host Router 冷啟動與系統資訊列舉、CL0 穩定建鏈、與 MacBook Pro 雙向 XDomain 發現及 ThunderboltIP 網路橋接 `en5`（雙向 `ping` 0% 遺失，Yoga→Mac **3.189 Gbps**）；RX 4096 B TSO 分片、x2 20G、PCIe/USB3/DP 通道與熱插拔開發中 |
 | 睡眠與喚醒 | ⏳ | 待驗證 |
 | iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
 

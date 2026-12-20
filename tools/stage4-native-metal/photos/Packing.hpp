@@ -62,6 +62,32 @@ static inline uint32x4_t packLinear(uint16x4_t r, uint16x4_t g, uint16x4_t b) {
                      vorrq_u32(vshlq_n_u32(linearCodes(vreinterpret_f16_u16(g)), 10),
                                vshlq_n_u32(linearCodes(vreinterpret_f16_u16(r)), 20)));
 }
+// Match uncode() exactly, including ignoring the two unused high bits of BGR10_XR.
+static inline float16x4_t linearHalf(uint32x4_t words) {
+    const auto codes = vreinterpretq_s32_u32(vandq_u32(words, vdupq_n_u32(1023)));
+    const auto values = vcvtq_f32_s32(vsubq_s32(codes, vdupq_n_s32(384)));
+    return vcvt_f16_f32(vmulq_n_f32(values, 1.f / 510.f));
+}
+static inline uint16x8_t linearChannel(uint32x4_t lo, uint32x4_t hi) {
+    return vreinterpretq_u16_f16(vcombine_f16(linearHalf(lo), linearHalf(hi)));
+}
+static inline void storeFour(uint8_t *out, uint16x8_t rg, uint16x8_t ba) {
+    const auto pairs = vzipq_u32(vreinterpretq_u32_u16(rg), vreinterpretq_u32_u16(ba));
+    vst1q_u8(out, vreinterpretq_u8_u32(pairs.val[0]));
+    vst1q_u8(out + 16, vreinterpretq_u8_u32(pairs.val[1]));
+}
+static inline void unpackLinear(const uint8_t *in, uint8_t *out) {
+    const auto lo = vreinterpretq_u32_u8(vld1q_u8(in));
+    const auto hi = vreinterpretq_u32_u8(vld1q_u8(in + 16));
+    const auto r = linearChannel(vshrq_n_u32(lo, 20), vshrq_n_u32(hi, 20));
+    const auto g = linearChannel(vshrq_n_u32(lo, 10), vshrq_n_u32(hi, 10));
+    const auto b = linearChannel(lo, hi);
+    // Interleave in registers and use byte stores even on odd-addressed rows.
+    const auto rg = vzipq_u16(r, g);
+    const auto ba = vzipq_u16(b, vdupq_n_u16(0x3c00)); // FP16 1.0, no stored alpha.
+    storeFour(out, rg.val[0], ba.val[0]);
+    storeFour(out + 32, rg.val[1], ba.val[1]);
+}
 #endif
 template <bool photosStore = false>
 inline bool convert(unsigned f, bool pack, size_t w, size_t h, const void *src, size_t sStride, size_t sBytes,
@@ -95,6 +121,9 @@ inline bool convert(unsigned f, bool pack, size_t w, size_t h, const void *src, 
                     vst1q_u8(out + 4 * x, vreinterpretq_u8_u32(a));
                     vst1q_u8(out + 4 * x + 16, vreinterpretq_u8_u32(b));
                 }
+            } else if (!pack && f == 554) {
+                for (; x + 8 <= w; x += 8)
+                    unpackLinear(in + 4 * x, out + 8 * x);
             }
         }
 #endif

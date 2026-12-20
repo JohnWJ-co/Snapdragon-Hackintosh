@@ -4,7 +4,7 @@
 
 本页记录当前的性能水平、主要优化带来的提升，以及**统一的测试方法**。提交 PR 时必须按这里的方法测量，并附上前后对比（见 [CONTRIBUTING.md](../../CONTRIBUTING.md)）。
 
-## 主线历史最高成绩（截至 2026-12-18，macOS 27.3 26C60）
+## 主线历史最高成绩（截至 2026-12-19，macOS 27.3 26C60）
 
 测试机：联想 Yoga Slim 7x 83ED，X1E-78-100，32 GB LPDDR5X-8448，接交流电源，90 Hz。
 
@@ -25,6 +25,15 @@ CPU 成绩实测于 12 月 12 日；纯 GPU 最高成绩为 12 月 14 日不同�
 [分支实机复测](npu.md#retest)在同一插件上交替测试三组，纯 GPU → NPU 协同的中位数为 **20,848 → 22,610 (+8.45%)**。
 
 在[重建内核后的单轮对照](npu.md#kernel-ab)中，候选版纯 GPU → NPU 协同为 **20,689 → 22,671 (+9.58%)**。原有自动启动配置曾出现意外重启。改用[延后启动并检查设备状态](npu.md#startup-retest)后连续通过 3 次启动。三轮套件的同缓冲区调度中位耗时（DCVS）为 1.50 → 1.45 ms，底层复位原因未确认。
+
+<a id="dec19"></a>
+
+### 12 月 19 日实机进展
+
+- **照片（Photos XR）与 Color LCD 色彩描述文件**：修复 Color LCD 下零平面 554 路径的“所有照片 / 月 / 年”图库网格缩略图空白（先发布线性收据再唤醒、按批次限定实际写者并触发图库切层，搭配 ARM64 NEON 554 写回 ~2.2–2.4 ms）。在 26C60 完成 TRACE 版与正式版各 3 次冷启动、30 次图库往返、单张查看、编辑及完整 HDR 开关实测，GPU 重置 `0`。默认仍为 `X1E_PHOTOS_XR=0`（实体屏短帧闪烁与 HDR 色准仍建议目视核对）。详见 [Photos XR 说明](../../tools/stage4-native-metal/photos/README.md)。
+- **灵动岛与矮菜单栏（`compact_menubar.py`）**：原位替换本机 `SystemAppearance.bundle/Contents/Resources/Assets.car` 中的 `Eraserhead_1986` 矢量图，菜单栏由 `45 pt` 降至 `35 pt` 并保留活跃灵动岛（`57×28 pt`、离顶 `4 pt`），不改可执行文件、无需重建信任缓存（见[安装教程 §6.3](install.md#compact-menubar)）。
+- **USB4 / 雷电 4（实验里程碑，尚未合入日用 KC）**：完成 Port 0/1/2 三口 Host Router 冷启（10,000 次控制读 0 错，系统信息显示 `Qualcomm 0x05C6:0x0938`）、根治 CL0 硬复位、与 M1 Max MacBook Pro 完成双向 XDomain 发现（枚举 `Qualcomm / Yoga Slim 7x` 与 `Internet Protocol`）及 ThunderboltIP 雷电网桥 `en5`（双向 `ping` 10/10 0% 丢包，64 MiB TCP Yoga→Mac 实测 **380.13 MiB/s / 3.189 Gbps**）。Mac→Yoga 方向 RX 4096 B TSO 分片截断、x2 20 Gb/s Bonding、PCIe/USB3/DP 隧道及动态热插拔仍在推进中。
+- **社区修复（`6ba03ad`，`#21/#22/#23/#24`）**：`mockfs` 类型号改为 `24`（`vfs.generic.maxtypenum` `1836016492 → 29`，`lsvfs 0.00s`）、6 处 SMMU GR0 `TLBIALLNSNH` 偏移修正（`0x78 → 0x68`）、ELAN `0x04f3:0x3303` 触控板支持与 `SnapI2CHID` 叶锁保护环形队列加固。已在 83ED `26C60` 实机验收通过（三看门狗与 GPU 重置为 `0`，零新增崩溃）。
 
 <a id="dec18"></a>
 

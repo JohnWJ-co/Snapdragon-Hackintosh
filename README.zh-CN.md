@@ -34,7 +34,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 原厂 Insyde UEFI → UniXNU 引导菜单 → DarwinBoot → XNU（EL1，Gunyah 在 EL2）+ 原生驱动
 ```
 
-内核基于 Apple 开源的 XNU 12377.121.6。默认 `legacy` 使用 27.2（26B123）vma2 驱动搭配 27.3 系统盘。实验配置 `26C60` 使用同版 27.3 驱动，`26C60-control` 用 27.2 驱动做对照。见[12 月 18 日实机进展](docs/zh-CN/benchmarks.md#dec18)（历史：[12 月 16 日](docs/zh-CN/benchmarks.md#dec16)）。
+内核基于 Apple 开源的 XNU 12377.121.6。默认 `legacy` 使用 27.2（26B123）vma2 驱动搭配 27.3 系统盘。实验配置 `26C60` 使用同版 27.3 驱动，`26C60-control` 用 27.2 驱动做对照。见[12 月 19 日实机进展](docs/zh-CN/benchmarks.md#dec19)（历史：[12 月 18 日](docs/zh-CN/benchmarks.md#dec18)、[12 月 16 日](docs/zh-CN/benchmarks.md#dec16)）。
 
 ## 跑分（Geekbench 7 历史最高，同一台 Yoga Slim 7x 32 GB）
 
@@ -53,7 +53,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 功能 | 状态 | 说明 |
 | --- | :---: | --- |
 | Oryon CPU（3 簇 12 核） | ✅ | 全核 SMP，按簇调频，TSENS 温控 |
-| Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 计算 |
+| Adreno X1-85 GPU | ✅ | 原生 Metal 桌面合成，OpenCL 计算，可选 [Photos XR / Color LCD 兼容补丁](tools/stage4-native-metal/photos/README.md)（`X1E_PHOTOS_XR=1`，默认关闭；已修复“所有照片/月/年”三视图缩略图） |
 | 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示，[灵动岛按需显示](docs/zh-CN/install.md#dynamic-island)（可选），[压低菜单栏、保留灵动岛](docs/zh-CN/install.md#compact-menubar)（可选） |
 | NVMe SSD / APFS | ✅ | 从内置 SSD 启动，APFS 读写，带 LBA 写保护白名单 |
 | 键盘 / 触控板 / 触摸屏 | ✅ | 原生多指手势，触屏绑定内置显示器 |
@@ -68,7 +68,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 4K 视频硬件加速 | ✅ | H.264 / HEVC 硬编硬解，VP9 / AV1 硬解 |
 | 外接显示器（USB-C DP） | ✅ | 3 个 USB-C 口都能输出，最高 2560×1600 144 Hz；镜像或扩展桌面，60 / 120 / 144 Hz 切换，10 档 HiDPI |
 | 一线通触控显示器 | ✅ | 一根 USB-C 线同时传画面、触控和 USB，触控绑定外屏，最多 10 指（实测 CYS 2560×1600 触控屏） |
-| 雷电 / USB4 隧道 | 🔧 | 调试中 |
+| 雷电 / USB4 隧道 | 🔧 | 实验性独立构建（尚未合入日用 KC）：三口 Host Router 冷启与系统信息枚举、CL0 稳定建链、与 MacBook Pro 双向 XDomain 发现及 ThunderboltIP 雷电网桥 `en5`（双向 `ping` 0% 丢包，Yoga→Mac **3.189 Gbps**）；RX 4096 B TSO 分片、x2 20G、PCIe/USB3/DP 隧道与热插拔开发中 |
 | 睡眠与唤醒 | ⏳ | 待验证 |
 | iPhone 镜像 / 随航 / 接力 | ⏳ | 待验证 |
 

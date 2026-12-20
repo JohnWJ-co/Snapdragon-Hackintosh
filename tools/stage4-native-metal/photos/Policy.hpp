@@ -2,6 +2,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #include <dlfcn.h>
@@ -90,6 +91,23 @@ static inline bool fromCoreAnimation(const void *ret) {
 }
 static bool matches(IOSurfaceRef s, uint32_t f) {
     return s && photos_receipt::linearGeometry(s, IOSurfaceGetBytesPerRow(s), f);
+}
+// An IOSurface root may be shared by several texture imports. Track the
+// writers on the command entry so one CA import cannot authorize another.
+struct LinearWriters {
+    uint8_t mask;
+    void add(bool ca) { mask |= ca ? 1u : 2u; }
+    void merge(LinearWriters other) { mask |= other.mask; }
+    bool onlyCA() const { return mask == 1; }
+};
+// A zero-plane Core Animation drawable can be presented by the application
+// as soon as waitUntilScheduled returns. It does not carry a packed Ticket.
+static inline bool linearDrawable(Mode role, bool ca, MTLTextureDescriptor *d, IOSurfaceRef s) {
+    return role == Mode::Photos && ca && d.pixelFormat == MTLPixelFormatBGR10_XR &&
+           d.usage == MTLTextureUsageRenderTarget && d.storageMode == MTLStorageModeManaged &&
+           d.textureType == MTLTextureType2D && d.sampleCount == 1 && d.mipmapLevelCount == 1 &&
+           d.arrayLength == 1 && d.depth == 1 && matches(s, 554) &&
+           d.width == IOSurfaceGetWidth(s) && d.height == IOSurfaceGetHeight(s);
 }
 static bool publish(IOSurfaceRef s, uint32_t f, uint32_t seed, bool ownProbe = false) {
     return (permitted() || (ownProbe && wsEnabled())) && s &&

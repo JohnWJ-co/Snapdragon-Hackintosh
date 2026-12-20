@@ -27,7 +27,7 @@
 | CPU 启动与 SMP | 0001（16 CPU、Aff2 三簇）、0008、0031（缓存几何）、0032（SSBS） |
 | 控制台与诊断 | 0003、0004、0011–0014、0018、0019（NVMe 日志环） |
 | 内存 | 0005、0027（16K 用户 VA 对齐）、0035（DRAM 外区域、48 位页表） |
-| macOS 27 兼容 | 0015、0016、0017、0022、0030、0036、0039、0040 (ANE)、0041 (26C60)、0042 (VOLFS) |
+| macOS 27 兼容 | 0015、0016、0017、0022、0030、0036、0039、0040 (ANE)、0041 (26C60)、0042 (VOLFS)、0043 (no-assert)、0044 (mockfs=24) |
 | 电源 | 0002、0020（复位跟踪）、0028、0029（启动挂起看门狗）、0038（S2Idle） |
 | 性能 | 0024（UI 关键线程组）、0025（热路径缓存与 idle）、0033、0037 |
 
@@ -50,7 +50,9 @@
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 与平台替身 |
 
-GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/NativeMetal（MIT）和 Mesa 编译器，补丁见 `tools/stage4-native-metal/`。
+GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/NativeMetal（MIT）和 Mesa 编译器，补丁见 `tools/stage4-native-metal/`（可选的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 兼容模块见 `tools/stage4-native-metal/photos/`）。
+
+实验性 USB4 / 雷电 4 驱动（三口 Host Router 冷启、CL0 稳定建链、双向 XDomain 发现与 ThunderboltIP 网桥 `en5` **3.189 Gbps** 单向 TX）目前在独立实验构建上完成实测，尚未合入默认日用 KC；RX 4096 B TSO 分片重组、x2 20G Bonding、PCIe/USB3/DP 隧道及动态热插拔仍在推进中。
 
 ## 安全设计
 

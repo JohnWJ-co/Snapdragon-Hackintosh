@@ -2,6 +2,7 @@
 #pragma once
 #import <objc/message.h>
 #include "Policy.hpp"
+#include "Trace.hpp"
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
@@ -142,17 +143,45 @@ struct Ticket {
         return true;
     }
     bool cleared(IOSurfaceRef s, size_t pitch, uintptr_t who, uintptr_t t, bool full, bool load = false,
-                 bool client = false) {
+                 bool client = false, [[maybe_unused]] uint32_t reasons = 0) {
         uint32_t prev = stage.load();
-        if (queued.load() || !full || !who ||
-            (prev != Reserved && prev != Delivered && prev != Clear && prev != Stashed) ||
-            !stage.compare_exchange_strong(prev, Setup)) {
+        // Trace the first rejecting condition in evaluation order. Only the CAS
+        // winner may inspect texture, seed, cb, remaining or receipt state.
+#if X1E_PHOTOS_XR_TRACE
+        // Count all attempts on quarantined roots, even if !full rejects first.
+        if (prev == Failed)
+            XR_EVENT("ticket", "clear-prev-failed", 0, prev, full, load, reasons);
+#endif
+        if (queued.load()) {
+            XR_EVENT("ticket", "clear-queued", 1, prev, full, load, reasons);
             return false;
         }
-        if (t != texture || IOSurfaceGetSeed(s) != seed)
+        if (!full) {
+            XR_EVENT("ticket", "clear-incomplete", 2, prev, full, load, reasons);
+            return false;
+        }
+        if (!who) {
+            XR_EVENT("ticket", "clear-no-owner", 3, prev, full, load, reasons);
+            return false;
+        }
+        if (prev != Reserved && prev != Delivered && prev != Clear && prev != Stashed) {
+            XR_EVENT("ticket", "clear-stage", 4, prev, full, load, reasons);
+            return false;
+        }
+        if (!stage.compare_exchange_strong(prev, Setup)) {
+            // A failed CAS updates prev to the conflicting stage.
+            XR_EVENT("ticket", "clear-race", 5, prev, full, load, reasons);
+            return false;
+        }
+        if (t != texture || IOSurfaceGetSeed(s) != seed) {
+            XR_EVENT("ticket", "clear-expired", 6, prev, full, load, reasons);
             return deny("deny-expired");
+        }
         if (prev == Clear || prev == Stashed) {
             if ((prev == Clear && who != cb) || remaining >= 256 || (prev == Stashed && remaining != 0)) {
+                XR_EVENT("ticket", prev == Clear && who != cb ? "clear-other-cb" :
+                                   remaining >= 256 ? "clear-limit" : "clear-stashed",
+                         7, prev, full, load, reasons, remaining);
                 stage.store(prev);
                 return false;
             }
@@ -170,10 +199,13 @@ struct Ticket {
         }
         if (load) {
             stage.store(prev);
+            XR_EVENT("ticket", "clear-load", 8, prev, full, load, reasons);
             return false;
         }
-        if (hasPrevious && !receipt(s, pitch))
+        if (hasPrevious && !receipt(s, pitch)) {
+            XR_EVENT("ticket", "clear-stale-prior", 9, prev, full, load, reasons);
             return deny("deny-stale-prior");
+        }
         clientClear = client && !load && same(554);
         if (!clientClear)
             generation = nextGeneration();
@@ -300,7 +332,7 @@ struct Ticket {
     void delivered() { stage.store(Delivered); }
     // Only the owner of the current transition can quarantine this root.
     // A competing caller losing the CAS must leave the winning ticket alone.
-    bool deny(const char *) {
+    bool deny([[maybe_unused]] const char *why) {
         auto &g = gate();
         {
             std::lock_guard<std::mutex> guard(g.lock);
@@ -309,6 +341,7 @@ struct Ticket {
             queued.store(0);
         }
         g.changed.notify_all();
+        XR_EVENT("ticket", why, Failed);
         return false;
     }
 };

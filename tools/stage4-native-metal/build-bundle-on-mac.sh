@@ -10,17 +10,21 @@ MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of an Apple Silicon Mac (Xcode,
 mkdir -p "$OUT_LOCAL"
 
 scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp} "$MAC_HOST":~/x1e-native-metal/
+case "${X1E_PHOTOS_XR_TRACE:-0}" in
+  0|1) ;;
+  *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
+esac
 # Optional Photos XR compatibility, off for the normal build.
 case "${X1E_PHOTOS_XR:-0}" in
   0) ;;
   1)
     ssh "$MAC_HOST" 'mkdir -p ~/x1e-native-metal/photos'
-    scp -q "$ROOT/tools/stage4-native-metal/photos/"{Gallery,Target,Policy,Packing,Ticket,Receipt}.hpp \
+    scp -q "$ROOT/tools/stage4-native-metal/photos/"{Gallery,Target,Policy,Packing,Ticket,Receipt,Trace}.hpp \
       "$ROOT/tools/stage4-native-metal/photos/frontend.patch" "$MAC_HOST":~/x1e-native-metal/photos/
     ;;
   *) echo "X1E_PHOTOS_XR must be 0 or 1" >&2; exit 2 ;;
 esac
-ssh "$MAC_HOST" "X1E_PHOTOS_XR=${X1E_PHOTOS_XR:-0} SKIP_RUST=${SKIP_RUST:-0} RUST_OPT_LEVEL=${RUST_OPT_LEVEL:-3} bash -s" <<'REMOTE_EOF'
+ssh "$MAC_HOST" "X1E_PHOTOS_XR=${X1E_PHOTOS_XR:-0} X1E_PHOTOS_XR_TRACE=${X1E_PHOTOS_XR_TRACE:-0} SKIP_RUST=${SKIP_RUST:-0} RUST_OPT_LEVEL=${RUST_OPT_LEVEL:-3} bash -s" <<'REMOTE_EOF'
 set -eu
 export PATH="$HOME/x1e-native-metal/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 WORK="$HOME/x1e-native-metal"
@@ -54,7 +58,7 @@ cp "$WORK/"{X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile}.hpp "$OB
 PHOTOS_LDFLAGS=()
 if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
   mkdir -p "$OBJ/photos"
-  cp "$WORK/photos/"{Gallery,Target,Policy,Packing,Ticket,Receipt}.hpp "$OBJ/photos/"
+  cp "$WORK/photos/"{Gallery,Target,Policy,Packing,Ticket,Receipt,Trace}.hpp "$OBJ/photos/"
   # Apply only to the generated translation unit, never to the pinned source tree.
   (cd "$OBJ" && git apply --check "$WORK/photos/frontend.patch" && git apply "$WORK/photos/frontend.patch")
   PHOTOS_LDFLAGS=(-framework CoreGraphics -framework CoreVideo)
@@ -111,7 +115,7 @@ done
 echo "==> [3/5] Compiling RustPacBoundary.c & NativeAdrenoMetalV2.mm (arm64e)..."
 xcrun clang "${COMMON_FLAGS[@]}" -std=c11 -c "$SRC/objc/NativeAdrenoMetalV2/RustPacBoundary.c" -o "$OBJ/RustPacBoundary.o" &
 compile_pids+=("$!")
-xcrun clang++ "${COMMON_FLAGS[@]}" -std=c++20 -fobjc-arc -Wno-deprecated-declarations \
+xcrun clang++ "${COMMON_FLAGS[@]}" -std=c++20 -DX1E_PHOTOS_XR_TRACE="${X1E_PHOTOS_XR_TRACE:-0}" -fobjc-arc -Wno-deprecated-declarations \
   -I"$SRC/objc/NativeAdrenoMetalV2" \
   -I"$SRC/schema/include" \
   -I"$SRC/cpp/pm4-a740/include" \
