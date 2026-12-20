@@ -612,7 +612,652 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     x1e_metal_npu::x1e_npu_offload_install_once(nm_v2_x1e_cmdbuf_clean);""")
+    text = sandbox_cache_and_ro_pcm(text)
     output.write_text(text)
+
+def sandbox_cache_and_ro_pcm(text):
+    """Enable sandbox-safe Metal pack shader cache, persistent 16 MiB worker, and shared RO-PCM."""
+    text = replace_once(
+        text,
+        '#include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"\n#include <os/log.h>',
+        '#include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"\n#include "X1EMetalPackCache.hpp"\n#include <os/log.h>',
+    )
+    text = replace_once(
+        text,
+        """#if __has_include("../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h")
+#define NM_V2_HAS_AIR_CACHE 1
+#include "../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h"
+#else""",
+        """#if __has_include("air_to_nir/air_cache_cabi.h")
+#define NM_V2_HAS_AIR_CACHE 1
+#include "air_to_nir/air_cache_cabi.h"
+#elif __has_include("../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h")
+#define NM_V2_HAS_AIR_CACHE 1
+#include "../../cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h"
+#else""",
+    )
+
+    old_start = "#if NM_V2_HAS_AIR_CACHE\nstatic const char *nm_v2_air_cache_dir(void) {"
+    old_end = """    return sCacheEnabled ? sCacheDir : nullptr;
+}
+
+// Read-only kernel-mounted cross-process system AIR shader cache"""
+    i0 = text.index(old_start)
+    i1 = text.index(old_end, i0) + len("    return sCacheEnabled ? sCacheDir : nullptr;\n}")
+    new_cache_selector = """#if NM_V2_HAS_AIR_CACHE || NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+static os_log_t nm_v2_os_log(void);
+
+static const std::string &nm_v2_kern_osversion(void) {
+    static std::string *sVer = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sVer = new std::string();
+        char buf[128]{};
+        size_t len = sizeof(buf) - 1u;
+        if (sysctlbyname("kern.osversion", buf, &len, nullptr, 0) == 0 && len > 0u) {
+            buf[len] = '\\0';
+            sVer->assign(buf);
+        } else {
+            *sVer = "unknown";
+        }
+    });
+    return *sVer;
+}
+
+static const x1e_metal_cache::CacheTarget &nm_v2_select_cache_target(void) {
+    static x1e_metal_cache::CacheTarget *sTarget = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sTarget = new x1e_metal_cache::CacheTarget();
+        x1e_metal_cache::CacheEnvInputs in{};
+        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+        in.disable_disk_cache = (disableEnv && disableEnv[0] == '1');
+        const char *disableRoPcmEnv = getenv("NATIVE_METAL_DISABLE_RO_PCM");
+        in.disable_ro_pcm = (disableRoPcmEnv && disableRoPcmEnv[0] == '1');
+        const char *dirEnv = getenv("NATIVE_METAL_CACHE_DIR");
+        if (dirEnv && dirEnv[0] != '\\0') {
+            in.explicit_cache_dir.assign(dirEnv);
+        }
+        in.euid = geteuid();
+        in.uid = getuid();
+        in.pid = static_cast<unsigned long>(getpid());
+        in.os_version = nm_v2_kern_osversion();
+
+        char darwinCacheBuf[1024] = {0};
+        const size_t dcLen = confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCacheBuf, sizeof(darwinCacheBuf));
+        if (dcLen > 1 && dcLen <= sizeof(darwinCacheBuf) && darwinCacheBuf[0] != '\\0') {
+            in.darwin_cache_dir.assign(darwinCacheBuf);
+        }
+        NSString *userCaches =
+            NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        if (userCaches && userCaches.length > 0 && userCaches.fileSystemRepresentation) {
+            in.user_caches_dir.assign(userCaches.fileSystemRepresentation);
+        }
+        NSString *tmp = NSTemporaryDirectory();
+        if (tmp && tmp.length > 0 && tmp.fileSystemRepresentation) {
+            in.tmp_dir.assign(tmp.fileSystemRepresentation);
+        }
+
+        NSBundle *mainBundle = [NSBundle mainBundle];
+        NSString *mainBid = mainBundle.bundleIdentifier;
+        if (mainBid && mainBid.length > 0 && mainBid.UTF8String) {
+            in.main_bundle_id.assign(mainBid.UTF8String);
+        }
+        NSString *bundlePath = mainBundle.bundlePath;
+        if (bundlePath && bundlePath.length > 0 && bundlePath.fileSystemRepresentation) {
+            const std::string outerApp =
+                x1e_metal_cache::find_outermost_app_bundle_path(bundlePath.fileSystemRepresentation);
+            if (!outerApp.empty()) {
+                const std::string plistPath = x1e_metal_cache::join_path(outerApp, "Contents/Info.plist");
+                NSString *nsPlistPath = [NSString stringWithUTF8String:plistPath.c_str()];
+                if (nsPlistPath.length > 0) {
+                    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:nsPlistPath];
+                    id outerBid = [info isKindOfClass:[NSDictionary class]] ? info[@"CFBundleIdentifier"] : nil;
+                    if ([outerBid isKindOfClass:[NSString class]] && ((NSString *)outerBid).length > 0 &&
+                        ((NSString *)outerBid).UTF8String) {
+                        in.enclosing_bundle_id.assign(((NSString *)outerBid).UTF8String);
+                    }
+                }
+            }
+        }
+        if (in.enclosing_bundle_id.empty() && !in.main_bundle_id.empty()) {
+            in.enclosing_bundle_id = x1e_metal_cache::derive_enclosing_bundle_id_fallback(in.main_bundle_id);
+        }
+
+        *sTarget = x1e_metal_cache::select_cache_target(in);
+
+        const std::string dirLog = (sTarget->mode == x1e_metal_cache::CacheMode::MetalPack)
+            ? sTarget->pack_dir
+            : (sTarget->air_dir.empty() ? std::string("none") : sTarget->air_dir);
+        const std::string mslLog = (sTarget->mode == x1e_metal_cache::CacheMode::MetalPack)
+            ? x1e_metal_cache::join_path(sTarget->pack_dir, "libraries0")
+            : (sTarget->msl_dir.empty() ? std::string("none") : sTarget->msl_dir);
+        const std::string pcmLog = sTarget->pcm_dir.empty() ? std::string("none") : sTarget->pcm_dir;
+        const std::string roPcmLog = sTarget->ro_pcm_dir.empty() ? std::string("none") : sTarget->ro_pcm_dir;
+        os_log(nm_v2_os_log(),
+               "nmv2-cache-init mode=%{public}s dir=%{public}s msl=%{public}s pcm=%{public}s ropcm=%{public}s err=%d",
+               sTarget->mode_name(), dirLog.c_str(), mslLog.c_str(), pcmLog.c_str(), roPcmLog.c_str(), sTarget->last_err);
+    });
+    return *sTarget;
+}
+
+static x1e_metal_cache::MetalPackStore *nm_v2_air_pack_store(void) {
+    static x1e_metal_cache::MetalPackStore *sStore = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const auto &t = nm_v2_select_cache_target();
+        if (t.mode == x1e_metal_cache::CacheMode::MetalPack && !t.pack_dir.empty()) {
+            sStore = new x1e_metal_cache::MetalPackStore(t.pack_dir, "functions0", /*read_only=*/false);
+        }
+    });
+    return sStore;
+}
+
+static x1e_metal_cache::MetalPackStore *nm_v2_msl_pack_store(void) {
+    static x1e_metal_cache::MetalPackStore *sStore = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const auto &t = nm_v2_select_cache_target();
+        if (t.mode == x1e_metal_cache::CacheMode::MetalPack && !t.pack_dir.empty()) {
+            sStore = new x1e_metal_cache::MetalPackStore(t.pack_dir, "libraries0", /*read_only=*/false);
+        }
+    });
+    return sStore;
+}
+
+static x1e_metal_cache::MetalPackStore *nm_v2_sys_msl_seed_store(void) {
+    static x1e_metal_cache::MetalPackStore *sStore = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const auto &t = nm_v2_select_cache_target();
+        if (t.mode != x1e_metal_cache::CacheMode::Disabled && !t.sys_msl_seed.empty()) {
+            sStore = new x1e_metal_cache::MetalPackStore(t.sys_msl_seed, "libraries0", /*read_only=*/true);
+        }
+    });
+    return sStore;
+}
+#endif
+
+#if NM_V2_HAS_AIR_CACHE
+static const char *nm_v2_air_cache_dir(void) {
+    const auto &t = nm_v2_select_cache_target();
+    return t.air_dir.empty() ? nullptr : t.air_dir.c_str();
+}"""
+    text = text[:i0] + new_cache_selector + text[i1:]
+
+    # Raise default AIR compiler idle teardown from 10s to 60s
+    text = replace_once(
+        text,
+        """static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+    const char *env = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    if (env && env[0] != '\\0') {
+        char *endp = nullptr;
+        unsigned long long ms = strtoull(env, &endp, 10);
+        if (endp && endp != env && ms >= 10ULL && ms <= 600000ULL) {
+            return ms * 1000ULL * 1000ULL;
+        }
+    }
+    return 10000ULL * 1000ULL * 1000ULL;
+}""",
+        """static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+    const char *env = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    if (env && env[0] != '\\0') {
+        char *endp = nullptr;
+        unsigned long long ms = strtoull(env, &endp, 10);
+        if (endp && endp != env && ms >= 10ULL && ms <= 600000ULL) {
+            return ms * 1000ULL * 1000ULL;
+        }
+    }
+    return 60000ULL * 1000ULL * 1000ULL;
+}""",
+    )
+
+    # Wire MetalPackStore lookup & store in nm_v2_compile_air_function_ex
+    text = replace_once(
+        text,
+        """#if NM_V2_HAS_AIR_CACHE
+        const char *cacheDir = nm_v2_air_cache_dir();
+        const char *sysCacheDir = nm_v2_system_air_cache_dir();""",
+        """#if NM_V2_HAS_AIR_CACHE
+        const char *cacheDir = nm_v2_air_cache_dir();
+        x1e_metal_cache::MetalPackStore *airPack = nm_v2_air_pack_store();
+        const char *sysCacheDir = nm_v2_system_air_cache_dir();""",
+    )
+    text = replace_once(
+        text,
+        """        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+            if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                haveKey = true;
+            }
+        }
+        if (haveKey && cacheDir) {""",
+        """        if (!captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {
+            if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                haveKey = true;
+            }
+        }
+        if (haveKey && airPack) {
+            std::vector<uint8_t> blob;
+            if (airPack->load(cacheKey.bytes, blob)) {
+                if (nm_air_cache_decode_blob(blob.data(), blob.size(), cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                    ast = NM_AIR_OK;
+                    cacheHit = true;
+                    sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!cacheHit && haveKey && cacheDir) {""",
+    )
+    text = replace_once(
+        text,
+        """                if (ast == NM_AIR_OK && haveKey && cacheDir) {
+                    // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                    (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                }""",
+        """                if (ast == NM_AIR_OK && haveKey) {
+                    if (airPack) {
+                        uint8_t *blob = nullptr;
+                        size_t blobSize = 0;
+                        if (nm_air_cache_encode_blob(&cacheKey, &compiled, &blob, &blobSize) == NM_AIR_CACHE_STORED &&
+                            blob && blobSize > 0) {
+                            (void)airPack->store(cacheKey.bytes, blob, blobSize);
+                            free(blob);
+                        }
+                    } else if (cacheDir) {
+                        // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                        (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
+                    }
+                }""",
+    )
+
+    # Persistent reusable 16 MiB stack worker (zero per-call pthread_create, zero __cxa_atexit)
+    text = replace_once(
+        text,
+        """static void *nm_v2_run_block_on_thread(void *block) {
+    @autoreleasepool {
+        ((__bridge void (^)(void))block)();
+    }
+    return nullptr;
+}
+
+static void nm_v2_on_large_stack(void (^body)(void)) {
+    pthread_attr_t attr;
+    pthread_t thread;
+    if (pthread_attr_init(&attr) != 0) {
+        body();
+        return;
+    }
+    const bool made = (pthread_attr_setstacksize(&attr, 16u << 20) == 0) &&
+                      (pthread_create(&thread, &attr, nm_v2_run_block_on_thread, (__bridge void *)body) == 0);
+    pthread_attr_destroy(&attr);
+    if (made) pthread_join(thread, nullptr);
+    else body();
+}""",
+        """static x1e_metal_cache::LargeStackWorker sLargeStackWorker = X1E_LARGE_STACK_WORKER_INIT;
+
+static void nm_v2_run_block_on_worker(void *block) {
+    @autoreleasepool {
+        ((__bridge void (^)(void))block)();
+    }
+}
+
+static void nm_v2_on_large_stack(void (^body)(void)) {
+    if (!body) return;
+    x1e_metal_cache::large_stack_worker_run(&sLargeStackWorker,
+                                            nm_v2_run_block_on_worker,
+                                            (__bridge void *)body,
+                                            16u << 20);
+}""",
+    )
+
+    # MSL compile args: writable pcm_dir -> read-only shared ro_pcm_dir -> omit -fmodules-cache-path=
+    text = replace_once(
+        text,
+        "static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **outCacheKeyArgs) {",
+        """static NSString *nm_v2_msl_compile_args_ex(MTLCompileOptions *options,
+                                           NSString **outCacheKeyArgs,
+                                           BOOL allowRoPcm,
+                                           BOOL *outUsedRoPcm) {
+    if (outUsedRoPcm) *outUsedRoPcm = NO;""",
+    )
+    text = replace_once(
+        text,
+        """    NSString *modCacheDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nm-v2-msl-modules"];
+    [args addObject:nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:modCacheDir])];
+    return [args componentsJoinedByString:@" "];
+}
+#endif
+
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+static const std::string &nm_v2_kern_osversion(void) {
+    static std::string sVer;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char buf[128]{};
+        size_t len = sizeof(buf) - 1u;
+        if (sysctlbyname("kern.osversion", buf, &len, nullptr, 0) == 0 && len > 0u) {
+            buf[len] = '\\0';
+            sVer.assign(buf);
+        } else {
+            sVer = "unknown";
+        }
+    });
+    return sVer;
+}""",
+        """    const auto &cacheTarget = nm_v2_select_cache_target();
+    if (!cacheTarget.pcm_dir.empty()) {
+        NSString *modCacheDir = [NSString stringWithUTF8String:cacheTarget.pcm_dir.c_str()];
+        if (modCacheDir.length > 0) {
+            [args addObject:nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:modCacheDir])];
+        }
+    } else if (allowRoPcm && !cacheTarget.ro_pcm_dir.empty()) {
+        NSString *roModDir = [NSString stringWithUTF8String:cacheTarget.ro_pcm_dir.c_str()];
+        if (roModDir.length > 0) {
+            [args addObject:nm_v2_msl_quote_arg([@"-fmodules-cache-path=" stringByAppendingString:roModDir])];
+            if (outUsedRoPcm) *outUsedRoPcm = YES;
+        }
+    }
+    return [args componentsJoinedByString:@" "];
+}
+
+static NSString *nm_v2_msl_compile_args(MTLCompileOptions *options, NSString **outCacheKeyArgs) {
+    return nm_v2_msl_compile_args_ex(options, outCacheKeyArgs, YES, nullptr);
+}
+#endif
+
+#if NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
+// Lightweight read-only discovery of MTLCompiler.framework path (zero dlopen on warm cache hits).
+static const std::string &nm_v2_mtlcompiler_path(void) {
+    static std::string *sPath = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static const char kFramework[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework";
+        static const char kPrefix[] = "/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions/";
+        std::string found;
+        for (uint32_t i = 0, n = _dyld_image_count(); i < n && found.empty(); ++i) {
+            const char *imgName = _dyld_get_image_name(i);
+            const char *slash = imgName ? strrchr(imgName, '/') : nullptr;
+            if (!imgName || !strstr(imgName, "/Metal.framework/") || !slash || strcmp(slash, "/Metal") != 0) continue;
+            unsigned long size = 0;
+            const char *strings = (const char *)getsectiondata(
+                (const struct mach_header_64 *)_dyld_get_image_header(i), "__TEXT", "__cstring", &size);
+            for (unsigned long at = 0; strings && at + sizeof(kPrefix) < size;) {
+                const char *text = strings + at;
+                const size_t len = strnlen(text, size - at);
+                if (strncmp(text, kPrefix, sizeof(kPrefix) - 1) == 0 &&
+                    len > sizeof(kPrefix) && strcmp(text + len - 12, "/MTLCompiler") == 0) {
+                    found.assign(text, len);
+                    break;
+                }
+                at += len + 1;
+            }
+        }
+        if (found.empty() && access((std::string(kFramework) + "/Versions/Current/MTLCompiler").c_str(), R_OK) == 0) {
+            found = std::string(kFramework) + "/Versions/Current/MTLCompiler";
+        }
+        if (found.empty()) {
+            unsigned long highest = 0;
+            NSArray<NSString *> *entries = [[NSFileManager defaultManager]
+                contentsOfDirectoryAtPath:[@(kFramework) stringByAppendingString:@"/Versions"] error:nil];
+            for (NSString *entry in entries) {
+                const unsigned long ver = strtoul(entry.UTF8String, nullptr, 10);
+                if (ver > highest && [entry isEqualToString:[NSString stringWithFormat:@"%lu", ver]]) {
+                    highest = ver;
+                }
+            }
+            if (highest > 0) {
+                found = std::string(kFramework) + "/Versions/" + std::to_string(highest) + "/MTLCompiler";
+            }
+        }
+        if (found.empty()) {
+            found = std::string(kFramework) + "/MTLCompiler";
+        }
+        sPath = new std::string(std::move(found));
+    });
+    return *sPath;
+}""",
+    )
+
+    # MSL cache key + path using X1EMetalPackCache Sha256 & CacheTarget
+    text = replace_once(
+        text,
+        """static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
+    NSString *tmpDir = NSTemporaryDirectory();
+    if (!tmpDir || tmpDir.length == 0 || !sourceUtf8) return nil;
+    NSString *cacheDir = [tmpDir stringByAppendingPathComponent:@"nm-v2-msl-cache"];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    static const char kTag[] = "nm-v2-msl-v2\\0";
+    CC_SHA256_Update(&ctx, kTag, (CC_LONG)sizeof(kTag));
+    const std::string &osVer = nm_v2_kern_osversion();
+    CC_SHA256_Update(&ctx, osVer.c_str(), (CC_LONG)(osVer.size() + 1u));
+    if (cacheKeyArgs) {
+        const char *a = cacheKeyArgs.UTF8String;
+        if (a) CC_SHA256_Update(&ctx, a, (CC_LONG)(strlen(a) + 1));
+    }
+    CC_SHA256_Update(&ctx, sourceUtf8.bytes, (CC_LONG)sourceUtf8.length);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    static const char kHex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        hex[i * 2] = kHex[digest[i] >> 4];
+        hex[i * 2 + 1] = kHex[digest[i] & 0xF];
+    }
+    hex[CC_SHA256_DIGEST_LENGTH * 2] = '\\0';
+    return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
+}""",
+        """static BOOL nm_v2_msl_cache_key(NSString *cacheKeyArgs, NSData *sourceUtf8, uint8_t outDigest[32]) {
+    if (!sourceUtf8 || !outDigest) return NO;
+    x1e_metal_cache::Sha256 ctx;
+    static const char kTag[] = "nm-v2-msl-v3";
+    ctx.update(kTag, sizeof(kTag)); // includes NUL
+    const std::string &osVer = nm_v2_kern_osversion();
+    ctx.update(osVer.c_str(), osVer.size() + 1u);
+    const std::string &mtlPath = nm_v2_mtlcompiler_path();
+    ctx.update(mtlPath.c_str(), mtlPath.size() + 1u);
+    if (cacheKeyArgs) {
+        const char *a = cacheKeyArgs.UTF8String;
+        if (a) ctx.update(a, strlen(a) + 1u);
+    } else {
+        const char zero = '\\0';
+        ctx.update(&zero, 1u);
+    }
+    ctx.update(sourceUtf8.bytes, (size_t)sourceUtf8.length);
+    ctx.final(outDigest);
+    return YES;
+}
+
+static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
+    if (!sourceUtf8) return nil;
+    const auto &t = nm_v2_select_cache_target();
+    if (t.msl_dir.empty()) return nil;
+    uint8_t digest[32]{};
+    if (!nm_v2_msl_cache_key(cacheKeyArgs, sourceUtf8, digest)) return nil;
+    char hex[65]{};
+    x1e_metal_cache::bytes_to_hex32(digest, hex);
+    NSString *cacheDir = [NSString stringWithUTF8String:t.msl_dir.c_str()];
+    if (!cacheDir || cacheDir.length == 0) return nil;
+    return [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.mtlb", hex]];
+}""",
+    )
+
+    # Wire MSL pack cache + sysMslSeed + 1-shot RO-PCM retry fallback in newLibraryWithSource:
+    text = replace_once(
+        text,
+        """        NSString *cacheKeyArgs = nil;
+        NSString *compileArgs = nm_v2_msl_compile_args(options, &cacheKeyArgs);
+        NSString *cachePath = nm_v2_msl_cache_path(cacheKeyArgs, srcUtf8);
+        if (cachePath.length > 0) {
+            // Read non-mmapped from writable TMPDIR to avoid SIGBUS on concurrent replacement.
+            NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
+            if (cached) {
+                NSError *cacheErr = nil;
+                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
+                    ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
+                    : nil;
+                if (cachedLib) {
+                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    return cachedLib;
+                }
+                // Evict corrupt/truncated/poisoned cache entry and fall through to cold compile once.
+                (void)unlink(cachePath.UTF8String);
+            }
+        }
+        NSString *warnings = nil;
+        NSString *failure = nil;
+        const char *optStr = compileArgs.UTF8String ?: "";
+        const uint64_t sourceBytes = ((uint64_t)srcUtf8.length + 1ULL + 3ULL) & ~3ULL;
+        const uint64_t optionBytes = (uint64_t)strlen(optStr) + 1ULL;
+        std::vector<uint8_t> req((size_t)(16ULL + sourceBytes + optionBytes), 0u);
+        memcpy(req.data(), &sourceBytes, 8);
+        memcpy(req.data() + 8, &optionBytes, 8);
+        memcpy(req.data() + 16, srcUtf8.bytes, srcUtf8.length);
+        memcpy(req.data() + 16 + sourceBytes, optStr, (size_t)optionBytes);
+        NSData *metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+        if (metallib && metallib.length >= 4u) {
+            id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
+            if (lib) {
+                if ([lib isKindOfClass:[NMV2Library class]]) {
+                    nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
+                }
+                if (warnings.length > 0) {
+                    nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
+                                    warnings.UTF8String ?: "");
+                }
+                // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
+                    NSString *dir = [cachePath stringByDeletingLastPathComponent];
+                    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                              withIntermediateDirectories:YES
+                                                               attributes:nil
+                                                                    error:nil];
+                    NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
+                                         cachePath, (int)getpid(), arc4random()];
+                    if ([metallib writeToFile:tmpFile atomically:NO]) {
+                        if (rename(tmpFile.UTF8String, cachePath.UTF8String) != 0) {
+                            unlink(tmpFile.UTF8String);
+                        }
+                    }
+                }
+                return lib;
+            }""",
+        """        NSString *cacheKeyArgs = nil;
+        BOOL usedRoPcm = NO;
+        NSString *compileArgs = nm_v2_msl_compile_args_ex(options, &cacheKeyArgs, YES, &usedRoPcm);
+        uint8_t mslKey[32]{};
+        const BOOL haveMslKey = nm_v2_msl_cache_key(cacheKeyArgs, srcUtf8, mslKey);
+        x1e_metal_cache::MetalPackStore *mslPack = nm_v2_msl_pack_store();
+        x1e_metal_cache::MetalPackStore *sysMslSeed = nm_v2_sys_msl_seed_store();
+        NSString *cachePath = mslPack ? nil : nm_v2_msl_cache_path(cacheKeyArgs, srcUtf8);
+
+        if (haveMslKey && mslPack) {
+            std::vector<uint8_t> cachedVec;
+            if (mslPack->load(mslKey, cachedVec) &&
+                cachedVec.size() >= 4u && memcmp(cachedVec.data(), "MTLB", 4) == 0) {
+                NSData *cached = [NSData dataWithBytes:cachedVec.data() length:(NSUInteger)cachedVec.size()];
+                NSError *cacheErr = nil;
+                id<MTLLibrary> cachedLib = [self _newLibraryFromMetallibNSData:cached error:&cacheErr];
+                if (cachedLib) {
+                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    return cachedLib;
+                }
+            }
+        } else if (cachePath.length > 0) {
+            // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
+            NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
+            if (cached) {
+                NSError *cacheErr = nil;
+                id<MTLLibrary> cachedLib = (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0)
+                    ? [self _newLibraryFromMetallibNSData:cached error:&cacheErr]
+                    : nil;
+                if (cachedLib) {
+                    if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    return cachedLib;
+                }
+                // Evict corrupt/truncated/poisoned cache entry and fall through to cold compile once.
+                (void)unlink(cachePath.UTF8String);
+            }
+        }
+        // Optional read-only system MSL seed pack (/Library/GPUBundles/NativeAdrenoMetal.cache/msl-v1/libraries0.{data,list}).
+        if (haveMslKey && sysMslSeed) {
+            std::vector<uint8_t> seedVec;
+            if (sysMslSeed->load(mslKey, seedVec) &&
+                seedVec.size() >= 4u && memcmp(seedVec.data(), "MTLB", 4) == 0) {
+                NSData *seedData = [NSData dataWithBytes:seedVec.data() length:(NSUInteger)seedVec.size()];
+                NSError *seedErr = nil;
+                id<MTLLibrary> seedLib = [self _newLibraryFromMetallibNSData:seedData error:&seedErr];
+                if (seedLib) {
+                    if ([seedLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)seedLib, options);
+                    }
+                    return seedLib;
+                }
+            }
+        }
+        auto buildReq = [&](NSString *argsStr) -> std::vector<uint8_t> {
+            const char *optStr = argsStr.UTF8String ?: "";
+            const uint64_t sourceBytes = ((uint64_t)srcUtf8.length + 1ULL + 3ULL) & ~3ULL;
+            const uint64_t optionBytes = (uint64_t)strlen(optStr) + 1ULL;
+            std::vector<uint8_t> buf((size_t)(16ULL + sourceBytes + optionBytes), 0u);
+            memcpy(buf.data(), &sourceBytes, 8);
+            memcpy(buf.data() + 8, &optionBytes, 8);
+            memcpy(buf.data() + 16, srcUtf8.bytes, srcUtf8.length);
+            memcpy(buf.data() + 16 + sourceBytes, optStr, (size_t)optionBytes);
+            return buf;
+        };
+        NSString *warnings = nil;
+        NSString *failure = nil;
+        NSData *metallib = nm_v2_mtlcompiler_codegen(13u, buildReq(compileArgs), &warnings, &failure);
+        // Zero-risk 1-shot retry without -fmodules-cache-path= if an unseeded combo hits EROFS/EPERM in RO PCM.
+        if ((!metallib || metallib.length < 4u) && usedRoPcm &&
+            !(failure && [failure containsString:@"codegen service unavailable"])) {
+            NSString *retryArgs = nm_v2_msl_compile_args_ex(options, nullptr, NO, nullptr);
+            warnings = nil;
+            failure = nil;
+            metallib = nm_v2_mtlcompiler_codegen(13u, buildReq(retryArgs), &warnings, &failure);
+        }
+        if (metallib && metallib.length >= 4u) {
+            id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
+            if (lib) {
+                if ([lib isKindOfClass:[NMV2Library class]]) {
+                    nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
+                }
+                if (warnings.length > 0) {
+                    nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
+                                    warnings.UTF8String ?: "");
+                }
+                // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0) {
+                    if (haveMslKey && mslPack) {
+                        (void)mslPack->store(mslKey,
+                                             static_cast<const uint8_t *>(metallib.bytes),
+                                             static_cast<size_t>(metallib.length));
+                    } else if (cachePath.length > 0) {
+                        NSString *dir = [cachePath stringByDeletingLastPathComponent];
+                        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                                  withIntermediateDirectories:YES
+                                                                   attributes:nil
+                                                                        error:nil];
+                        NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
+                                             cachePath, (int)getpid(), arc4random()];
+                        if ([metallib writeToFile:tmpFile atomically:NO]) {
+                            if (rename(tmpFile.UTF8String, cachePath.UTF8String) != 0) {
+                                unlink(tmpFile.UTF8String);
+                            }
+                        }
+                    }
+                }
+                return lib;
+            }""",
+    )
+    return text
 
 
 if __name__ == "__main__":

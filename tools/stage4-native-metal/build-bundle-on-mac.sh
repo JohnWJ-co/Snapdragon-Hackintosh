@@ -9,7 +9,7 @@ OUT_LOCAL="$ROOT/build/stage4-native-metal"
 MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of an Apple Silicon Mac (Xcode, Rust nightly, Homebrew llvm@22 + bison)
 mkdir -p "$OUT_LOCAL"
 
-scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp} "$MAC_HOST":~/x1e-native-metal/
+scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp} "$MAC_HOST":~/x1e-native-metal/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -54,7 +54,7 @@ echo "==> [1/5] Compiling air-to-nir (arm64e, NM_AIR_HAS_MESA=1, X1-85 enabled).
 python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
-cp "$WORK/"{X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile}.hpp "$OBJ/"
+cp "$WORK/"{X1EMetalPackCache,X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile}.hpp "$OBJ/"
 PHOTOS_LDFLAGS=()
 if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
   mkdir -p "$OBJ/photos"
@@ -69,6 +69,7 @@ AIR_FLAGS=(
   -std=c++20 -DNM_AIR_HAS_MESA=1 -DNDEBUG -DHAVE_FUNC_ATTRIBUTE_PACKED=1
   -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0
   -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1
+  -I"$OBJ/air"
   -I"$SRC/cpp/air-to-nir/include"
   -I"$SRC/cpp/air-to-nir/src"
   -isystem "$MESA_SRC/include"
@@ -116,6 +117,8 @@ echo "==> [3/5] Compiling RustPacBoundary.c & NativeAdrenoMetalV2.mm (arm64e)...
 xcrun clang "${COMMON_FLAGS[@]}" -std=c11 -c "$SRC/objc/NativeAdrenoMetalV2/RustPacBoundary.c" -o "$OBJ/RustPacBoundary.o" &
 compile_pids+=("$!")
 xcrun clang++ "${COMMON_FLAGS[@]}" -std=c++20 -DX1E_PHOTOS_XR_TRACE="${X1E_PHOTOS_XR_TRACE:-0}" -fobjc-arc -Wno-deprecated-declarations \
+  -I"$OBJ" \
+  -I"$OBJ/air" \
   -I"$SRC/objc/NativeAdrenoMetalV2" \
   -I"$SRC/schema/include" \
   -I"$SRC/cpp/pm4-a740/include" \
