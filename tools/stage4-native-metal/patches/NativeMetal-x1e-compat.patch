@@ -663,7 +663,7 @@ index 5f8f209..d4d83e0 100644
          .raster_direction = LR_TB,
          .sequenced_thread_distribution = DIST_SCREEN_COORD,
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 8303a82..2c0697f 100644
+index 8303a82..d13e35c 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -181,6 +181,28 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
@@ -695,7 +695,24 @@ index 8303a82..2c0697f 100644
      }
      return NM_EMIT_OK;
  }
-@@ -529,6 +551,13 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
+@@ -195,7 +217,15 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
+     }();
+     if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
+         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
+-        if (is_final_segment && !is_a750() && !sDisableFastSync) {
++        if (!is_a750() && (batch_.segments.back().flags & NM_IB_SEG_CONTAINS_BLIT)) {
++            // A readback can be the final command. Publish both blit and UCHE
++            // writes before the fence, even after a coalesced barrier.
++            reset_barrier_state();
++            dirty_blit_ = true;
++            dirty_uche_writes_ = true;
++            NmEmitStatus st = emit_a740_barrier(true, false, true);
++            if (st != NM_EMIT_OK) return st;
++        } else if (is_final_segment && !is_a750() && !sDisableFastSync) {
+             NmEmitStatus st = emit_a740_submit_end_sync();
+             if (st != NM_EMIT_OK) return st;
+         } else {
+@@ -529,6 +559,13 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
      }
  }
  

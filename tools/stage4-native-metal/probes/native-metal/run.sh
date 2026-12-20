@@ -71,6 +71,9 @@ xcrun clang++ -std=c++20 -fobjc-arc -O1 -g -fsanitize=address,undefined -fno-san
 X1E_PSO_LRU=0 ./pso
 xcrun clang++ "${PM4_FLAGS[@]}" -UNDEBUG pm-test.cpp "$OBJ"/pm4_*.o -o pm
 ./pm
+xcrun clang++ "${PM4_FLAGS[@]}" -UNDEBUG -I"$SRC/cpp/pm4-a740/tests" "$probe/blit.cpp" "$OBJ"/pm4_*.o -o blit
+./blit
+NATIVE_METAL_DISABLE_FAST_SYNC=1 ./blit
 xcrun clang++ "${AIR_FLAGS[@]}" -UNDEBUG -I"$SRC/cpp/air-to-nir/tests" air-test.cpp layout-slot.cpp "$OBJ"/air_*.o \
   "$MESA_BLD/src/freedreno/ir3/libfreedreno_ir3.a" \
   "$MESA_BLD/src/freedreno/isa/libir3encode.a" \
