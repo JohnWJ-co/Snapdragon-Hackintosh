@@ -745,7 +745,9 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
                 ssid && ssidLength <= 32 ? static_cast<int>(ssidLength) : 0, ssid ? reinterpret_cast<const char *>(ssid) : "",
                 frequencies, nw_wifi_bss_count());
     }
-    if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+    // A cached scan must return the held results immediately even when the cache is
+    // empty; falling through to an all-channel on-air scan stalls early-boot auto-join.
+    if (scanType == kScanTypeCached) {
         gScanCursor = 0;
         gResultsShown = 24;
         return 0;

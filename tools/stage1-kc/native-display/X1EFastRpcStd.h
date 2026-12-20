@@ -34,6 +34,8 @@ extern int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t leng
 extern void x1e_adsp_fw_close(void *handle);
 }
 
+#include "X1ESensorSnapshot.h"
+
 namespace x1e_frpc {
 
 static constexpr uint64_t kAppsSmmuPhys   = 0x15000000ULL;
@@ -62,8 +64,8 @@ struct RamFile {
 
 struct OpenFd {
     bool     used;
-    uint8_t  kind;     // 1=vfs_ro, 2=const_mem, 3=ram_rw
-    void    *vfsHandle;
+    uint8_t  kind;     // 1=sensor_snapshot, 2=const_mem, 3=ram_rw
+    uint8_t *snapshot;
     uint64_t size;
     uint64_t pos;
     const uint8_t *constPtr;
@@ -125,6 +127,9 @@ struct State {
     int32_t lastErr = 0;
     uint32_t calls = 0;
     uint32_t opensOk = 0;
+    uint32_t roOpened = 0;
+    uint32_t roFreed = 0;
+    uint32_t roFailed = 0;
     uint32_t opensMiss = 0;
     uint32_t writesOk = 0;
     uint32_t txCount = 0;
@@ -506,11 +511,18 @@ static int opsOpenFile(void *, const char *path, const char *mode)
         void *vh = nullptr;
         uint64_t sz = 0;
         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
-            int fd = allocFdSlot();
-            if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
+            // The DSP may never send fclose. Release the vnode before returning.
+            uint8_t *bytes = snapshotSensorFile(vh, sz);
+            const int fd = bytes ? allocFdSlot() : -1;
+            if (fd < 0) {
+                if (bytes) IOFree(bytes, static_cast<size_t>(sz));
+                __atomic_add_fetch(&gFrpc.roFailed, 1u, __ATOMIC_RELAXED);
+                return -1;
+            }
             gFrpc.fds[fd].kind = 1u;
-            gFrpc.fds[fd].vfsHandle = vh;
+            gFrpc.fds[fd].snapshot = bytes;
             gFrpc.fds[fd].size = sz;
+            __atomic_add_fetch(&gFrpc.roOpened, 1u, __ATOMIC_RELAXED);
             gFrpc.opensOk++;
             return fd;
         }
@@ -524,8 +536,9 @@ static int opsOpenFile(void *, const char *path, const char *mode)
 static int opsCloseFile(void *, int fd)
 {
     if (fd <= 0 || fd >= static_cast<int>(kMaxFds) || !gFrpc.fds[fd].used) return -1;
-    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].vfsHandle) {
-        x1e_adsp_fw_close(gFrpc.fds[fd].vfsHandle);
+    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].snapshot) {
+        IOFree(gFrpc.fds[fd].snapshot, static_cast<size_t>(gFrpc.fds[fd].size));
+        __atomic_add_fetch(&gFrpc.roFreed, 1u, __ATOMIC_RELAXED);
     }
     bzero(&gFrpc.fds[fd], sizeof(gFrpc.fds[fd]));
     return 0;
@@ -545,7 +558,8 @@ static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *out
     uint32_t want = (avail < cap) ? static_cast<uint32_t>(avail) : cap;
     if (want > 0u) {
         if (f.kind == 1u) {
-            if (x1e_adsp_fw_read(f.vfsHandle, f.pos, dst, want) != 0) return -1;
+            if (!f.snapshot) return -1;
+            memcpy(dst, f.snapshot + f.pos, want);
         } else if (f.kind == 2u) {
             memcpy(dst, f.constPtr + f.pos, want);
         } else if (f.kind == 3u) {
@@ -665,8 +679,9 @@ static int opsOpenDir(void *, const char *path)
                 }
                 IOFree(buf, static_cast<size_t>(sz) + 1u);
             }
-            x1e_adsp_fw_close(vh);
         }
+        // Also release a successfully opened but oversized registry index.
+        if (vh) x1e_adsp_fw_close(vh);
         gFrpc.opensOk++;
         return dd;
     }
@@ -887,6 +902,16 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
     return -4;
 }
 
+// The listener is the sole owner of the virtual descriptors. Invoke only
+// on that thread after leaving the reverse RPC loop, never from stopListener.
+static void closeSessionFiles()
+{
+    for (uint32_t i = 1; i < kMaxFds; ++i) {
+        if (gFrpc.fds[i].used) (void)opsCloseFile(nullptr, static_cast<int>(i));
+    }
+    for (uint32_t i = 1; i < kMaxDirs; ++i) gFrpc.dirs[i].used = false;
+}
+
 static void listenerThreadEntry(void *, wait_result_t)
 {
     IOLog("[x1e-fastrpc] listener thread started\n");
@@ -1049,6 +1074,7 @@ static void listenerThreadEntry(void *, wait_result_t)
         retOutLen = outLen;
     }
 
+    closeSessionFiles();
     gFrpc.running = false;
     gFrpc.threadStarted = false;
     IOLog("[x1e-fastrpc] listener thread exited (calls=%u ok=%u miss=%u wr=%u)\n",
@@ -1122,12 +1148,16 @@ static inline size_t formatStatus(char *buf, size_t cap)
 {
     if (!buf || cap == 0u) return 0u;
     int n = snprintf(buf, cap,
-                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
+                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u wr=%u ram=%u err=%d roCopy=%u roFree=%u roErr=%u last=\"%s\" miss0=\"%s\"",
                      (int)gFrpc.stage, gFrpc.running ? 1 : 0, gFrpc.chOpen ? 1 : 0,
                      gFrpc.smmuReady ? 1 : 0, gFrpc.smmuBank,
                      gFrpc.txCount, gFrpc.rxCount, gFrpc.calls,
                      gFrpc.opensOk, gFrpc.opensMiss, gFrpc.writesOk, gFrpc.ramFileCount,
-                     (int)gFrpc.lastErr, gFrpc.lastPath, gFrpc.firstMiss);
+                     (int)gFrpc.lastErr,
+                     __atomic_load_n(&gFrpc.roOpened, __ATOMIC_RELAXED),
+                     __atomic_load_n(&gFrpc.roFreed, __ATOMIC_RELAXED),
+                     __atomic_load_n(&gFrpc.roFailed, __ATOMIC_RELAXED),
+                     gFrpc.lastPath, gFrpc.firstMiss);
     if (n < 0) { buf[0] = '\0'; return 0u; }
     return static_cast<size_t>(n) >= cap ? cap - 1u : static_cast<size_t>(n);
 }

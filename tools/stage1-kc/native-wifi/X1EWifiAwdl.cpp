@@ -581,8 +581,9 @@ IOService *findAwdlEthernet()
         if (OSIterator *it = IOService::getMatchingServices(match)) {
             while (OSObject *o = it->getNextObject()) {
                 IOService *intf = OSDynamicCast(IOService, o);
-                OSString *name = intf ? OSDynamicCast(OSString, intf->getProperty("IOInterfaceName")) : nullptr;
-                IOService *ctl = (name && name->isEqualTo("awdl0")) ? intf->getProvider() : nullptr;
+                // The virtual role is published before BSD assigns the awdl0 name.
+                OSString *role = intf ? OSDynamicCast(OSString, intf->getProperty("IO80211VirtualInterfaceRole")) : nullptr;
+                IOService *ctl = (role && role->isEqualTo("AirLink")) ? intf->getProvider() : nullptr;
                 if (ctl && ctl->metaCast("X1EEthernet")) {
                     ctl->retain();
                     found = ctl;
