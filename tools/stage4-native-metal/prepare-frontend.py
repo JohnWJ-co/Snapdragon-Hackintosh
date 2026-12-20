@@ -4,6 +4,95 @@ import argparse
 from pathlib import Path
 
 
+def dynamic_threadgroup_source(text):
+    # Keep one TLS definition in the bundle. Scope restores nested compiles.
+    prefix = """#include "X1EThreadgroup.hpp"
+namespace x1e_tg {
+Request *&current() {
+    static thread_local Request *slot = nullptr;
+    return slot;
+}
+}
+"""
+    cache = "    NSMutableDictionary<NSString *, id> *_tpgSpecCache;"
+    text = replace_once(text, cache, """    BOOL _exactTgLayout;
+    NSCache<NSData *, id> *_tgVariants;
+""" + cache)
+    # The v59 disk and seed keys have no dynamic layout field.
+    text = replace_once(text, "if (!captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {",
+                        "if (!x1e_tg::current() && !captureDebug && (cacheDir || airPack || sysCacheDir || seedPack || seedDir)) {")
+    text = replace_once(text, "hasAirSource && (hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||",
+                        "hasAirSource && (x1e_tg::current() || hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||")
+    text = replace_once(text, "!hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&",
+                        "!x1e_tg::current() && !hasLocalOverride && globalAddrBufferMask == 0u && uboSpecCount == 0u &&")
+    update = "        CC_SHA256_Update(&lctx, layoutWords, (CC_LONG)sizeof(layoutWords));"
+    text = replace_once(text, update, update + """
+        if (auto *request = x1e_tg::current())
+            CC_SHA256_Update(&lctx, &request->layout, (CC_LONG)sizeof(request->layout));""")
+    text = replace_once(text, "    pso->_isTpgSpecialized = hasLocalOverride;",
+                        """    pso->_exactTgLayout = x1e_tg::current() && x1e_tg::current()->applied;
+    pso->_isTpgSpecialized = hasLocalOverride;""")
+    text = replace_once(text, "        if (_pipeline->_dynTgSlotCount >= 1u) {",
+                        "        if (!_pipeline->_exactTgLayout && _pipeline->_dynTgSlotCount >= 1u) {")
+    emit = "    if (_lastEmittedComputePso != targetPipe) {"
+    text = replace_once(text, emit, """    if (targetPipe && targetPipe->_hasBindingReflection && targetPipe->_dynTgSlotCount > 1u) {
+        static_assert(kNMV2MaxComputeBufferSlots == x1e_tg::slots);
+        x1e_tg::Key key{};
+        uint32_t sum = 0;
+        const auto plan = x1e_tg::plan(targetPipe->_dynTgSlots, targetPipe->_dynTgSlotCount,
+                                       _threadgroupMemLengths, targetPipe->_sharedSizeBytes,
+                                       key.layout, sum);
+        if (plan == x1e_tg::Plan::Invalid) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error)
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid dynamic threadgroup allocation");
+            }
+            return;
+        }
+        if (plan == x1e_tg::Plan::Exact) {
+            key.dims[0] = (uint32_t)threadsPerThreadgroup.width;
+            key.dims[1] = (uint32_t)threadsPerThreadgroup.height;
+            key.dims[2] = (uint32_t)threadsPerThreadgroup.depth;
+            key.globalMask = wantGaMask;
+            NSData *cacheKey = [NSData dataWithBytes:&key length:sizeof(key)];
+            NSCache<NSData *, id> *cache = nil;
+            NMV2_LOCK(origPipe) {
+                if (!origPipe->_tgVariants) {
+                    origPipe->_tgVariants = [NSCache new];
+                    origPipe->_tgVariants.countLimit = 16;
+                }
+                cache = origPipe->_tgVariants;
+            }
+            NMV2ComputePipelineState *variant = [cache objectForKey:cacheKey];
+            if (!variant) {
+                NSError *err = nil;
+                x1e_tg::Request request{key.layout, false};
+                {
+                    x1e_tg::Scope scope(request);
+                    variant = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)origPipe->_device
+                        _newComputePipelineStateWithFunction:origPipe->_function
+                        linkedFunctions:origPipe->_linkedFunctionsDescriptor preloadedLibraries:nil
+                        label:origPipe->_label localSizeOverride:key.dims globalAddrBufferMask:wantGaMask
+                        uboSpecCount:0u uboSpecSlots:nullptr uboSpecOffsets:nullptr uboSpecValues:nullptr error:&err];
+                }
+                if (!variant || !variant->_exactTgLayout || variant->_sharedSizeBytes < sum ||
+                    variant->_sharedSizeBytes > x1e_tg::limit) {
+                    NMV2_LOCK(_cmdBuf) {
+                        if (!_cmdBuf->_error)
+                            _cmdBuf->_error = err ?: nm_make_error(NM_V2_ERR_INVALID_ARG,
+                                                                  @"cannot construct threadgroup memory layout");
+                    }
+                    return;
+                }
+                [cache setObject:variant forKey:cacheKey];
+            }
+            targetPipe = variant;
+        }
+    }
+""" + emit)
+    return prefix + text
+
+
 def order_surface_callbacks(text):
     """Keep adjacent IOSurface handoffs ordered on the built-in callback queue."""
     marker = "    uint64_t _issuedSubmitSeq;"
@@ -53,8 +142,22 @@ def order_surface_callbacks(text):
             !_queue->_rtCallbackExecutor && !hasAnyPresent && !hasExistingError &&
             commitRc == NM_V2_OK && st && st->_dev && submittedFence &&
             !tailReservationsHeld && !tailExplicitShadowSyncs.count && !segs.count &&
-            !_hasEventWaits && !_pendingEventSignals.count && !waits.count) {
-            if (!_scheduledHandlers.count && _writesDirectSurface) {
+            !_hasEventWaits && !waits.count) {
+            // A direct writer can also notify its consumer from this very
+            // command buffer. Arm only the private callback/completion pair.
+            // Neither worker waits for a Metal event or a client callback.
+            if (_pendingEventSignals.count) {
+                if (_writesDirectSurface && _scheduledHandlers.count && !st->_useRealtimeExecutors &&
+                    !_error && allSubmittedFencesRetired && !hasShadowedPresent && !mergedTailShadowSyncs.count) {
+                    for (NMV2PendingEventOp *op in _pendingEventSignals) {
+                        if (op && [op->_event isKindOfClass:[NMV2SharedEvent class]]) {
+                            callbackFence = submittedFence;
+                            x1e_surface::arm(&_surfaceWait);
+                            break;
+                        }
+                    }
+                }
+            } else if (!_scheduledHandlers.count && _writesDirectSurface) {
                 _queue->_surfaceWriterSeq = _submitSeq;
                 _queue->_surfaceWriterFence = submittedFence;
             } else if (_scheduledHandlers.count && precedingFence && !_hasGpuCommands &&
@@ -78,7 +181,11 @@ def order_surface_callbacks(text):
         if (producer) {
             NMV2DeviceState *state = self->_deviceState ?: nm_v2_state(self->_device);
             const int32_t rc = state && state->_dev
-                ? nm_v2_wait_fence(state->_dev, producer, nm_v2_fence_wait_timeout_ns())
+                ? x1e_surface::wait(&self->_surfaceWait,
+                    self->_deviceState == state && self->_fenceValue == producer,
+                    nm_v2_fence_wait_timeout_ns(), [&](uint64_t budget) {
+                        return nm_v2_wait_fence(state->_dev, producer, budget);
+                    })
                 : NM_V2_ERR_BACKEND;
             static const bool trace = [] {
                 const char *opt = getenv("NATIVE_METAL_SURFACE_TRACE");
@@ -550,6 +657,7 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
     lib->_metallibData = compactData;
     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
     for (uint32_t i = 0; i < count; ++i) {
+        if (!funcs[i].name || !funcs[i].name[0]) continue;
         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];
@@ -584,6 +692,7 @@ static void x1e_complete_after_retire(NMV2DeviceState *st, dispatch_semaphore_t 
     lib->_metallibData = compactData;
     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
     for (uint32_t i = 0; i < count; ++i) {
+        if (!funcs[i].name || !funcs[i].name[0]) continue;
         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
         if (!fnName || fnName.length == 0) continue;
         NMV2Function *fn = [[NMV2Function alloc] init];
@@ -614,6 +723,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     x1e_metal_npu::x1e_npu_offload_install_once(nm_v2_x1e_cmdbuf_clean);""")
     text = sandbox_cache_and_ro_pcm(text)
     text = air_compiler_pool(text)
+    text = dynamic_threadgroup_source(text)
     output.write_text(text)
 
 def sandbox_cache_and_ro_pcm(text):

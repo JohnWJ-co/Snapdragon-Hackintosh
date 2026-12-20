@@ -261,6 +261,15 @@ public:
         }
     }
 
+    // Caller holds statusLock. Fence zero is valid after wrap.
+    uint32_t pendingDepth(uint32_t ring, uint32_t *oldest = nullptr) const
+    {
+        ring &= 1u;
+        const uint32_t n = fTail[ring] - fHead[ring];
+        if (n && oldest) *oldest = fJobs[ring][fHead[ring] & kMask];
+        return n;
+    }
+
     bool hasPending(uint32_t ring) const
     {
         ring &= 1u;

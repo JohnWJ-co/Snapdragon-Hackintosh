@@ -4,3 +4,6 @@ photos/*.sh text eol=lf
 photos/*.hpp text eol=lf
 photos/*.mm text eol=lf
 photos/*.cpp text eol=lf
+prepare-sources-on-mac.sh text eol=lf
+patches/NativeMetal-x1e-compat.patch text eol=lf -whitespace
+probes/native-metal/* text eol=lf

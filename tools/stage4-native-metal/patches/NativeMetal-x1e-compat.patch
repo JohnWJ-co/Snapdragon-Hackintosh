@@ -1,0 +1,1801 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 817728a..0ff8b39 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -206,6 +206,8 @@ enum class AirArgKind : uint8_t {
+     InstanceId,
+     BaseVertex,
+     BaseInstance,
++    AmplificationId,
++    AmplificationCount,
+     Position,
+     VertexInput,
+     FragmentInput,
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index e21d75d..52babd4 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -445,7 +445,7 @@ typedef struct NmAirCompiledShader {
+ } NmAirCompiledShader;
+ 
+ typedef struct NmAirFunctionDesc {
+-    char     name[256];
++    const char *name;       /* NUL-terminated UTF-8 name owned by the array (freed by nm_air_metallib_free_functions) */
+     uint32_t stage;         /* NmAirShaderStage */
+     uint32_t air_major;
+     uint32_t air_minor;
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 1acd37b..e4e3ed6 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -181,6 +181,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseVertex;
+         } else if (key == "air.base_instance") {
+             arg.kind = AirArgKind::BaseInstance;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
++        } else if (key == "air.amplification_count") {
++            arg.kind = AirArgKind::AmplificationCount;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
+         } else if (key == "air.vertex_input") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index c6ae63b..d896e34 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1406,16 +1406,38 @@ private:
+         return nullptr;
+     }
+ 
++    static constexpr uint32_t kTier2MaxTexSlots = 65536u;
++    static constexpr uint32_t kTier2MaxSmpSlots = 4096u;
++
++    nir_def *make_clamped_tier2_slot(const PointerRef &p, uint32_t limit) {
++        nir_def *raw = effective_global_va(p);
++        if (!raw) {
++            return nir_imm_int(&b_, 0);
++        }
++        // Adreno 740 TPL1 wedges GX AHB if a dynamic Tier-2 bindless index walks past
++        // SP_{GFX,CS}_BINDLESS_BASE[2] (65,536 x 64B) or [3] (4,096 x 64B). Validate the
++        // full 64-bit handle in 32-bit halves so uninitialized values or 48-bit VAs fold
++        // cleanly to reserved safe null descriptor slot 0.
++        if (raw->bit_size == 64) {
++            nir_def *lo = nir_unpack_64_2x32_split_x(&b_, raw);
++            nir_def *hi = nir_unpack_64_2x32_split_y(&b_, raw);
++            nir_def *in_range = nir_iand(&b_, nir_ieq_imm(&b_, hi, 0), nir_ult_imm(&b_, lo, limit));
++            return nir_bcsel(&b_, in_range, lo, nir_imm_int(&b_, 0));
++        }
++        nir_def *slot32 = as_u32(raw);
++        return nir_bcsel(&b_, nir_ult_imm(&b_, slot32, limit), slot32, nir_imm_int(&b_, 0));
++    }
++
+     nir_def *make_tex_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+-            return make_bindless_handle_dynamic(2u, nir_u2u32(&b_, effective_global_va(p)));
++            return make_bindless_handle_dynamic(2u, make_clamped_tier2_slot(p, kTier2MaxTexSlots));
+         }
+         return make_bindless_handle(stage_desc_set(), p.desc_slot);
+     }
+ 
+     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+-            return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
++            return make_bindless_handle_dynamic(3u, make_clamped_tier2_slot(p, kTier2MaxSmpSlots));
+         }
+         return make_bindless_handle(stage_desc_set(), p.desc_slot);
+     }
+@@ -1835,6 +1857,22 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            case AirArgKind::AmplificationId:
++                if (entry_.stage == AirStage::Compute) {
++                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
++                                "air.amplification_id is not valid in compute shaders");
++                }
++                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                break;
++            case AirArgKind::AmplificationCount:
++                if (entry_.stage == AirStage::Compute) {
++                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
++                                "air.amplification_count is not valid in compute shaders");
++                }
++                // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
++                break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+@@ -4305,6 +4343,11 @@ private:
+         if (ptr.kind != PtrKind::DeviceBuffer) {
+             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
+         }
++        for (auto &b : meta_.bindings) {
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
++                b.access |= NM_AIR_ACCESS_WRITE;
++            }
++        }
+         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+         struct _nir_ssbo_atomic_swap_indices idx{};
+@@ -5620,11 +5663,39 @@ private:
+             if (contains(name, ".store.") && args.size() >= 2) {
+                 return lower_store(ptr, args[1], 4);
+             }
+-            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[1].ssa && args[2].ssa) {
+-                nir_def *old = nullptr;
+-                if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
+-                out.ssa = old;
+-                return true;
++            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
++                if (args[1].ssa) {
++                    nir_def *old = nullptr;
++                    if (!lower_atomic_cmpxchg(ptr, args[1].ssa, args[2].ssa, is_local, old)) return false;
++                    out.ssa = old;
++                    return true;
++                }
++                if (args[1].is_ptr) {
++                    // Apple AIR atomic_compare_exchange_weak_explicit:
++                    //   iN @air.atomic.{global,local}.cmpxchg.weak.iN(
++                    //       ptr atomic_obj, ptr expected_ptr, iN desired, ...)
++                    // Loads *expected_ptr, runs atomic cmpxchg(obj, expected, desired) -> old,
++                    // writes old back to *expected_ptr (no-op on success since old == expected;
++                    // updates *expected_ptr on failure), and returns old (or i1 ok if i1).
++                    const uint32_t val_tid = args[2].type_id;
++                    const uint32_t align = (args[2].ssa->bit_size == 64u) ? 8u : 4u;
++                    AirVal exp_val;
++                    if (!lower_load(args[1].ptr, val_tid, align, exp_val) || !exp_val.ssa) {
++                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                                    name + " failed to load expected pointer");
++                    }
++                    nir_def *old = nullptr;
++                    if (!lower_atomic_cmpxchg(ptr, exp_val.ssa, args[2].ssa, is_local, old)) return false;
++                    AirVal old_val;
++                    old_val.type_id = val_tid;
++                    old_val.ssa = old;
++                    if (!lower_store(args[1].ptr, old_val, align)) return false;
++                    const bool ret_i1 = (inst.type_id < cur_mod_->types.size() &&
++                                         cur_mod_->types[inst.type_id].kind == TypeKind::Integer &&
++                                         cur_mod_->types[inst.type_id].bit_width == 1u);
++                    out.ssa = ret_i1 ? nir_ieq(&b_, old, exp_val.ssa) : old;
++                    return true;
++                }
+             }
+             if (args.size() >= 2 && args[1].ssa) {
+                 const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
+@@ -7106,6 +7177,19 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
++                                if (p.kind == PtrKind::DeviceBuffer) {
++                                    // Graphics stages (VS/FS) do not carry compute's __nm_buf_va_table,
++                                    // while NativeAdrenoMetalV2 zeroes unbound DeviceBuffer descriptors
++                                    // (Turnip null SSBO) and packs bound DeviceBuffers with elements >= 1.
++                                    // resinfo.b (get_ssbo_size) returns 0 iff the slot is unbound/null.
++                                    if (opts_.bindless) meta_.uses_bindless = true;
++                                    nir_def *buf = opts_.bindless
++                                                       ? make_bindless_handle(stage_desc_set(), p.desc_slot)
++                                                       : nir_imm_int(&b_, static_cast<int>(p.metal_index));
++                                    struct _nir_get_ssbo_size_indices sidx{};
++                                    nir_def *sz = _nir_build_get_ssbo_size(&b_, 32, buf, sidx);
++                                    return nir_ieq_imm(&b_, sz, 0);
++                                }
+                                 return nullptr;
+                             }
+                             case PtrKind::LocalAlloca:
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index c24fc26..254f7a8 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v59-x1e-ro-tex-unroll4+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v59-x1e-ro-tex-unroll4-t2-fp32div+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -287,6 +287,11 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
+ }
+ 
+ const char *nm_air_compiler_revision(void) {
++    const char *no = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
++    if (no && no[0] && no[0] != '0') {
++        static const std::string native = std::string(kRevision) + "-nof16div";
++        return native.c_str();
++    }
+     return kRevision;
+ }
+ 
+@@ -319,13 +324,35 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+ 
+     if (arc.functions.empty()) return NM_AIR_OK;
+ 
+-    auto *arr = static_cast<NmAirFunctionDesc *>(
+-        std::calloc(arc.functions.size(), sizeof(NmAirFunctionDesc)));
+-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
++    if (arc.functions.size() > SIZE_MAX / sizeof(NmAirFunctionDesc)) {
++        return NM_AIR_ERR_OUT_OF_MEMORY;
++    }
++    const size_t arr_bytes = arc.functions.size() * sizeof(NmAirFunctionDesc);
++    size_t str_bytes = 0;
++    for (const auto &f : arc.functions) {
++        if (f.name.size() >= SIZE_MAX - str_bytes) {
++            return NM_AIR_ERR_OUT_OF_MEMORY;
++        }
++        str_bytes += f.name.size() + 1u;
++    }
++    if (str_bytes > SIZE_MAX - arr_bytes) {
++        return NM_AIR_ERR_OUT_OF_MEMORY;
++    }
++
++    // Store descriptors and their full NUL-terminated UTF-8 names in one allocation so
++    // arbitrary-length names (e.g. >255-byte CoreImage fused HDR DAG kernels) are never
++    // truncated and nm_air_metallib_free_functions() still releases everything in one free().
++    auto *raw = static_cast<uint8_t *>(std::calloc(1u, arr_bytes + str_bytes));
++    if (!raw) return NM_AIR_ERR_OUT_OF_MEMORY;
+ 
++    auto *arr = reinterpret_cast<NmAirFunctionDesc *>(raw);
++    char *str_dst = reinterpret_cast<char *>(raw + arr_bytes);
+     for (size_t i = 0; i < arc.functions.size(); ++i) {
+         const auto &f = arc.functions[i];
+-        std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", f.name.c_str());
++        std::memcpy(str_dst, f.name.data(), f.name.size());
++        str_dst[f.name.size()] = '\0';
++        arr[i].name = str_dst;
++        str_dst += f.name.size() + 1u;
+         arr[i].stage = f.type;
+         arr[i].air_major = f.air_major;
+         arr[i].air_minor = f.air_minor;
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 3d20482..e423904 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -3378,6 +3378,269 @@ bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &deta
+     return false;
+ }
+ 
++// Adreno A6xx/A7xx (< A8xx) hardware FP16 ALU strictly flushes subnormals to zero
++// (shaderDenormFlushToZeroFloat16 = true, shaderDenormPreserveFloat16 = false),
++// whereas Apple Silicon GPUs preserve FP16 subnormals even when air.compile.denorms_disable
++// is set. When a Metal `half` expression computes a small divisor via products/differences
++// (e.g. WeatherUI RainDropsNotMoving smoothstep((R+0.08h)*0.0001h, (R+0.04h)*0.0001h, d)),
++// FP16 FTZ flushes both edges to +0.0h, turning denom = -4e-6h into +0.0h and rcp(-4e-6h) = -inf
++// into rcp(+0.0h) = +inf, which saturates smoothstep to 1.0 across the entire grid cell.
++// Widen runtime 16-bit frcp/fdiv (and their bounded pure-FP arithmetic producer chains and
++// immediate fmul/ffma/fsat consumers) to FP32 on gen < 8 while leaving constant-divisor
++// folds (already turned into fmul by nir_opt_algebraic) in native FP16.
++bool widen_fp16_div_for_ftz(nir_shader *nir) {
++    if (!nir) return false;
++    const char *no_env = std::getenv("NM_AIR_NO_WIDEN_F16_DIV");
++    if (no_env && no_env[0] != '\0' && no_env[0] != '0') return false;
++
++    auto swiz_def = [](nir_builder *b, nir_def *v, const nir_alu_src &src, unsigned ncomp) -> nir_def * {
++        bool identity = (v->num_components == ncomp);
++        for (unsigned i = 0u; identity && i < ncomp; ++i) {
++            if (src.swizzle[i] != i) identity = false;
++        }
++        if (identity) return v;
++        unsigned sw[NIR_MAX_VEC_COMPONENTS]{};
++        for (unsigned i = 0u; i < ncomp; ++i) sw[i] = src.swizzle[i];
++        return nir_swizzle(b, v, sw, ncomp);
++    };
++
++    bool any_progress = false;
++    nir_foreach_function_impl (impl, nir) {
++        nir_builder b = nir_builder_create(impl);
++        std::unordered_map<nir_def *, nir_def *> rcp_f32_map;
++        std::unordered_map<nir_def *, nir_def *> narrowed_f32_map;
++        bool impl_progress = false;
++
++        nir_foreach_block (blk, impl) {
++            std::unordered_map<nir_def *, nir_def *> blk_cache;
++
++            std::function<nir_def *(nir_def *, int, int &)> widen_def =
++                [&](nir_def *def, int depth, int &budget) -> nir_def * {
++                if (def->bit_size == 32u) return def;
++                if (def->bit_size != 16u || def->num_components > 4u) return nir_f2f32(&b, def);
++                if (auto it = rcp_f32_map.find(def); it != rcp_f32_map.end()) return it->second;
++                if (auto it = narrowed_f32_map.find(def); it != narrowed_f32_map.end()) return it->second;
++                if (auto it = blk_cache.find(def); it != blk_cache.end()) return it->second;
++
++                nir_instr *def_ins = nir_def_instr(def);
++                if (def_ins && def_ins->type == nir_instr_type_load_const) {
++                    const nir_load_const_instr *lc = nir_instr_as_load_const(def_ins);
++                    nir_const_value vals[4]{};
++                    for (unsigned i = 0u; i < def->num_components; ++i) {
++                        vals[i].f32 = _mesa_half_to_float(lc->value[i].u16);
++                    }
++                    const uint32_t saved = b.fp_math_ctrl;
++                    b.fp_math_ctrl = nir_fp_fast_math;
++                    nir_def *r = nir_build_imm(&b, def->num_components, 32u, vals);
++                    b.fp_math_ctrl = saved;
++                    blk_cache[def] = r;
++                    return r;
++                }
++
++                if (depth > 0 && budget > 0 && def_ins && def_ins->type == nir_instr_type_alu) {
++                    const nir_alu_instr *a = nir_instr_as_alu(def_ins);
++                    const unsigned nc = a->def.num_components;
++                    if (a->op == nir_op_f2f16 || a->op == nir_op_f2f16_rtne || a->op == nir_op_f2f16_rtz) {
++                        if (a->src[0].src.ssa->bit_size == 32u) {
++                            const uint32_t saved = b.fp_math_ctrl;
++                            b.fp_math_ctrl = nir_fp_fast_math;
++                            nir_def *r = swiz_def(&b, a->src[0].src.ssa, a->src[0], nc);
++                            b.fp_math_ctrl = saved;
++                            blk_cache[def] = r;
++                            return r;
++                        }
++                    }
++
++                    auto wsrc = [&](unsigned idx) -> nir_def * {
++                        const unsigned sc = nir_ssa_alu_instr_src_components(a, idx);
++                        nir_def *wd = widen_def(a->src[idx].src.ssa, depth - 1, budget);
++                        return swiz_def(&b, wd, a->src[idx], sc);
++                    };
++
++                    const bool is_bcsel_bool =
++                        (a->op == nir_op_bcsel && a->src[0].src.ssa->bit_size == 1u);
++                    bool supported = is_bcsel_bool;
++                    switch (a->op) {
++                        case nir_op_mov:
++                        case nir_op_fneg:
++                        case nir_op_fabs:
++                        case nir_op_fsat:
++                        case nir_op_fsqrt:
++                        case nir_op_frcp:
++                        case nir_op_fadd:
++                        case nir_op_fsub:
++                        case nir_op_fmul:
++                        case nir_op_fdiv:
++                        case nir_op_fmin:
++                        case nir_op_fmax:
++                        case nir_op_ffma:
++                        case nir_op_fdot2:
++                        case nir_op_fdot3:
++                        case nir_op_fdot4:
++                        case nir_op_vec2:
++                        case nir_op_vec3:
++                        case nir_op_vec4:
++                            supported = true;
++                            break;
++                        default:
++                            break;
++                    }
++
++                    if (supported) {
++                        --budget;
++                        const uint32_t saved = b.fp_math_ctrl;
++                        nir_def *r = nullptr;
++                        if (is_bcsel_bool) {
++                            const unsigned sc0 = nir_ssa_alu_instr_src_components(a, 0u);
++                            nir_def *c = swiz_def(&b, a->src[0].src.ssa, a->src[0], sc0);
++                            nir_def *t = wsrc(1u);
++                            nir_def *f = wsrc(2u);
++                            b.fp_math_ctrl = nir_fp_fast_math;
++                            r = nir_bcsel(&b, c, t, f);
++                        } else if (a->op == nir_op_vec2 || a->op == nir_op_vec3 || a->op == nir_op_vec4) {
++                            nir_def *elems[4]{};
++                            for (unsigned i = 0u; i < nc; ++i) elems[i] = wsrc(i);
++                            b.fp_math_ctrl = nir_fp_fast_math;
++                            r = nir_vec(&b, elems, nc);
++                        } else if (a->op == nir_op_mov) {
++                            b.fp_math_ctrl = nir_fp_fast_math;
++                            r = wsrc(0u);
++                        } else {
++                            nir_def *s0 = wsrc(0u);
++                            nir_def *s1 = (nir_op_infos[a->op].num_inputs >= 2u) ? wsrc(1u) : nullptr;
++                            nir_def *s2 = (nir_op_infos[a->op].num_inputs >= 3u) ? wsrc(2u) : nullptr;
++                            b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(a->op, a->fp_math_ctrl);
++                            switch (a->op) {
++                                case nir_op_fneg:  r = nir_fneg(&b, s0); break;
++                                case nir_op_fabs:  r = nir_fabs(&b, s0); break;
++                                case nir_op_fsat:  r = nir_fsat(&b, s0); break;
++                                case nir_op_fsqrt: r = nir_fsqrt(&b, s0); break;
++                                case nir_op_frcp:  r = nir_frcp(&b, s0); break;
++                                case nir_op_fadd:  r = nir_fadd(&b, s0, s1); break;
++                                case nir_op_fsub:  r = nir_fsub(&b, s0, s1); break;
++                                case nir_op_fmul:  r = nir_fmul(&b, s0, s1); break;
++                                case nir_op_fdiv:  r = nir_fdiv(&b, s0, s1); break;
++                                case nir_op_fmin:  r = nir_fmin(&b, s0, s1); break;
++                                case nir_op_fmax:  r = nir_fmax(&b, s0, s1); break;
++                                case nir_op_ffma:  r = nir_ffma(&b, s0, s1, s2); break;
++                                case nir_op_fdot2:
++                                case nir_op_fdot3:
++                                case nir_op_fdot4: r = nir_fdot(&b, s0, s1); break;
++                                default: break;
++                            }
++                        }
++                        b.fp_math_ctrl = saved;
++                        if (r) {
++                            blk_cache[def] = r;
++                            return r;
++                        }
++                    }
++                }
++
++                const uint32_t saved = b.fp_math_ctrl;
++                b.fp_math_ctrl = nir_fp_fast_math;
++                nir_def *r = nir_f2f32(&b, def);
++                b.fp_math_ctrl = saved;
++                blk_cache[def] = r;
++                return r;
++            };
++
++            nir_foreach_instr_safe (instr, blk) {
++                if (instr->type != nir_instr_type_alu) continue;
++                nir_alu_instr *alu = nir_instr_as_alu(instr);
++                if (alu->def.bit_size != 16u || alu->def.num_components > 4u) continue;
++                const unsigned nc = alu->def.num_components;
++                b.cursor = nir_before_instr(instr);
++                int budget = 32;
++
++                auto widen_src = [&](unsigned idx) -> nir_def * {
++                    const unsigned sc = nir_ssa_alu_instr_src_components(alu, idx);
++                    nir_def *wd = widen_def(alu->src[idx].src.ssa, 5, budget);
++                    return swiz_def(&b, wd, alu->src[idx], sc);
++                };
++
++                if (alu->op == nir_op_frcp) {
++                    nir_def *d32 = widen_src(0u);
++                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_frcp, alu->fp_math_ctrl);
++                    nir_def *inv32 = nir_frcp(&b, d32);
++                    b.fp_math_ctrl = nir_fp_fast_math;
++                    nir_def *inv16 = nir_f2f16(&b, inv32);
++                    nir_def_replace(&alu->def, inv16);
++                    rcp_f32_map[inv16] = inv32;
++                    blk_cache[inv16] = inv32;
++                    impl_progress = true;
++                } else if (alu->op == nir_op_fdiv) {
++                    nir_def *s0 = widen_src(0u);
++                    nir_def *s1 = widen_src(1u);
++                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fdiv, alu->fp_math_ctrl);
++                    nir_def *r32 = nir_fdiv(&b, s0, s1);
++                    b.fp_math_ctrl = nir_fp_fast_math;
++                    nir_def *r16 = nir_f2f16(&b, r32);
++                    nir_def_replace(&alu->def, r16);
++                    narrowed_f32_map[r16] = r32;
++                    blk_cache[r16] = r32;
++                    impl_progress = true;
++                } else if (alu->op == nir_op_fmul &&
++                           (rcp_f32_map.count(alu->src[0].src.ssa) ||
++                            rcp_f32_map.count(alu->src[1].src.ssa))) {
++                    nir_def *s0 = widen_src(0u);
++                    nir_def *s1 = widen_src(1u);
++                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fmul, alu->fp_math_ctrl);
++                    nir_def *r32 = nir_fmul(&b, s0, s1);
++                    b.fp_math_ctrl = nir_fp_fast_math;
++                    nir_def *r16 = nir_f2f16(&b, r32);
++                    nir_def_replace(&alu->def, r16);
++                    narrowed_f32_map[r16] = r32;
++                    blk_cache[r16] = r32;
++                    impl_progress = true;
++                } else if (alu->op == nir_op_ffma &&
++                           (rcp_f32_map.count(alu->src[0].src.ssa) ||
++                            rcp_f32_map.count(alu->src[1].src.ssa))) {
++                    nir_def *s0 = widen_src(0u);
++                    nir_def *s1 = widen_src(1u);
++                    nir_def *s2 = widen_src(2u);
++                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_ffma, alu->fp_math_ctrl);
++                    nir_def *r32 = nir_ffma(&b, s0, s1, s2);
++                    b.fp_math_ctrl = nir_fp_fast_math;
++                    nir_def *r16 = nir_f2f16(&b, r32);
++                    nir_def_replace(&alu->def, r16);
++                    narrowed_f32_map[r16] = r32;
++                    blk_cache[r16] = r32;
++                    impl_progress = true;
++                } else if (alu->op == nir_op_fsat &&
++                           (narrowed_f32_map.count(alu->src[0].src.ssa) ||
++                            rcp_f32_map.count(alu->src[0].src.ssa))) {
++                    auto it = narrowed_f32_map.find(alu->src[0].src.ssa);
++                    nir_def *src32 = (it != narrowed_f32_map.end())
++                                         ? it->second
++                                         : rcp_f32_map.at(alu->src[0].src.ssa);
++                    nir_def *s0 = swiz_def(&b, src32, alu->src[0], nc);
++                    b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_fsat, alu->fp_math_ctrl);
++                    nir_def *r32 = nir_fsat(&b, s0);
++                    b.fp_math_ctrl = nir_fp_fast_math;
++                    nir_def *r16 = nir_f2f16(&b, r32);
++                    nir_def_replace(&alu->def, r16);
++                    narrowed_f32_map[r16] = r32;
++                    blk_cache[r16] = r32;
++                    impl_progress = true;
++                }
++            }
++        }
++
++        if (impl_progress) {
++            nir_progress(true, impl, nir_metadata_control_flow);
++            any_progress = true;
++        }
++    }
++
++    if (any_progress) {
++        nir->info.bit_sizes_float |= 32u;
++        nir_opt_copy_prop(nir);
++        nir_opt_dce(nir);
++    }
++    return any_progress;
++}
++
+ } // namespace
+ #endif
+ 
+@@ -3428,6 +3691,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     narrow_readonly_buffer_bindings(nir, res.meta);
+     promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
+     lower_ssbo_sub16_and_unaligned(nir);
++    if (compiler->gen < 8u) widen_fp16_div_for_ftz(nir);
+     NmAirReflection ubo_div_refl{};
+     apply_and_reflect_ubo_div_specs(nir, opts, ubo_div_refl);
+ #ifndef NDEBUG
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+index 1f8acad..a42022c 100644
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -175,6 +175,11 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+                                                 float min_lod_clamp,
+                                                 uint32_t out_dwords[16]);
+ 
++/* Pack a 64B A740 safe null texture descriptor (FMT6_8_8_8_8_UNORM + TILE6_LINEAR +
++ * A6XX_TEX_BUFFER + SWIZ_ZERO x4 + WIDTH=0/HEIGHT=0/BASE=0, matching Mesa Turnip
++ * null_descriptor) so unbound/nil Tier-2 slots never expose FMT6_NONE (0) to TPL1. */
++NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]);
++
+ /* Pack a 16B A740 sampler descriptor into a 64B bindless slot (words 4..15 zeroed). */
+ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                              uint32_t out_dwords[16]);
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 0ce28f9..ddede28 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -240,6 +240,7 @@ public:
+     // Update cached persistent compute pipeline & bindless state (re-emitted automatically across IB splits).
+     void set_compute_state(const PersistentComputeState &state);
+     void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
++    void set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
+     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
+     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
+     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
+@@ -390,6 +391,8 @@ private:
+     uint32_t active_pass_id_ = 0;
+     bool pass_unsplittable_ = false;
+     PersistentComputeState compute_state_{};
++    uint64_t gfx_bindless_va_[8] = {};
++    NmResourceToken gfx_bindless_tokens_[8] = {};
+     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
+ };
+ 
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index 5f99694..067417d 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1057,6 +1057,28 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
++    if (!out_dwords) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
++    // Match Mesa Turnip tu_null_descriptor for A6xx/A7xx: legal FMT6_8_8_8_8_UNORM +
++    // TILE6_LINEAR + A6XX_TEX_BUFFER with WIDTH=0/HEIGHT=0/BASE=0 and all-ZERO swizzle
++    // so sam/isam/resinfo on nil/unbound Tier-2 texture slots returns (0,0,0,0) with
++    // zero memory accesses and never feeds FMT6_NONE (0) into TPL1.
++    out_dwords[0] =
++        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
++        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
++        A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
++        A6XX_TEX_MEMOBJ_0_MIPLVLS(0) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
++    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                              uint32_t out_dwords[16]) {
+     if (!params || !out_dwords) {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 35b1b32..f1a1107 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -769,6 +769,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         uint32_t last_vi_len = 0u;
+         bool last_bl_valid[8]{};
+         uint64_t last_bl_va[8]{};
++        uint32_t last_bl_seg = 0u;
+         // Framebuffer-fetch SB6_FS_TEX placement. The SP_UPDATE_CNTL(.fs_state = 1) written by
+         // every emitted pipeline bind drops a CP_LOAD_STATE6_FRAG(SB6_FS_TEX) queued before it
+         // (Mesa a6xx.xml SP_UPDATE_CNTL), so the load must follow each framebuffer-fetch bind.
+@@ -1486,6 +1487,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 const uint32_t slot = static_cast<uint32_t>(c.inline_args[0]);
+                 const uint64_t bl_va = c.inline_args[1];
++                if (!record_only && pstate.last_bl_seg != dst_writer.segment_count()) {
++                    for (uint32_t s = 0; s < 8u; ++s) {
++                        pstate.last_bl_valid[s] = false;
++                    }
++                    pstate.gfx_bindless_dirty = false;
++                    pstate.last_bl_seg = dst_writer.segment_count();
++                }
+                 if (slot < 8u && pstate.last_bl_valid[slot] && pstate.last_bl_va[slot] == bl_va) {
+                     if (!record_only) {
+                         rs = attach_refs_for(idx);
+@@ -1496,6 +1504,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (!record_only) {
+                     rs = dst_writer.ensure_budget(8, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
++                    if (pstate.last_bl_seg != dst_writer.segment_count()) {
++                        for (uint32_t s = 0; s < 8u; ++s) {
++                            pstate.last_bl_valid[s] = false;
++                        }
++                        pstate.gfx_bindless_dirty = false;
++                        pstate.last_bl_seg = dst_writer.segment_count();
++                    }
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+@@ -1504,6 +1519,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (rs == NM_EMIT_OK && slot < 8u) {
+                     pstate.last_bl_valid[slot] = true;
+                     pstate.last_bl_va[slot] = bl_va;
++                    if (!record_only) dst_writer.set_graphics_bindless(slot, bl_va, find_token_for_va(idx, bl_va));
+                     pstate.gfx_bindless_dirty = true;
+                 }
+                 return rs;
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 5f8f209..d4d83e0 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1681,7 +1681,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+     );
+     const auto gras_sc = GRAS_SC_CNTL(
+         A7XX,
+-        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
++        .single_prim_mode = raster_order_feedback ? (writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP) : NO_FLUSH,
+         .raster_mode = TYPE_TILED,
+         .raster_direction = LR_TB,
+         .sequenced_thread_distribution = DIST_SCREEN_COORD,
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 8303a82..d13e35c 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -181,6 +181,28 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+                 if (st != NM_EMIT_OK) return st;
+             }
+         }
++        bool restored_gfx_bl = false;
++        for (uint32_t s = 0; s < 8u; ++s) {
++            if (gfx_bindless_va_[s] != 0ULL) {
++                if (gfx_bindless_tokens_[s].id != 0ULL) {
++                    st = add_bo_ref(gfx_bindless_tokens_[s]);
++                    if (st != NM_EMIT_OK) return st;
++                }
++                const auto bl_desc = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A7XX>(
++                    s, {
++                           .desc_size = BINDLESS_DESCRIPTOR_64B,
++                           .qword = gfx_bindless_va_[s],
++                       });
++                st = emit_reg64(bl_desc, 0);
++                if (st != NM_EMIT_OK) return st;
++                restored_gfx_bl = true;
++            }
++        }
++        if (restored_gfx_bl) {
++            batch_.segments.back().flags |= NM_IB_SEG_REQUIRES_STATE_RESTORE;
++            st = emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
++            if (st != NM_EMIT_OK) return st;
++        }
+     }
+     return NM_EMIT_OK;
+ }
+@@ -195,7 +217,15 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
+     }();
+     if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
+         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
+-        if (is_final_segment && !is_a750() && !sDisableFastSync) {
++        if (!is_a750() && (batch_.segments.back().flags & NM_IB_SEG_CONTAINS_BLIT)) {
++            // A readback can be the final command. Publish both blit and UCHE
++            // writes before the fence, even after a coalesced barrier.
++            reset_barrier_state();
++            dirty_blit_ = true;
++            dirty_uche_writes_ = true;
++            NmEmitStatus st = emit_a740_barrier(true, false, true);
++            if (st != NM_EMIT_OK) return st;
++        } else if (is_final_segment && !is_a750() && !sDisableFastSync) {
+             NmEmitStatus st = emit_a740_submit_end_sync();
+             if (st != NM_EMIT_OK) return st;
+         } else {
+@@ -529,6 +559,13 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
+     }
+ }
+ 
++void IbWriter::set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token) {
++    if (slot < 8u) {
++        gfx_bindless_va_[slot] = va;
++        gfx_bindless_tokens_[slot] = token;
++    }
++}
++
+ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
+     // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
+     if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 0415903..f684043 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1150,7 +1150,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     if (use_fast_chain) {
+         const auto gras_sc_fc = GRAS_SC_CNTL(
+             A7XX,
+-            .single_prim_mode = (raster_order_feedback && x1eTurboMode < 9u) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
++            .single_prim_mode = (raster_order_feedback && x1eTurboMode < 9u) ? (writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP) : NO_FLUSH,
+             .raster_mode = TYPE_TILED,
+             .raster_direction = LR_TB,
+             .sequenced_thread_distribution = DIST_SCREEN_COORD,
+@@ -1257,7 +1257,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     );
+     const auto gras_sc = GRAS_SC_CNTL(
+         A7XX,
+-        .single_prim_mode = (raster_order_feedback && x1eTurboMode < 9u) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
++        .single_prim_mode = (raster_order_feedback && x1eTurboMode < 9u) ? (writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP) : NO_FLUSH,
+         .raster_mode = TYPE_TILED,
+         .raster_direction = LR_TB,
+         .sequenced_thread_distribution = DIST_SCREEN_COORD,
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2d27f8c..76def40 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -19,6 +19,7 @@
+ #include <objc/message.h>
+ #include <objc/runtime.h>
+ #include <os/lock.h>
++#include "X1ESurfaceFence.hpp"
+ #include <os/log.h>
+ #include <pthread.h>
+ #include <algorithm>
+@@ -2335,6 +2336,7 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+     dispatch_source_t _ioSurfaceMemPressureSource;
+     NSObject *_ioSurfaceTimerLock;
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
++    NSMutableOrderedSet<NSString *> *_pipelineOrder;
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+@@ -2703,6 +2705,52 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
+ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
+     return nm_v2_is_window_server_proc() ? 256u : 128u;
+ }
++// Adapted from UniXNU/NativeMetal ade6b0b (BSD-2-Clause-Patent).
++// The order set contains immutable keys only. A missing order set selects
++// legacy whole-table eviction. Duplicate publication is suppressed in both modes.
++static inline bool nm_v2_use_pipeline_lru(void) {
++    static const bool enabled = [] {
++        const char *v = getenv("X1E_PSO_LRU");
++        return !v || strcmp(v, "0") != 0;
++    }();
++    return enabled;
++}
++static id nm_v2_find_pipeline_locked(NMV2DeviceState *st, NSString *key) {
++    id hit = st->_pipelineCache[key];
++    if (hit && st->_pipelineOrder && ![st->_pipelineOrder.lastObject isEqual:key]) {
++        [st->_pipelineOrder removeObject:key];
++        [st->_pipelineOrder addObject:key];
++    }
++    return hit;
++}
++static id nm_v2_publish_pipeline(NMV2DeviceState *st, NSString *key, id pso) {
++    // Deallocating either a displaced pipeline or a losing concurrent build
++    // can re-enter slab/BO bookkeeping. Neither may die with the device locked.
++    __attribute__((objc_precise_lifetime)) id candidate = pso;
++    __attribute__((objc_precise_lifetime)) id displaced = nil;
++    id winner = nil;
++    NMV2_LOCK(st) {
++        winner = nm_v2_find_pipeline_locked(st, key);
++        if (!winner) {
++            if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
++                NSString *oldest = st->_pipelineOrder.firstObject;
++                if (oldest) {
++                    displaced = st->_pipelineCache[oldest];
++                    [st->_pipelineCache removeObjectForKey:oldest];
++                    [st->_pipelineOrder removeObjectAtIndex:0];
++                } else {
++                    displaced = st->_pipelineCache;
++                    st->_pipelineCache = [[NSMutableDictionary alloc] init];
++                }
++            }
++            st->_pipelineCache[key] = candidate;
++            [st->_pipelineOrder addObject:key];
++            winner = candidate;
++        }
++    }
++    displaced = nil;
++    return winner;
++}
+ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+ }
+@@ -2739,6 +2787,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+                                                  DISPATCH_QUEUE_SERIAL);
+     _ioSurfaceTimerLock = [[NSObject alloc] init];
+     _pipelineCache = [[NSMutableDictionary alloc] init];
++    _pipelineOrder = nm_v2_use_pipeline_lru() ? [[NSMutableOrderedSet alloc] init] : nil;
+     _volatileResources = [NSHashTable weakObjectsHashTable];
+     _lastMallocReliefNs.store(0ULL, std::memory_order_relaxed);
+     _mallocReliefFirstRequestNs.store(0ULL, std::memory_order_relaxed);
+@@ -2861,6 +2910,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+                         if (strongSelf->_pipelineCache.count > 64u) {
+                             dropPipelines = strongSelf->_pipelineCache;
+                             strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
++                            [strongSelf->_pipelineOrder removeAllObjects];
+                         }
+                         if (strongSelf->_stitchedLibCache.count > 0u) {
+                             dropStitched = strongSelf->_stitchedLibCache;
+@@ -7546,7 +7596,15 @@ nmv2_ios_root_unlocked:
+             !_tier2TexHeap.cpu_ptr) {
+             return NO;
+         }
+-        memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
++        // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
++        // null texture descriptor (FMT6_8_8_8_8_UNORM + A6XX_TEX_BUFFER + SWIZ_ZERO x4,
++        // WIDTH=0/HEIGHT=0/BASE=0) so unbound/nil/retired slots never feed FMT6_NONE into TPL1.
++        uint32_t nullTex[16]{};
++        (void)nm_a740_pack_null_texture_descriptor(nullTex);
++        uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
++        for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
++            memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
++        }
+         _tier2TexNextSlot = 1u;
+         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+@@ -7558,7 +7616,15 @@ nmv2_ios_root_unlocked:
+             !_tier2SmpHeap.cpu_ptr) {
+             return NO;
+         }
+-        memset(_tier2SmpHeap.cpu_ptr, 0, (size_t)smpBytes);
++        // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
++        // descriptor (NEAREST, CLAMP_TO_EDGE, FASTBORDERCOLOREN 0_0_0_0).
++        uint32_t nullSmp[16]{};
++        const NmA740SamplerDescParams nullSmpParams{};
++        (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
++        uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
++        for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
++            memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
++        }
+         _tier2SmpNextSlot = 1u;
+         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+@@ -7589,7 +7655,11 @@ nmv2_ios_root_unlocked:
+     if (slot == 0u) return;
+     NMV2_LOCK_RAW(_tier2HeapLock) {
+         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && slot < 65536u) {
+-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
++            uint32_t nullTex[16]{};
++            (void)nm_a740_pack_null_texture_descriptor(nullTex);
++            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
++            nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                            _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+             _tier2TexFreeSlots.push_back(slot);
+         }
+     }
+@@ -7618,7 +7688,12 @@ nmv2_ios_root_unlocked:
+     if (slot == 0u) return;
+     NMV2_LOCK_RAW(_tier2HeapLock) {
+         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && slot < 4096u) {
+-            memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
++            uint32_t nullSmp[16]{};
++            const NmA740SamplerDescParams nullSmpParams{};
++            (void)nm_a740_pack_sampler_descriptor(&nullSmpParams, nullSmp);
++            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
++            nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                            _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+             _tier2SmpFreeSlots.push_back(slot);
+         }
+     }
+@@ -7826,6 +7901,7 @@ nmv2_ios_root_unlocked:
+     _ioSurfaceRootCond = nil;
+     _ioSurfaceMaintQueue = nil;
+     _ioSurfaceTimerLock = nil;
++    _pipelineOrder = nil;
+     _pipelineCache = nil;
+     {
+         NMV2UnfairGuard glGuard(&_glSurfaceLock);
+@@ -8719,11 +8795,58 @@ struct NMV2FlatStitchNode {
+ @interface NMV2StructType : MTLStructType {
+ @public
+     NSArray<NMV2StructMember *> *_members;
++    BOOL _isIndirectArgumentBuffer;
+ }
++- (BOOL)isIndirectArgumentBuffer;
++- (void)setIsIndirectArgumentBuffer:(BOOL)flag;
+ @end
++static BOOL nm_v2_data_type_is_indirect_resource(MTLDataType dt) {
++    switch ((NSUInteger)dt) {
++        case MTLDataTypePointer:
++        case MTLDataTypeTexture:
++        case MTLDataTypeSampler:
++        case 78:  // MTLDataTypeComputePipeline
++        case 79:  // MTLDataTypeRenderPipeline
++        case 80:  // MTLDataTypeIndirectCommandBuffer
++        case 115: // MTLDataTypeVisibleFunctionTable
++        case 116: // MTLDataTypeIntersectionFunctionTable
++        case 117: // MTLDataTypePrimitiveAccelerationStructure
++        case 118: // MTLDataTypeInstanceAccelerationStructure
++        case 132: // MTLDataTypeDepthStencilState
++            return YES;
++        default:
++            return NO;
++    }
++}
++static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth);
++static BOOL nm_v2_array_has_indirect_resource(MTLArrayType *at, uint32_t depth) {
++    if (!at || depth >= 16u) return NO;
++    const MTLDataType et = at.elementType;
++    if (nm_v2_data_type_is_indirect_resource(et)) return YES;
++    if (et == MTLDataTypeStruct) return nm_v2_struct_has_indirect_resource(at.elementStructType, depth + 1u);
++    if (et == MTLDataTypeArray) return nm_v2_array_has_indirect_resource(at.elementArrayType, depth + 1u);
++    return NO;
++}
++static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth) {
++    if (!st || depth >= 16u) return NO;
++    for (MTLStructMember *m in st.members) {
++        const MTLDataType dt = m.dataType;
++        if (nm_v2_data_type_is_indirect_resource(dt)) return YES;
++        if (dt == MTLDataTypeStruct && nm_v2_struct_has_indirect_resource(m.structType, depth + 1u)) return YES;
++        if (dt == MTLDataTypeArray && nm_v2_array_has_indirect_resource(m.arrayType, depth + 1u)) return YES;
++    }
++    return NO;
++}
+ @implementation NMV2StructType
+ - (MTLDataType)dataType { return MTLDataTypeStruct; }
+ - (NSArray<MTLStructMember *> *)members { return _members ?: @[]; }
++- (BOOL)isIndirectArgumentBuffer {
++    if (_isIndirectArgumentBuffer) return YES;
++    return nm_v2_struct_has_indirect_resource(self, 0u);
++}
++- (void)setIsIndirectArgumentBuffer:(BOOL)flag {
++    _isIndirectArgumentBuffer = flag;
++}
+ - (MTLStructMember *)memberByName:(NSString *)name {
+     if (!name) return nil;
+     for (NMV2StructMember *m in _members) {
+@@ -9027,6 +9150,26 @@ struct NMV2ArgBufTable {
+     std::vector<NMV2ArgBufSlotEntry> slots;
+ };
+ 
++@interface NMV2IndirectArgumentBufferLayout : NMV2Object {
++@public
++    __weak id<MTLDevice> _device;
++    MTLStructType *_structType;
++    std::shared_ptr<NMV2ArgBufTable> _table;
++    uint32_t _layoutIndex;
++    NSUInteger _encodedLength;
++    NSUInteger _alignment;
++    std::unordered_map<uint32_t, NMV2ArgBufSlotEntry> _slotMap;
++}
+++ (instancetype)_layoutWithDevice:(id<MTLDevice>)device
++                            table:(std::shared_ptr<NMV2ArgBufTable>)table
++                      layoutIndex:(uint32_t)layoutIndex
++                       structType:(MTLStructType *)structType;
+++ (instancetype)_layoutWithDevice:(id<MTLDevice>)device
++                       structType:(MTLStructType *)structType
++                         sizeHint:(NSUInteger)sizeHint
++                        alignHint:(NSUInteger)alignHint;
++@end
++
+ @interface NMV2ArgumentEncoder : NMV2Object <MTLArgumentEncoder> {
+ @public
+     __weak id<MTLDevice> _device;
+@@ -9045,6 +9188,10 @@ struct NMV2ArgBufTable {
+                        layoutIndex:(uint32_t)layoutIndex;
+ + (instancetype)_encoderWithDevice:(id<MTLDevice>)device
+                        descriptors:(NSArray<MTLArgumentDescriptor *> *)arguments;
+++ (instancetype)_encoderWithDevice:(id<MTLDevice>)device
++                        structType:(MTLStructType *)structType
++                          sizeHint:(NSUInteger)sizeHint
++                         alignHint:(NSUInteger)alignHint;
+ @end
+ 
+ @interface NMV2Library : NMV2Object <MTLLibrary> {
+@@ -9693,6 +9840,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map() {
+     NSMutableArray<NMV2DeferredUboCopy *> *_curBatchDeferredUboCopies; // #510 P1 #4/#5: submit-time UBO copies
+     NSMutableArray<NMV2DeferredUboCopy *> *_commitTimeUboCopies; // unaligned UBO slices filled at -commit
+     NSArray<NMV2IoSurfaceShadowRoot *> *_committedShadowWriteRoots; // #510 P1 #6: commit-time pending write roots
++    uint32_t _surfaceWait;
+     uint64_t _committedDirectWriteId; // #510 P1 #6: commit-time direct write tracker ID
+     uint8_t _commitRegState;          // #510 F7: 0=NotStarted, 1=Registering, 2=Registered (guarded by _waitCond)
+     NSMutableArray *_retainedObjects;
+@@ -10673,8 +10821,8 @@ static NSData *nm_v2_wrap_air_bitcode_as_mtlb(const uint8_t *bcBytes,
+     uint8_t mtype = 0u;
+     if (!nm_v2_mtlb_fn_type(fnType, &mtype)) return nil;
+     const char *nameUtf8 = (fnName.length > 0u) ? fnName.UTF8String : "__main";
+-    const size_t nameLen = strnlen(nameUtf8, 4096u);
+-    if (nameLen == 0u || nameLen >= 4096u) return nil;
++    const size_t nameLen = strnlen(nameUtf8, 65535u);
++    if (nameLen == 0u || nameLen >= 65535u) return nil;
+ 
+     auto pushLe16 = [](std::vector<uint8_t> &v, uint16_t x) {
+         v.push_back((uint8_t)(x & 0xFFu));
+@@ -11997,7 +12145,10 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+ }
+ - (uint64_t)gpuHandle {
+-    NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
++    // MTLTextureSPI: gpuHandle is the Tier-2 bindless resource handle (identical to gpuResourceID._impl),
++    // matching Apple Metal and NMV2SamplerState. Returning _res.gpu_va feeds a 48-bit GPU VA into
++    // SP_GFX_BINDLESS_BASE[2] indexing and wedges A740 TPL1 on out-of-bounds descriptor fetch.
++    return [self gpuResourceID]._impl;
+ }
+ - (MTLResourceID)gpuResourceID {
+     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
+@@ -16292,8 +16443,14 @@ struct NMV2ReflectionObjectBuilder {
+                     ? (MTLDataType)refl.types[node.element_type_idx].data_type
+                     : MTLDataTypeNone;
+                 id elem = typeNode(node.element_type_idx, depth + 1u);
+-                if ([elem isKindOfClass:[NMV2StructType class]]) pt->_elementStructType = elem;
+-                else if ([elem isKindOfClass:[NMV2ArrayType class]]) pt->_elementArrayType = elem;
++                if ([elem isKindOfClass:[NMV2StructType class]]) {
++                    pt->_elementStructType = elem;
++                    if (pt->_elementIsArgumentBuffer) {
++                        pt->_elementStructType->_isIndirectArgumentBuffer = YES;
++                    }
++                } else if ([elem isKindOfClass:[NMV2ArrayType class]]) {
++                    pt->_elementArrayType = elem;
++                }
+                 result = pt;
+                 break;
+             }
+@@ -16832,6 +16989,476 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+     return true;
+ }
+ 
++static uint64_t nm_v2_packed_vec3_bytes(MTLDataType dt, uint64_t &outScalarAlign) {
++    switch ((NSUInteger)dt) {
++        case MTLDataTypeChar3:
++        case MTLDataTypeUChar3:
++        case MTLDataTypeBool3:
++            outScalarAlign = 1ULL;
++            return 3ULL;
++        case MTLDataTypeShort3:
++        case MTLDataTypeUShort3:
++        case MTLDataTypeHalf3:
++        case 123: // BFloat3
++            outScalarAlign = 2ULL;
++            return 6ULL;
++        case MTLDataTypeInt3:
++        case MTLDataTypeUInt3:
++        case MTLDataTypeFloat3:
++            outScalarAlign = 4ULL;
++            return 12ULL;
++        case 105: // Long3
++        case 109: // ULong3
++            outScalarAlign = 8ULL;
++            return 24ULL;
++        default:
++            outScalarAlign = 1ULL;
++            return 0ULL;
++    }
++}
++
++struct NMV2StructArgBufBuilder {
++    std::shared_ptr<NMV2ArgBufTable> table;
++    std::unordered_set<const void *> activeStructs;
++
++    bool flattenArray(MTLArrayType *at,
++                      uint64_t baseOff,
++                      uint64_t baseArgIdx,
++                      uint64_t structSizeHint,
++                      uint32_t depth,
++                      std::vector<NMV2ArgBufSlotEntry> &outSlots,
++                      uint64_t &outMaxEnd,
++                      uint64_t &outMaxAlign,
++                      uint64_t &outIdSpan) {
++        if (!at || depth >= 16u) return false;
++        const uint64_t arrLen = (uint64_t)at.arrayLength;
++        const MTLDataType et = at.elementType;
++        uint64_t stride = (uint64_t)at.stride;
++        uint64_t argIdxStride = (uint64_t)at.argumentIndexStride;
++
++        if (et == MTLDataTypeStruct) {
++            MTLStructType *est = at.elementStructType;
++            if (!est) return false;
++            std::vector<NMV2ArgBufSlotEntry> elemSlots;
++            uint64_t elemMaxEnd = 0ULL, elemMaxAlign = 1ULL, elemIdSpan = 0ULL;
++            if (!flattenStruct(est, 0ULL, 0ULL, stride, depth + 1u, elemSlots, elemMaxEnd, elemMaxAlign, elemIdSpan)) {
++                return false;
++            }
++            if (elemMaxAlign > outMaxAlign) outMaxAlign = elemMaxAlign;
++            if (stride == 0ULL) {
++                const uint64_t mask = elemMaxAlign - 1ULL;
++                if (elemMaxEnd > UINT32_MAX - mask) return false;
++                stride = (elemMaxEnd + mask) & ~mask;
++            }
++            if (argIdxStride == 0ULL) {
++                argIdxStride = (elemIdSpan > 0ULL) ? elemIdSpan : 1ULL;
++            }
++            if (stride > 0ULL && arrLen > (UINT32_MAX - baseOff) / stride) return false;
++            if (baseOff + arrLen * stride > outMaxEnd) outMaxEnd = baseOff + arrLen * stride;
++            for (uint64_t k = 0ULL; k < arrLen; ++k) {
++                const uint64_t eOff = baseOff + k * stride;
++                const uint64_t eIdx = baseArgIdx + k * argIdxStride;
++                if (eOff > UINT32_MAX || eIdx > UINT32_MAX) return false;
++                for (const auto &es : elemSlots) {
++                    if (eOff > UINT32_MAX - es.byte_offset || eIdx > UINT32_MAX - es.argument_index) return false;
++                    NMV2ArgBufSlotEntry s = es;
++                    s.byte_offset = (uint32_t)(eOff + es.byte_offset);
++                    s.argument_index = (uint32_t)(eIdx + es.argument_index);
++                    outSlots.push_back(s);
++                    const uint64_t endIdx = (uint64_t)s.argument_index + 1ULL;
++                    if (endIdx > outIdSpan) outIdSpan = endIdx;
++                }
++            }
++            return true;
++        }
++        if (et == MTLDataTypeArray) {
++            MTLArrayType *sub = at.elementArrayType;
++            if (!sub) return false;
++            std::vector<NMV2ArgBufSlotEntry> elemSlots;
++            uint64_t elemMaxEnd = 0ULL, elemMaxAlign = 1ULL, elemIdSpan = 0ULL;
++            if (!flattenArray(sub, 0ULL, 0ULL, stride, depth + 1u, elemSlots, elemMaxEnd, elemMaxAlign, elemIdSpan)) {
++                return false;
++            }
++            if (elemMaxAlign > outMaxAlign) outMaxAlign = elemMaxAlign;
++            if (stride == 0ULL) stride = elemMaxEnd;
++            if (argIdxStride == 0ULL) argIdxStride = (elemIdSpan > 0ULL) ? elemIdSpan : 1ULL;
++            if (stride > 0ULL && arrLen > (UINT32_MAX - baseOff) / stride) return false;
++            if (baseOff + arrLen * stride > outMaxEnd) outMaxEnd = baseOff + arrLen * stride;
++            for (uint64_t k = 0ULL; k < arrLen; ++k) {
++                const uint64_t eOff = baseOff + k * stride;
++                const uint64_t eIdx = baseArgIdx + k * argIdxStride;
++                if (eOff > UINT32_MAX || eIdx > UINT32_MAX) return false;
++                for (const auto &es : elemSlots) {
++                    if (eOff > UINT32_MAX - es.byte_offset || eIdx > UINT32_MAX - es.argument_index) return false;
++                    NMV2ArgBufSlotEntry s = es;
++                    s.byte_offset = (uint32_t)(eOff + es.byte_offset);
++                    s.argument_index = (uint32_t)(eIdx + es.argument_index);
++                    outSlots.push_back(s);
++                    const uint64_t endIdx = (uint64_t)s.argument_index + 1ULL;
++                    if (endIdx > outIdSpan) outIdSpan = endIdx;
++                }
++            }
++            return true;
++        }
++
++        uint64_t elemSize = 0ULL, natAlign = 1ULL;
++        uint32_t kind = kNMV2ArgBufConstant;
++        if (!nm_v2_argdesc_type_size_align(et, elemSize, natAlign, kind)) {
++            return false;
++        }
++        uint64_t slotSize = elemSize;
++        uint64_t slotAlign = natAlign;
++        uint64_t packedAlign = 1ULL;
++        const uint64_t packedSz = nm_v2_packed_vec3_bytes(et, packedAlign);
++        if (packedSz > 0ULL && stride >= packedSz && stride < elemSize) {
++            slotSize = packedSz;
++            slotAlign = packedAlign;
++        }
++        if (stride == 0ULL) stride = slotSize;
++        if (argIdxStride == 0ULL) argIdxStride = 1ULL;
++        if (slotAlign > outMaxAlign) outMaxAlign = slotAlign;
++
++        uint32_t nestedLayout = UINT32_MAX;
++        if (et == MTLDataTypePointer) {
++            MTLPointerType *pt = at.elementPointerType;
++            if (pt && pt.elementIsArgumentBuffer && pt.elementStructType) {
++                if (!buildLayout(pt.elementStructType, pt.dataSize, pt.alignment, depth + 1u, nestedLayout)) {
++                    return false;
++                }
++            }
++        }
++        if (stride > 0ULL && arrLen > (UINT32_MAX - baseOff) / stride) return false;
++        const uint64_t arrayEnd = baseOff + arrLen * stride;
++        if (arrayEnd > outMaxEnd) outMaxEnd = arrayEnd;
++        (void)structSizeHint;
++        for (uint64_t k = 0ULL; k < arrLen; ++k) {
++            const uint64_t eOff = baseOff + k * stride;
++            const uint64_t eIdx = baseArgIdx + k * argIdxStride;
++            if (eOff > UINT32_MAX || eIdx > UINT32_MAX || slotSize > UINT32_MAX - eOff) return false;
++            outSlots.push_back(NMV2ArgBufSlotEntry{
++                (uint32_t)eIdx, kind, (uint32_t)eOff, (uint32_t)slotSize, nestedLayout,
++            });
++            if (eOff + slotSize > outMaxEnd) outMaxEnd = eOff + slotSize;
++            if (eIdx + 1ULL > outIdSpan) outIdSpan = eIdx + 1ULL;
++        }
++        return true;
++    }
++
++    bool flattenStruct(MTLStructType *st,
++                       uint64_t baseOff,
++                       uint64_t baseArgIdx,
++                       uint64_t structSizeHint,
++                       uint32_t depth,
++                       std::vector<NMV2ArgBufSlotEntry> &outSlots,
++                       uint64_t &outMaxEnd,
++                       uint64_t &outMaxAlign,
++                       uint64_t &outIdSpan) {
++        if (!st || depth >= 16u) return false;
++        const void *key = (__bridge const void *)st;
++        if (!activeStructs.insert(key).second) return false;
++        struct ScopeGuard {
++            std::unordered_set<const void *> &s;
++            const void *k;
++            ~ScopeGuard() { s.erase(k); }
++        } guard{activeStructs, key};
++
++        NSArray<MTLStructMember *> *members = st.members;
++        const NSUInteger count = members.count;
++        for (NSUInteger i = 0; i < count; ++i) {
++            MTLStructMember *m = members[i];
++            if (!m) continue;
++            const uint64_t mOff = (uint64_t)m.offset;
++            const uint64_t mIdx = (uint64_t)m.argumentIndex;
++            if (mOff > UINT32_MAX - baseOff || mIdx > UINT32_MAX - baseArgIdx) return false;
++            const uint64_t off = baseOff + mOff;
++            const uint64_t idx = baseArgIdx + mIdx;
++            const MTLDataType dt = m.dataType;
++
++            uint64_t nextMemberOff = UINT64_MAX;
++            for (NSUInteger j = i + 1; j < count; ++j) {
++                MTLStructMember *nm = members[j];
++                if (nm && (uint64_t)nm.offset > mOff) {
++                    nextMemberOff = (uint64_t)nm.offset;
++                    break;
++                }
++            }
++
++            if (dt == MTLDataTypeStruct) {
++                MTLStructType *child = m.structType;
++                if (!child) return false;
++                uint64_t childHint = 0ULL;
++                if (nextMemberOff != UINT64_MAX) {
++                    childHint = nextMemberOff - mOff;
++                } else if (structSizeHint > mOff) {
++                    childHint = structSizeHint - mOff;
++                }
++                if (!flattenStruct(child, off, idx, childHint, depth + 1u, outSlots, outMaxEnd, outMaxAlign, outIdSpan)) {
++                    return false;
++                }
++            } else if (dt == MTLDataTypeArray) {
++                if (!flattenArray(m.arrayType, off, idx, structSizeHint, depth + 1u, outSlots, outMaxEnd, outMaxAlign, outIdSpan)) {
++                    return false;
++                }
++            } else {
++                uint64_t elemSize = 0ULL, natAlign = 1ULL;
++                uint32_t kind = kNMV2ArgBufConstant;
++                if (!nm_v2_argdesc_type_size_align(dt, elemSize, natAlign, kind)) {
++                    return false;
++                }
++                uint64_t slotSize = elemSize;
++                uint64_t slotAlign = natAlign;
++                uint64_t packedAlign = 1ULL;
++                const uint64_t packedSz = nm_v2_packed_vec3_bytes(dt, packedAlign);
++                if (packedSz > 0ULL) {
++                    const uint64_t avail = (nextMemberOff != UINT64_MAX)
++                        ? (nextMemberOff - mOff)
++                        : ((structSizeHint > mOff) ? (structSizeHint - mOff) : UINT64_MAX);
++                    if (avail >= packedSz && avail < elemSize) {
++                        slotSize = packedSz;
++                        slotAlign = packedAlign;
++                    }
++                }
++                if (slotAlign > outMaxAlign) outMaxAlign = slotAlign;
++
++                uint32_t nestedLayout = UINT32_MAX;
++                if (dt == MTLDataTypePointer) {
++                    MTLPointerType *pt = m.pointerType;
++                    if (pt && pt.elementIsArgumentBuffer && pt.elementStructType) {
++                        if (!buildLayout(pt.elementStructType, pt.dataSize, pt.alignment, depth + 1u, nestedLayout)) {
++                            return false;
++                        }
++                    }
++                }
++                if (off > UINT32_MAX || idx > UINT32_MAX || slotSize > UINT32_MAX - off) return false;
++                outSlots.push_back(NMV2ArgBufSlotEntry{
++                    (uint32_t)idx, kind, (uint32_t)off, (uint32_t)slotSize, nestedLayout,
++                });
++                if (off + slotSize > outMaxEnd) outMaxEnd = off + slotSize;
++                if (idx + 1ULL > outIdSpan) outIdSpan = idx + 1ULL;
++            }
++        }
++        return true;
++    }
++
++    bool buildLayout(MTLStructType *st,
++                     NSUInteger sizeHint,
++                     NSUInteger alignHint,
++                     uint32_t depth,
++                     uint32_t &outLayoutIdx) {
++        if (!st || depth >= 16u || sizeHint > UINT32_MAX || alignHint > UINT32_MAX) return false;
++        const uint32_t layIdx = (uint32_t)table->layouts.size();
++        table->layouts.push_back(NMV2ArgBufLayoutEntry{0u, 1u, 0u, 0u});
++
++        std::vector<NMV2ArgBufSlotEntry> localSlots;
++        uint64_t maxEnd = 0ULL, maxAlign = (alignHint > 0u) ? (uint64_t)alignHint : 1ULL, idSpan = 0ULL;
++        if (!flattenStruct(st, 0ULL, 0ULL, (uint64_t)sizeHint, depth, localSlots, maxEnd, maxAlign, idSpan)) {
++            return false;
++        }
++        if (maxAlign == 0ULL) maxAlign = 1ULL;
++        if (maxAlign > UINT32_MAX) return false;
++        const uint64_t alignMask = maxAlign - 1ULL;
++        if (maxEnd > UINT32_MAX - alignMask) return false;
++        uint64_t encodedLen = (maxEnd + alignMask) & ~alignMask;
++        if ((uint64_t)sizeHint > encodedLen) encodedLen = (uint64_t)sizeHint;
++        if (encodedLen > UINT32_MAX) return false;
++
++        for (const auto &s : localSlots) {
++            if ((uint64_t)s.byte_offset > encodedLen ||
++                (uint64_t)s.byte_size > encodedLen - (uint64_t)s.byte_offset) {
++                return false;
++            }
++        }
++
++        table->layouts[layIdx].encoded_length = (uint32_t)encodedLen;
++        table->layouts[layIdx].alignment = (uint32_t)maxAlign;
++        table->layouts[layIdx].slot_start = (uint32_t)table->slots.size();
++        table->layouts[layIdx].slot_count = (uint32_t)localSlots.size();
++        table->slots.insert(table->slots.end(), localSlots.begin(), localSlots.end());
++        outLayoutIdx = layIdx;
++        return true;
++    }
++};
++
++static std::shared_ptr<NMV2ArgBufTable> nm_v2_build_argbuf_table_from_struct(MTLStructType *structType,
++                                                                             NSUInteger sizeHint,
++                                                                             NSUInteger alignHint) {
++    if (!structType) return nullptr;
++    NMV2StructArgBufBuilder b;
++    b.table = std::make_shared<NMV2ArgBufTable>();
++    uint32_t rootIdx = UINT32_MAX;
++    if (!b.buildLayout(structType, sizeHint, alignHint, 0u, rootIdx) ||
++        rootIdx != 0u || b.table->layouts.empty()) {
++        return nullptr;
++    }
++    return b.table;
++}
++
++@implementation NMV2IndirectArgumentBufferLayout
+++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLIndirectArgumentBufferLayout"; }
++
+++ (instancetype)_layoutWithDevice:(id<MTLDevice>)device
++                            table:(std::shared_ptr<NMV2ArgBufTable>)table
++                      layoutIndex:(uint32_t)layoutIndex
++                       structType:(MTLStructType *)structType {
++    if (!table || layoutIndex >= table->layouts.size()) return nil;
++    const NMV2ArgBufLayoutEntry &lay = table->layouts[layoutIndex];
++    if (lay.slot_start > table->slots.size() ||
++        lay.slot_count > table->slots.size() - lay.slot_start) {
++        return nil;
++    }
++    NMV2IndirectArgumentBufferLayout *obj = [[NMV2IndirectArgumentBufferLayout alloc] init];
++    if (!obj) return nil;
++    obj->_device = device;
++    obj->_structType = structType;
++    obj->_table = std::move(table);
++    obj->_layoutIndex = layoutIndex;
++    obj->_encodedLength = (NSUInteger)lay.encoded_length;
++    obj->_alignment = (NSUInteger)(lay.alignment ? lay.alignment : 1u);
++    obj->_slotMap.reserve(lay.slot_count);
++    for (uint32_t i = 0u; i < lay.slot_count; ++i) {
++        const NMV2ArgBufSlotEntry &s = obj->_table->slots[lay.slot_start + i];
++        obj->_slotMap[s.argument_index] = s;
++    }
++    return obj;
++}
++
+++ (instancetype)_layoutWithDevice:(id<MTLDevice>)device
++                       structType:(MTLStructType *)structType
++                         sizeHint:(NSUInteger)sizeHint
++                        alignHint:(NSUInteger)alignHint {
++    auto table = nm_v2_build_argbuf_table_from_struct(structType, sizeHint, alignHint);
++    if (!table) return nil;
++    return [self _layoutWithDevice:device table:std::move(table) layoutIndex:0u structType:structType];
++}
++
++- (void)setStructType:(MTLStructType *)structType withDevice:(id<MTLDevice>)device {
++    if (device) _device = device;
++    if (!structType || structType == _structType) return;
++    auto table = nm_v2_build_argbuf_table_from_struct(structType, 0u, 0u);
++    if (!table || table->layouts.empty()) return;
++    const NMV2ArgBufLayoutEntry &lay = table->layouts[0u];
++    _structType = structType;
++    _table = std::move(table);
++    _layoutIndex = 0u;
++    _encodedLength = (NSUInteger)lay.encoded_length;
++    _alignment = (NSUInteger)(lay.alignment ? lay.alignment : 1u);
++    _slotMap.clear();
++    _slotMap.reserve(lay.slot_count);
++    for (uint32_t i = 0u; i < lay.slot_count; ++i) {
++        const NMV2ArgBufSlotEntry &s = _table->slots[lay.slot_start + i];
++        _slotMap[s.argument_index] = s;
++    }
++}
++
++- (id<MTLDevice>)device { return _device; }
++- (NSUInteger)encodedLength { return _encodedLength; }
++- (NSUInteger)alignment { return _alignment; }
++- (BOOL)bufferLayoutMatchesFrontEndLayout { return YES; }
++- (uint32_t)hashValue { return UINT32_MAX; }
++- (uint32_t)hashOffset { return UINT32_MAX; }
++- (uint32_t)hashMask { return UINT32_MAX; }
++- (uint32_t)hashSignature { return UINT32_MAX; }
++
++- (id)bufferLayoutForResourceAtIndex:(NSUInteger)resourceIndex {
++    if (!_table || resourceIndex > UINT32_MAX) return nil;
++    auto it = _slotMap.find((uint32_t)resourceIndex);
++    if (it == _slotMap.end()) return nil;
++    const NMV2ArgBufSlotEntry &s = it->second;
++    if (s.nested_layout == UINT32_MAX || s.nested_layout >= _table->layouts.size()) return nil;
++    return [NMV2IndirectArgumentBufferLayout _layoutWithDevice:_device
++                                                         table:_table
++                                                   layoutIndex:s.nested_layout
++                                                    structType:nil];
++}
++
++- (NSUInteger)constantOffsetAtIndex:(NSUInteger)index {
++    if (index > UINT32_MAX) return NSNotFound;
++    auto it = _slotMap.find((uint32_t)index);
++    if (it == _slotMap.end()) return NSNotFound;
++    if (it->second.kind != kNMV2ArgBufConstant) return NSNotFound;
++    return (NSUInteger)it->second.byte_offset;
++}
++
++- (uint64_t)_readHandleAtIndex:(NSUInteger)index
++                  expectedKind:(uint32_t)kind
++                      inBuffer:(id<MTLBuffer>)buf
++                      atOffset:(NSUInteger)offset {
++    if (!buf || index > UINT32_MAX) return 0ULL;
++    auto it = _slotMap.find((uint32_t)index);
++    if (it == _slotMap.end()) return 0ULL;
++    const NMV2ArgBufSlotEntry &s = it->second;
++    if (s.kind != kind || s.byte_size != 8u) return 0ULL;
++    const uint8_t *base = (const uint8_t *)[buf contents];
++    const NSUInteger len = [buf length];
++    if (!base || offset > len || (NSUInteger)s.byte_offset > len - offset ||
++        8u > len - offset - (NSUInteger)s.byte_offset) {
++        return 0ULL;
++    }
++    uint64_t word = 0ULL;
++    memcpy(&word, base + offset + s.byte_offset, sizeof(word));
++    return word;
++}
++
++- (void *)virtualAddressForBufferAtIndex:(NSUInteger)index
++                inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                atOffset:(NSUInteger)offset {
++    return (void *)(uintptr_t)[self _readHandleAtIndex:index
++                                          expectedKind:kNMV2ArgBufBuffer
++                                              inBuffer:indirectArgumentBuffer
++                                              atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForTextureAtIndex:(NSUInteger)index
++                     inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                     atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufTexture inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForSamplerAtIndex:(NSUInteger)index
++                     inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                     atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufSampler inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForRenderPipelineAtIndex:(NSUInteger)index
++                            inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                            atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForComputePipelineAtIndex:(NSUInteger)index
++                             inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                             atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForIndirectCommandBufferAtIndex:(NSUInteger)index
++                                   inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                                   atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForVisibleFunctionTableAtIndex:(NSUInteger)index
++                                  inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                                  atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForIntersectionFunctionTableAtIndex:(NSUInteger)index
++                                       inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                                       atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForPrimitiveAccelerationStructureAtIndex:(NSUInteger)index
++                                            inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                                            atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForInstanceAccelerationStructureAtIndex:(NSUInteger)index
++                                           inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                                           atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++- (uint64_t)uniqueIdentifierForDepthStencilStateAtIndex:(NSUInteger)index
++                               inIndirectArgumentBuffer:(id<MTLBuffer>)indirectArgumentBuffer
++                                               atOffset:(NSUInteger)offset {
++    return [self _readHandleAtIndex:index expectedKind:kNMV2ArgBufVft inBuffer:indirectArgumentBuffer atOffset:offset];
++}
++@end
++
+ @implementation NMV2ArgumentEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLArgumentEncoder"; }
+ 
+@@ -16911,6 +17538,15 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+     return [self _encoderWithDevice:device table:std::move(table) layoutIndex:0u];
+ }
+ 
+++ (instancetype)_encoderWithDevice:(id<MTLDevice>)device
++                        structType:(MTLStructType *)structType
++                          sizeHint:(NSUInteger)sizeHint
++                         alignHint:(NSUInteger)alignHint {
++    auto table = nm_v2_build_argbuf_table_from_struct(structType, sizeHint, alignHint);
++    if (!table) return nil;
++    return [self _encoderWithDevice:device table:std::move(table) layoutIndex:0u];
++}
++
+ - (id<MTLDevice>)device { return _device; }
+ - (NSUInteger)encodedLength { return _encodedLength; }
+ - (NSUInteger)alignment { return _alignment; }
+@@ -17103,6 +17739,15 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+     [self setIntersectionFunctionTables:intersectionFunctionTables withRange:range];
+ }
++- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState atIndex:(NSUInteger)index {
++    (void)depthStencilState;
++    [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
++}
++- (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonnull])depthStencilStates withRange:(NSRange)range {
++    for (NSUInteger i = 0; i < range.length; ++i) {
++        [self setDepthStencilState:(depthStencilStates ? depthStencilStates[i] : nil) atIndex:(range.location + i)];
++    }
++}
+ @end
+ 
+ // A new NMV2Function with the compiled IR3 and reflection of `src`, for handing out a cached compile:
+@@ -18062,6 +18707,16 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+ - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
+ @end
+ 
++// Event storage is GPU-owned after initialization. Latch both fixes together:
++// an in-flight batch must not observe a different policy in its completion.
++static bool x1e_event_order_enabled() {
++    static const bool enabled = [] {
++        const char *v = getenv("X1E_EVENT_ORDER");
++        return !(v && v[0] == '0' && v[1] == '\0');
++    }();
++    return enabled;
++}
++
+ @implementation NMV2Event
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalEvent"; }
+ - (instancetype)init {
+@@ -18104,10 +18759,11 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+     return YES;
+ }
+ - (void)_signalFromGpuOrCpu:(uint64_t)newValue {
++    // A delayed CPU completion can otherwise replace a newer CP_MEM_WRITE.
+     [_cond lock];
+     if (newValue > _signaledValue) {
+         _signaledValue = newValue;
+-        if (_eventRes.cpu_ptr) {
++        if (_eventRes.cpu_ptr && !x1e_event_order_enabled()) {
+             memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+             if (dev && _eventRes.token_id != 0) {
+@@ -18246,6 +18902,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     return v;
+ }
+ - (void)setSignaledValue:(uint64_t)value {
++    // CPU signals still publish the host and IOSurface timelines and wake listeners.
+     [self _signalFromGpuOrCpu:value];
+ }
+ - (void)_signalFromGpuOrCpu:(uint64_t)newValue {
+@@ -18254,7 +18911,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     [_cond lock];
+     if (newValue > _signaledValue) {
+         _signaledValue = newValue;
+-        if (_eventRes.cpu_ptr) {
++        if (_eventRes.cpu_ptr && !x1e_event_order_enabled()) {
+             memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+             if (dev && _eventRes.token_id != 0) {
+@@ -18919,10 +19576,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     cb->_scheduledHandlers = [[NSMutableArray alloc] init];
+     cb->_completedHandlers = [[NSMutableArray alloc] init];
+     cb->_presentedDrawables = [[NSMutableArray alloc] init];
+-    cb->_pendingEventWaits = [[NSMutableArray alloc] init];
+     cb->_pendingEventSignals = [[NSMutableArray alloc] init];
+-    cb->_segments = [[NSMutableArray alloc] init];
+-    cb->_curBatchShadowSyncs = [[NSMutableArray alloc] init];
+     cb->_retainedObjects = [[NSMutableArray alloc] init];
+     cb->_waitCond = [[NSCondition alloc] init];
+     cb->_directWaitState.store(0u, std::memory_order_relaxed);
+@@ -19459,6 +20113,7 @@ __attribute__((constructor)) static void x1e_ca_triple_buffer_init(void) {
+             seg->_deferredUboCopies = _curBatchDeferredUboCopies;
+             _curBatchDeferredUboCopies = nil;
+         }
++        if (!_segments) _segments = [[NSMutableArray alloc] init];
+         [_segments addObject:seg];
+         _batch = fresh;
+         // A later GPU batch segment writing new slices into the same arena chunk must
+@@ -19698,6 +20353,7 @@ __attribute__((constructor)) static void x1e_ca_triple_buffer_init(void) {
+                     found = [[NMV2ShadowSyncEntry alloc] init];
+                     found->_root = a.shadowRoot;
+                     found->_accessFlags = newFlag;
++                    if (!_curBatchShadowSyncs) _curBatchShadowSyncs = [[NSMutableArray alloc] init];
+                     [_curBatchShadowSyncs addObject:found];
+                 } else {
+                     found->_accessFlags |= newFlag;
+@@ -20184,6 +20840,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+     NMV2_LOCK(self) {
++        if (!_segments) _segments = [[NSMutableArray alloc] init];
+         [_segments addObject:seg];
+         for (NMV2IoSurfaceShadowRoot *sr in readShadowRoots) {
+             if (sr) [_retainedObjects addObject:sr];
+@@ -20231,11 +20888,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+     if (signaledInSelf) {
+-        // #237.4 + D2-P0.3: CP_WAIT_REG_MEM(WRITE_GE) is a 32-bit hardware compare on A740.
+-        // Only enable gpuPoll=1 when BOTH the waited value AND the latest signaled value fit in 32 bits
+-        // and sit in the current unsealed GPU batch.
+-        const uint32_t gpuPoll = (latestInCurrentBatch && ev->_eventRes.token_id != 0 &&
+-                                  value <= UINT32_MAX && latestSignaledVal <= UINT32_MAX) ? 1u : 0u;
++        // The preceding signal already orders this wait. Still enqueue WAIT_FENCE
++        // for its barrier and CP_WAIT_FOR_ME, without a 32-bit memory poll.
++        // The opt-out restores the original current-batch and width checks.
++        const uint32_t gpuPoll = (!x1e_event_order_enabled() && latestInCurrentBatch &&
++                                  ev->_eventRes.token_id != 0 && value <= UINT32_MAX &&
++                                  latestSignaledVal <= UINT32_MAX) ? 1u : 0u;
+         const int32_t rc = nm_v2_batch_wait_event(
+             _batch, ev->_eventRes.token_id, ev->_eventRes.token_generation,
+             ev->_eventRes.token_kind, ev->_eventRes.token_flags, 0ULL, value, gpuPoll);
+@@ -20268,6 +20926,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         wseg->_waitEvent = ev;
+         wseg->_waitValue = value;
+         NMV2_LOCK(self) {
++            if (!_segments) _segments = [[NSMutableArray alloc] init];
+             [_segments addObject:wseg];
+             [_retainedObjects addObject:ev];
+             _hasEventWaits = YES;
+@@ -20299,6 +20958,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         NMV2PendingEventOp *op = [[NMV2PendingEventOp alloc] init];
+         op->_event = ev;
+         op->_value = value;
++        if (!_pendingEventWaits) _pendingEventWaits = [[NSMutableArray alloc] init];
+         [_pendingEventWaits addObject:op];
+         [_retainedObjects addObject:ev];
+         _hasEventWaits = YES;
+@@ -21346,7 +22006,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                         return;
+                     }
+                 }
+-                const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++                const int32_t wrc = x1e_surface::wait(
++                    &self->_surfaceWait, self->_deviceState == st && self->_fenceValue == submittedFence,
++                    remainingWaitNs(), [&](uint64_t budget) {
++                        return nm_v2_wait_fence(st->_dev, submittedFence, budget);
++                    });
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                     ? NM_V2_ERR_TIMEOUT
+@@ -30533,6 +31197,7 @@ static inline Class nm_v2_device_superclass(void) {
+         if (st->_pipelineCache.count > 0u) {
+             dropPipelines = st->_pipelineCache;
+             st->_pipelineCache = [[NSMutableDictionary alloc] init];
++            [st->_pipelineOrder removeAllObjects];
+         }
+         if (st->_stitchedLibCache.count > 0u) {
+             dropStitched = st->_stitchedLibCache;
+@@ -32942,6 +33607,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+     lib->_metallibData = compactData;
+     lib->_functions = [[NSMutableDictionary alloc] initWithCapacity:count];
+     for (uint32_t i = 0; i < count; ++i) {
++        if (!funcs[i].name || !funcs[i].name[0]) continue;
+         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
+         if (!fnName || fnName.length == 0) continue;
+         NMV2Function *fn = [[NMV2Function alloc] init];
+@@ -34833,7 +35499,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     }
+     NSString *cacheKey = [NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
+     NMV2_LOCK(st) {
+-        id cached = st->_pipelineCache[cacheKey];
++        id cached = nm_v2_find_pipeline_locked(st, cacheKey);
+         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
+             return (id<MTLComputePipelineState>)cached;
+         }
+@@ -34945,16 +35611,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
+     pso->_isTpgSpecialized = hasLocalOverride;
+     pso->_globalAddrBufMask = globalAddrBufferMask;
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+-    NMV2_LOCK(st) {
+-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+-            dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+-        }
+-        st->_pipelineCache[cacheKey] = pso;
+-    }
+-    dropPipelines = nil;
+-    return pso;
++    return nm_v2_publish_pipeline(st, cacheKey, pso);
+ }
+ 
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+@@ -35529,7 +36186,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     }
+     NSString *cacheKey = [NSString stringWithFormat:@"gr:%@", nm_v2_hex16(cacheDigest)];
+     NMV2_LOCK(st) {
+-        id cached = st->_pipelineCache[cacheKey];
++        id cached = nm_v2_find_pipeline_locked(st, cacheKey);
+         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
+             return (id<MTLRenderPipelineState>)cached;
+         }
+@@ -35895,16 +36552,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             }
+         }
+     }
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+-    NMV2_LOCK(st) {
+-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+-            dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+-        }
+-        st->_pipelineCache[cacheKey] = pso;
+-    }
+-    dropPipelines = nil;
+-    return pso;
++    return nm_v2_publish_pipeline(st, cacheKey, pso);
+ }
+ 
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+@@ -36181,6 +36829,25 @@ static void nm_v2_fill_base_limits(id device);
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
+ }
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding {
++    if (!bufferBinding) return nil;
++    MTLStructType *st = [bufferBinding bufferStructType];
++    if (!st) return nil;
++    return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self
++                                        structType:st
++                                          sizeHint:[bufferBinding bufferDataSize]
++                                         alignHint:[bufferBinding bufferAlignment]];
++}
++- (id<MTLArgumentEncoder>)newIndirectArgumentEncoderWithLayout:(id)layout {
++    if (![layout isKindOfClass:[NMV2IndirectArgumentBufferLayout class]]) return nil;
++    NMV2IndirectArgumentBufferLayout *l = (NMV2IndirectArgumentBufferLayout *)layout;
++    return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self
++                                             table:l->_table
++                                       layoutIndex:l->_layoutIndex];
++}
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithLayout:(id)layout {
++    return [self newIndirectArgumentEncoderWithLayout:layout];
++}
+ // No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                        maxCommandCount:(NSUInteger)maxCount
+@@ -36203,8 +36870,11 @@ static void nm_v2_fill_base_limits(id device);
+     return nil;
+ }
+ - (id)newIndirectArgumentBufferLayoutWithStructType:(id)structType {
+-    (void)structType;
+-    return nil;
++    if (![structType isKindOfClass:[MTLStructType class]]) return nil;
++    return [NMV2IndirectArgumentBufferLayout _layoutWithDevice:(id<MTLDevice>)self
++                                                    structType:(MTLStructType *)structType
++                                                      sizeHint:0u
++                                                     alignHint:0u];
+ }
+ - (id)newIntersectionFunctionTableWithDescriptor:(id)descriptor {
+     (void)descriptor;

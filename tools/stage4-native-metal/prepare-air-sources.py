@@ -148,7 +148,33 @@ NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *blob,
     return replace_once(text, anchor, anchor + addition)
 
 
+def dynamic_threadgroup_source(text):
+    # Keep the fixed stride for ordinary kernels. Only a scoped specialization
+    # supplies a layout, and AIR must account for its own static allocations.
+    member = "    std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;"
+    text = replace_once(text, member, member + "\n    std::vector<uint32_t> dyn_tg_indices_;")
+    push = "                        dyn_tg_base_lcs_.push_back(base_lc);"
+    text = replace_once(text, push, push + "\n                        dyn_tg_indices_.push_back(arg.location_index);")
+    fallback = "        const uint64_t extra_bytes = (dyn_count - 1ULL) * 4096ULL;"
+    text = replace_once(text, fallback, """        if (auto *request = x1e_tg::current(); request && entry_.stage == AirStage::Compute) {
+            uint32_t offsets[x1e_tg::slots]{}, total = 0;
+            if (dyn_count > x1e_tg::slots || dyn_tg_indices_.size() != dyn_count ||
+                !x1e_tg::pack(request->layout, static_shared, dyn_tg_indices_.data(),
+                              static_cast<uint32_t>(dyn_count), offsets, total)) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "invalid dynamic threadgroup layout");
+            }
+            for (size_t i = 0; i < dyn_count; ++i)
+                dyn_tg_base_lcs_[i]->value[0].u32 = offsets[i];
+            b_.shader->info.shared_size = total;
+            request->applied = true;
+            return true;
+        }
+""" + fallback)
+    return '#include "../X1EThreadgroup.hpp"\n' + text
+
+
 def lowering_source(text):
+    text = dynamic_threadgroup_source(text)
     text = replace_once(text, "            AirArgMeta arg = raw_arg;", """            const bool dynamic = raw_arg.fc_pred_global_val_id != UINT32_MAX ||
                                  raw_arg.location_index_global_val_id != UINT32_MAX ||
                                  raw_arg.array_length_global_val_id != UINT32_MAX;
