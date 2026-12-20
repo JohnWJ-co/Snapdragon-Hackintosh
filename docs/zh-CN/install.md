@@ -32,13 +32,13 @@
 | 项目 | 要求 |
 | --- | --- |
 | 笔记本 | 联想 Yoga Slim 7x Gen 9（型号 **83ED**，国内名 YOGA Air 14s 骁龙版），X1E-78-100。目前只验证过 32 GB 内存版本 |
-| 存储 | NVMe 上至少 **100 GB** 未分配空间给 macOS，Linux 侧另需约 **60 GB** 存放构建产物 |
+| 存储 | NVMe 上至少 **100 GB** 未分配空间给 macOS（仅够最小验证，日常装软件建议 **≥ 200 GB**），Linux 侧另需约 **60 GB** 存放构建产物 |
 | Mac | 一台 Apple 芯片 Mac：制作系统盘（第 4.2 步）必须用到，之后还用来编译 GPU Metal 插件、音频 HAL 插件和视频守护进程 |
 | 可选 | 一个 USB-C 有线网卡（方便调试） |
 
 ### 软件
 
-- Yoga 上保留 **Windows 11**，另装一个 **aarch64 Linux**（Arch / Omarchy、Ubuntu、Fedora 都可以），用 Limine、systemd-boot 或 GRUB 引导。之后所有命令都在这个 Linux 里执行。
+- Yoga 上保留 **Windows 11**，另装一个 **aarch64 Linux**（Arch / Omarchy、Ubuntu、Fedora 都可以），用 Limine、systemd-boot 或 GRUB 引导。之后所有命令都在这个 Linux 里执行。如果不想在 Yoga 本机划出第三个 Linux 分区，也可以仅保留 Windows 11 + macOS，在另一台 Linux / WSL2 主机上完成编译，再通过 Ubuntu Live U 盘部署到 ESP。
 - Linux 软件包：`git`、`clang`、`lld`、`llvm`、`python3`、`make`、`patch`、`gptfdisk`（提供 `sgdisk`）、`efibootmgr`、`rsync`，以及 `uuid` 开发头文件。
 - `/lib/firmware` 中需要有本机固件（项目只在本地读取，不会分发）：
   - `qcom/gen70500_gmu.bin`、`qcom/gen70500_sqe.fw`（GPU，来自 linux-firmware）
@@ -228,8 +228,13 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 `26C60-control` 对照组使用步骤 4.1 的输入。将 `profile` 改为该值，重新生成配套信任缓存并构建。各组产物分别位于 `build/xnu-x1e/<profile>/efi/`。部署前按步骤 2 备份，在步骤 7 用 `sudo tools/deploy-esp.sh --kc-profile 26C60` 选择实验组。回退时从 Linux 用默认命令部署已备好的 `legacy` 套件。首次上机曾意外复位，详见[实测记录](benchmarks.md)。
 
-- **电池**。充电上限需将 `tools/macos/x1e-smc-boot.sh` 放到 `/usr/local/libexec/`，配套的 `com.x1e.smc-enable.plist` 放到 `/Library/LaunchDaemons/`，两者归 `root:wheel`。重启后检查 `system_profiler SPPowerDataType`。`x1e-powerlog.sh` 提供 `status`、`enable`、`disable`、`guard 300 60`，用于可选的历史记录和 CPU 监测。
-- **摄像头**。在所选启动项追加 `x1e-camera=3`。用 `bash tools/stage5-camera/build-macos.sh` 构建本地预览，`bash tools/stage5-camera/cmio/build.sh` 构建扩展和安装器。系统相机需另行签名并在系统设置中批准。实测用的是开发签名环境，默认设置下的激活待验。
+- **电池**。充电上限需将 `tools/macos/x1e-smc-boot.sh` 放到 `/usr/local/libexec/`，配套的 `com.x1e.smc-enable.plist` 放到 `/Library/LaunchDaemons/`，两者归 `root:wheel`。重启后检查 `system_profiler SPPowerDataType`。如需命令行读写限充阈值，可在 Yoga 上编译 `clang -O2 -arch arm64 -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` 并做 ad-hoc 签名。`x1e-powerlog.sh` 提供 `status`、`enable`、`disable`、`guard 300 60`，用于可选的历史记录和 CPU 监测。
+- **摄像头**。在所选启动项追加 `x1e-camera=3`。用 `bash tools/stage5-camera/build-macos.sh` 构建本地预览，`bash tools/stage5-camera/cmio/build.sh` 构建扩展和安装器。若没有 Apple 付费开发者签名环境，已在两台 83ED（`26C60`）实测可行的免开发者账号激活流程如下：
+  1. 在 `unixnu.toml` 保留原默认项（`lp-sip0=2050`）不变，另增一条非默认临时维护项，仅将 `lp-sip0=2050` 改为 `lp-sip0=2051`（放开 `CSR_ALLOW_UNTRUSTED_KEXTS` 单个 bit，使 `sysextd` 放行 ad-hoc 签名，无需开启 `systemextensionsctl developer on`）。
+  2. 为避免系统相机激活后 `WindowServer` 渲染隐私指示灯（`CASecureIndicatorLayer`）因缺少 `ExclaveOS` 资产而崩溃，挂载 `/System/Volumes/Preboot` 可写并补建软链接指向系统自带原版框架（重启后 `Preboot` 自动恢复只读，不修改任何 Apple 二进制）：
+     `sudo ln -s /System/Library/PrivateFrameworks/SILManagerAssets.framework /System/Volumes/Preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library/PrivateFrameworks/SILManagerAssets.framework`（先 `mkdir -p` 创建父目录）。
+  3. 手动从临时 `lp-sip0=2051` 入口启动一次，运行 `"/Applications/X1E Camera Extension.app/Contents/MacOS/X1ECameraInstaller"`，并在「系统设置 → 通用 → 登录项与扩展 → 相机扩展」启用 **X1E Camera**。
+  4. 重启切回未修改的默认项（`lp-sip0=2050`），`systemextensionsctl list` 仍自动保持 `[activated enabled]` 并枚举 `X1E FaceTime HD Camera`，无永久性 SIP 降级。
 - **NPU 实验**。两种 26C60 配置都包含 CDSP 驱动。在带 Hexagon 后端的 Linux LLVM 环境和 arm64 Mac 上分别运行 `bash tools/cdsp-npu/build.sh`，产物位于 `build/cdsp-npu/`。运行时另需本机 CDSP 固件、DSP 模块、RPC 库及签名的 `x1e-aned`。`ane_system/install-aned.sh` 会切换系统服务，配套回退脚本为 `rollback-aned.sh`。 [**Hexagon NPU 编译、部署与复测**](npu.md)
 
 <a id="dynamic-island"></a>
@@ -371,7 +376,10 @@ sudo tools/deploy-esp.sh
 
 | 项目 | 做法 |
 | --- | --- |
-| **APFS 扩容** | 在启动参数里临时加上 `x1e-apfs-grow=1`，启动一次，容器就会扩满整个分区 |
+| **APFS 扩容** | 在启动参数里临时加上 `x1e-apfs-grow=1`，启动一次，容器就会扩满整个分区；**扩容完成后务必从 `unixnu.toml` 移除该参数** |
+| **启动参数长度限制** | 仅限 ASCII，有效长度 **≤ 1,023 字节**（XNU `BOOT_LINE_LENGTH` = 1,024；`macos-dp` 已占 1,009 字节，仅剩 14 字节）。追加 `x1e-camera=3`、`x1e-apfs-grow=1` 等参数前先运行 `python3 tools/check-bootargs-len.py` |
+| **关闭系统自动更新** | 避免 macOS 自动升级破坏已配套的 `26C60` 信任缓存与驱动基线：将 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中 `AutomaticDownload`、`AutomaticallyInstallMacOSUpdates`、`ConfigDataInstall`、`CriticalUpdateInstall` 设为 `0` |
+| **新盘必查配置（自制盘防踩坑）** | 若按第 4.2 步自制全新系统盘，核对：① launchd 已禁用 `com.apple.watchdogd`（漏配会在开机 ~90 秒触发 `watchdogd exited` panic）；② `/Library/Preferences/com.apple.windowserver.plist` 与 `.GlobalPreferences.plist` 已设 `CAEnableFramebufferCompression=0`、`CAEnableIOSurfaceCompression=0`、`CAEnableDeepFramebuffer=0`（防黑屏仅见鼠标）；③ 已安装并签名 `x1e-absentd` |
 | **GPU 加速** | 在 Mac（Apple Silicon 或 Intel `x86_64`）上先运行一次 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh`（拉取 NativeMetal `f884d7e` 与 Mesa `85fda3b`，打上 `v59` 补丁并编译 Mesa），再运行 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` 生成 `NativeAdrenoMetalV2.bundle`，再运行 `TARGET=user@<Yoga 的 IP> tools/macos/install-native-metal.sh` 安装 |
 | **外接显示器 / 触控屏** | 在 Mac 上执行 `clang -O2 -arch arm64 -o x1e-dp0d tools/stage1-kc/native-display/x1e-dp0d.c`，把 `x1e-dp0d` 和 `x1e-display-ready.sh` 复制到 Yoga 的 `/usr/local/libexec/`，把 `org.x1e.dp0.plist`、`org.x1e.display-ready.plist` 复制到 `/Library/LaunchDaemons/`（属主 `root:wheel`），再从启动菜单选 `macOS 27 (90 Hz, native GPU, USB-C displays)`。3 个 USB-C 口都能接 DP 显示器，带触控的显示器一根线即可 |
 | **Wi-Fi** | 在 Yoga 的终端执行 `sysctl -b debug.x1e_wifi_install > /tmp/i.sh && sudo sh /tmp/i.sh`，然后在菜单栏选择网络 |
@@ -386,6 +394,9 @@ sudo tools/deploy-esp.sh
 - **16 GiB 内存版 83ED 布局（[社区实测 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)）**。社区实测表明 16 GiB 版 Yoga Slim 7x（83ED）的 `dram-base` 同为 `0x880000000`，仅物理 DRAM 区间为 `0x800000000 .. 0xC00000000`（32 GiB 为 `0x800000000 .. 0x1000000000`）；移植时需按实际容量调整窗口终点并在真机验证。
 - **其他机型（[移植讨论 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下运行 `python3 tools/board-info.py` 读取板型、CPU 拓扑、NVMe 控制器和内屏模式。当前 ADT 固定为 83ED 的 12 核三簇和 32 GiB DRAM 布局，X1P-42-100 与 16 GiB 机型适配欢迎在 #7 汇总。
 
+- **冷启动后时钟停在 `2026-12-02` 无法同步（实测）**。`ArmDTPlatform` 在无硬件 RTC 读回时以 `2026-12-02` 作为开机底值，联网后由 `timed` 通过 NTP 校回。若本机代理工具开启了 **TUN + Fake-IP** 模式，需对 UDP 123 配置直连（`DST-PORT,123,DIRECT`）并在 `fake-ip-filter` 中排除 `time.apple.com`、`time.asia.apple.com`、`time.euro.apple.com` 与 `time*.g.aaplimg.com`，否则 `timed` 会因 Fake-IP 超时无法校时。
+- **「系统设置 → 用户与群组」修改登录密码报 `5103`（实测）**。由于缺少 Apple SEP，`SecureToken` 不可用，属于当前架构限制而非装机损坏。
+- **已知预期现象（勿误判为故障）**。冷启动 Wi-Fi 自动关联约需 90–100 秒；开机偶发一次 `locationd` 报告（系统自动拉起）与日志里的 `MTLAssetUpgraderD` / `akd BAA failed` 均属已知背景噪声，不影响日常使用。
 - **macOS 卡住或黑屏**：长按电源键关机，再开机就会按原来的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次启动的内核日志**：macOS 的驱动会把日志写到 iSC 分区尾部的 512 KiB 环形缓冲区。回到 Linux 后执行：
 

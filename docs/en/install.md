@@ -32,13 +32,13 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
 | Item | Requirement |
 | --- | --- |
 | Laptop | Lenovo Yoga Slim 7x Gen 9 (type **83ED**; sold in China as YOGA Air 14s Snapdragon), X1E-78-100. Only the 32 GB model has been tested |
-| Storage | At least **100 GB** of unallocated NVMe space for macOS, plus about **60 GB** on the Linux side for build output |
+| Storage | At least **100 GB** of unallocated NVMe space for macOS (minimum for bring-up; **≥ 200 GB** recommended for daily use with apps), plus about **60 GB** on the Linux side for build output |
 | Mac | An Apple Silicon Mac. It is required to make the system disk (step 4.2) and later builds the GPU Metal plugin, the audio HAL plugin and the video daemon |
 | Optional | A USB-C Ethernet adapter (handy for debugging) |
 
 ### Software
 
-- Keep **Windows 11** on the Yoga and install an **aarch64 Linux** alongside it (Arch / Omarchy, Ubuntu and Fedora all work), booted by Limine, systemd-boot or GRUB. Every command below runs in that Linux.
+- Keep **Windows 11** on the Yoga and install an **aarch64 Linux** alongside it (Arch / Omarchy, Ubuntu and Fedora all work), booted by Limine, systemd-boot or GRUB. Every command below runs in that Linux. Alternatively, to avoid a third partition on the Yoga, keep only Windows 11 + macOS on the laptop, build on a separate Linux / WSL2 machine, and deploy to the ESP from an Ubuntu Live USB.
 - Linux packages: `git`, `clang`, `lld`, `llvm`, `python3`, `make`, `patch`, `gptfdisk` (for `sgdisk`), `efibootmgr`, `rsync`, plus the `uuid` development headers.
 - Your machine's firmware in `/lib/firmware` (read locally, never redistributed):
   - `qcom/gen70500_gmu.bin`, `qcom/gen70500_sqe.fw` (GPU, from linux-firmware)
@@ -240,8 +240,13 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 For the control, set `profile` to `26C60-control` and repeat both commands with the input from step 4.1. Each profile writes to `build/xnu-x1e/<profile>/efi/`. Back up as in step 2 and use `sudo tools/deploy-esp.sh --kc-profile 26C60` in step 7 to select the experimental build. To roll back, boot Linux and use the default command with a prepared `legacy` build. The first hardware boot had an unexpected reset. See [measurements](benchmarks.md).
 
-- **Battery**. For charge limits, place `tools/macos/x1e-smc-boot.sh` in `/usr/local/libexec/` and `com.x1e.smc-enable.plist` in `/Library/LaunchDaemons/`, both owned by `root:wheel`. After reboot check `system_profiler SPPowerDataType`. For optional battery history and CPU monitoring, `x1e-powerlog.sh` supports `status`, `enable`, `disable` and `guard 300 60`.
-- **Camera**. Append `x1e-camera=3` to the chosen boot entry. Run `bash tools/stage5-camera/build-macos.sh` for local preview and `bash tools/stage5-camera/cmio/build.sh` for the extension and installer. System camera access requires signing and approval in System Settings. Hardware measurements used a development signing environment. Activation under default settings remains unverified.
+- **Battery**. For charge limits, place `tools/macos/x1e-smc-boot.sh` in `/usr/local/libexec/` and `com.x1e.smc-enable.plist` in `/Library/LaunchDaemons/`, both owned by `root:wheel`. After reboot check `system_profiler SPPowerDataType`. To query or adjust charge thresholds from the CLI, compile and ad-hoc sign `clang -O2 -arch arm64 -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` on the Yoga. For optional battery history and CPU monitoring, `x1e-powerlog.sh` supports `status`, `enable`, `disable` and `guard 300 60`.
+- **Camera**. Append `x1e-camera=3` to the chosen boot entry. Run `bash tools/stage5-camera/build-macos.sh` for local preview and `bash tools/stage5-camera/cmio/build.sh` for the extension and installer. Without a paid Apple Developer signing certificate, the following ad-hoc activation flow has been measured on two Yoga 83ED (`26C60`) units:
+  1. Keep your default `unixnu.toml` entry (`lp-sip0=2050`) untouched and add a non-default maintenance entry changing only `lp-sip0=2050` to `lp-sip0=2051` (sets `CSR_ALLOW_UNTRUSTED_KEXTS`, allowing `sysextd` to accept ad-hoc signing without enabling `systemextensionsctl developer on`).
+  2. To prevent `WindowServer` from aborting in `CASecureIndicatorLayer` when rendering the privacy indicator without an `ExclaveOS` cryptex, mount `/System/Volumes/Preboot` read-write and symlink the stock system framework (no Apple binaries modified; `Preboot` remounts read-only automatically on reboot):
+     `sudo ln -s /System/Library/PrivateFrameworks/SILManagerAssets.framework /System/Volumes/Preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library/PrivateFrameworks/SILManagerAssets.framework` (create parent directories with `mkdir -p` first).
+  3. Boot the temporary `lp-sip0=2051` entry once, run `"/Applications/X1E Camera Extension.app/Contents/MacOS/X1ECameraInstaller"`, and enable **X1E Camera** in System Settings → General → Login Items & Extensions → Camera Extensions.
+  4. Reboot back into the unchanged default `lp-sip0=2050` entry: `systemextensionsctl list` retains `[activated enabled]` and enumerates `X1E FaceTime HD Camera`, with zero permanent SIP downgrade.
 - **NPU experiments**. Both 26C60 profiles include the CDSP driver. Run `bash tools/cdsp-npu/build.sh` on Linux with Hexagon LLVM and on an arm64 Mac for the respective components in `build/cdsp-npu/`. Runtime requires local CDSP firmware, the DSP module, the RPC library and a signed `x1e-aned`. `ane_system/install-aned.sh` switches system services and `rollback-aned.sh` reverts the switch. [**Build, deploy and benchmark the Hexagon NPU**](npu.md)
 
 <a id="dynamic-island"></a>
@@ -394,7 +399,10 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 
 | Item | How |
 | --- | --- |
-| **Grow APFS** | Add `x1e-apfs-grow=1` to the boot args for one boot; the container grows to fill the partition |
+| **Grow APFS** | Add `x1e-apfs-grow=1` to the boot args for one boot; the container grows to fill the partition. **Remove `x1e-apfs-grow=1` from `unixnu.toml` immediately afterward** |
+| **Boot-args length limit** | ASCII only, **≤ 1,023 usable bytes** (XNU `BOOT_LINE_LENGTH` = 1,024; `macos-dp` uses 1,009 bytes, leaving 14 bytes). Run `python3 tools/check-bootargs-len.py` before appending flags such as `x1e-camera=3` or `x1e-apfs-grow=1` |
+| **Disable macOS auto-updates** | To prevent an OS update from breaking your matched `26C60` trustcache and drivers, set `AutomaticDownload`, `AutomaticallyInstallMacOSUpdates`, `ConfigDataInstall`, and `CriticalUpdateInstall` to `0` in `/Library/Preferences/com.apple.SoftwareUpdate.plist` |
+| **Fresh Data-volume checks** | When building a fresh disk via step 4.2, verify: (1) `com.apple.watchdogd` is disabled in launchd (missing this causes a `watchdogd exited` panic ~90 s after boot); (2) `CAEnableFramebufferCompression=0`, `CAEnableIOSurfaceCompression=0`, and `CAEnableDeepFramebuffer=0` are set in `/Library/Preferences/com.apple.windowserver.plist` and `.GlobalPreferences.plist` (avoids black screen with cursor only); (3) `x1e-absentd` is installed and signed |
 | **GPU acceleration** | On a Mac (Apple Silicon or Intel `x86_64`), run `MAC_HOST=<your Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh` once (fetches NativeMetal `f884d7e` and Mesa `85fda3b`, applies the `v59` patches and builds Mesa), then `MAC_HOST=<your Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` to build `NativeAdrenoMetalV2.bundle`, then install it with `TARGET=user@<Yoga IP> tools/macos/install-native-metal.sh` |
 | **External displays / touch monitors** | On a Mac, run `clang -O2 -arch arm64 -o x1e-dp0d tools/stage1-kc/native-display/x1e-dp0d.c`. Copy `x1e-dp0d` and `x1e-display-ready.sh` to `/usr/local/libexec/` on the Yoga and `org.x1e.dp0.plist` and `org.x1e.display-ready.plist` to `/Library/LaunchDaemons/` (owner `root:wheel`), then pick `macOS 27 (90 Hz, native GPU, USB-C displays)` in the boot menu. All 3 USB-C ports drive DP monitors; a touch monitor needs just one cable |
 | **Wi-Fi** | In Terminal on the Yoga: `sysctl -b debug.x1e_wifi_install > /tmp/i.sh && sudo sh /tmp/i.sh`, then pick a network from the menu bar |
@@ -409,6 +417,9 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 - **16 GiB 83ED memory layout ([community measurement #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9))**. Community measurement on a 16 GiB Yoga Slim 7x (83ED) shows the same `dram-base` (`0x880000000`) with physical DRAM spanning `0x800000000 .. 0xC00000000` (vs `0x800000000 .. 0x1000000000` on 32 GiB). Adjust the upper window bound accordingly and verify on hardware.
 - **Other boards ([porting discussion #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7))**. Run `python3 tools/board-info.py` on Linux for board, CPU topology, NVMe controller and panel modes. The current ADT assumes the 12 cores, three clusters and 32 GiB DRAM layout of the 83ED; X1P-42-100 and 16 GiB porting reports are tracked in #7.
 
+- **Clock stays at `2026-12-02` after cold boot (measured)**. Without hardware RTC readback, `ArmDTPlatform` boots with a `2026-12-02` floor until `timed` syncs via NTP. If a local proxy runs in **TUN + Fake-IP** mode, bypass UDP 123 (`DST-PORT,123,DIRECT`) and add `time.apple.com`, `time.asia.apple.com`, `time.euro.apple.com`, and `time*.g.aaplimg.com` to `fake-ip-filter`; otherwise NTP times out on Fake-IP addresses.
+- **Changing the login password in System Settings fails with error `5103` (measured)**. Without an Apple SEP, `SecureToken` is unavailable; this is a known platform limitation rather than a broken install.
+- **Expected non-fatal boot behavior**. Cold-boot Wi-Fi auto-join takes ~90–100 s; an occasional `locationd` boot crash report (automatically restarted) and `MTLAssetUpgraderD` / `akd BAA failed` log entries are benign.
 - **macOS hangs or the screen stays black**: hold the power button to switch off. The next power-on follows your normal BootOrder back to Windows or Linux.
 - **Read the kernel log from the last boot**: the macOS drivers write their log into a 512 KiB ring at the end of the iSC partition. From Linux:
 
