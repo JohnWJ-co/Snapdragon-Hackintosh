@@ -13,16 +13,33 @@ The compiler and command emission changes are adapted from [UniXNU/NativeMetal #
 
 See [LICENSE.NativeMetal](../../LICENSE.NativeMetal) for the upstream backport terms. The bundle carries the same notice in its Resources directory.
 
+## Threadgroup layouts and blit readback
+
+The frontend keeps the fixed stride for layouts that fit. For multi-slot kernels that exceed the 4 KiB stride or waste too much space on padding, it specializes a pipeline for the active lengths in declaration order. The total allocation still has a 32 KiB limit. The layout is included in the specialization key. The compiler and frontend share a scoped request only during synchronous compilation.
+
+On the A740 path, a segment with a blit now publishes resolve and UCHE writes before its fence. The packet probe checks both fast-sync settings, a split after the copy, a preceding barrier and an A750 control.
+
 ## Running
 
-After a normal bundle build, copy this probes directory to the Apple Silicon builder and run the following there.
+After a normal bundle build, run these commands from the repository root on the Apple Silicon builder. If the repository is on another machine, copy the complete tools/stage4-native-metal directory first so the sibling probes and header are present.
 
 ```sh
+cd tools/stage4-native-metal/probes/native-metal
 bash run.sh "$HOME/x1e-native-metal"
 ```
 
 The test script links against the actual arm64e AIR and PM4 objects in the build directory. It exercises synthetic VFX modules, 365- and 1024-byte names, Tier-2 descriptor bounds, runtime and constant FP16 division, a null texture descriptor and graphics descriptor restoration across an IB split. The fence and pipeline-cache host tests run under AddressSanitizer and UndefinedBehaviorSanitizer with both the default and opt-out settings.
 
-These checks do not submit GPU work. Run the separate pixel regression and performance suite on the target machine. Rebuild with `X1E_PHOTOS_XR=1` for the optional Photos compatibility configuration.
+The host checks above do not submit GPU work. To exercise Metal, compile and run the separate probe on the target machine with the updated bundle loaded. From the same directory, run the following commands.
+
+```sh
+work=$(mktemp -d)
+xcrun clang++ -O2 -std=c++17 -fobjc-arc ../threadgroup_memory.mm -framework Metal -framework Foundation -o "$work/tg"
+"$work/tg"
+```
+
+The probe validates six dispatches, including swapped allocation lengths, the 32 KiB boundary and a return to the ordinary layout.
+
+Run the separate pixel regression and performance suite on the target machine. Rebuild with `X1E_PHOTOS_XR=1` for the optional Photos compatibility configuration.
 
 For isolated comparisons, each switch is read by a newly launched process. Set `X1E_FENCE_COALESCE=0` to wait separately on the same GPU fence, `X1E_PSO_LRU=0` for whole-cache eviction, `X1E_EVENT_ORDER=0` for the previous event behavior, or `NM_AIR_NO_WIDEN_F16_DIV=1` for native FP16 division. The last option uses a different compiler cache revision.
