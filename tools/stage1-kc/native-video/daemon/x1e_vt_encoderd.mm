@@ -46,6 +46,7 @@
 #include "../X1EVideoParavirtAbi.h"
 #include "HevcMultiTileDpbRewriter.h"
 #include "X1EEmitWindow.h"
+#include "X1EVpu33Limits.h"
 
 namespace {
 
@@ -1923,8 +1924,7 @@ public:
         const bool isTileHw = (tileCfg.mode == 6 && isHighPerfScreenTile());
         const bool isGenHw  = (tileCfg.mode != 0 && (codec == cc("hvc1") || codec == cc("avc1")));
         if (isTileHw || isGenHw) {
-            const bool hwSizeOk = !(width < 128u || width > 4096u || height < 128u || height > 2176u ||
-                                    (width & 1u) || (height & 1u));
+            const bool hwSizeOk = x1e_video::isVpu33HwSizeOk(width, height);
             const bool hwProfOk = hwSizeOk && vpuProfileSupported(
                 codec, props[@"ProfileLevel"], props[@"OutputBitDepth"], isTileHw);
             bool allOk = hwProfOk;
@@ -2000,6 +2000,11 @@ public:
                 if (!hwProfOk) return kVtUnsupported;
                 logMsg("VPU33 HW open failed for mode=7");
                 return kVtMalfunction;
+            }
+            if (!hwSizeOk && x1e_video::exceedsVpu33MaxSize(width, height)) {
+                logMsg("VPU33 HW reject oversize (cid=%u %s %ux%u)",
+                       clientId, ccStr(codec).c_str(), width, height);
+                return kVtParameter;
             }
             if (isTileHw) {
                 logMsg("VPU33 HW unavailable/busy for mode=6 (cid=%u %ux%u), falling back to Mode 5 SW 4-tile",
@@ -2183,6 +2188,14 @@ public:
             uint32_t w = be32(vdi.value);
             uint32_t ht = be32(vdi.value + 4);
             if (w < 16 || ht < 16 || w > 8192 || ht > 8192) {
+                sendReply(h.type, h.request, kVtParameter);
+                return;
+            }
+            const TileModeConfig cfgNow = readTileModePref();
+            if (x1e_video::shouldFastFailOversize(cfgNow.mode, codec, w, ht)) {
+                logMsg("esta reject oversize cid=%u pid=%d %s %ux%u (VPU33 max %ux%u)",
+                       clientId, pid, ccStr(codec).c_str(), w, ht,
+                       x1e_video::kVpu33MaxWidth, x1e_video::kVpu33MaxHeight);
                 sendReply(h.type, h.request, kVtParameter);
                 return;
             }
