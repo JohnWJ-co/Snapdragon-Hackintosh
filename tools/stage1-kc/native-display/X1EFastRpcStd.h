@@ -332,7 +332,7 @@ static int setupSmmuAndDma()
         slots[s] = slot;
     }
 
-    mmioWr32(smmu, 0x78u, 0xFFFFFFFFu); // TLBIALLNSNH
+    mmioWr32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
     mmioWr32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
     for (int i = 0; i < 1000 && (mmioRd32(smmu, 0x74u) & 1u); ++i) IODelay(1);
 

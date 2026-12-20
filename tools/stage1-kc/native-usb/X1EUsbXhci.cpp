@@ -537,8 +537,8 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
         routed++;
     }
 
-    // Global TLB invalidate after SMR/S2CR updates (ARM SMMUv2 GR0: 0x78=TLBIALLNSNH, 0x70=TLBGSYNC, 0x74=TLBGSTATUS)
-    mmioWrite32(smmu, 0x78u, 0xFFFFFFFFu); // TLBIALLNSNH
+    // Global TLB invalidate after SMR/S2CR updates (ARM SMMUv2 GR0: 0x68=TLBIALLNSNH, 0x70=TLBGSYNC, 0x74=TLBGSTATUS)
+    mmioWrite32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
     mmioWrite32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
     for (int i = 0; i < 1000 && (mmioRead32(smmu, 0x74u) & 1u); i++)
         IODelay(1);

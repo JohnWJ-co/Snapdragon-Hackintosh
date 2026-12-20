@@ -825,7 +825,7 @@ static int setupSmmuAndDma()
         wr32(smmu, 0x800u + 4u * slot, 0x80000000u | (static_cast<uint32_t>(kStreams[s].mask) << 16) | kStreams[s].sid);
         smMask |= (1u << s);
     }
-    wr32(smmu, 0x78u, 0xFFFFFFFFu); // TLBIALLNSNH
+    wr32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
     wr32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
     for (int i = 0; i < 1000 && (rd32(smmu, 0x74u) & 1u); ++i) IODelay(1);
 

@@ -60,6 +60,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 
 #include "X1ETlmmHidIrq.h"
 #include "X1ETrackpad.h"
+#include "SnapI2CHID/ReportQueue.h"
 
 #define LOG_PREFIX "SnapI2CHID: "
 
@@ -112,7 +113,7 @@ static_assert(HID_PTP_SCROLL_PHASE_BEGAN == kHIDDispatchOptionPhaseBegan &&
 /* Shared GENI serial-engine & fDev leaf lock for Yoga Slim 7x where keyboard (0x3A)
  * and touchpad (0x2C) share I2C1 @ 0x00B80000. Strict lock order (acyclic DAG):
  *   WL_i (per-bus IOWorkLoop) -> L_hid (IOHIDDevice/DriverKit) -> gGeniBusLock (leaf).
- * NEVER call deliver()/handleReportWithTime()/releaseKeys() or wait on any work loop
+ * NEVER call handleReportWithTime()/releaseKeys() or wait on any work loop
  * while holding gGeniBusLock, and NEVER enter fGate->runAction() from request(). */
 static IORecursiveLock *gGeniBusLock = nullptr;
 
@@ -534,14 +535,7 @@ private:
     void cancelTrackpadTest();
     X1ETrackpadSwipe fSwipe;
 #endif
-    static constexpr uint32_t kPendingReportCap = 32u;
-    struct PendingReport {
-        uint16_t len;
-        uint8_t data[I2C_HID_MAX_INPUT];
-    };
-    PendingReport *fPendingReports = nullptr; /* allocated once in start(); owned by WL_i */
-    uint32_t fPendingCount = 0;
-    uint32_t fPendingDrops = 0;
+    SnapHIDReportQueue *fPendingReports = nullptr;
     volatile bool fStopping = false;
     volatile bool fSystemSuspended = false;
     int fSleepSlot = -1;
@@ -850,7 +844,7 @@ kern_return_t x1e_i2c_hid_start(kmod_info_t *, void *)
 {
     if (!gGeniBusLock)
         gGeniBusLock = IORecursiveLockAlloc();
-    return KERN_SUCCESS;
+    return gGeniBusLock ? KERN_SUCCESS : KERN_RESOURCE_SHORTAGE;
 }
 kern_return_t x1e_i2c_hid_stop(kmod_info_t *, void *)
 {
