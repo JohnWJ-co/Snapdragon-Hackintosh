@@ -72,7 +72,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 
-✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED, 32 GB) has been tested; other Snapdragon X laptops are unconfirmed.
+✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED) has been tested: the 32 GB X1E-78-100 uses the default build, and the 16 GB X1P-64-100 (10-core 4+3+3) builds with `X1E_SOC=x1p-64-100-16g` (see the [install guide](docs/en/install.md)). Other Snapdragon X laptops are unconfirmed.
 
 ## Quick start
 
