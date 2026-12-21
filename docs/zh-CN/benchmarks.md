@@ -129,3 +129,5 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 ### 正确性
 
 改动涉及 GPU 或显示时，必须同时跑 `tools/stage4-native-metal/probes/pixel_regression.m`，结果须为 21/21 通过。只提升跑分、但破坏渲染正确性的 PR 不会被接受。
+
+要检查计算着色器向不同 mip 层写入的结果，请按 `tools/stage4-native-metal/probes/mip_writes.mm` 文件开头的命令编译并运行。测试轮换绑定并切换管线，分别覆盖 2、4、8 张纹理。12 行结果应全部为 `bad=0`。若第 0 层读到更高层的值，请检查写入是否仍指向纹理基准层。
