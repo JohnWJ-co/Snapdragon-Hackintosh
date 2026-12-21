@@ -1121,7 +1121,16 @@ if [ "${WIFI_ADDON:-1}" = "1" ]; then
   python3 -I "$ROOT/tools/stage5-wifi/make-wifi-addon.py" "${USB4_ADDON[@]}" "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.gpuaddon"
   ADT_ADDON=(--addon)
 fi
-python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
+# Default the ADT display gamut to sRGB (plain 8-bit BGRA). The 27.3 ADT otherwise
+# defaults to Rec2020, which makes CoreAnimation/WindowServer request an unsupported
+# 10-bit 2-plane 'b3a8' framebuffer and SIGABRT in a ~5 s loop (blank menu bar, no desktop).
+# Override with X1E_ADT_GAMUT=Rec2020, or set it empty to omit the property.
+ADT_GAMUT_VALUE="${X1E_ADT_GAMUT-sRGB}"
+ADT_GAMUT=()
+if [[ -n "$ADT_GAMUT_VALUE" ]]; then
+  ADT_GAMUT=(--display-gamut "$ADT_GAMUT_VALUE")
+fi
+python3 "$ROOT/tools/stage1-kernel/build_x1e_adt.py" --for-kc --no-ramdisk --window-gib 8 --lp-sip0 0x802 --identity "${X1E_ADT_IDENTITY:-Mac17,11}" "${ADT_GAMUT[@]}" "${ADT_ADDON[@]}" --output "$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.adt"
 llvm-nm -n --defined-only "$KC_KERNEL" > "$WORK/kc-x1e${KCONF_SUFFIX}.nm"
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   verify_args=(--apple-kc "$KC27_BIN")
