@@ -17,6 +17,7 @@
 #                 exposed through sysctl. The lab ESP then holds the key in plain text: delete the file when done.
 import argparse
 import struct
+import sys
 from pathlib import Path
 
 FILES = ("amss.bin", "m3.bin", "board-2.bin")
@@ -31,6 +32,7 @@ def main():
     ap.add_argument("--bt-fw-dir", type=Path, default=Path("/lib/firmware/qca"))
     ap.add_argument("--bundle", type=Path, default=ROOT / "build/stage5-wifi/bundle")
     ap.add_argument("--join", type=Path, default=ROOT / "build/stage5-wifi/join.txt")
+    ap.add_argument("--usb4-uc", action="store_true", help="include verified local build/usb4/x1e-usb4-uc.bin")
     ap.add_argument("output", type=Path)
     a = ap.parse_args()
     blobs = [(n, (a.fw_dir / n).read_bytes()) for n in FILES]
@@ -49,6 +51,15 @@ def main():
         assert len(lines) >= 1 and 1 <= len(lines[0]) <= 32, "join.txt: line 1 must be the network name (1-32 bytes)"
         assert len(lines) < 2 or len(lines[1]) == 0 or 8 <= len(lines[1]) <= 63, "join.txt: passphrase must be 8-63 chars"
         blobs.append(("join.txt", a.join.read_bytes()))
+    if a.usb4_uc:
+        sys.path.insert(0, str(ROOT / "tools/usb4"))
+        from firmware import DEST, verified
+        try:
+            blobs.append((DEST.name, verified(DEST.read_bytes())))
+        except (OSError, ValueError) as exc:
+            ap.error(f"USB4 firmware unavailable: {exc}")
+    if len(blobs) > 16:
+        ap.error("exceeds X1EWifi addon blob limit (16)")
     header = 24 + 64 * len(blobs)
     at = (header + 4095) & ~4095
     entries, body = [], bytearray()

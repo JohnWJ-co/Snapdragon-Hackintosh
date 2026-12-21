@@ -49,10 +49,11 @@
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 与平台替身 |
+| `native-usb4/` | X1EUsb4 | 三口 USB4 / 雷电 4 Host Router、40 Gb/s CL0、双向 XDomain、非阻塞雷电面板与 ThunderboltIP 网桥（`X1E_USB4=1` + `x1e-usb4=7`） |
 
 GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/NativeMetal（MIT）和 Mesa 编译器，补丁见 `tools/stage4-native-metal/`（可选的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 兼容模块见 `tools/stage4-native-metal/photos/`）。
 
-实验性 USB4 / 雷电 4 驱动（三口 Host Router 冷启、CL0 稳定建链、双向 XDomain 发现与 ThunderboltIP 网桥 `en5` **3.189 Gbps** 单向 TX）目前在独立实验构建上完成实测，尚未合入默认日用 KC；RX 4096 B TSO 分片重组、x2 20G Bonding、PCIe/USB3/DP 隧道及动态热插拔仍在推进中。
+三口 USB4 / 雷电 4 驱动源码（`tools/stage1-kc/native-usb4/`）与固件只读提取脚本（`tools/usb4/extract-uc-fw.sh`）已合入仓库，默认构建仍保持关闭（`X1E_USB4=0`），显式设置 `X1E_USB4=1` 并搭配 `x1e-usb4=7` 可启用三口 Host Router 冷启、40 Gb/s CL0、双向 XDomain、非阻塞雷电面板及 ThunderboltIP 网桥；PCIe/USB3/DP 隧道及动态并发多口压测仍在推进中。
 
 ## 安全设计
 

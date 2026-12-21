@@ -33,6 +33,12 @@
 #include "X1EDpuTiming.h"
 #include "X1EEdpAux.h"
 #include "X1ETypecDp.h"
+#if X1E_USB4_HANDOFF
+#include "../native-usb4/X1EUsb4Reservation.h"
+#if !X1E_USB4_PORT2
+#include "../native-usb4/X1EUsb4Lease.h"
+#endif
+#endif
 #include "X1EDpuPcc.h"
 #include "X1EDpu10Bit.h"
 #include "X1ECpuFreq.h"
@@ -141,6 +147,12 @@ static int gX1EExternalRates = 0;
 static uint32_t gX1EDpRecoveries = 0;
 static bool gX1ESecondPort = false;
 static x1e_typec_dp::DpConnectors gX1EDpConnectors{};
+#if X1E_USB4_HANDOFF
+static x1e_usb4::ReservedPan gUsb4Pan{};
+#if !X1E_USB4_PORT2
+static x1e_usb4::Port0Peer gUsb4DisplayLease{};
+#endif
+#endif
 static char *gX1EDp0DpuDump = nullptr;   // allocated on first ctl=13/15 (keeps __DATA small)
 static constexpr size_t kX1EDp0DpuDumpCap = 6144u;
 // 4.53 (G4e): UBWC 4.0 compressed scanout mode (0=off/linear, 1=kernel 3-band pattern, 2=Sidecar UBWC BO)
@@ -2882,6 +2894,9 @@ static void x1eGlinkKick(void *)
 
 static void x1ePmicStateCb(void *, QcomGlinkChannel *, int up)
 {
+#if X1E_USB4_HANDOFF
+    gUsb4Pan.invalidate();
+#endif
     gX1EPmicUp = (up != 0);
     x1eBattInvalidateTelemetryLocked();
     if (auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE)) {
@@ -2956,7 +2971,13 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
     if (hdr.owner == x1e_batt::kOwnerAltmode) {
         if (auto *tp = x1eTypecState()) {
             tp->rxTotal++;
-            if (hdr.opcode == x1e_batt::kOpPanCmd) tp->panReplyDeadline = 0;
+            if (hdr.opcode == x1e_batt::kOpPanCmd) {
+#if X1E_USB4_HANDOFF
+                // GLINK 收包先于轮询超时处理，迟到的回复不能让旧快照重新有效。
+                gUsb4Pan.checkDeadline(mach_absolute_time(), tp->panReplyDeadline);
+#endif
+                tp->panReplyDeadline = 0;
+            }
             tp->lastOpcode = hdr.opcode;
             tp->lastLen = len;
             auto &entry = tp->log[tp->logHead % 8u];
@@ -2974,6 +2995,13 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
             tp->logHead++;
             if (tp->logCount < 8u) tp->logCount++;
 
+#if X1E_USB4_HANDOFF
+            // 未解码的旧式 0x13 或损坏的 0x16 也可能对应拔出。
+            if (gX1EDpConnectors.reserved && ((hdr.opcode & 0xffu) == 0x13u ||
+                ((hdr.opcode & 0xffu) == x1e_batt::kOpPanNotif &&
+                 (len != sizeof(x1e_batt::PanNotifMsg) || data[12] >= 3))))
+                gUsb4Pan.invalidate();
+#endif
             if ((hdr.opcode & 0xFFu) == x1e_batt::kOpPanNotif && len == sizeof(x1e_batt::PanNotifMsg)) {
                 x1e_batt::PanNotifMsg pm;
                 memcpy(&pm, data, sizeof(pm));
@@ -3000,8 +3028,21 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                     ps.vid = pm.vid;
                     ps.events++;
                     const bool restarting = pm.vid == 0 && mach_absolute_time() < tp->panRestartDeadline;
-                    gX1EDpConnectors.update(port, x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
-                                                                       ps.svid, ps.hpd), restarting);
+                    const uint32_t packed = x1e_typec_dp::packPort(ps.orientation, ps.mux, ps.pinAssign,
+                                                                  ps.svid, ps.hpd);
+#if X1E_USB4_HANDOFF
+                    if (gX1EDpConnectors.reserved)
+                        gUsb4Pan.notify(port, (pm.type != 2 || pm.reserved || (hdr.opcode & 0xff00u)) ? 0 : packed,
+                                        pm.svid, pm.flags, pm.ext[0], pm.ext[1], pm.vid);
+#if X1E_USB4_PORT2
+                    if (gX1EDpConnectors.excludes(port) && gUsb4Pan.samples <= 32u)
+                        IOLog("X1EUsb4PAN2: type=%u op=%08x o=%u mux=%u r=%u vid=%04x svid=%04x "
+                              "flags=%08x tail=%08x/%08x gen=%llu n=%u\n", hdr.type, hdr.opcode,
+                              pm.orientation, pm.mux, pm.reserved, pm.vid, pm.svid, pm.flags,
+                              pm.ext[0], pm.ext[1], (unsigned long long)gUsb4Pan.generation, gUsb4Pan.samples);
+#endif
+#endif
+                    gX1EDpConnectors.update(port, packed, restarting);
                     tp->pendingAckMask |= (1u << port);
                     IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
                           port, pm.orientation, pm.mux, hdr.opcode, svid, pm.svid, ext,
@@ -3338,6 +3379,9 @@ static void x1eBattPollStepLocked()
             if (auto *tp = x1eTypecState()) {
                 const uint64_t now = mach_absolute_time();
                 if (tp->panReplyDeadline && now >= tp->panReplyDeadline) {
+#if X1E_USB4_HANDOFF
+                    gUsb4Pan.invalidate();
+#endif
                     tp->panReplyDeadline = 0;
                     tp->enableSent = false;
                 }
@@ -3730,6 +3774,9 @@ static void x1eAdspPauseGlinkCb(void *)
 {
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     IOLockLock(gX1EBattLock);
+#if X1E_USB4_HANDOFF
+    gUsb4Pan.invalidate();
+#endif
     gX1EBattRunning = false;
     IOLockUnlock(gX1EBattLock);
     if (gX1EBattCall)
@@ -4075,6 +4122,37 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eVpuCtrlSysctl, "I",
             "X1E 5.39: VPU33 control (0=close sessions, 1=RO probe, 2=boot+SYS_INIT, 3=HEVC selftest, 4=AVC selftest, 20-22=dec selftest)");
 
+#if X1E_USB4_HANDOFF
+// 采样和采集状态必须在同一把锁下读取。睡眠前以及唤醒前的缓存均作废。
+static bool x1eReservedPanLocked(x1e_usb4::ReservedPan &sample)
+{
+    const auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE);
+    const bool online = gX1EBattRunning && gX1EPmicUp && pan &&
+        !x1e_usb4::panReplyExpired(mach_absolute_time(), pan->panReplyDeadline) &&
+        __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_ACQUIRE) == 3 &&
+        !__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE);
+    if (online) sample = gUsb4Pan;
+    return online;
+}
+
+static bool x1eReservedPanSnapshot(x1e_usb4::ReservedPan &sample)
+{
+    if (!gX1EBattLock || !gX1EDpConnectors.reserved) return false;
+    IOLockLock(gX1EBattLock);
+    const bool online = x1eReservedPanLocked(sample);
+    IOLockUnlock(gX1EBattLock);
+    return online;
+}
+
+static void x1eInvalidateReservedPan()
+{
+    if (!gX1EBattLock || !gX1EDpConnectors.reserved) return;
+    IOLockLock(gX1EBattLock);
+    gUsb4Pan.invalidate();
+    IOLockUnlock(gX1EBattLock);
+}
+#endif
+
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4096,6 +4174,18 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
             tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
             tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
     }
+#if X1E_USB4_HANDOFF
+    if (gX1EBattLock && gX1EDpConnectors.reserved) {
+        x1e_usb4::ReservedPan sample{};
+        const bool online = x1eReservedPanSnapshot(sample);
+        const auto cable = sample.cable();
+        const size_t n = strlen(out);
+        snprintf(out + n, sizeof(out) - n,
+                 " u4p%u(gen=%llu,n=%u,online=%u,probe=%u,candidate_eudo=0x%08x)", x1e_usb4::kReservedPort,
+                 (unsigned long long)sample.generation, sample.samples, unsigned(online),
+                 unsigned(online && sample.probeCandidate()), cable.eudo);
+    }
+#endif
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -4142,9 +4232,14 @@ static int x1eTypecPanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     if (err == 0 && req->newptr != USER_ADDR_NULL) {
         if (val < 0) val = 0;
         if (val > 3) val = 3;
+        auto *lock = gX1EBattLock;
+        if (lock) IOLockLock(lock);
+#if X1E_USB4_HANDOFF
+        // 同锁提交模式和代数，避免 2 -> 3 的读者看见上一次会话的通知。
+        if (lock && gX1EDpConnectors.reserved) gUsb4Pan.invalidate();
+#endif
         __atomic_store_n(&gX1ETypecPanEnable, val, __ATOMIC_RELEASE);
-        if (val && gX1EBattLock) {
-            IOLockLock(gX1EBattLock);
+        if (val && lock) {
             gX1EUcsiDeferred = false;
             if (auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE)) {
                 pan->panRefreshDeadline = 0;
@@ -4152,8 +4247,8 @@ static int x1eTypecPanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
                     (pan->ucsi.step == x1e_batt::UcsiSession::Version && !pan->ucsi.reading)))
                     pan->ucsi = {};
             }
-            IOLockUnlock(gX1EBattLock);
         }
+        if (lock) IOLockUnlock(lock);
     }
     return err;
 }
@@ -4314,6 +4409,12 @@ static int x1eDpUsbSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_re
     auto *shared = x1ePlatformShared();
     if (!link || !shared || !link->lock) return ENODEV;
     IOLockLock(link->lock);
+#if X1E_USB4_HANDOFF
+    if (gX1EDpConnectors.excludes(link->portIndex)) {
+        IOLockUnlock(link->lock);
+        return EBUSY;
+    }
+#endif
     const uint32_t bus = displayUsbBus(link->portIndex);
     const bool allowed = bus && link->pipeActive && link->edidSum.product == 0xbc5au &&
         !strcmp(link->edidSum.mfg, "CYS") && link->generation == gX1EDpConnectors.changes() &&
@@ -4532,6 +4633,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 gpuFn();
         }
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+#if X1E_USB4_HANDOFF
+        x1eInvalidateReservedPan();
+#endif
         if (gX1ECpuFreqReady)
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
         if (messageArgument)
@@ -4541,6 +4645,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     case kIOMessageSystemWillPowerOn: {
         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
+#if X1E_USB4_HANDOFF
+        x1eInvalidateReservedPan();
+#endif
         __atomic_store_n(&gX1ECpuGovSleeping, 0, __ATOMIC_RELEASE);
         const int gov = __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE);
         if (gX1ECpuFreqReady && gov >= 1)
@@ -4789,6 +4896,18 @@ static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
 bool XnuDisplay::start(IOService *provider)
 {
     if (fPanel) return startExternalHead(provider);
+#if X1E_USB4_HANDOFF
+    uint32_t portMask = 0;
+    PE_parse_boot_argn("x1e-usb4", &portMask, sizeof(portMask));
+    gX1EDpConnectors.reserved = x1e_usb4::reserveAtBoot(portMask);
+    // 同步按掩码避让 Port 0 / Port 2（硬屏蔽 bit 1 管理网卡口）
+    gX1EDpConnectors.reservedMask = ((portMask & ~0x7u) == 0u) ? portMask : 0u;
+    if (gX1EDpConnectors.reserved || gX1EDpConnectors.reservedMask != 0u) {
+        setProperty("X1EUsb4DisplayReserved", true);
+        setProperty("X1EUsb4DisplayPort", (unsigned long long)x1e_usb4::kReservedPort, 32);
+        setProperty("X1EUsb4DisplayReservedMask", (unsigned long long)gX1EDpConnectors.reservedMask, 32);
+    }
+#endif
     (void)x1ePlatformSharedInit();
     fRefreshHz = 90;
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
@@ -6032,6 +6151,39 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
                                           void *param1, void *param2, void *param3, void *param4)
 {
     if (functionName) {
+#if X1E_USB4_HANDOFF
+        if (functionName->isEqualTo(x1e_usb4::kPanFunction)) {
+            if (!param1) return kIOReturnBadArgument;
+            const bool valid = x1eReservedPanSnapshot(*static_cast<x1e_usb4::ReservedPan *>(param1));
+            return valid ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+        if (functionName->isEqualTo("X1EUsb4PanPortV1")) {
+            const uintptr_t portIdx = reinterpret_cast<uintptr_t>(param1);
+            if (portIdx >= 3u || !param2 || !param3) return kIOReturnBadArgument;
+            auto *tp = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE);
+            if (!tp) return kIOReturnNotReady;
+            const auto &p = tp->ports[portIdx];
+            if (!p.valid) return kIOReturnNotReady;
+            *static_cast<uint32_t *>(param2) = x1e_typec_dp::packPort(p.orientation, p.mux, p.pinAssign, p.svid, p.hpd);
+            *static_cast<uint32_t *>(param3) = uint32_t(p.extByte);
+            return kIOReturnSuccess;
+        }
+#if !X1E_USB4_PORT2
+        if (functionName->isEqualTo(x1e_usb4::kDisplayLease)) {
+            if (!param1 || !gX1EBattLock) return kIOReturnNotReady;
+            const auto &request = *static_cast<const x1e_usb4::LeaseRequest *>(param1);
+            auto *shared = x1ePlatformShared();
+            x1e_usb4::PanSnapshot now{};
+            IOLockLock(gX1EBattLock);
+            const bool available = shared && !__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) &&
+                gX1EDpConnectors.excludes(0) && gX1EDpConnectors.candidate() != 0 &&
+                x1eReservedPanLocked(now) && request.initial.unchanged(now);
+            const bool ok = gUsb4DisplayLease.process(request, available);
+            IOLockUnlock(gX1EBattLock);
+            return ok ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+#endif
+#endif
         if (functionName->isEqualTo("X1EBrightnessStep")) {
             int delta = static_cast<int>(reinterpret_cast<intptr_t>(param1));
             return x1eEdpStep(delta) == 0 ? kIOReturnSuccess : kIOReturnError;
@@ -9345,6 +9497,12 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         return ENODEV;
     }
     if (st->lock) IOLockLock(st->lock);
+#if X1E_USB4_HANDOFF
+    if (gX1EDpConnectors.excludes(st->portIndex)) {
+        IOLockUnlock(st->lock);
+        return EBUSY;
+    }
+#endif
     if (cmd == 13 && (gX1EDpConnectors.candidate() != st->portIndex ||
                       gX1EDpConnectors.changes() != st->generation ||
                       !desktopPort(gX1EDpConnectors.info(st->portIndex)))) {

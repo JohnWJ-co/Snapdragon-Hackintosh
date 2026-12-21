@@ -65,8 +65,8 @@ void testPs8830Encode()
     assert(regs[0] == 0x23u && regs[1] == 0x00u && regs[2] == 0x00u);
 
     /* USB4 */
-    x1e_typec_dp::ps8830Encode(0u, 4u, 0u, 0x0000u, false, regs);
-    assert(regs[0] == 0x05u && regs[1] == 0x00u && regs[2] == 0x80u);
+    assert(!x1e_typec_dp::ps8830Encode(0u, 4u, 0u, 0xff00u, false, regs));
+    assert(regs[0] == 0x23u && regs[1] == 0x00u && regs[2] == 0x00u);
 
     /* Disconnected */
     x1e_typec_dp::ps8830Encode(0u, 0u, 0u, 0x0000u, false, regs);

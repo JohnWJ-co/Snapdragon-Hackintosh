@@ -49,10 +49,11 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
 | `native-aes/` | X1ESoftwareAES, X1EEAN | AES and platform stand-ins |
+| `native-usb4/` | X1EUsb4 | 3-port USB4 / Thunderbolt 4 Host Routers, 40 Gb/s CL0, bidirectional XDomain, non-blocking Thunderbolt panel, and ThunderboltIP bridge (`X1E_USB4=1` + `x1e-usb4=7`) |
 
 The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniXNU/NativeMetal (MIT) and the Mesa compiler; its patches live in `tools/stage4-native-metal/` (including the opt-in `X1E_PHOTOS_XR=1` Photos / Color LCD XR compatibility module in `tools/stage4-native-metal/photos/`).
 
-Experimental USB4 / Thunderbolt 4 tunneling (3-port Host Router cold boot, CL0 stability, bidirectional XDomain discovery and ThunderboltIP bridge `en5` at **3.189 Gbps** TX) is currently verified on standalone builds and is not yet merged into the default daily KC; PCIe/USB3/DP tunneling, RX 4096 B TSO reassembly, x2 20G bonding and dynamic hot-plug remain in progress.
+The 3-port USB4 / Thunderbolt 4 driver (`tools/stage1-kc/native-usb4/`) and read-only firmware extraction helper (`tools/usb4/extract-uc-fw.sh`) are now in the repository. Default builds keep `X1E_USB4=0`; building with `X1E_USB4=1` and booting with `x1e-usb4=7` enables all three Host Routers, 40 Gb/s CL0, bidirectional XDomain discovery, non-blocking System Information reporting, and the ThunderboltIP bridge. PCIe/USB3/DP tunneling and multi-port concurrent stress testing remain in progress.
 
 ## Safety design
 

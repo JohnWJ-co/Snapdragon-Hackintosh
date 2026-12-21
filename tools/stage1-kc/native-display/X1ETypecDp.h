@@ -16,6 +16,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "X1EPanPort.h"
+#if X1E_USB4_HANDOFF
+#include "../native-usb4/X1EUsb4Reservation.h"
+#endif
 #ifndef KERNEL
 #include <stdio.h>
 #include <string.h>
@@ -187,34 +191,6 @@ static constexpr uint8_t  kAuxNativeWr            = 0x8u;
 static constexpr uint8_t  kAuxNativeRd            = 0x9u;
 static constexpr uint8_t  kEdidI2cAddr            = 0x50u;
 
-struct PanPortInfo {
-    bool     valid = false;
-    uint8_t  orientation = 0; // 0=normal, 1=flipped
-    uint8_t  mux = 0;         // 0=none, 1=USB3, 2=DP, 3=USB3+DP, 4=tunneling
-    uint8_t  pinAssign = 0;   // 3=Pin C (4-lane DP), 4=Pin D (2-lane DP + USB3), 5=Pin E, 6=Pin F
-    uint16_t svid = 0;
-    bool     hpd = false;
-};
-
-static inline uint32_t packPort(uint8_t orientation, uint8_t mux, uint8_t pin, uint16_t svid, bool hpd)
-{
-    if (orientation > 1 || mux > 4 || pin > 63) return 0;
-    return (uint32_t(svid) << 16) | 0x8000u | (uint32_t(hpd) << 10) |
-           (uint32_t(pin) << 4) | (uint32_t(mux) << 1) | orientation;
-}
-
-static inline PanPortInfo unpackPort(uint32_t word)
-{
-    PanPortInfo port{};
-    port.valid = (word & 0x8000u) != 0;
-    port.orientation = word & 1u;
-    port.mux = (word >> 1) & 7u;
-    port.pinAssign = (word >> 4) & 63u;
-    port.svid = static_cast<uint16_t>(word >> 16);
-    port.hpd = (word & 0x400u) != 0;
-    return port;
-}
-
 static inline bool desktopPort(const PanPortInfo &port)
 {
     return port.valid && port.mux == 2u && port.svid == 0xff01u && port.hpd &&
@@ -222,6 +198,14 @@ static inline bool desktopPort(const PanPortInfo &port)
 }
 
 struct DpConnectors {
+#if X1E_USB4_HANDOFF
+    bool reserved = false;
+    uint32_t reservedMask = 0u;
+    bool excludes(uint32_t index) const {
+        return (reserved && index == x1e_usb4::kReservedPort) ||
+               (index < kPortCount && ((reservedMask >> index) & 1u) != 0u);
+    }
+#endif
     uint32_t words[kPortCount] = {};
     uint32_t selection = 0;
 
@@ -236,6 +220,9 @@ struct DpConnectors {
     }
     void update(uint32_t index, uint32_t word, bool restarting = false) {
         if (index >= kPortCount) return;
+#if X1E_USB4_HANDOFF
+        if (excludes(index)) return;
+#endif
         const auto incoming = unpackPort(word);
         const auto active = info(index);
         if (restarting && index == candidate() && desktopPort(active) && incoming.valid &&
@@ -282,16 +269,17 @@ struct MmioOps {
 // ============================================================================
 // Pure protocol helpers (host-testable without kernel headers)
 // ============================================================================
-static inline void ps8830Encode(uint8_t orientation, uint8_t mux, uint8_t pinAssign,
+static inline bool ps8830Encode(uint8_t orientation, uint8_t mux, uint8_t pinAssign,
                                 uint16_t svid, bool hpd, uint8_t outRegs[3])
 {
     (void)hpd;
-    if (!outRegs) return;
+    // DP 快照没有 PAN 线缆字段，不能据此生成 USB4 / TBT3 设置。
+    if (!outRegs || mux >= 4u) return false;
     if (mux == 0u) {
         outRegs[0] = 0x00u;
         outRegs[1] = 0x00u;
         outRegs[2] = 0x00u;
-        return;
+        return true;
     }
 
     const uint8_t base = (orientation == 1u) ? 0x03u : 0x01u;
@@ -311,21 +299,14 @@ static inline void ps8830Encode(uint8_t orientation, uint8_t mux, uint8_t pinAss
             outRegs[1] = 0x81u;
             outRegs[2] = 0x00u;
         }
-        return;
-    }
-
-    if (mux == 4u) {
-        /* USB4 / TBT3 tunnelled mode */
-        outRegs[0] = static_cast<uint8_t>(base | 0x04u);
-        outRegs[1] = 0x00u;
-        outRegs[2] = 0x80u;
-        return;
+        return true;
     }
 
     /* Pure USB3 mode */
     outRegs[0] = static_cast<uint8_t>(base | 0x20u);
     outRegs[1] = 0x00u;
     outRegs[2] = 0x00u;
+    return true;
 }
 
 static inline bool auxCmdIsI2c(uint8_t cmd) { return (cmd & 0x8u) == 0u; }
@@ -2371,14 +2352,14 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
         return (r0 != 0) ? EIO : 0;
     }
 
-    if (restore) {
-        if (p0.valid && p0.mux == 1u)
-            ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, target);
-        else
-            memcpy(target, st->retimer, sizeof(target));
+    if (restore && !(p0.valid && p0.mux == 1u)) {
+        memcpy(target, st->retimer, sizeof(target));
     } else {
-        ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, target);
-        if (r0 == 0 && desktopPort(p0) && !st->retimerSaved) {
+        if (!ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, target)) {
+            mI2c4->release();
+            return EBUSY;
+        }
+        if (!restore && r0 == 0 && desktopPort(p0) && !st->retimerSaved) {
             memcpy(st->retimer, before, sizeof(before));
             st->retimerSaved = true;
         }
@@ -3053,6 +3034,12 @@ static inline int runCtrl(int cmd, const DpConnectors &connectors)
         st->generation = generation;
     }
     const auto p0 = connectors.info(st->portIndex);
+#if X1E_USB4_HANDOFF
+    if (connectors.excludes(st->portIndex)) {
+        IOLockUnlock(st->lock);
+        return EBUSY;
+    }
+#endif
     const bool requiresDp = (cmd >= 2 && cmd <= 7) || (cmd >= 16 && cmd <= 18);
     if (requiresDp && (candidate != st->portIndex || generation != st->generation || !desktopPort(p0))) {
         snprintf(st->status, sizeof(st->status), "ctrl=%d err=port_changed port=%u", cmd, st->portIndex);

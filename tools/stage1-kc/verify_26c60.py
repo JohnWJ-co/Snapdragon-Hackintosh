@@ -109,6 +109,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
     parser.add_argument("--control", action="store_true", help="27.2 vma2 驱动对照组")
+    parser.add_argument("--usb4-u1", action="store_true", help="确认 USB4 U1 在 fileset 和预链接字典中")
     parser.add_argument("--apple-kc", type=Path, help="核对解压后的 vma2 原始 KC 成员 UUID")
     parser.add_argument("--loaded", type=Path, help="核对靶机 kmutil showloaded --list-only 的输出")
     args = parser.parse_args()
@@ -116,6 +117,11 @@ def main():
     verify_kc(data)
     kc = Kernelcache(data)
     versions = verify_kernel(kc, args.control)
+    if args.usb4_u1:
+        name = "com.x1e.driver.Usb4"
+        if args.control or name not in kc.entries or name not in versions:
+            fail("Expected USB4 U1 in 26C60 KC and prelink info")
+        print(f"[OK] {name} present, version={versions[name]}")
     if args.apple_kc:
         verify_apple_members(kc, Kernelcache(args.apple_kc.read_bytes()))
     if args.loaded:
