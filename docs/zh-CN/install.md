@@ -20,6 +20,7 @@
    - [6.2 灵动岛按需显示](#dynamic-island)
    - [6.3 压低菜单栏](#compact-menubar)
 7. [部署并启动](#7-部署并启动)
+   - [7.1 无损增量更新与回退](#incremental-update)
 8. [进入桌面后的设置](#8-进入桌面后的设置)
 9. [恢复与排错](#9-恢复与排错)
 
@@ -373,6 +374,34 @@ sudo tools/deploy-esp.sh
 - 进入桌面、装好 GPU 插件后，再改用默认的 `macOS 27 (90 Hz, native GPU)`。
 
 第一次启动会输出很多详细日志，这是正常现象。想再次进入 macOS 时，在 Linux 里重新执行 `sudo efibootmgr --bootnext <编号>`，或者在固件启动菜单（开机按 F12）里选 “UniXNU (macOS)”。
+
+<a id="incremental-update"></a>
+
+### 7.1 无损增量更新与回退
+
+日常更新引导器、内核集合（`kc-x1e.macho*`）或 macOS 用户态组件时，可使用 `tools/update.py`。工具默认**只读预览**（对比已安装与候选产物的 SHA-256，不写入磁盘），加上 `--execute` 才会执行原子替换，且全程不触碰 APFS `Data` 卷、其他系统分区或 `BootOrder`。
+
+1. **增量更新 ESP 引导器与内核**（在 Yoga 的 Linux 上自动识别 ESP；在 Windows 11 WSL2 挂载 ESP/XBOOTLDR 或外置 USB FAT32 启动盘时传入 `--esp <挂载点> --no-bootnext`）：
+
+   ```bash
+   sudo python3 tools/update.py esp
+   sudo python3 tools/update.py esp --execute
+   ```
+
+   执行时工具会先离线核验 PE32+、`MH_FILESET`、ADT / `GpuAddon` 一致性、TrustCache 以及启动参数长度（≤ 1,023 字节），跳过 SHA-256 未变的文件，将旧文件备份到 `build/update-backup/`，把上一套完整可用的内核快照轮转至 `EFI/UniXNU/Payloads.prev/`，保留 `unixnu.toml` 中用户自定义的 `[boot]` `default` / `timeout`，并在 UniXNU 菜单自动维护一条 `macOS 27 (previous kernel, rollback)` 回退启动项。若需切换实验配置可加 `--kc-profile 26C60`。
+2. **增量更新 macOS 用户态组件**（覆盖已构建的 `NativeAdrenoMetalV2.bundle`、`X1EAudio.driver`、`x1e-vt-encoderd`、`x1e-bluetool`、`x1e-absentd`、`x1e-dp0d`，在 Yoga 本机或通过 SSH 远程执行）：
+
+   ```bash
+   python3 tools/update.py macos --target user@<Yoga 的 IP>
+   python3 tools/update.py macos --target user@<Yoga 的 IP> --execute
+   ```
+
+3. **一键回退**：若新内核异常，开机在 UniXNU 菜单直接选择 `macOS 27 (previous kernel, rollback)` 即可启动上一版内核；需要永久回退 ESP 或用户态组件时（同样先预览、加 `--execute` 生效）：
+
+   ```bash
+   sudo python3 tools/update.py rollback esp --execute
+   python3 tools/update.py rollback macos --target user@<Yoga 的 IP> --execute
+   ```
 
 ## 8. 进入桌面后的设置
 

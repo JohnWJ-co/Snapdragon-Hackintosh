@@ -20,6 +20,7 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
    - [6.2 On-demand Dynamic Island](#dynamic-island)
    - [6.3 Lower menu bar](#compact-menubar)
 7. [Deploy and boot](#7-deploy-and-boot)
+   - [7.1 Lossless incremental updates and rollback](#incremental-update)
 8. [After you reach the desktop](#8-after-you-reach-the-desktop)
 9. [Recovery and troubleshooting](#9-recovery-and-troubleshooting)
 
@@ -396,6 +397,34 @@ Reboot and the UniXNU menu appears:
 - Once you're on the desktop and have installed the GPU plugin, switch to the default `macOS 27 (90 Hz, native GPU)`.
 
 The first boot prints a lot of verbose logging; that's expected. To boot macOS again later, run `sudo efibootmgr --bootnext <number>` from Linux, or choose "UniXNU (macOS)" in the firmware boot menu (F12 at power-on).
+
+<a id="incremental-update"></a>
+
+### 7.1 Lossless incremental updates and rollback
+
+For day-to-day updates of the bootloader, kernel collection (`kc-x1e.macho*`), or macOS userland components, use `tools/update.py`. By default every subcommand prints a **read-only plan** comparing installed and candidate SHA-256 digests without writing to disk; add `--execute` to apply changes atomically. APFS `Data`, other OS partitions, and `BootOrder` are never touched.
+
+1. **Incrementally update the ESP bootloader and kernel** (auto-detects the ESP on Linux on the Yoga; pass `--esp <mountpoint> --no-bootnext` from Windows 11 WSL2 or when staging onto an external USB FAT32 drive):
+
+   ```bash
+   sudo python3 tools/update.py esp
+   sudo python3 tools/update.py esp --execute
+   ```
+
+   Before touching the ESP, the tool validates PE32+, `MH_FILESET`, ADT / `GpuAddon` coherence, TrustCache modules, and boot-args length (≤ 1,023 bytes). It skips SHA-256-identical files, backs up replaced files under `build/update-backup/`, rotates the previous coherent kernel set into `EFI/UniXNU/Payloads.prev/`, preserves custom `[boot]` `default` / `timeout` values in `unixnu.toml`, and maintains a `macOS 27 (previous kernel, rollback)` fallback entry in the UniXNU boot menu. Pass `--kc-profile 26C60` to deploy an alternate KC profile.
+2. **Incrementally update macOS userland components** (`NativeAdrenoMetalV2.bundle`, `X1EAudio.driver`, `x1e-vt-encoderd`, `x1e-bluetool`, `x1e-absentd`, `x1e-dp0d` — locally on the Yoga or remotely over SSH):
+
+   ```bash
+   python3 tools/update.py macos --target user@<Yoga IP>
+   python3 tools/update.py macos --target user@<Yoga IP> --execute
+   ```
+
+3. **One-command rollback**: if a new kernel fails to boot, pick `macOS 27 (previous kernel, rollback)` directly in the UniXNU menu on next boot; to permanently restore the previous ESP or userland snapshot (read-only preview without `--execute`):
+
+   ```bash
+   sudo python3 tools/update.py rollback esp --execute
+   python3 tools/update.py rollback macos --target user@<Yoga IP> --execute
+   ```
 
 ## 8. After you reach the desktop
 
