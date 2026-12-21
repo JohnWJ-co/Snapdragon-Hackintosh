@@ -18,6 +18,7 @@
   <a href="docs/zh-CN/install.md">安装教程</a> ·
   <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
   <a href="docs/zh-CN/architecture.md">工作原理</a> ·
+  <a href="docs/zh-CN/bringup-pitfalls.md">踩坑记录</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
