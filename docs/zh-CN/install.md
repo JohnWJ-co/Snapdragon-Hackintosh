@@ -366,7 +366,7 @@ sudo reboot
 
 ## 7. 部署并启动
 
-部署脚本在写入 ESP 前会检查各启动项的参数。按 [DarwinBoot 源码](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c)，参数只能用 ASCII，含空格最多 1023 字节。可先运行 `python3 tools/check-bootargs-len.py`。`macos-dp` 只剩 14 字节，临时扩容请在 `macos` 项追加 `x1e-apfs-grow=1`，扩容后移除。
+部署脚本在写入 ESP 前会检查各启动项的参数。按 [DarwinBoot 源码](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c)，参数只能用 ASCII，含空格最多 1023 字节。可先运行 `python3 tools/check-bootargs-len.py`。`macos-dp` 还剩 32 字节，临时扩容请在 `macos` 项追加 `x1e-apfs-grow=1`，扩容后移除。
 
 ```bash
 sudo tools/deploy-esp.sh
@@ -414,7 +414,7 @@ X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
 python3 tools/check-bootargs-len.py
 ```
 
-采用默认的 `WIFI_ADDON=1`，让构建脚本打包 USB4 微控制器固件。脚本会运行 `verify_26c60.py --usb4-u1`。按第 7 节一起部署配套的 KC、ADT、信任缓存及 GPU 附件。按上表安装 ADSP 所需的音频和传感器固件以及显示辅助程序。启动时选择 `macos-usb4`，其中已包含 `x1e-usb4=7` 和 DP 参数，占用 1023 字节中的 1020 字节。
+采用默认的 `WIFI_ADDON=1`，让构建脚本打包 USB4 微控制器固件。脚本会运行 `verify_26c60.py --usb4-u1`。按第 7 节一起部署配套的 KC、ADT、信任缓存及 GPU 附件。按上表安装 ADSP 所需的音频和传感器固件以及显示辅助程序。启动时选择 `macos-usb4`，其中已包含 `x1e-usb4=7` 和 DP 参数，占用 1023 字节中的 1002 字节。
 
 **在 macOS 核对连接**　左上为 Port 0，左下为 Port 1，右侧为 Port 2。显示器通过 USB-C 直连。换盘时拔下显示器线，接入硬盘盒。换回显示器前先弹出整块外置硬盘，等所有卷消失再拔线。
 

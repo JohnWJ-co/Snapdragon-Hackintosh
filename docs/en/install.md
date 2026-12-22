@@ -389,7 +389,7 @@ The restored hash should match the `original/Assets.car` line in `SHA256SUMS`. A
 
 ## 7. Deploy and boot
 
-Deployment checks each entry before writing to the ESP. [DarwinBoot](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c) accepts up to 1,023 ASCII bytes including spaces. Run `python3 tools/check-bootargs-len.py` to check ahead of time. The `macos-dp` entry has only 14 bytes left. For APFS growth, append `x1e-apfs-grow=1` to `macos` for one boot and remove it afterward.
+Deployment checks each entry before writing to the ESP. [DarwinBoot](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c) accepts up to 1,023 ASCII bytes including spaces. Run `python3 tools/check-bootargs-len.py` to check ahead of time. The `macos-dp` entry has 32 bytes left. For APFS growth, append `x1e-apfs-grow=1` to `macos` for one boot and remove it afterward.
 
 ```bash
 sudo tools/deploy-esp.sh
@@ -437,7 +437,7 @@ X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
 python3 tools/check-bootargs-len.py
 ```
 
-Keep the default `WIFI_ADDON=1` to package the USB4 microcontroller firmware. The build runs `verify_26c60.py --usb4-u1`. Deploy the matching KC, ADT, trust cache and GPU addon together as described in section 7. Install the audio and sensor firmware for ADSP and the display helpers above. Choose `macos-usb4` in the boot menu. It includes `x1e-usb4=7` and the DP settings, using 1020 of the 1023 available bytes.
+Keep the default `WIFI_ADDON=1` to package the USB4 microcontroller firmware. The build runs `verify_26c60.py --usb4-u1`. Deploy the matching KC, ADT, trust cache and GPU addon together as described in section 7. Install the audio and sensor firmware for ADSP and the display helpers above. Choose `macos-usb4` in the boot menu. It includes `x1e-usb4=7` and the DP settings, using 1002 of the 1023 available bytes.
 
 **Check the connection on macOS.** Port 0 is upper left, Port 1 lower left and Port 2 on the right. Plug the monitor directly into USB-C. To switch to storage, unplug the monitor and connect the enclosure. Eject the entire external drive and wait for all volumes to disappear before switching back.
 

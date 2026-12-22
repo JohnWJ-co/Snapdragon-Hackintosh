@@ -4,7 +4,7 @@
 See CONTRIBUTING.md / CONTRIBUTING.zh-TW.md / CONTRIBUTING.en.md
 -->
 
-关联 issue / Related issue: <!-- 本 PR 解决的 issue，写 Fixes #编号；没有则删除本行 / The issue this fixes, as "Fixes #N"; delete if none -->
+关联 issue / Related issue: <!-- 关联问题用 Refs #编号。实机确认已解决时用 Fixes #编号。 / Use Refs #N for related issues. Use Fixes #N once the fix is verified on hardware. -->
 
 ## 改动说明 · 改動說明 · Summary
 
