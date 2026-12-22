@@ -16,6 +16,7 @@
 #include <string.h>
 #include "X1EUsb4Ctl.h"
 #include "X1EUsb4XDomain.h"
+#include "X1EUsb4NhiDataRing.h"
 
 namespace x1e_usb4 {
 
@@ -126,7 +127,7 @@ inline bool buildTbIpLoginResponse(uint64_t route, uint8_t seq,
     writeBE(outBuf + 60u, kTbIpLoginResp);     // w15: pktType = 1
     writeBE(outBuf + 64u, cmdId);              // w16: cmdId
     writeBE(outBuf + 68u, status);             // w17: status
-    // Run 13 实测 mac-m1max Login Response 中 receiver_mac 为大端字节序 (w18=0x36ddf5b2 -> 36:dd:f5:b2:4c:c0)
+    // Login Response 中 receiver_mac 按大端字节序传输。
     const uint32_t macHi = (uint32_t(localMac[0]) << 24) | (uint32_t(localMac[1]) << 16) |
                            (uint32_t(localMac[2]) << 8) | uint32_t(localMac[3]);
     const uint32_t macLo = (uint32_t(localMac[4]) << 24) | (uint32_t(localMac[5]) << 16);
@@ -183,7 +184,13 @@ inline bool buildTbIpLogoutResponse(uint64_t route, uint8_t seq,
     return true;
 }
 
-static constexpr uint16_t kTbIpTxFragPayload = 4080u; // 12 + 4080 = 4092 B <= kRing1TxMaxSize
+static constexpr uint16_t kTbIpTxFragPayload = kRing1TxFragPayload; // 回退分片 12 + 1514 = 1526 B（ctrl=20，见 X1EUsb4NhiDataRing.h）
+// 默认分片 12 + 2032 = 2044 B，两帧拼进同一个 4 KiB RX 缓冲仍是 4088 B。
+// 实测 1514 B 分片在约 34 万帧/秒以上成批丢包，增大分片可降低相同吞吐下的帧率。
+static constexpr uint16_t kTbIpTxFragPayloadLarge = 2032u;
+static_assert(kTbIpTxFragPayload == 1514u, "fallback TX fragment (ctrl=20) must stay at the verified 1514 B");
+static_assert(((12u + kTbIpTxFragPayloadLarge + 3u) & ~3u) == 2044u, "large TX frame must be 2044 B");
+static_assert(2u * 2044u <= 4096u, "two merged large frames must fit one 4 KiB peer RX buffer");
 
 inline uint32_t inetChecksumAdd(uint32_t sum, const uint8_t *data, size_t len)
 {

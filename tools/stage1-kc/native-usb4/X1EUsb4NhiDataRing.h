@@ -19,8 +19,20 @@ static constexpr uint32_t kRing1Depth      = 1024u;
 static constexpr uint32_t kRing1BufStride  = 4096u;
 static constexpr uint32_t kRing1RxBufSize  = 4096u; // USB4 规范中 0 代表 4096 B，避免 X1E NHI 按 64B 对齐截断至 4032 B
 static constexpr uint32_t kRing1TxMaxSize  = 4092u; // TX 保持 12-bit 非零安全上限
+// ThunderboltIP 回退分片为 1514 B（MTU 1500），加协议头共 1526 B。
+// 实测 4092 B 大帧在丢包时会触发对端 Mac 的 dart-acio panic。推断丢失 EOF 后，
+// 对端 NHI 可能把相邻两帧写入同一个 4 KiB 缓冲，因此默认和回退分片都要能容纳两帧。
+static constexpr uint16_t kRing1TxFragPayload = 1514u;
+static constexpr uint32_t kRing1TxMaxFrags    = 16u;  // 每个 TSO 包最多 16 片（与 Mac 自身 ~12–16 片同量级）
 static constexpr uint32_t kRing1SofEofMask = (1u << (16u + 1u)) | (1u << 2u); // SOF=PDF 1, EOF=PDF 2
 static constexpr uint32_t kNhiIrqRx1Bit    = 1u << 4; // hop_count=3 时 RX Ring 1 = bit 4
+// USB4 Host Interface 端到端流控（E2E）位，依据 refs/freebsd_thunderbolt nhi_reg.h
+// (TX_TABLE_E2E / RX_TABLE_E2E = bit 28) 与 Linux nhi_regs.h (REG_RX_OPTIONS_E2E_HOP = bits 22:12) 规格。
+//   TX Ring 置 E2E：只有收到对端 RX Ring 发回的 credit 才发包，杜绝灌爆对端 RX Ring；
+//   RX Ring 置 E2E + TX HopID：本端按空闲描述符经该 TX HopID 向对端回授 credit。
+static constexpr uint32_t kNhiTableE2E        = 1u << 28;
+static constexpr uint32_t kNhiRxE2eHopShift   = 12u;
+static constexpr uint32_t kNhiRxE2eHopMask    = 0x7FFu << kNhiRxE2eHopShift;
 
 struct NhiDataRingStats {
     uint32_t txPkts = 0u;
@@ -132,15 +144,25 @@ class NhiDataRing {
     uint32_t ovfLogCnt_ = 0u;
     uint32_t crcLogCnt_ = 0u;
     bool started_ = false;
+    bool e2e_ = false;
     NhiDataRingStats stats_{};
 
 public:
     explicit NhiDataRing(Bus &bus) : bus_(bus) {}
 
     bool isStarted() const { return started_; }
+    bool e2eEnabled() const { return started_ && e2e_; }
+    // 发送侧仍有未被硬件消费的描述符数（E2E credit 饥饿时会持续 >0）
+    uint32_t txInFlight()
+    {
+        if (!started_) return 0u;
+        txCi_ = bus_.nhiRd(kNhiTxRingBase + kRing1Index * 0x10u + 0x8u) & 0xFFFFu;
+        return (txPi_ + kRing1Depth - txCi_) % kRing1Depth;
+    }
     const NhiDataRingStats &stats() const { return stats_; }
 
-    int32_t start()
+    // e2e=true 时 TX/RX 双向启用端到端流控；e2eTxHop 为本端 TX Ring 的 HopID（credit 回授走这条路径）
+    int32_t start(bool e2e = false, uint8_t e2eTxHop = uint8_t(kRing1Index))
     {
         if (started_) return 0;
         const uint32_t txRegBase = kNhiTxRingBase + kRing1Index * 0x10u;
@@ -176,6 +198,13 @@ public:
 
         bus_.nhiWr(txTblBase, kNhiTableValid);
         bus_.nhiWr(rxTblBase, kNhiTableValid);
+        // 与 USB4 规范 / Linux tb_ring_start() 同序：Valid 置位后再打开 E2E
+        e2e_ = e2e;
+        if (e2e) {
+            bus_.nhiWr(txTblBase, kNhiTableValid | kNhiTableE2E);
+            bus_.nhiWr(rxTblBase, kNhiTableValid | kNhiTableE2E |
+                                  ((uint32_t(e2eTxHop) << kNhiRxE2eHopShift) & kNhiRxE2eHopMask));
+        }
 
         txPi_ = 0u;
         txCi_ = 0u;
@@ -186,9 +215,12 @@ public:
         return 0;
     }
 
-    void stop()
+    void stop(bool routerAccessible = true)
     {
         if (!started_) return;
+        started_ = false;
+        e2e_ = false;
+        if (!routerAccessible) return;
         const uint32_t txRegBase = kNhiTxRingBase + kRing1Index * 0x10u;
         const uint32_t rxRegBase = kNhiRxRingBase + kRing1Index * 0x10u;
         const uint32_t txTblBase = kNhiTxTableBase + kRing1Index * 0x20u;
@@ -198,7 +230,6 @@ public:
         bus_.nhiWr(txRegBase + 0xCu, 0u);
         bus_.nhiWr(rxRegBase + 0xCu, 0u);
         (void)bus_.nhiRd(kNhiDmaMisc);
-        started_ = false;
     }
 
     // 零中间拷贝发送 Frame Mode 数据帧（writer 直接原地写入 DMA 缓冲）
@@ -257,7 +288,7 @@ public:
     template <class CopyChunkFn, class FinalizeHdrFn>
     bool sendMultiTbIpScatter(uint32_t ethLen, uint16_t frameId,
                               CopyChunkFn &&copyChunk, FinalizeHdrFn &&finalizeSlot0,
-                              uint16_t fragPayloadMax = 4080u, uint8_t sof = 1u, uint8_t eof = 2u)
+                              uint16_t fragPayloadMax = kRing1TxFragPayload, uint8_t sof = 1u, uint8_t eof = 2u)
     {
         static constexpr uint32_t kHdrSize = 12u;
         if (!started_ || ethLen < 14u || ethLen > 65535u ||
@@ -348,7 +379,7 @@ public:
 
     // 多片发送 ThunderboltIP 大帧（委托给零拷贝单屏障单门铃路径）
     bool sendMultiTbIpFrame(const uint8_t *eth, uint32_t ethLen, uint16_t frameId,
-                            uint16_t fragPayloadMax = 4080u, uint8_t sof = 1u, uint8_t eof = 2u)
+                            uint16_t fragPayloadMax = kRing1TxFragPayload, uint8_t sof = 1u, uint8_t eof = 2u)
     {
         if (!eth) return false;
         return sendMultiTbIpScatter(

@@ -25,9 +25,15 @@
 #include "X1EUsb4NhiDataRing.h"
 #include "X1EUsb4Registry.h"
 #include "X1EUsb4Retimer.h"
+#include "X1EUsb4RegLog.h"
+#include "X1EUsb4Lab.h"
 #include "X1EUsb4XDomain.h"
 #include "X1EUsb4Ip.h"
 #include "X1EUsb4Net.h"
+#define X1E_USB4_KERNEL 1
+#include "X1EUsb4Downstream.h"
+#include "X1EUsb4PcieTunnel.h"
+#include "X1EUsb4NvmeBlock.h"
 #include "../native-display/X1EPanPort.h"
 #include "QcomRpmh.h"
 #include "X1EPlatformShared.h"
@@ -106,7 +112,7 @@ inline IOReturn IOThunderboltFamilyUserClient::externalMethod(uint32_t selector,
         const uint32_t offset   = static_cast<uint32_t>(args->scalarInput[3]);
         const uint64_t userBuf  = args->scalarInput[4];
         const uint32_t lengthDw = static_cast<uint32_t>(args->scalarInput[5]);
-        if (route != 0ULL || space > 3u || lengthDw == 0u || lengthDw > 16u || userBuf == 0ULL)
+        if ((route != 0ULL && route != 2ULL) || space > 3u || lengthDw == 0u || lengthDw > 16u || userBuf == 0ULL)
             return kIOReturnBadArgument;
         return fOwner->fConfigReadFn(ctx, route, port, space, offset, userBuf, lengthDw);
     }
@@ -119,7 +125,7 @@ inline IOReturn IOThunderboltFamilyUserClient::externalMethod(uint32_t selector,
         const uint32_t space   = static_cast<uint32_t>(args->scalarInput[2]);
         const uint32_t capMask = static_cast<uint32_t>(args->scalarInput[3]);
         const uint32_t capVal  = static_cast<uint32_t>(args->scalarInput[4]);
-        if (route != 0ULL || space > 3u) return kIOReturnBadArgument;
+        if ((route != 0ULL && route != 2ULL) || space > 3u) return kIOReturnBadArgument;
         uint64_t outOff = 0ULL;
         const IOReturn kr = fOwner->fFindCapFn(ctx, route, port, space, capMask, capVal, &outOff);
         if (kr == kIOReturnSuccess) args->scalarOutput[0] = outOff;
@@ -147,10 +153,15 @@ class IOThunderboltSwitch : public IOService {
 };
 OSDefineMetaClassAndStructors(IOThunderboltSwitch, IOService)
 
-class IOThunderboltSwitchUSB4 : public IOThunderboltSwitch {
+class IOThunderboltSwitchOS : public IOThunderboltSwitch {
+    OSDeclareDefaultStructors(IOThunderboltSwitchOS)
+};
+OSDefineMetaClassAndStructors(IOThunderboltSwitchOS, IOThunderboltSwitch)
+
+class IOThunderboltSwitchUSB4 : public IOThunderboltSwitchOS {
     OSDeclareDefaultStructors(IOThunderboltSwitchUSB4)
 };
-OSDefineMetaClassAndStructors(IOThunderboltSwitchUSB4, IOThunderboltSwitch)
+OSDefineMetaClassAndStructors(IOThunderboltSwitchUSB4, IOThunderboltSwitchOS)
 
 class IOThunderboltPort : public IOService {
     OSDeclareDefaultStructors(IOThunderboltPort)
@@ -255,6 +266,18 @@ struct MmioWin {
     }
 };
 
+// 链路建立时给 NoC BCM 的投票值（RPMh BCM 命令字：bit30 commit、bit29 valid、[27:14] vote_x、[13:0] vote_y）。
+// 运行时可经 debug.x1e_usb4_bcm 写 "ALL=0x..." 修改，之后的重连沿用新值。
+inline volatile uint32_t gUsb4BcmBootVote = 0x61000400u;
+inline constexpr const char *kUsb4BcmNames[6] = { "CN0", "SH0", "MC0", "SN0", "SB0", "US0" };
+
+// The last few register pictures, filled one after another; read through debug.x1e_usb4_reglog.
+inline constexpr uint32_t kRegPictures = 16u;
+// Port 0 kept SYS running until branch shutdown in three mode-1 cycles. "m 0" selects the old order.
+inline uint32_t gUsb4OffMode = kOffHoldMisc;
+inline RegPicture *gRegPictures = nullptr;
+inline uint32_t gRegPictureSeq = 0u;
+
 struct R1KernelBus {
     uint32_t targetPort = 0u;
     MmioWin gcc{}, tcsr{}, rtr{}, tlmm{}, phy{}, aux{}, i2c{}, smmu{};
@@ -333,6 +356,13 @@ struct R1KernelBus {
     uint32_t i2cRd(uint32_t off) const { return i2c.rd(off); }
     void i2cWr(uint32_t off, uint32_t v) const { i2c.wr(off, v); }
     bool hasAux() const { return aux.va != nullptr; }
+    void regPicture(uint32_t port, const char *point, bool usb4PhyOn)
+    {
+        RegPicture *ring = __atomic_load_n(&gRegPictures, __ATOMIC_ACQUIRE);
+        if (!ring) return;
+        const uint32_t seq = __atomic_add_fetch(&gRegPictureSeq, 1u, __ATOMIC_ACQ_REL);
+        takeRegPicture(*this, port, point, usb4PhyOn, seq, ring[(seq - 1u) % kRegPictures]);
+    }
 
     // NHI 契约
     uint32_t nhiRd(uint32_t off) const { return rtr.rd(kRouterNhiBase + off); }
@@ -466,12 +496,12 @@ struct R1KernelBus {
                 if (sendOne(ax + 0u, 3u))
                     mask |= 4u;
             }
-            static const char *kBcmNames[6] = { "CN0", "SH0", "MC0", "SN0", "SB0", "US0" };
+            const uint32_t bcmVal = __atomic_load_n(&gUsb4BcmBootVote, __ATOMIC_ACQUIRE);
             for (unsigned i = 0; i < 6u; ++i) {
                 r = {};
-                if (qcom_cmd_db_find(dbCopy, kCmdDbSize, kBcmNames[i], &r) == 0 && r.address) {
+                if (qcom_cmd_db_find(dbCopy, kCmdDbSize, kUsb4BcmNames[i], &r) == 0 && r.address) {
                     bcmFoundMask |= (1u << i);
-                    if (sendOne(r.address, 0x60040041u))
+                    if (sendOne(r.address, bcmVal))
                         bcmVotedMask |= (1u << i);
                 }
             }
@@ -482,6 +512,120 @@ struct R1KernelBus {
         IOLog("[x1e-usb4-r1] RPMh vote port=%u mask=%#x vdda=%#x ldoj2=%#x xo=%#x bcm=%#x/%#x\n",
               targetPort, mask, a1, a2, ax, bcmFoundMask, bcmVotedMask);
         return mask;
+    }
+
+    // 运行时 BCM 投票（调参用）：spec 形如 "SH0=0x6fffffff,MC0=0x6fffffff" 或 "ALL=0x61000400"
+    // （ALL = kUsb4BcmNames 六项，并更新之后重连用的 gUsb4BcmBootVote）。结果写入 out。
+    int voteBcmSpec(const char *spec, char *out, size_t outLen)
+    {
+        static constexpr uint64_t kCmdDbPhys   = 0x81C60000ULL;
+        static constexpr uint32_t kCmdDbSize   = 0x00020000u;
+        static constexpr uint64_t kAppsRscPhys = 0x17520000ULL;
+        static constexpr uint32_t kAppsRscSize = 0x00010000u;
+        static constexpr uint32_t kRscTcsOff   = 0x00000D00u;
+        static constexpr unsigned kRscTcs      = 1u;
+        size_t n = 0u;
+        auto emit = [&](const char *fmt, auto... a) {
+            if (n < outLen) {
+                const int m = snprintf(out + n, outLen - n, fmt, a...);
+                if (m > 0) n += size_t(m);
+                if (n >= outLen) n = outLen - 1u;
+            }
+        };
+        if (outLen) out[0] = '\0';
+        uint8_t *dbCopy = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+        if (!dbCopy) return -12;
+        MmioWin dbWin{}, rscWin{};
+        int rc = 0;
+        if (dbWin.open(kCmdDbPhys, kCmdDbSize, true) && rscWin.open(kAppsRscPhys, kAppsRscSize, false)) {
+            for (uint32_t i = 0; i < kCmdDbSize; i += 4u) {
+                const uint32_t w = dbWin.rd(i);
+                memcpy(dbCopy + i, &w, 4u);
+            }
+            const QcomRscLayout layout = qcom_rsc_layout(rscWin.rd(0u));
+            auto sendOne = [&](uint32_t addr, uint32_t value) -> bool {
+                X1ERpmhLockGuard lock;
+                const uint32_t irqBit = 1u << kRscTcs;
+                QcomRpmhWrite writes[24]{};
+                const unsigned nw = qcom_rpmh_active_request(&layout, kRscTcs, &addr, &value, 1u, writes, 24u);
+                if (!nw) return false;
+                const uint32_t irqEn = rscWin.rd(kRscTcsOff);
+                if (!(irqEn & irqBit)) rscWin.wr(kRscTcsOff, irqEn | irqBit);
+                rscWin.wr(kRscTcsOff + layout.irq_clear, irqBit);
+                for (unsigned i = 0; i < nw; ++i) rscWin.wr(kRscTcsOff + writes[i].offset, writes[i].value);
+                bool done = false;
+                for (unsigned i = 0; i < 200u && !done; ++i) {
+                    done = (rscWin.rd(kRscTcsOff + layout.irq_status) & irqBit) != 0u;
+                    if (!done) IODelay(500);
+                }
+                const unsigned nf = qcom_rpmh_finish(&layout, kRscTcs, writes, 24u);
+                for (unsigned i = 0; i < nf; ++i) rscWin.wr(kRscTcsOff + writes[i].offset, writes[i].value);
+                return done;
+            };
+            auto voteName = [&](const char *name, uint32_t val) {
+                QcomRpmhResource r{};
+                if (qcom_cmd_db_find(dbCopy, kCmdDbSize, name, &r) != 0 || !r.address) {
+                    emit("%s=missing ", name);
+                    return;
+                }
+                const bool ok = sendOne(r.address, val);
+                emit("%s@%#x=%#x:%s ", name, r.address, val, ok ? "ok" : "fail");
+                if (!ok) rc = -5;
+            };
+            const char *p = spec;
+            while (p && *p) {
+                while (*p == ',' || *p == ' ' || *p == '\n') ++p;
+                if (!*p) break;
+                char name[9] = {};
+                unsigned k = 0u;
+                while (*p && *p != '=' && *p != ',' && k < 8u) name[k++] = *p++;
+                if (*p != '=') {
+                    // 只查询：不带 "=值" 时仅报告 cmd-db 地址，不投票
+                    QcomRpmhResource r{};
+                    if (qcom_cmd_db_find(dbCopy, kCmdDbSize, name, &r) == 0 && r.address) emit("%s@%#x ", name, r.address);
+                    else emit("%s=missing ", name);
+                    continue;
+                }
+                ++p;
+                const char *numStart = p;
+                uint32_t val = 0u;
+                bool hex = (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'));
+                if (hex) p += 2;
+                while (*p && *p != ',' && *p != ' ' && *p != '\n') {
+                    const char c = *p++;
+                    uint32_t d;
+                    if (c >= '0' && c <= '9') d = uint32_t(c - '0');
+                    else if (hex && c >= 'a' && c <= 'f') d = uint32_t(c - 'a' + 10);
+                    else if (hex && c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
+                    else { rc = -22; break; }
+                    val = hex ? (val << 4) | d : val * 10u + d;
+                }
+                if (rc == -22 || p == numStart) { emit("%s", "parse-error "); rc = -22; break; }
+                // 安全护栏：APPS DRV 上的 BCM 投票会覆盖本 DRV 其他驱动/UEFI 的投票。
+                // 2026-12-21 实测把 PC0/SN1-4/CN1/SH1 投 0 后 Wi-Fi（PCIe4）立即断联、只能断电重启，
+                // 所以拒绝 vote_x 与 vote_y 同时为 0 的值，也拒绝低于引导默认值的 ALL。
+                if ((val & 0x0FFFFFFFu) == 0u ||
+                    (!strcmp(name, "ALL") && (((val >> 14) & 0x3FFFu) < 0x400u || (val & 0x3FFFu) < 0x400u))) {
+                    emit("%s=refused(%#x) ", name, val);
+                    rc = -1;
+                    continue;
+                }
+                if (!strcmp(name, "ALL")) {
+                    __atomic_store_n(&gUsb4BcmBootVote, val, __ATOMIC_RELEASE);
+                    for (unsigned i = 0; i < 6u; ++i) voteName(kUsb4BcmNames[i], val);
+                } else {
+                    voteName(name, val);
+                }
+            }
+        } else {
+            emit("%s", "mmio-open-failed ");
+            rc = -6;
+        }
+        rscWin.close();
+        dbWin.close();
+        IOFree(dbCopy, kCmdDbSize);
+        IOLog("[x1e-usb4-r1] BCM runtime vote rc=%d %s\n", rc, out);
+        return rc;
     }
 
     bool setupSmmuForSid(uint16_t sid)
@@ -715,6 +859,7 @@ struct R1Context {
     NhiControlChannel<R1KernelBus> *ctl = nullptr;
     IdleTree tree{};
     bool treeValid = false;
+    bool portClaimed = false;       // 已向显示驱动申请该口，归还前 DP Alt Mode 不会使用它
     uint32_t stressReads = 0;
     uint32_t stressErrors = 0;
     uint32_t stressMs = 0;
@@ -727,7 +872,23 @@ struct R1Context {
     IOThunderboltPort *tbPorts[64] = {};
     IOThunderboltXDomainLink *tbXdomLink = nullptr;
     IOThunderboltXDomainService *tbXdomSvc = nullptr;
+    IOThunderboltPort *devUpPort = nullptr;
+    IOThunderboltSwitchUSB4 *devTbSwitch = nullptr;
+    IOThunderboltPort *devTbPorts[64] = {};
     bool xdomPanelPublished = false;
+    bool devPanelPublished = false;
+    volatile bool downstreamActive = false;
+    bool devRouterValid = false;
+    bool pcieTunnelActive = false;
+    bool autoPcieBringup = true; // 411..415 已全绿（补齐共享 gcc_cnoc_pcie_tunnel_clk），启用全自动 PCIe 隧道 + NVMe 挂载
+    uint8_t hostPcieCapOff = 0u;
+    const char *pciePathFailStep = "-";
+    char lastR3Snapshot[256] = "-";
+    DownstreamRouterInfo devRouter{};
+    X1EUsb4PcieTunnel pcieTunnel{};
+    X1EUsb4NvmeBlock *nvmeBlock = nullptr;
+    uint32_t devLinkSpeedGbps = 0u;
+    char devSummary[160] = "-";
     bool peerPanelDirty = false;
     bool needPeerUnpublish = false;
     uint8_t propReadSeq = 1u;
@@ -742,6 +903,10 @@ struct R1Context {
     uint32_t hotplugDisconnects = 0u;
     uint32_t hotplugReconnects = 0u;
     uint32_t healthBadStreak = 0u;
+    uint32_t reconnectFailStreak = 0u;
+    bool dpRetimerPending = false; // Survives transient claims until a link or the one reset attempt.
+    uint32_t dpRetimerResets = 0u;
+    bool retimerRetry = false; // One manual pulse, consumed by the next retry under portLock.
     uint64_t lastHealthCheckNs = 0ULL;
     uint64_t reconnectCooldownUntilNs = 0ULL;
     uint64_t hotplugProtectUntilNs = 0ULL;
@@ -792,6 +957,14 @@ struct R1Context {
     NhiDataRing<R1KernelBus> *dataRing = nullptr;
     uint8_t localMac[6] = {};
     bool pathsEnabled = false;
+    // 对端宣告 E2E 时按接收端的 credit 建立路径，分片上限由 X1EUsb4Ip.h 单独约束。
+    bool tbipE2eAllowed = true; // 默认打开（与 kTbNetLocalPrtcstnsDefault 一致），ctrl=15 关闭 / ctrl=16 打开
+    bool hotplugPreferGen3 = true; // ctrl=17 改为优先 Gen2（20G 链路，排查 Gen3 信号完整性），ctrl=18 恢复
+    bool tbipE2eActive = false;
+    // 对端 Login 先于其 XDomain 属性读完到达时，暂缓建 Path（见 setupTbIpPathsLocked 注释）
+    bool tbipPathsPending = false;
+    uint64_t tbipPathsPendingSinceNs = 0ULL;
+    static constexpr uint64_t kTbIpPathsDeferMaxNs = 5000000000ULL;
     bool localLoginSent = false;
     uint64_t localLoginLastTxNs = 0ULL;
     uint8_t localLoginRetries = 0u;
@@ -833,9 +1006,12 @@ struct R1Context {
     uint32_t netTxMultiFrags = 0u;
     uint32_t netRxDelivered = 0u;
     uint16_t nextFrameId = 1u;
+    uint32_t netTxOverFrags = 0u;
+    uint16_t txFragPayload = kTbIpTxFragPayloadLarge; // 默认 2032 B；ctrl=20 回退 1514，ctrl=19 恢复 2032（持 txRingLock 修改）
     IOLock *ringLock = nullptr;
     IOLock *txRingLock = nullptr;
     IOLock *hwInitLock = nullptr;
+    IOLock *portLock = nullptr; // Same lock as the per-port control worker and live diagnostics.
     thread_t keepaliveThread = nullptr;
     thread_t rxDeliverThread = nullptr;
     volatile bool keepaliveRun = false;
@@ -882,7 +1058,7 @@ struct R1Context {
     static bool netTxCallback(void *ctx, const uint8_t *eth, uint16_t len)
     {
         auto *self = static_cast<R1Context *>(ctx);
-        if (!self || !eth || len < 14u || len > 4076u) return false;
+        if (!self || !eth || len < 14u || len > self->txFragPayload) return false;
         self->ensureLock();
         bool ok = false;
         if (self->txRingLock) IOLockLock(self->txRingLock);
@@ -916,7 +1092,8 @@ struct R1Context {
         bool ok = false;
         if (self->txRingLock) IOLockLock(self->txRingLock);
         if (self->dataRing && self->dataRing->isStarted()) {
-            if (len <= 4076u) {
+            const uint16_t fragMax = self->txFragPayload;
+            if (len <= fragMax) {
                 const size_t total = kTbIpFrameHdrSize + size_t(len);
                 const size_t aligned = (total + 3u) & ~size_t(3u);
                 if (aligned <= 4092u) {
@@ -1011,14 +1188,18 @@ struct R1Context {
                             slot0[l4Off + 7u] = uint8_t(udpCsum & 0xFFu);
                         }
                     },
-                    kTbIpTxFragPayload, kTbIpPdfFrameStart, kTbIpPdfFrameEnd);
+                    fragMax, kTbIpPdfFrameStart, kTbIpPdfFrameEnd);
                 if (ok) {
-                    const uint32_t frags = (len + kTbIpTxFragPayload - 1u) / kTbIpTxFragPayload;
+                    const uint32_t frags = (len + fragMax - 1u) / fragMax;
                     self->netTxTso++;
                     self->netTxMultiFrags += frags;
                     if (self->netTxTso <= 4u) {
                         IOLog("[x1e-usb4-r6] TX_TSO #%u len=%u frags=%u csumReq=%#x tso=%#x\n",
                               self->netTxTso, len, frags, csumReq, tsoFlags);
+                    }
+                    if (frags > kRing1TxMaxFrags && self->netTxOverFrags++ < 4u) {
+                        IOLog("[x1e-usb4-r6] WARN TX_TSO len=%u frags=%u > %u (tso_mtu not applied?)\n",
+                              len, frags, kRing1TxMaxFrags);
                     }
                 }
             }
@@ -1176,8 +1357,9 @@ struct R1Context {
     // 热插拔优雅拆链（绝不塌陷 GDSC，绝不在持有 ringLock 时调用；先发 ThunderboltIP Logout 保护对端 DART）
     void handleHotplugDetach()
     {
-        // 第一时间清除活跃标志与对端面板，避免 UserClient 在拆链期间阻塞系统信息
+        // 第一时间清除活跃标志、NVMe 断连标志与对端面板，避免 UserClient 或 I/O 在拆链期间阻塞
         __atomic_store_n(&linkActive, false, __ATOMIC_RELEASE);
+        detachDownstreamDevice(false);
         unpublishPeerXDomainPanel();
         setPanelPowerState(false);
         if (usb4Net) usb4Net->setLinkUp(false);
@@ -1203,7 +1385,10 @@ struct R1Context {
         if (ringLock) IOLockLock(ringLock);
         pauseAndResetRxQueue();
         (void)r1McuDisconnect(bus, boot);
+        (void)ps8830SetSafe(bus, 30000u);
         pathsEnabled = false;
+        tbipE2eActive = false;
+        tbipPathsPending = false;
         localLoginSent = false;
         localLoginLastTxNs = 0ULL;
         localLoginRetries = 0u;
@@ -1237,6 +1422,94 @@ struct R1Context {
         IOLog("[x1e-usb4-hp] detached cleanly (hpDisc=%u), waiting for re-attach\n", hotplugDisconnects);
     }
 
+    void syncQmpOrientationLocked(uint8_t ori)
+    {
+        if (boot.phyOn && ((ori != 0u) != boot.phyReverse)) {
+            bus.phyWr(kQmpComOff + kComTypecCtrl, kComPortSelMux | ((ori != 0u) ? kComPortSelVal : 0u));
+            boot.phyReverse = (ori != 0u);
+            IOLog("[x1e-usb4-hp] p%u updated QMP TYPEC_CTRL rev=%d\n", targetPort, boot.phyReverse ? 1 : 0);
+        }
+    }
+
+    // 若当前降级跑在 Gen2，但 PORT_CS_19.RS3 == 1 证明线缆和对端支持 Gen3 40G，执行单次升速自愈
+    bool tryOneShotGen3Upgrade(uint8_t ori, bool activeRetimer, uint16_t panSvid, bool preferGen3)
+    {
+        if (!preferGen3 || panSvid == 0x8087u) return false;
+        const LaneStatus ls(lane0Cs[1]);
+        if (ls.state != 2u || ls.speed == 4u) return false;
+        if (((portCs19 >> 2) & 1u) == 0u) return false;
+
+        IOLog("[x1e-usb4-r2] p%u landed on Gen2 (l0=%#x) while peer advertises RS3=1 (cs18=%#x cs19=%#x), running 1-shot Gen3 upgrade\n",
+              targetPort, lane0Cs[1], portCs18, portCs19);
+        const uint8_t off0 = resolveLaneCapOff(2u);
+        if (ringLock) IOLockLock(ringLock);
+        (void)r1McuDisconnect(bus, boot);
+        if (ringLock) IOLockUnlock(ringLock);
+        IOSleep(500u);
+
+        if (ringLock) IOLockLock(ringLock);
+        const uint32_t cs3Val = 0x80000000u;
+        uint32_t cs3Rb = 0u;
+        if (ctl->writeConfig(0ULL, Space::Router, 0u, 3u, &cs3Val, 1u, 200000u) &&
+            ctl->readConfig(ConfigRead{0ULL, 3u, 1u, 0u, 0u, Space::Router}, &cs3Rb, 200000u)) {
+            cs3Valid = (cs3Rb & 0x80000000u) != 0u;
+            lastCs[3] = cs3Rb;
+        }
+        xdom.init(tree.root.uid, tree.root.vendor, tree.root.device);
+        tbip.reset();
+        pathsEnabled = false;
+        tbipE2eActive = false;
+        tbipPathsPending = false;
+        localLoginSent = false;
+        localLoginLastTxNs = 0ULL;
+        localLoginRetries = 0u;
+        bondWriteOk = 0u;
+        bondArmTimeNs = 0ULL;
+        activeBondReadyNs = 0ULL;
+        activeBondTxNs = 0ULL;
+        activeBondStage = 0u;
+        activeBondRetries = 0u;
+        bondTrainWaits = 0u;
+        peerValid = false;
+        peerPropReqSent = false;
+        propChangedSent = false;
+        propReadSeq = 1u;
+        lastPropReqNextOff = 0u;
+        propReadLastTxNs = 0ULL;
+        propReadRetries = 0u;
+        if (ringLock) IOLockUnlock(ringLock);
+
+        const int32_t crc = r1McuConnectMode(bus, LinkProtoMode::Usb4, ori, true, activeRetimer, boot);
+        if (crc == 0) {
+            pumpEventsWaitCl0(3000u);
+            if (ringLock) IOLockLock(ringLock);
+            (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+            if (ringLock) IOLockUnlock(ringLock);
+        }
+        const LaneStatus upLs(lane0Cs[1]);
+        if (crc == 0 && upLs.state == 2u && upLs.speed == 4u) {
+            negotiatedModeLabel = "usb4-gen3-up";
+            IOLog("[x1e-usb4-r2] p%u 1-shot Gen3 upgrade SUCCEEDED (l0=%#x)\n", targetPort, lane0Cs[1]);
+            return true;
+        }
+
+        IOLog("[x1e-usb4-r2] p%u 1-shot Gen3 upgrade did not reach Gen3 CL0 (l0=%#x), falling back to Gen2\n",
+              targetPort, lane0Cs[1]);
+        if (ringLock) IOLockLock(ringLock);
+        (void)r1McuDisconnect(bus, boot);
+        if (ringLock) IOLockUnlock(ringLock);
+        IOSleep(300u);
+        const int32_t fbRc = r1McuConnectMode(bus, LinkProtoMode::Usb4, ori, false, activeRetimer, boot);
+        if (fbRc == 0) {
+            pumpEventsWaitCl0(2200u);
+            if (ringLock) IOLockLock(ringLock);
+            (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+            if (ringLock) IOLockUnlock(ringLock);
+        }
+        negotiatedModeLabel = "usb4-gen2";
+        return true;
+    }
+
     // 热插拔自动重连与多协议多速率协商（绝不在持有 ringLock 时调用）
     void attemptHotplugReconnect()
     {
@@ -1244,9 +1517,14 @@ struct R1Context {
         uint32_t curPan = 0u, curExt = 0u;
         const bool panOk = queryPanPort(targetPort, curPan, curExt);
         const auto p = x1e_typec_dp::unpackPort(curPan);
-        const bool cablePresent = panOk && (p.mux == 4u);
+        const bool cablePresent = panOk && p.valid && (p.mux == 4u);
         if (!cablePresent) {
+            reconnectFailStreak = 0u;
             reconnectCooldownUntilNs = monotonicNs() + 250000000ULL;
+            return;
+        }
+        if (isSystemSleeping() || !routerReachable(bus, targetPort)) {
+            reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
             return;
         }
         const uint8_t ori = panOk ? p.orientation : 0u;
@@ -1258,7 +1536,13 @@ struct R1Context {
         if (ringLock) IOLockLock(ringLock);
         panWord = curPan;
         panExt = curExt;
+        syncQmpOrientationLocked(ori);
         ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
+        if (ps8830Rc != 0 || !sameUsb4Cable()) {
+            if (ringLock) IOLockUnlock(ringLock);
+            reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
+            return;
+        }
         const uint32_t cs3Val = 0x80000000u;
         uint32_t cs3Rb = 0u;
         if (ctl->writeConfig(0ULL, Space::Router, 0u, 3u, &cs3Val, 1u, 200000u) &&
@@ -1269,6 +1553,8 @@ struct R1Context {
         xdom.init(tree.root.uid, tree.root.vendor, tree.root.device);
         tbip.reset();
         pathsEnabled = false;
+        tbipE2eActive = false;
+        tbipPathsPending = false;
         localLoginSent = false;
         localLoginLastTxNs = 0ULL;
         localLoginRetries = 0u;
@@ -1289,23 +1575,23 @@ struct R1Context {
         if (ringLock) IOLockUnlock(ringLock);
 
         LinkNegotiationStep plan[5] = {};
-        const unsigned nSteps = buildNegotiationPlan(panSvid, true, plan);
+        const unsigned nSteps = buildNegotiationPlan(panSvid, hotplugPreferGen3, plan);
         const uint8_t off0 = resolveLaneCapOff(2u);
         bool up = false;
+        bool confirmedCld = false;
         for (unsigned s = 0u; s < nSteps && hotplugMonitorEnabled; ++s) {
-            if (s > 0u) {
-                (void)r1McuDisconnect(bus, boot);
-                IOSleep(300u);
-            }
+            if (s > 0u && !prepareLinkRetry(plan[s - 1u].gen3 && plan[s].gen3, confirmedCld, ori, activeRetimer)) break;
             const int32_t crc = r1McuConnectMode(bus, plan[s].mode, ori, plan[s].gen3, activeRetimer, boot);
             IOLog("[x1e-usb4-hp] p%u negotiate step=%u/%u label=%s cmd=%#x rc=%d\n",
                   targetPort, s + 1u, nSteps, plan[s].label, boot.connectCmd, crc);
             if (crc != 0) continue;
             pumpEventsWaitCl0(plan[s].waitMs);
             if (ringLock) IOLockLock(ringLock);
-            (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+            const bool readOk = ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
             if (ringLock) IOLockUnlock(ringLock);
-            if (LaneStatus(lane0Cs[1]).state == 2u || xdom.rxUuidReq > 0u) {
+            confirmedCld = s == 0u && readOk && LaneStatus(lane0Cs[1]).state == 7u;
+            if ((readOk && LaneStatus(lane0Cs[1]).state == 2u) || xdom.rxUuidReq > 0u) {
+                dpRetimerPending = false;
                 negotiatedModeLabel = plan[s].label;
                 up = true;
                 break;
@@ -1314,40 +1600,94 @@ struct R1Context {
             if (queryPanPort(targetPort, chkPan, chkExt) && x1e_typec_dp::unpackPort(chkPan).mux != 4u)
                 break;
         }
+        if (retimerRetry && !isSystemSleeping() && routerReachable(bus, targetPort))
+            bus.regPicture(targetPort, "post-reset", boot.phyOn);
         if (up && hotplugMonitorEnabled) {
+            const uint8_t off1 = resolveLaneCapOff(3u);
+            if (ringLock) IOLockLock(ringLock);
+            (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+            readPortCs18_19();
+            if (ringLock) IOLockUnlock(ringLock);
+            if (tryOneShotGen3Upgrade(ori, activeRetimer, panSvid, hotplugPreferGen3)) {
+                if (ringLock) IOLockLock(ringLock);
+                (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+                (void)ctl->readConfig(ConfigRead{0, off1, 2, 3, 0, Space::Adapter}, lane1Cs, 100000u);
+                readPortCs18_19();
+                if (ringLock) IOLockUnlock(ringLock);
+            }
+            char hpTrace[96];
+            clearTrace();
+            snprintf(hpTrace, sizeof(hpTrace), "o=%u,c=%#x/%#x,m=%s", unsigned(ori), boot.connectCmd, boot.connectMbox, negotiatedModeLabel);
+            appendTrace(hpTrace);
+            snprintf(hpTrace, sizeof(hpTrace), "l0=%x", lane0Cs[1]);
+            appendTrace(hpTrace);
+
             if (ringLock) IOLockLock(ringLock);
             uint16_t reqLen = 0u;
             if (xdom.buildUuidRequest(2ULL, 0u, txScratch, reqLen))
                 (void)ctl->sendRawPacket(6u, txScratch, reqLen);
             if (ringLock) IOLockUnlock(ringLock);
-            pumpEventsUntilReady(5000u);
-            const uint8_t off1 = resolveLaneCapOff(3u);
-            if (ringLock) IOLockLock(ringLock);
-            (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
-            (void)ctl->readConfig(ConfigRead{0, off1, 2, 3, 0, Space::Adapter}, lane1Cs, 100000u);
-            readPortCs18_19();
-            if (ringLock) IOLockUnlock(ringLock);
-            const uint32_t gbps = calcNegotiatedSpeedGbps(lane0Cs[1]);
-            if (gbps > 0u) lastBondSpeedGbps = gbps;
-            peerValid = xdom.peerUuidValid;
-            updateLanePanelProps();
-            if (!xdomPanelPublished && xdom.peerUuidValid && xdom.peerPropsComplete) publishPeerXDomainPanel();
-            setPanelPowerState(true);
-            if (pathsEnabled && tbip.peerLoggedIn && tbip.localLoggedIn) ensureNetIfAndLink(true);
-            if (usb4Net) usb4Net->setLinkSpeedGbps(lastBondSpeedGbps);
-            __atomic_store_n(&linkActive, true, __ATOMIC_RELEASE);
-            lastUnplugSeen = xdom.rxUnplugCount;
-            lastPlugSeen = xdom.rxPlugCount;
-            hotplugProtectUntilNs = monotonicNs() + 5000000000ULL; // 5s 重连保护期防延迟 PDF=5 unplug 连抖
-            healthBadStreak = 0u;
-            lastHealthCheckNs = monotonicNs();
-            hotplugReconnects++;
-            boot.step = "link-up";
-            IOLog("[x1e-usb4-hp] p%u re-attached OK mode=%s speed=%uG hp=%u/%u peerPanel=%d\n",
-                  targetPort, negotiatedModeLabel, lastBondSpeedGbps, hotplugDisconnects, hotplugReconnects, xdomPanelPublished ? 1 : 0);
+            pumpEventsUntilReady(800u);
+            const bool isXDomainPeer = (xdom.rxUuidReq > 0u || xdom.rxUuidResp > 0u || xdom.peerUuidValid);
+            if (isXDomainPeer) {
+                pumpEventsUntilReady(4200u);
+                if (ringLock) IOLockLock(ringLock);
+                (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+                (void)ctl->readConfig(ConfigRead{0, off1, 2, 3, 0, Space::Adapter}, lane1Cs, 100000u);
+                readPortCs18_19();
+                if (ringLock) IOLockUnlock(ringLock);
+                const uint32_t gbps = calcNegotiatedSpeedGbps(lane0Cs[1]);
+                if (gbps > 0u) lastBondSpeedGbps = gbps;
+                peerValid = xdom.peerUuidValid;
+                updateLanePanelProps();
+                if (!xdomPanelPublished && xdom.peerUuidValid && xdom.peerPropsComplete) publishPeerXDomainPanel();
+                setPanelPowerState(true);
+                if (pathsEnabled && tbip.peerLoggedIn && tbip.localLoggedIn) ensureNetIfAndLink(true);
+                if (usb4Net) usb4Net->setLinkSpeedGbps(lastBondSpeedGbps);
+                __atomic_store_n(&linkActive, true, __ATOMIC_RELEASE);
+                lastUnplugSeen = xdom.rxUnplugCount;
+                lastPlugSeen = xdom.rxPlugCount;
+                hotplugProtectUntilNs = monotonicNs() + 5000000000ULL;
+                healthBadStreak = 0u;
+                reconnectFailStreak = 0u;
+                lastHealthCheckNs = monotonicNs();
+                hotplugReconnects++;
+                boot.step = "link-up";
+                IOLog("[x1e-usb4-hp] p%u re-attached XDomain OK mode=%s speed=%uG hp=%u/%u peerPanel=%d\n",
+                      targetPort, negotiatedModeLabel, lastBondSpeedGbps, hotplugDisconnects, hotplugReconnects, xdomPanelPublished ? 1 : 0);
+            } else {
+                const bool dsOk = attachDownstreamDevice();
+                if (dsOk) {
+                    __atomic_store_n(&linkActive, true, __ATOMIC_RELEASE);
+                    lastUnplugSeen = xdom.rxUnplugCount;
+                    lastPlugSeen = xdom.rxPlugCount;
+                    hotplugProtectUntilNs = monotonicNs() + 5000000000ULL;
+                    healthBadStreak = 0u;
+                    reconnectFailStreak = 0u;
+                    lastHealthCheckNs = monotonicNs();
+                    hotplugReconnects++;
+                    boot.step = "ds-ready";
+                    IOLog("[x1e-usb4-hp] p%u re-attached Device OK mode=%s speed=%uG hp=%u/%u pcie=%d nvme=%d\n",
+                          targetPort, negotiatedModeLabel, lastBondSpeedGbps, hotplugDisconnects, hotplugReconnects,
+                          pcieTunnelActive ? 1 : 0, nvmeBlock ? 1 : 0);
+                } else {
+                    reconnectFailStreak++;
+                    const uint32_t shift = (reconnectFailStreak > 1u) ? ((reconnectFailStreak - 1u < 4u) ? (reconnectFailStreak - 1u) : 4u) : 0u;
+                    uint64_t backoffMs = 1500ULL << shift;
+                    if (backoffMs > 20000ULL) backoffMs = 20000ULL;
+                    reconnectCooldownUntilNs = monotonicNs() + backoffMs * 1000000ULL;
+                    IOLog("[x1e-usb4-hp] p%u re-attach downstream enum failed (streak=%u), retry in %llu ms\n",
+                          targetPort, reconnectFailStreak, static_cast<unsigned long long>(backoffMs));
+                }
+            }
         } else {
-            reconnectCooldownUntilNs = monotonicNs() + 1500000000ULL;
-            IOLog("[x1e-usb4-hp] p%u re-attach attempt did not reach CL0, retry in 1.5s\n", targetPort);
+            reconnectFailStreak++;
+            const uint32_t shift = (reconnectFailStreak > 1u) ? ((reconnectFailStreak - 1u < 4u) ? (reconnectFailStreak - 1u) : 4u) : 0u;
+            uint64_t backoffMs = 1500ULL << shift;
+            if (backoffMs > 20000ULL) backoffMs = 20000ULL;
+            reconnectCooldownUntilNs = monotonicNs() + backoffMs * 1000000ULL;
+            IOLog("[x1e-usb4-hp] p%u re-attach attempt did not reach CL0 (streak=%u), retry in %llu ms\n",
+                  targetPort, reconnectFailStreak, static_cast<unsigned long long>(backoffMs));
         }
     }
 
@@ -1380,7 +1720,9 @@ struct R1Context {
                                          uint32_t offset, uint64_t userBuf, uint32_t lengthDw)
     {
         auto *self = static_cast<R1Context *>(ctx);
-        if (!self || route != 0ULL || isSystemSleeping() || port >= 64u || offset >= 8192u ||
+        const bool routeOk = (route == 0ULL) ||
+                             (route == 2ULL && __atomic_load_n(&self->downstreamActive, __ATOMIC_ACQUIRE));
+        if (!self || !routeOk || isSystemSleeping() || port >= 64u || offset >= 8192u ||
             lengthDw == 0u || lengthDw > 16u || offset + lengthDw > 8192u)
             return kIOReturnBadArgument;
         if (!self->treeValid || !__atomic_load_n(&self->linkActive, __ATOMIC_ACQUIRE) || !self->ctl || !self->ctl->isStarted())
@@ -1389,7 +1731,7 @@ struct R1Context {
         bool ok = false;
         if (self->ringLock) IOLockLock(self->ringLock);
         if (self->ctl && self->ctl->isStarted()) {
-            ok = self->ctl->readConfig(ConfigRead{0ULL, uint16_t(offset), uint8_t(lengthDw),
+            ok = self->ctl->readConfig(ConfigRead{route, uint16_t(offset), uint8_t(lengthDw),
                                                   uint8_t(port), 0u, Space(space)}, tmp, 100000u);
         }
         if (self->ringLock) IOLockUnlock(self->ringLock);
@@ -1405,17 +1747,21 @@ struct R1Context {
                                       uint32_t capMask, uint32_t capVal, uint64_t *outOff)
     {
         auto *self = static_cast<R1Context *>(ctx);
-        if (!self || !outOff || route != 0ULL || isSystemSleeping() || capMask == 0u) return kIOReturnBadArgument;
+        if (!self || !outOff || isSystemSleeping() || capMask == 0u) return kIOReturnBadArgument;
+        const bool isDs = (route == 2ULL && __atomic_load_n(&self->downstreamActive, __ATOMIC_ACQUIRE));
+        if (route != 0ULL && !isDs) return kIOReturnBadArgument;
         if (space != uint32_t(Space::Adapter) || port >= 64u || !self->treeValid ||
             !__atomic_load_n(&self->linkActive, __ATOMIC_ACQUIRE) || !self->ctl || !self->ctl->isStarted())
             return kIOReturnNotFound;
-        if (port == 0u || port > self->tree.root.maxAdapter) return kIOReturnNotFound;
+        const uint8_t maxAdp = isDs ? self->devRouter.maxAdapter : self->tree.root.maxAdapter;
+        if (port == 0u || port > maxAdp) return kIOReturnNotFound;
         // 快速缓存命中：Lane Adapter 的 USB4/Lane capability 偏移零锁、零 NHI 往返直接返回
-        if ((port == 2u || port == 3u) && capMask == 0xFF00u && capVal == 0x0100u && self->tree.lanes[port].capOff >= 9u) {
+        if (!isDs && (port == 2u || port == 3u) && capMask == 0xFF00u && capVal == 0x0100u && self->tree.lanes[port].capOff >= 9u) {
             *outOff = self->tree.lanes[port].capOff;
             return kIOReturnSuccess;
         }
-        uint8_t cur = self->tree.root.adapters[port].firstCapability;
+        uint8_t cur = isDs ? self->devRouter.adapters[port].firstCap
+                           : self->tree.root.adapters[port].firstCapability;
         uint32_t found = 0u;
         bool ok = false;
         if (self->ringLock) IOLockLock(self->ringLock);
@@ -1426,7 +1772,7 @@ struct R1Context {
                 if (visited[cur >> 5] & bit) break;
                 visited[cur >> 5] |= bit;
                 uint32_t hdr = 0u;
-                if (!self->ctl->readConfig(ConfigRead{0ULL, cur, 1u, uint8_t(port), 0u, Space::Adapter}, &hdr, 100000u))
+                if (!self->ctl->readConfig(ConfigRead{route, cur, 1u, uint8_t(port), 0u, Space::Adapter}, &hdr, 100000u))
                     break;
                 const uint8_t id = uint8_t((hdr >> 8) & 0xFFu);
                 if ((hdr & capMask) == capVal) {
@@ -1447,7 +1793,7 @@ struct R1Context {
     static void nhiIrqHandler(void *arg)
     {
         auto *self = static_cast<R1Context *>(arg);
-        if (isSystemSleeping()) return;
+        if (isSystemSleeping() || !self->routerOnline()) return;
         const uint32_t pending = self->bus.nhiRd(kNhiIrqPending);
         if (pending != 0u) {
             self->bus.nhiWr(kNhiIrqAck, pending); // W1C 立即清除电平避免重入风暴
@@ -1496,9 +1842,14 @@ struct R1Context {
         bus.nhiWr(kNhiIrqEnable, kNhiIrqRx1Bit);
     }
 
+    bool routerOnline()
+    {
+        return bus.rtr.va && bus.gcc.va && routerReachable(bus, targetPort);
+    }
+
     void disableAllNhiIrq()
     {
-        if (!bus.rtr.va) return;
+        if (!routerOnline()) return;
         bus.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
         bus.nhiWr(kNhiIrqAck, 0xFFFFFFFFu);
     }
@@ -1509,6 +1860,38 @@ struct R1Context {
         desiredTxCredits = txCr;
         desiredRxCredits = rxCr;
         IOLog("[x1e-usb4-r6] rebind credits target=%u/%u via hotplug bounce\n", unsigned(txCr), unsigned(rxCr));
+        return simulateHotplugBounce();
+    }
+
+    // ctrl=15/16：关闭 / 打开 ThunderboltIP E2E，经热插拔反弹重新宣告 prtcstns 后生效。
+    // 仅用于 X1E NHI 不回 credit（TX 卡死）时的排障对照；关闭 E2E 会重新暴露对端 dart-acio panic 风险。
+    int32_t setTbIpE2e(bool on)
+    {
+        tbipE2eAllowed = on;
+        xdom.localPrtcstns = on ? kTbNetLocalPrtcstnsE2E : kTbNetPrtcMatchFragsId;
+        IOLog("[x1e-usb4-r6] TBIP E2E %s (prtcstns=%#x) via hotplug bounce\n", on ? "on" : "off", xdom.localPrtcstns);
+        return simulateHotplugBounce();
+    }
+
+    // ctrl=19/20：TX 分片 payload 切到 2032 B / 恢复 1514 B，立即生效（不需要热插拔）。
+    int32_t setTxFragPayload(uint16_t payload)
+    {
+        if (payload != kTbIpTxFragPayload && payload != kTbIpTxFragPayloadLarge) return -2;
+        ensureLock();
+        if (txRingLock) IOLockLock(txRingLock);
+        txFragPayload = payload;
+        if (txRingLock) IOLockUnlock(txRingLock);
+        IOLog("[x1e-usb4-r6] TX fragment payload -> %u B (frame %u B)\n",
+              unsigned(payload), unsigned((12u + payload + 3u) & ~3u));
+        return 0;
+    }
+
+    // ctrl=17/18：热插拔重连时优先 Gen2 / Gen3（经一次热插拔反弹生效）。
+    // 用于判断 Yoga->Mac 方向的残余丢包是否来自 Gen3 (20 Gb/s/lane) 信号完整性 / TX 均衡。
+    int32_t setHotplugPreferGen3(bool on)
+    {
+        hotplugPreferGen3 = on;
+        IOLog("[x1e-usb4-hp] hotplug link speed preference -> %s via hotplug bounce\n", on ? "gen3" : "gen2");
         return simulateHotplugBounce();
     }
 
@@ -1610,12 +1993,15 @@ struct R1Context {
                 continue;
             }
             if (!self->linkActive && self->hotplugMonitorEnabled) {
-                const uint64_t now = monotonicNs();
-                if (now >= self->reconnectCooldownUntilNs) {
-                    self->attemptHotplugReconnect();
-                } else {
-                    IOSleep(100u);
+                // A retry programs the retimer and MCU. Serialize it with shutdown and manual reset.
+                if (self->portLock && IOLockTryLock(self->portLock)) {
+                    if (self->retimerRetry || monotonicNs() >= self->reconnectCooldownUntilNs) {
+                        self->attemptHotplugReconnect();
+                        self->retimerRetry = false;
+                    }
+                    IOLockUnlock(self->portLock);
                 }
+                if (!self->linkActive) IOSleep(100u);
                 continue;
             }
             if (__atomic_load_n(&self->hpUnplugSimulated, __ATOMIC_ACQUIRE)) {
@@ -1980,6 +2366,10 @@ struct R1Context {
                 formatLocalDomainUuid(xdom.peerInfo.netSvcUuid, svcUuidStr);
                 svc->setName("IOThunderboltXDomainService");
                 svc->setProperty("Service Key", "network");
+                // "network" little-endian 64-bit value, matching Apple IOThunderboltXDomainService
+                static constexpr uint64_t kNetworkServiceKeyValue = 0x006B726F7774656EULL;
+                svc->setProperty("Service Key Value", kNetworkServiceKeyValue, 64);
+                svc->setProperty("Protocol Settings", 0ULL, 32);
                 svc->setProperty("Protocol ID", uint64_t(xdom.peerInfo.netProtoId), 32);
                 svc->setProperty("Protocol Version", uint64_t(xdom.peerInfo.netProtoVer), 32);
                 svc->setProperty("Protocol Revision", uint64_t(xdom.peerInfo.netProtoRev), 32);
@@ -1992,14 +2382,551 @@ struct R1Context {
         }
         xdomPanelPublished = true;
         updateLanePanelProps();
-        IOLog("[x1e-usb4-panel] published XDomainLink vendor=%s(%#x) dev=%s(%#x) uuid=%s netSvc=%d\n",
+        IOLog("[x1e-usb4-panel] published XDomainLink vendor=%s(%#x) dev=%s(%#x) netSvc=%d\n",
               xdom.peerInfo.vendorName, xdom.peerInfo.vendorId,
               xdom.peerInfo.deviceName, xdom.peerInfo.deviceId,
-              peerUuidStr, xdom.peerInfo.hasNetService ? 1 : 0);
+              xdom.peerInfo.hasNetService ? 1 : 0);
     }
 
-    void unpublishPanel()
+    void formatPanelDomain(char out[40]) const
     {
+        // Keep the panel's v4 placeholder until the host router supplies its identity.
+        static constexpr uint32_t placeholder[4] = {0u, 0x00400000u, 0x80u, 0u};
+        const auto &id = xdom.localUuid;
+        const bool ready = id[0] || id[1] || id[2] || id[3];
+        formatLocalDomainUuid(ready ? id : placeholder, out);
+    }
+
+    void unpublishDownstreamPanel()
+    {
+        for (unsigned i = 0u; i < 64u; ++i) {
+            if (devTbPorts[i]) {
+                devTbPorts[i]->terminate();
+                devTbPorts[i]->release();
+                devTbPorts[i] = nullptr;
+            }
+        }
+        if (devTbSwitch) {
+            devTbSwitch->terminate();
+            devTbSwitch->release();
+            devTbSwitch = nullptr;
+        }
+        if (devUpPort) {
+            devUpPort->terminate();
+            devUpPort->release();
+            devUpPort = nullptr;
+        }
+        devPanelPublished = false;
+        for (unsigned p = 2u; p <= 3u; ++p) {
+            if (!tbPorts[p]) continue;
+            tbPorts[p]->setProperty("Current Link Speed", 0ULL, 32);
+            tbPorts[p]->setProperty("Current Link Width", 0ULL, 32);
+            tbPorts[p]->setProperty("Link State", 7ULL, 32);
+        }
+    }
+
+    // 在释放 ringLock 后调用：将下游 Device Router 挂到 Host IOThunderboltPort@2 下，严格对齐真 Mac 与 check_panel.py --require-device
+    void publishDownstreamPanel()
+    {
+        if (!tbPorts[2] || !devRouterValid || devRouter.uid == 0ULL) return;
+        if (devPanelPublished) unpublishDownstreamPanel();
+
+        // SPThunderboltReporter 遍历 Host IOThunderboltPort@2 下期待 Upstream IOThunderboltPort -> 子 IOThunderboltSwitchUSB4
+        auto *upPort = new IOThunderboltPort;
+        if (!upPort || !upPort->init() || !upPort->attach(tbPorts[2])) {
+            if (upPort) upPort->release();
+            return;
+        }
+        const uint8_t upNum = devRouter.upstreamPort;
+        char upLoc[8];
+        snprintf(upLoc, sizeof(upLoc), "%u", unsigned(upNum));
+        upPort->setLocation(upLoc);
+        upPort->setProperty("Adapter Type", 1ULL, 32);
+        upPort->setProperty("Port Number", uint64_t(upNum), 32);
+        upPort->setProperty("Description", "Thunderbolt Port");
+        upPort->setProperty("Vendor ID", uint64_t(devRouter.vendor), 32);
+        upPort->setProperty("Device ID", uint64_t(devRouter.device), 32);
+        upPort->setProperty("Revision ID", uint64_t(devRouter.revision), 32);
+        upPort->setProperty("Thunderbolt Version", uint64_t(devRouter.usb4Version ? devRouter.usb4Version : 32u), 32);
+        if (devRouter.upLane1 != 0u) {
+            upPort->setProperty("Lane", 1ULL, 32);
+            upPort->setProperty("Dual-Link Port", uint64_t(devRouter.upLane1), 32);
+            upPort->setProperty("Dual-Link Port RID", 0ULL, 32);
+            upPort->setProperty("Link Bandwidth", uint64_t(devLinkSpeedGbps > 0u ? devLinkSpeedGbps * 10u : 400u), 32);
+        }
+        if (upNum < 64u) {
+            const auto &ua = devRouter.adapters[upNum];
+            upPort->setProperty("Max In Hop ID", uint64_t(ua.maxInHop), 32);
+            upPort->setProperty("Max Out Hop ID", uint64_t(ua.maxOutHop), 32);
+            if (ua.laneCs0 != 0u) {
+                const LaneStatus ls(ua.laneCs1);
+                upPort->setProperty("Supported Link Speed", uint64_t((ua.laneCs0 >> 16) & 15u), 32);
+                upPort->setProperty("Supported Link Width", uint64_t((ua.laneCs0 >> 20) & 3u), 32);
+                upPort->setProperty("Current Link Speed", uint64_t(ls.speed), 32);
+                upPort->setProperty("Current Link Width", uint64_t(ls.width), 32);
+                upPort->setProperty("Target Link Speed", uint64_t(ua.laneCs1 & 15u), 32);
+                upPort->setProperty("Target Link Width", uint64_t((ua.laneCs1 >> 4) & 3u), 32);
+                upPort->setProperty("Link State", uint64_t(ls.state), 32);
+            }
+        }
+        upPort->registerService();
+        devUpPort = upPort;
+
+        auto *sw = new IOThunderboltSwitchUSB4;
+        if (!sw || !sw->init() || !sw->attach(devUpPort)) {
+            if (sw) sw->release();
+            devUpPort->terminate();
+            devUpPort->release();
+            devUpPort = nullptr;
+            return;
+        }
+        char domainUuidStr[40];
+        formatPanelDomain(domainUuidStr);
+        sw->setName("IOThunderboltSwitchUSB4");
+        sw->setProperty("UID", devRouter.uid, 64);
+        sw->setProperty("Route String", devRouter.route, 64);
+        sw->setProperty("Domain UUID", domainUuidStr);
+        if (devRouter.dromValid && devRouter.drom.hasProductDesc) {
+            // 对齐真 MacBook IOThunderboltSwitchUSB4：不设字符串 "Firmware Version"，提供 16B "Product Description" 与 ROM/EEPROM 整数属性
+            sw->setProperty("Device Model Revision", uint64_t(devRouter.drom.modelRev), 32);
+            sw->setProperty("ROM Version", uint64_t(devRouter.drom.romVer), 32);
+            sw->setProperty("EEPROM Revision", uint64_t(devRouter.drom.eepromRev), 32);
+            if (OSData *pdData = OSData::withBytes(devRouter.drom.productDesc, sizeof(devRouter.drom.productDesc))) {
+                sw->setProperty("Product Description", pdData);
+                pdData->release();
+            }
+        } else {
+            sw->setProperty("Firmware Version", "USB4");
+            sw->setProperty("Device Model Revision", uint64_t(devRouter.revision), 32);
+        }
+        if (devRouter.dromValid && devRouter.dromRawLen > 0u) {
+            if (OSData *dromData = OSData::withBytes(devRouter.dromRaw, devRouter.dromRawLen)) {
+                sw->setProperty("DROM", dromData);
+                dromData->release();
+            }
+        }
+        sw->setProperty("Depth", 1ULL, 32);
+        sw->setProperty("Router ID", devRouter.route & 0xFULL, 32);
+        sw->setProperty("Vendor ID", uint64_t(devRouter.vendor), 32);
+        sw->setProperty("Device ID", uint64_t(devRouter.device), 32);
+        sw->setProperty("Revision ID", uint64_t(devRouter.revision), 32);
+        sw->setProperty("Device Vendor ID", uint64_t(devRouter.vendor), 32);
+        sw->setProperty("Device Model ID", uint64_t(devRouter.device), 32);
+        sw->setProperty("Vendor Name", devRouter.vendorName);
+        sw->setProperty("Device Name", devRouter.deviceName);
+        sw->setProperty("Device Vendor Name", devRouter.vendorName);
+        sw->setProperty("Device Model Name", devRouter.deviceName);
+        sw->setProperty("Upstream Port Number", uint64_t(devRouter.upstreamPort), 32);
+        sw->setProperty("Max Port Number", uint64_t(devRouter.maxAdapter), 32);
+        sw->setProperty("Thunderbolt Version", uint64_t(devRouter.usb4Version ? devRouter.usb4Version : 32u), 32);
+        applyPanelPm(sw, true);
+        sw->registerService();
+        devTbSwitch = sw;
+
+        for (unsigned p = 1u; p <= devRouter.maxAdapter && p < 64u; ++p) {
+            const auto &a = devRouter.adapters[p];
+            if (a.type == kAdpTypeInactive || p == devRouter.upstreamPort) continue;
+            auto *po = new IOThunderboltPort;
+            if (!po || !po->init() || !po->attach(sw)) {
+                if (po) po->release();
+                continue;
+            }
+            char loc[8];
+            snprintf(loc, sizeof(loc), "%u", p);
+            po->setLocation(loc);
+            po->setProperty("Adapter Type", uint64_t(a.type), 32);
+            po->setProperty("Port Number", uint64_t(p), 32);
+            po->setProperty("Vendor ID", uint64_t(devRouter.vendor), 32);
+            po->setProperty("Device ID", uint64_t(devRouter.device), 32);
+            po->setProperty("Revision ID", uint64_t(devRouter.revision), 32);
+            po->setProperty("Thunderbolt Version", uint64_t(devRouter.usb4Version ? devRouter.usb4Version : 32u), 32);
+            po->setProperty("Max In Hop ID", uint64_t(a.maxInHop), 32);
+            po->setProperty("Max Out Hop ID", uint64_t(a.maxOutHop), 32);
+            if (a.type == kAdpTypeLane && a.laneCs0 != 0u) {
+                const LaneStatus ls(a.laneCs1);
+                po->setProperty("Supported Link Speed", uint64_t((a.laneCs0 >> 16) & 15u), 32);
+                po->setProperty("Supported Link Width", uint64_t((a.laneCs0 >> 20) & 3u), 32);
+                po->setProperty("Current Link Speed", uint64_t(ls.speed), 32);
+                po->setProperty("Current Link Width", uint64_t(ls.width), 32);
+                po->setProperty("Target Link Speed", uint64_t(a.laneCs1 & 15u), 32);
+                po->setProperty("Target Link Width", uint64_t((a.laneCs1 >> 4) & 3u), 32);
+                po->setProperty("Link State", uint64_t(ls.state), 32);
+                po->setProperty("Description", "Thunderbolt Port");
+                if (p == devRouter.upLane1) {
+                    po->setProperty("Lane", 2ULL, 32);
+                    po->setProperty("Dual-Link Port", uint64_t(devRouter.upLane0), 32);
+                    po->setProperty("Dual-Link Port RID", 0ULL, 32);
+                    po->setProperty("Link Bandwidth", 0ULL, 32);
+                }
+            } else if (a.type == kAdpTypePcieUp) {
+                po->setProperty("Description", "PCIe Adapter");
+            } else if (a.type == kAdpTypeUsb3Up) {
+                po->setProperty("Description", "USB Adapter");
+            }
+            po->registerService();
+            devTbPorts[p] = po;
+        }
+        devPanelPublished = true;
+        updateLanePanelProps();
+        IOLog("[x1e-usb4-panel] p%u published downstream Switch route=%#llx %s / %s (%04x:%04x) %uG\n",
+              targetPort, static_cast<unsigned long long>(devRouter.route),
+              devRouter.vendorName, devRouter.deviceName,
+              devRouter.vendor, devRouter.device, devLinkSpeedGbps);
+    }
+
+    uint8_t resolveHostPcieCapOff(uint8_t port)
+    {
+        if (hostPcieCapOff >= 9u) return hostPcieCapOff;
+        if (!ctl || !ctl->isStarted() || port == 0u || port > tree.root.maxAdapter) return 0u;
+        hostPcieCapOff = findAdapterCapability(*ctl, 0ULL, port, tree.root.adapters[port].firstCapability, kAdpCapPcie, 100000u);
+        return hostPcieCapOff;
+    }
+
+    // 枚举下游 Device Router + 40G Bonding + DROM + 雷电树 + PCIe 隧道 + NVMe 块设备（绝不在持有 ringLock 时调用）
+    bool attachDownstreamDevice()
+    {
+        if (!ctl || !ctl->isStarted() || !treeValid) return false;
+        const uint8_t off0 = resolveLaneCapOff(2u);
+        const uint8_t off1 = resolveLaneCapOff(3u);
+
+        bool enumOk = false;
+        if (ringLock) IOLockLock(ringLock);
+        enumOk = enumerateDownstreamRouter(*ctl, 2ULL, devRouter, 200000u);
+        if (ringLock) IOLockUnlock(ringLock);
+        if (!enumOk) {
+            const NhiRing0Stats &st = ctl->stats();
+            IOLog("[x1e-usb4-ds] p%u enumerate route=2 failed step=%s vid=%04x:%04x cs1..6=%08x %08x %08x %08x %08x %08x to=%u err=%u\n",
+                  targetPort, devRouter.step, devRouter.vendor, devRouter.device,
+                  devRouter.rawCs[1], devRouter.rawCs[2], devRouter.rawCs[3],
+                  devRouter.rawCs[4], devRouter.rawCs[5], devRouter.rawCs[6],
+                  st.timeouts, st.errors);
+            snprintf(devSummary, sizeof(devSummary), "enum-fail:%s", devRouter.step);
+            return false;
+        }
+        devRouterValid = true;
+        IOLog("[x1e-usb4-ds] p%u found route=2 vid=%04x:%04x ver=%#x cmuv=%#x depth=%u up=%u/%u pcieUp=%u(cap=%#x) usb3Up=%u maxAdp=%u cs5=%#x cs6=%#x\n",
+              targetPort, devRouter.vendor, devRouter.device, unsigned(devRouter.usb4Version),
+              unsigned(devRouter.cmUsb4Version), unsigned(devRouter.depth),
+              unsigned(devRouter.upLane0), unsigned(devRouter.upLane1),
+              unsigned(devRouter.pcieUpPort), unsigned(devRouter.pcieUpCap),
+              unsigned(devRouter.usb3UpPort), unsigned(devRouter.maxAdapter),
+              devRouter.rawCs[5], devRouter.rawCs[6]);
+
+        // USB4 Router 必须显式置位 ROUTER_CS_5.PTO | CV 并等待 CS_6.CR 就绪，防止硬盘盒看门狗 10s 后退回 USB3
+        if (devRouter.usb4Version != 0u) {
+            bool ptoCvOk = false;
+            if (ringLock) IOLockLock(ringLock);
+            ptoCvOk = writeDownstreamUsb4PtoCv(*ctl, devRouter, 200000u);
+            if (ringLock) IOLockUnlock(ringLock);
+            bool crOk = false;
+            if (ptoCvOk) {
+                for (unsigned attempt = 0u; attempt < 25u; ++attempt) {
+                    if (ringLock) IOLockLock(ringLock);
+                    crOk = pollDownstreamUsb4ConfigReady(*ctl, devRouter, 100000u);
+                    if (ringLock) IOLockUnlock(ringLock);
+                    if (crOk) break;
+                    IOSleep(20u);
+                }
+            }
+            IOLog("[x1e-usb4-ds] p%u usb4-cfg pto/cv=%d cr=%d cs5=%#x cs6=%#x\n",
+                  targetPort, ptoCvOk ? 1 : 0, crOk ? 1 : 0, devRouter.rawCs[5], devRouter.rawCs[6]);
+        }
+
+        // 尝试 Dual-Lane Bonding 冲 40 Gb/s（失败不阻断）
+        if (ringLock) IOLockLock(ringLock);
+        uint32_t h0Cs1 = 0u, h1Cs1 = 0u;
+        const bool bonded = bondDownstreamDualLane(
+            *ctl, 2u, off0, 3u, off1, devRouter,
+            [](uint32_t ms) { IOSleep(ms); }, h0Cs1, h1Cs1, 100000u);
+        (void)ctl->readConfig(ConfigRead{0ULL, off0, 2u, 2u, 0u, Space::Adapter}, lane0Cs, 100000u);
+        (void)ctl->readConfig(ConfigRead{0ULL, off1, 2u, 3u, 0u, Space::Adapter}, lane1Cs, 100000u);
+        readPortCs18_19();
+        if (ringLock) IOLockUnlock(ringLock);
+
+        const uint32_t gbps = calcNegotiatedSpeedGbps(lane0Cs[1]);
+        if (gbps > 0u) lastBondSpeedGbps = gbps;
+        devLinkSpeedGbps = (devRouter.linkSpeedGbps > lastBondSpeedGbps) ? devRouter.linkSpeedGbps : lastBondSpeedGbps;
+        IOLog("[x1e-usb4-ds] p%u bonding=%d speed=%uG l0=%08x/%08x l1=%08x/%08x\n",
+              targetPort, bonded ? 1 : 0, devLinkSpeedGbps, lane0Cs[0], lane0Cs[1], lane1Cs[0], lane1Cs[1]);
+
+        // 读取下游 DROM 获取真实厂商/型号
+        if (ringLock) IOLockLock(ringLock);
+        const bool dromOk = readDownstreamDrom(*ctl, devRouter, [](uint32_t ms) { IOSleep(ms); }, 150000u);
+        if (ringLock) IOLockUnlock(ringLock);
+        IOLog("[x1e-usb4-ds] p%u drom ok=%d step=%s op=%#x len=%u rom=%#x eep=%#x mrev=%#x vendor=\"%s\" model=\"%s\"\n",
+              targetPort, dromOk ? 1 : 0, devRouter.dromFailStep, devRouter.dromLastOp,
+              unsigned(devRouter.dromRawLen),
+              unsigned(devRouter.drom.romVer), unsigned(devRouter.drom.eepromRev),
+              unsigned(devRouter.drom.modelRev),
+              devRouter.vendorName, devRouter.deviceName);
+
+        // 先挂出下游雷电树面板（释放 ringLock 状态下安全操作 IORegistry）
+        __atomic_store_n(&downstreamActive, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&linkActive, true, __ATOMIC_RELEASE);
+        setPanelPowerState(true);
+        publishDownstreamPanel();
+
+        // 若下游支持 PCIe Tunneling，编程 4 跳 Path 并启动 X1E Tunnel PCIe 根复合体
+        uint8_t hostPciePort = 0u;
+        for (uint8_t p = 1u; p <= tree.root.maxAdapter && p < 64u; ++p) {
+            if (tree.root.adapters[p].type == kAdpTypePcieDown) { hostPciePort = p; break; }
+        }
+        if (hostPciePort != 0u && devRouter.pcieUpPort != 0u && devRouter.pcieUpCap >= 9u) {
+            uint32_t hPcieCs4 = 0u, hLaneCs4 = 0u;
+            uint8_t hPcieCap = 0u;
+            bool pathOk = false;
+            if (ringLock) IOLockLock(ringLock);
+            hPcieCap = resolveHostPcieCapOff(hostPciePort);
+            (void)ctl->readConfig(ConfigRead{0ULL, 4u, 1u, hostPciePort, 0u, Space::Adapter}, &hPcieCs4, 100000u);
+            (void)ctl->readConfig(ConfigRead{0ULL, 4u, 1u, 2u, 0u, Space::Adapter}, &hLaneCs4, 100000u);
+            const uint16_t hPcieTot = uint16_t((hPcieCs4 >> 20) & 0x3FFu);
+            const uint16_t hPcieNfc = uint16_t(hPcieCs4 & 0x3FFu);
+            const uint16_t hLaneTot = uint16_t((hLaneCs4 >> 20) & 0x3FFu);
+            const uint16_t hLaneNfc = uint16_t(hLaneCs4 & 0x3FFu);
+            pathOk = enablePcieTunnelPaths(*ctl, hostPciePort, hPcieCap, 2u,
+                                           hPcieTot, hPcieNfc, hLaneTot, hLaneNfc,
+                                           devRouter, &pciePathFailStep, 200000u);
+            if (ringLock) IOLockUnlock(ringLock);
+            IOLog("[x1e-usb4-ds] p%u PCIe path ok=%d step=%s hPcie=%u(cap=%#x buf=%u/%u) hLane=%u/%u dPcie=%u/%u dLane=%u/%u\n",
+                  targetPort, pathOk ? 1 : 0, pciePathFailStep,
+                  unsigned(hostPciePort), unsigned(hPcieCap), unsigned(hPcieTot), unsigned(hPcieNfc),
+                  unsigned(hLaneTot), unsigned(hLaneNfc),
+                  unsigned(devRouter.adapters[devRouter.pcieUpPort].totalBuffers),
+                  unsigned(devRouter.adapters[devRouter.pcieUpPort].nfcBuffers),
+                  unsigned(devRouter.adapters[devRouter.upLane0].totalBuffers),
+                  unsigned(devRouter.adapters[devRouter.upLane0].nfcBuffers));
+
+            if (pathOk) {
+                pcieTunnelActive = true;
+                if (autoPcieBringup) {
+                    (void)attachPcieAndNvme();
+                } else {
+                    IOLog("[x1e-usb4-ds] p%u PCIe path ready; autoPcieBringup=0 (run ctrl=%u for clk-probe, %u for pcie+nvme)\n",
+                          targetPort, 310u + targetPort, 320u + targetPort);
+                }
+            }
+        } else {
+            IOLog("[x1e-usb4-ds] p%u downstream has no PCIe Up adapter (pcieUp=%u cap=%#x usb3Up=%u)\n",
+                  targetPort, unsigned(devRouter.pcieUpPort), unsigned(devRouter.pcieUpCap), unsigned(devRouter.usb3UpPort));
+        }
+
+        snprintf(devSummary, sizeof(devSummary), "%s/%s(%04x:%04x) %uG pcie=%s(%d) nvme=%s",
+                 devRouter.vendorName, devRouter.deviceName, devRouter.vendor, devRouter.device,
+                 devLinkSpeedGbps, pcieTunnel.diag.step, pcieTunnel.diag.err,
+                 nvmeBlock ? nvmeBlock->fProduct : "-");
+        updateLastR3Snapshot();
+        return true;
+    }
+
+    void updateLastR3Snapshot()
+    {
+        snprintf(lastR3Snapshot, sizeof(lastR3Snapshot),
+                 "vid=%04x:%04x %s/%s %uG bond=%d cr=%d path=%s pcie=%s(%d,lt=%#x,ls=%#x,d=%u) nvme=%s(%02x:%02x.%u,b0=%#llx,G%ux%u)",
+                 devRouter.vendor, devRouter.device,
+                 devRouter.vendorName[0] ? devRouter.vendorName : "-",
+                 devRouter.deviceName[0] ? devRouter.deviceName : "-",
+                 devLinkSpeedGbps, devRouter.bonded ? 1 : 0, devRouter.configReady ? 1 : 0,
+                 pciePathFailStep, pcieTunnel.diag.step, pcieTunnel.diag.err,
+                 pcieTunnel.diag.ltssm, pcieTunnel.diag.rootLnkSta, pcieTunnel.diag.scanDevices,
+                 nvmeBlock ? nvmeBlock->fProduct : "-",
+                 pcieTunnel.diag.nvme.bus, pcieTunnel.diag.nvme.dev, pcieTunnel.diag.nvme.fn,
+                 static_cast<unsigned long long>(pcieTunnel.diag.nvme.bar0Phys),
+                 unsigned(pcieTunnel.diag.nvme.pcieLinkSpeed), unsigned(pcieTunnel.diag.nvme.pcieLinkWidth));
+    }
+
+    // 仅探测 Tunnel PCIe 时钟/GDSC/rtr 0x82000，绝不触碰 DBI/PARF（ctrl=310+p）
+    int32_t probePcieClocks()
+    {
+        if (!bus.gcc.va || !bus.rtr.va) {
+            if (!bus.mapAll()) return -10;
+        }
+        const bool ok = pcieTunnel.probeClocksOnly(bus, targetPort);
+        updateLastR3Snapshot();
+        return ok ? 0 : pcieTunnel.diag.err;
+    }
+
+    // 单步诊断 ctrl=401..427（411..417 对应 Port 1）
+    int32_t nvmeFeatureCmd(uint32_t which)
+    {
+        if (!nvmeBlock) return -19;
+        int rc = -22;
+        if (which == 0u) rc = nvmeBlock->queryFeatures();
+        else if (which == 1u) rc = nvmeBlock->setVolatileWriteCache(true);
+        else if (which >= 10u && which <= 17u) // 10..13 写 / 14..17 读：1、2、4、16 MiB
+            rc = nvmeBlock->setMaxXferMiB(which < 14u, (which & 3u) == 1u ? 16u : (which & 3u) == 2u ? 1u : (which & 3u) == 3u ? 2u : 4u);
+        else if (which >= 100u) rc = nvmeBlock->setMaxCmdKiB(which - 100u);
+        updateLastR3Snapshot();
+        return rc;
+    }
+
+    // 仅调试：不通知存储层，直接断物理链路（tunnelOnly=false）或只断 PCIe 隧道路径（true），复现真实掉线的先后顺序
+    int32_t abruptDrop(bool tunnelOnly)
+    {
+        if (!nvmeBlock || !ctl || !ctl->isStarted()) return -19;
+        ensureLock();
+        IOLog("[x1e-usb4-hp] p%u DEBUG abrupt drop tunnelOnly=%d\n", targetPort, tunnelOnly ? 1 : 0);
+        IOSleep(300u); // 让日志先落盘
+        if (ringLock) IOLockLock(ringLock);
+        int32_t rc = 0;
+        if (tunnelOnly) {
+            uint8_t hostPciePort = 0u;
+            for (uint8_t p = 1u; p <= tree.root.maxAdapter && p < 64u; ++p)
+                if (tree.root.adapters[p].type == kAdpTypePcieDown) { hostPciePort = p; break; }
+            disablePcieTunnelPaths(*ctl, hostPciePort, hostPcieCapOff, 2u, devRouter, false, 100000u);
+        } else {
+            rc = r1McuDisconnect(bus, boot);
+        }
+        if (ringLock) IOLockUnlock(ringLock);
+        IOLog("[x1e-usb4-hp] p%u DEBUG abrupt drop done rc=%d\n", targetPort, rc);
+        return rc;
+    }
+
+    int32_t setNvmeHmb(bool enable, uint32_t capMiB = 128u)
+    {
+        if (!nvmeBlock) return -19;
+        const int rc = nvmeBlock->setHmb(enable, capMiB);
+        updateLastR3Snapshot();
+        return rc;
+    }
+
+    int32_t setNvmeMrrs(uint8_t mrrsCode)
+    {
+        if (!pcieTunnel.setNvmeMrrs(mrrsCode)) return -16;
+        updateLastR3Snapshot();
+        return 0;
+    }
+
+    int32_t runPcieStep(uint32_t step)
+    {
+        if (!bus.gcc.va || !bus.rtr.va) {
+            if (!bus.mapAll()) return -10;
+        }
+        bool ok = false;
+        if (step == 1u) ok = pcieTunnel.probeClocksOnly(bus, targetPort);
+        else if (step == 2u) ok = pcieTunnel.stepMapAndReadParf(bus, targetPort);
+        else if (step == 3u) ok = pcieTunnel.stepMapAndReadDbi(bus, targetPort);
+        else if (step == 4u) ok = pcieTunnel.stepRcMode(bus, targetPort);
+        else if (step == 5u) ok = pcieTunnel.stepParfDbiSetup(bus, targetPort);
+        else if (step == 6u) ok = pcieTunnel.stepTrainAndScan(bus, targetPort);
+        else if (step == 7u) {
+            if (!pcieTunnel.diag.nvme.found) {
+                updateLastR3Snapshot();
+                return -14;
+            }
+            if (!nvmeBlock) {
+                const auto &ne = pcieTunnel.diag.nvme;
+                auto *blk = new X1EUsb4NvmeBlock;
+                if (blk) {
+                    blk->fBar0Phys = ne.bar0Phys;
+                    blk->fBar0Size = uint32_t(ne.bar0Size);
+                    IOService *blkParent = devTbSwitch ? static_cast<IOService *>(devTbSwitch)
+                                                       : (svcParent ? svcParent : static_cast<IOService *>(tbCtrl));
+                    if (blk->init(nullptr) && blk->attach(blkParent) && blk->start(blkParent)) {
+                        nvmeBlock = blk;
+                        ok = true;
+                        IOLog("[x1e-usb4-ds] p%u NVMe block attached (step7): \"%s\"\n", targetPort, blk->fProduct);
+                    } else {
+                        blk->detach(blkParent);
+                        blk->release();
+                    }
+                }
+            } else {
+                ok = true;
+            }
+        } else {
+            return -15;
+        }
+        updateLastR3Snapshot();
+        return ok ? 0 : (pcieTunnel.diag.err ? pcieTunnel.diag.err : -13);
+    }
+
+    // 启动 X1E Tunnel PCIe 根复合体并扫描挂载 X1EUsb4NvmeBlock（ctrl=320+p 或 autoPcieBringup=true）
+    int32_t attachPcieAndNvme()
+    {
+        if (!pcieTunnelActive) {
+            IOLog("[x1e-usb4-ds] p%u attachPcieAndNvme refused: PCIe tunnel path not active\n", targetPort);
+            return -11;
+        }
+        if (nvmeBlock) return 0;
+        IOSleep(30u);
+        if (pcieTunnel.bringUpAndScan(bus, targetPort) && pcieTunnel.diag.nvme.found) {
+            const auto &ne = pcieTunnel.diag.nvme;
+            auto *blk = new X1EUsb4NvmeBlock;
+            if (blk) {
+                blk->fBar0Phys = ne.bar0Phys;
+                blk->fBar0Size = uint32_t(ne.bar0Size);
+                IOService *blkParent = devTbSwitch ? static_cast<IOService *>(devTbSwitch)
+                                                   : (svcParent ? svcParent : static_cast<IOService *>(tbCtrl));
+                if (blk->init(nullptr) && blk->attach(blkParent) && blk->start(blkParent)) {
+                    nvmeBlock = blk;
+                    IOLog("[x1e-usb4-ds] p%u NVMe block attached: \"%s\" %llu MiB (Gen%u x%u)\n",
+                          targetPort, blk->fProduct, (blk->fBlocks * blk->fBlockSize) >> 20,
+                          unsigned(ne.pcieLinkSpeed), unsigned(ne.pcieLinkWidth));
+                } else {
+                    blk->detach(blkParent);
+                    blk->release();
+                    IOLog("[x1e-usb4-ds] p%u NVMe block init/start failed\n", targetPort);
+                    return -12;
+                }
+            }
+        } else {
+            IOLog("[x1e-usb4-ds] p%u PCIe tunnel failed step=%s err=%d ltssm=%#x\n",
+                  targetPort, pcieTunnel.diag.step, pcieTunnel.diag.err, pcieTunnel.diag.ltssm);
+            snprintf(devSummary, sizeof(devSummary), "%s/%s(%04x:%04x) %uG pcie=%s(%d) nvme=-",
+                     devRouter.vendorName, devRouter.deviceName, devRouter.vendor, devRouter.device,
+                     devLinkSpeedGbps, pcieTunnel.diag.step, pcieTunnel.diag.err);
+            updateLastR3Snapshot();
+            return pcieTunnel.diag.err ? pcieTunnel.diag.err : -13;
+        }
+        snprintf(devSummary, sizeof(devSummary), "%s/%s(%04x:%04x) %uG pcie=%s(%d) nvme=%s",
+                 devRouter.vendorName, devRouter.deviceName, devRouter.vendor, devRouter.device,
+                 devLinkSpeedGbps, pcieTunnel.diag.step, pcieTunnel.diag.err,
+                 nvmeBlock ? nvmeBlock->fProduct : "-");
+        updateLastR3Snapshot();
+        return 0;
+    }
+
+    // 安全拆解下游 NVMe + PCIe 隧道 + 雷电树面板（绝不在持有 ringLock 时调用）
+    void detachDownstreamDevice(bool devicePresent)
+    {
+        __atomic_store_n(&downstreamActive, false, __ATOMIC_RELEASE);
+        if (nvmeBlock) {
+            if (devicePresent) (void)nvmeBlock->setHmb(false); // 盘还在：先让它交还 HMB 再拆
+            // 顺序很重要：同步 terminate 要等文件系统卸载（APFS 有脏数据时实测 3.3 s）。先停 MMIO 并复位 PCIe
+            // 控制器，丢弃堵在已断隧道上的事务，再等存储层；否则这几秒里控制器一直占着共用总线
+            const uint64_t t0 = monotonicNs();
+            const bool quiet = nvmeBlock->quiesceMmio();
+            if (quiet && pcieTunnel.isActive()) pcieTunnel.teardown(bus);
+            const uint64_t t1 = monotonicNs();
+            nvmeBlock->terminate(kIOServiceSynchronous);
+            nvmeBlock->release();
+            nvmeBlock = nullptr;
+            IOLog("[x1e-usb4-hp] p%u storage detached: quiet=%d pcie-reset=%llums terminate=%llums\n", targetPort, quiet ? 1 : 0,
+                  (unsigned long long)((t1 - t0) / 1000000ULL), (unsigned long long)((monotonicNs() - t1) / 1000000ULL));
+        }
+        if (pcieTunnel.isActive()) {
+            pcieTunnel.teardown(bus);
+        }
+        if (pcieTunnelActive && ctl && ctl->isStarted()) {
+            uint8_t hostPciePort = 0u;
+            for (uint8_t p = 1u; p <= tree.root.maxAdapter && p < 64u; ++p) {
+                if (tree.root.adapters[p].type == kAdpTypePcieDown) { hostPciePort = p; break; }
+            }
+            if (ringLock) IOLockLock(ringLock);
+            disablePcieTunnelPaths(*ctl, hostPciePort, hostPcieCapOff, 2u, devRouter, devicePresent, 100000u);
+            if (ringLock) IOLockUnlock(ringLock);
+        }
+        pcieTunnelActive = false;
+        if (devPanelPublished) unpublishDownstreamPanel();
+        devRouterValid = false;
+        devRouter = {};
+        devLinkSpeedGbps = 0u;
+        snprintf(devSummary, sizeof(devSummary), "-");
+    }
+
+    void unpublishPanel(bool devicePresent = true)
+    {
+        detachDownstreamDevice(devicePresent);
         unpublishPeerXDomainPanel();
         for (unsigned i = 0; i < 64u; ++i) {
             if (tbPorts[i]) {
@@ -2117,9 +3044,8 @@ struct R1Context {
         applyPanelPm(tbCtrl, powered);
         tbCtrl->registerService();
 
-        char domainUuidStr[40] = "00000000-0000-4000-8000-000000000000";
-        if (xdom.localUuid[0] != 0u || xdom.localUuid[3] != 0u)
-            formatLocalDomainUuid(xdom.localUuid, domainUuidStr);
+        char domainUuidStr[40];
+        formatPanelDomain(domainUuidStr);
 
         tbLocal = new IOThunderboltLocalNode;
         if (tbLocal && tbLocal->init() && tbLocal->attach(tbCtrl)) {
@@ -2127,7 +3053,7 @@ struct R1Context {
             tbLocal->registerService();
         }
 
-        // 按真 Mac (mac-m1max-ioreg.txt) 层级：
+        // 按 MacBook Pro 实测的 IORegistry 层级：
         // IOThunderboltController -> IOThunderboltPort(Host Interface, upstream) -> IOThunderboltSwitchUSB4 -> 子 IOThunderboltPort
         const unsigned up = tree.root.upstream;
         IOService *switchParent = tbCtrl;
@@ -2220,9 +3146,8 @@ struct R1Context {
         if (!parent || !treeValid) return;
         // 若待机态雷电树已存在，原地平滑刷新属性与电源状态，避免系统信息闪断或销毁 UserClient
         if (tbCtrl && tbSwitch && tbPorts[2] && tbPorts[3]) {
-            char domainUuidStr[40] = "00000000-0000-4000-8000-000000000000";
-            if (xdom.localUuid[0] != 0u || xdom.localUuid[3] != 0u)
-                formatLocalDomainUuid(xdom.localUuid, domainUuidStr);
+            char domainUuidStr[40];
+            formatPanelDomain(domainUuidStr);
             const uint64_t routerRid = tree.root.uid & 0xFULL;
             fillRootProperties(tree, 0u, [&](const char *k, uint64_t v, unsigned bits) {
                 return tbSwitch->setProperty(k, v, bits);
@@ -2255,6 +3180,8 @@ struct R1Context {
         const PortRuntimeCfg *cfg = portRuntimeCfg(targetPort);
         if (!cfg) { boot.step = "bad-port"; boot.err = -4; return -4; }
         bus.targetPort = targetPort;
+        // 先确认显示驱动没有占用该口，再碰任何硬件
+        if (!claimPort(true)) { boot.step = "port-busy"; boot.err = kPortBusyError; return kPortBusyError; }
         if (!bus.mapAll()) { boot.step = "map-failed"; boot.err = -100; return -100; }
 
         size_t fwLen = 0;
@@ -2385,6 +3312,82 @@ struct R1Context {
         return failCount == 0 ? 0 : -122;
     }
 
+    static constexpr int32_t kPortBusyError = -130;
+
+    // 口的归属由显示驱动统一登记。持有期间 DP 不会选中它；DP 正在使用时申请失败，稍后重试。
+    bool claimPort(bool take)
+    {
+        if (portClaimed == take) return true;
+        OSDictionary *match = IOService::serviceMatching("AppleParavirtDisplay");
+        IOService *disp = match ? IOService::copyMatchingService(match) : nullptr;
+        if (match) match->release();
+        if (!disp) return false;
+        bool usedForDp = false;
+        const IOReturn kr = disp->callPlatformFunction(
+            "X1EUsb4PortClaimV1", false,
+            reinterpret_cast<void *>(uintptr_t(targetPort)),
+            reinterpret_cast<void *>(uintptr_t(take ? 1u : 0u)), take ? &usedForDp : nullptr, nullptr);
+        disp->release();
+        if (kr != kIOReturnSuccess) return false;
+        portClaimed = take;
+        if (usedForDp && targetPort == 1u) dpRetimerPending = true;
+        return true;
+    }
+
+    bool retimerIdle()
+    {
+        return !isSystemSleeping() && portClaimed && treeValid && ctl && ctl->isStarted() &&
+               !__atomic_load_n(&linkActive, __ATOMIC_ACQUIRE) && !__atomic_load_n(&downstreamActive, __ATOMIC_ACQUIRE) &&
+               !devRouterValid && !pcieTunnelActive && !nvmeBlock && !peerValid && !pathsEnabled &&
+               !xdom.rxUuidReq && !xdom.rxUuidResp && !xdom.peerUuidValid;
+    }
+
+    bool canResetStalledRetimer()
+    {
+        if (!retimerIdle() || !hotplugMonitorEnabled || !__atomic_load_n(&keepaliveRun, __ATOMIC_ACQUIRE)) return false;
+        // Limit the experiment to the failed initial negotiation seen on Port 1 (lane 0 CS1 = 0x5c18001c).
+        if (strcmp(boot.step, "connect-wait") != 0 || LaneStatus(lane0Cs[1]).state != 7u) return false;
+        uint32_t word = 0, ext = 0;
+        if (!queryPanPort(targetPort, word, ext)) return false;
+        const auto current = x1e_typec_dp::unpackPort(word);
+        return current.valid && current.mux == 4u;
+    }
+
+    bool sameUsb4Cable()
+    {
+        if (isSystemSleeping() || !routerOnline()) return false;
+        if (!panWord) return true; // Manual connect without a PAN sample.
+        uint32_t word = 0, ext = 0;
+        return queryPanPort(targetPort, word, ext) && word == panWord && ext == panExt;
+    }
+
+    // Both negotiation loops retry Gen3 once. Only pulse on a fresh CLd sample
+    // after DP, under portLock, when that retry has already disconnected the MCU.
+    bool prepareLinkRetry(bool retryGen3, bool confirmedCld, uint8_t ori, bool activeRetimer)
+    {
+        // Check before disconnect as well as before the pulse. A peer can respond
+        // after the last lane sample, including during a cross-domain handshake.
+        if (dpRetimerPending && !retimerIdle()) return false;
+        if (!sameUsb4Cable() || r1McuDisconnect(bus, boot) != 0 || !sameUsb4Cable()) return false;
+        if (retryGen3) {
+            if (ps8830Rc == 0 && retimerIdle() &&
+                takeDpRetimerReset(dpRetimerPending, targetPort, panWord, confirmedCld)) {
+                RetimerPinSample pin{};
+                const int result = retimerPin(bus, targetPort, boot, RetimerPinOp::ResetDisconnected, pin,
+                                              [this] { return retimerIdle() && sameUsb4Cable(); });
+                IOLog("[x1e-usb4-r2] p%u DP to USB4 reset rc=%d l0=%#x cfg=%#x before=%#x low=%#x released=%#x\n",
+                      targetPort, result, lane0Cs[1], pin.cfg, pin.before, pin.low, pin.released);
+                if (result != kLabOk) return false;
+                ++dpRetimerResets;
+                if (!sameUsb4Cable()) return false;
+            }
+            ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter, true);
+            if (ps8830Rc != 0) return false;
+        }
+        IOSleep(300u);
+        return sameUsb4Cable();
+    }
+
     bool queryPanPort(uint32_t portIdx, uint32_t &outWord, uint32_t &outExt)
     {
         outWord = 0u;
@@ -2424,7 +3427,7 @@ struct R1Context {
 
     void sampleMcuDiag()
     {
-        if (!bus.rtr.va) return;
+        if (!bus.rtr.va || !routerReachable(bus, targetPort)) return;
         // 绝不读取只写寄存器 kRouterMcuIrqAck (0x22018)
         mcuIrqReg[0] = 0u;
         mcuIrqReg[1] = bus.rtrRd(kRouterMcuIrqEnable);
@@ -2583,6 +3586,65 @@ struct R1Context {
         });
     }
 
+    // 建立 XDomain DMA Path 并启动 Ring 1（调用方持 ringLock）。
+    // E2E 是否启用取决于对端属性里的 prtcstns：对端（macOS）读到本端宣告 E2E 后会让其 TX Ring 等本端回授 credit，
+    // 所以本端必须在读完对端属性后再决定 E2E；Login 先到时由 pumpEventsLocked 暂缓（tbipPathsPending），最多等 5 s；
+    // 实测 Mac 常不应答第一次 PropReadReq（它正忙着读本端属性），暂缓期间属性读取重试间隔缩到 500 ms。
+    void setupTbIpPathsLocked()
+    {
+        tbipPathsPending = false;
+        const uint8_t peerHop = uint8_t(tbip.peerTxHopId);
+        (void)ctl->readConfig(ConfigRead{0ULL, 4u, 1u, 1u, 0u, Space::Adapter}, &adp1Cs4, 100000u);
+        (void)ctl->readConfig(ConfigRead{0ULL, 4u, 1u, 2u, 0u, Space::Adapter}, &adp2Cs4, 100000u);
+        (void)ctl->readConfig(ConfigRead{0ULL, 5u, 1u, 1u, 0u, Space::Adapter}, &adp1Cs5, 100000u);
+        (void)ctl->readConfig(ConfigRead{0ULL, 5u, 1u, 2u, 0u, Space::Adapter}, &adp2Cs5, 100000u);
+        txPathCredits = computeSafeDmaPathCredits(adp1Cs4, 2u, desiredTxCredits);
+        rxPathCredits = computeSafeDmaPathCredits(adp2Cs4, 4u, desiredRxCredits);
+        // 仅当双方都宣告 E2E 时启用（与 Linux tbnet "Only enable full E2E if the other end supports it" 同策略）
+        const uint32_t peerPrtc = xdom.peerInfo.netProtoSettings;
+        const bool wantE2e = tbipE2eAllowed && (xdom.localPrtcstns & kTbNetPrtcE2E) &&
+                             (peerPrtc & kTbNetPrtcE2E);
+        // 先启动 Ring 1 并装填 RX 描述符，再打开 DMA 路径（对齐 Linux ff7cd07f3064：
+        // macOS 一见路径就发包，路径先于 Ring 打开会让首批帧落到未就绪的 Ring）
+        int32_t r1Rc = -999;
+        if (dataRing) r1Rc = dataRing->start(wantE2e, uint8_t(kTbIpLocalHostHopId));
+        bool pOk = false;
+        if (r1Rc == 0) {
+            pOk = setupXDomainDataPaths(*ctl, 1u, 2u, uint8_t(kTbIpLocalHostHopId),
+                                        uint8_t(kTbIpLocalHopId), peerHop,
+                                        txPathCs0, rxPathCs0, &pathFailStep,
+                                        txPathCredits, rxPathCredits);
+            if (!pOk) dataRing->stop();
+        } else {
+            pathFailStep = "ring1";
+        }
+        pathsEnabled = pOk && (r1Rc == 0);
+        tbipE2eActive = pathsEnabled && wantE2e;
+        if (pathsEnabled) enableRing1RxIrq();
+        const auto &nst = ctl->stats();
+        IOLog("[x1e-usb4-r6] paths ok=%d step=%s hostHop=%u laneHop=%u peerHop=%u cs4=%#x/%#x cr=%u/%u cs5=%#x/%#x txCs0=%#x rxCs0=%#x ring1Rc=%d e2e=%d(peer=%#x local=%#x allow=%d) errPdf=%u:%08x/%08x\n",
+              pOk ? 1 : 0, pathFailStep, unsigned(kTbIpLocalHostHopId), unsigned(kTbIpLocalHopId),
+              unsigned(peerHop), adp1Cs4, adp2Cs4, unsigned(txPathCredits), unsigned(rxPathCredits),
+              adp1Cs5, adp2Cs5, txPathCs0, rxPathCs0, r1Rc,
+              tbipE2eActive ? 1 : 0, peerPrtc, xdom.localPrtcstns, tbipE2eAllowed ? 1 : 0,
+              nst.lastErrPdf, nst.lastErrWords[2], nst.lastErrWords[3]);
+    }
+
+    void sendLocalTbIpLoginIfReadyLocked()
+    {
+        if (pathsEnabled && !localLoginSent && tbip.peerLoggedIn) {
+            uint16_t lrLen = 0u;
+            if (buildTbIpLoginRequest(2ULL, 1u, xdom.localUuid, tbip.peerUuid,
+                                      tbip.localCmdSeq++, kTbIpLocalHopId, txScratch, lrLen) &&
+                ctl->sendRawPacket(7u, txScratch, lrLen)) {
+                localLoginSent = true;
+                localLoginLastTxNs = monotonicNs();
+                localLoginRetries = 0u;
+                IOLog("[x1e-usb4-r6] p%u TBIP TX LoginReq len=%u hop=%u\n", targetPort, lrLen, unsigned(kTbIpLocalHopId));
+            }
+        }
+    }
+
     unsigned pumpEventsLocked(uint32_t durationMs)
     {
         if (!ctl || !ctl->isStarted()) return 0u;
@@ -2621,49 +3683,26 @@ struct R1Context {
                         rxPdf, evBuf[i].data, rxLen, xdom.localUuid, localMac,
                         outPdf, txScratch, outLen, needPaths);
                     if (!wasLocalIn && tbip.localLoggedIn) {
-                        IOLog("[x1e-usb4-r6] TBIP LOCAL LOGGED IN peerMac=%02x:%02x:%02x:%02x:%02x:%02x\n",
-                              tbip.peerMac[0], tbip.peerMac[1], tbip.peerMac[2],
-                              tbip.peerMac[3], tbip.peerMac[4], tbip.peerMac[5]);
+                        IOLog("[x1e-usb4-r6] TBIP LOCAL LOGGED IN\n");
                     }
                     if (needPaths && !pathsEnabled) {
-                        const uint8_t peerHop = uint8_t(tbip.peerTxHopId);
-                        (void)ctl->readConfig(ConfigRead{0ULL, 4u, 1u, 1u, 0u, Space::Adapter}, &adp1Cs4, 100000u);
-                        (void)ctl->readConfig(ConfigRead{0ULL, 4u, 1u, 2u, 0u, Space::Adapter}, &adp2Cs4, 100000u);
-                        (void)ctl->readConfig(ConfigRead{0ULL, 5u, 1u, 1u, 0u, Space::Adapter}, &adp1Cs5, 100000u);
-                        (void)ctl->readConfig(ConfigRead{0ULL, 5u, 1u, 2u, 0u, Space::Adapter}, &adp2Cs5, 100000u);
-                        txPathCredits = computeSafeDmaPathCredits(adp1Cs4, 2u, desiredTxCredits);
-                        rxPathCredits = computeSafeDmaPathCredits(adp2Cs4, 4u, desiredRxCredits);
-                        const bool pOk = setupXDomainDataPaths(*ctl, 1u, 2u, uint8_t(kTbIpLocalHostHopId),
-                                                               uint8_t(kTbIpLocalHopId), peerHop,
-                                                               txPathCs0, rxPathCs0, &pathFailStep,
-                                                               txPathCredits, rxPathCredits);
-                        int32_t r1Rc = -999;
-                        if (pOk && dataRing) r1Rc = dataRing->start();
-                        pathsEnabled = pOk && (r1Rc == 0);
-                        if (pathsEnabled) enableRing1RxIrq();
-                        const auto &nst = ctl->stats();
-                        IOLog("[x1e-usb4-r6] paths ok=%d step=%s hostHop=%u laneHop=%u peerHop=%u cs4=%#x/%#x cr=%u/%u cs5=%#x/%#x txCs0=%#x rxCs0=%#x ring1Rc=%d errPdf=%u:%08x/%08x\n",
-                              pOk ? 1 : 0, pathFailStep, unsigned(kTbIpLocalHostHopId), unsigned(kTbIpLocalHopId),
-                              unsigned(peerHop), adp1Cs4, adp2Cs4, unsigned(txPathCredits), unsigned(rxPathCredits),
-                              adp1Cs5, adp2Cs5, txPathCs0, rxPathCs0, r1Rc,
-                              nst.lastErrPdf, nst.lastErrWords[2], nst.lastErrWords[3]);
+                        if (tbipE2eAllowed && !xdom.peerPropsComplete) {
+                            if (!tbipPathsPending) {
+                                tbipPathsPending = true;
+                                tbipPathsPendingSinceNs = monotonicNs();
+                                IOLog("[x1e-usb4-r6] paths deferred: peer props %u/%u not complete yet (e2e allowed)\n",
+                                      unsigned(xdom.peerPropsHave), unsigned(xdom.peerPropTotal));
+                            }
+                        } else {
+                            setupTbIpPathsLocked();
+                        }
                     }
                     if (needIpTx && outLen >= 12u && outLen <= sizeof(txScratch)) {
                         (void)ctl->sendRawPacket(outPdf, txScratch, outLen);
                         IOLog("[x1e-usb4-r6] TBIP TX pdf=%u len=%u type=%u\n",
                               outPdf, outLen, outLen >= 64u ? readBE(txScratch + 60u) : 0u);
                     }
-                    if (pathsEnabled && !localLoginSent && tbip.peerLoggedIn) {
-                        uint16_t lrLen = 0u;
-                        if (buildTbIpLoginRequest(2ULL, 1u, xdom.localUuid, tbip.peerUuid,
-                                                  tbip.localCmdSeq++, kTbIpLocalHopId, txScratch, lrLen) &&
-                            ctl->sendRawPacket(7u, txScratch, lrLen)) {
-                            localLoginSent = true;
-                            localLoginLastTxNs = monotonicNs();
-                            localLoginRetries = 0u;
-                            IOLog("[x1e-usb4-r6] p%u TBIP TX LoginReq len=%u hop=%u\n", targetPort, lrLen, unsigned(kTbIpLocalHopId));
-                        }
-                    }
+                    sendLocalTbIpLoginIfReadyLocked();
                     continue;
                 }
 
@@ -2757,10 +3796,24 @@ struct R1Context {
                 }
             }
 
-            // Run 30: 若 PropReadReq 发出后 2s 未收齐对端属性，自动重发当前分片（最多 3 次）
-            if (xdom.peerUuidValid && peerPropReqSent && !xdom.peerPropsComplete && propReadRetries < 3u) {
+            if (tbipPathsPending && !pathsEnabled) {
                 const uint64_t nowNs = monotonicNs();
-                if (nowNs >= propReadLastTxNs && (nowNs - propReadLastTxNs) >= 2000000000ULL) {
+                const bool timedOut = nowNs >= tbipPathsPendingSinceNs &&
+                                      (nowNs - tbipPathsPendingSinceNs) >= kTbIpPathsDeferMaxNs;
+                if (xdom.peerPropsComplete || timedOut) {
+                    IOLog("[x1e-usb4-r6] deferred paths resume: propsComplete=%d timedOut=%d waited=%llums\n",
+                          xdom.peerPropsComplete ? 1 : 0, timedOut ? 1 : 0,
+                          (unsigned long long)((nowNs - tbipPathsPendingSinceNs) / 1000000ULL));
+                    setupTbIpPathsLocked();
+                    sendLocalTbIpLoginIfReadyLocked();
+                }
+            }
+            // Run 30: 若 PropReadReq 发出后 2s 未收齐对端属性，自动重发当前分片（最多 3 次）
+            if (xdom.peerUuidValid && peerPropReqSent && !xdom.peerPropsComplete &&
+                propReadRetries < (tbipPathsPending ? 8u : 3u)) {
+                const uint64_t nowNs = monotonicNs();
+                const uint64_t retryNs = tbipPathsPending ? 500000000ULL : 2000000000ULL;
+                if (nowNs >= propReadLastTxNs && (nowNs - propReadLastTxNs) >= retryNs) {
                     const uint16_t retryOff = (xdom.peerPropTotal > 0u && xdom.peerPropsHave < xdom.peerPropTotal)
                                                   ? xdom.peerPropsHave : 0u;
                     uint16_t prLen = 0u;
@@ -2769,7 +3822,7 @@ struct R1Context {
                         lastPropReqNextOff = retryOff;
                         propReadLastTxNs = nowNs;
                         propReadRetries++;
-                        IOLog("[x1e-usb4-r2] XDom retry TX PropReadReq off=%u attempt=%u/3 len=%u\n",
+                        IOLog("[x1e-usb4-r2] XDom retry TX PropReadReq off=%u attempt=%u len=%u\n",
                               unsigned(retryOff), unsigned(propReadRetries), prLen);
                     }
                 }
@@ -3004,8 +4057,24 @@ struct R1Context {
         return false;
     }
 
+    void monitorPendingConnection()
+    {
+        __atomic_store_n(&linkActive, false, __ATOMIC_RELEASE);
+        unpublishPeerXDomainPanel();
+        setPanelPowerState(false);
+        boot.step = "connect-wait";
+        boot.err = 0;
+        hotplugMonitorEnabled = true;
+        reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
+        startKeepaliveThread();
+        IOLog("[x1e-usb4-hp] p%u initial connect did not reach CL0, hotplug monitor armed for retry\n", targetPort);
+    }
+
     int32_t connectLink(IOService *parent, bool forceGen2 = false, bool preferGen3 = false)
     {
+        // Manual connect commands share this entry point with the auto worker.
+        if (__atomic_load_n(&linkActive, __ATOMIC_ACQUIRE) || __atomic_load_n(&downstreamActive, __ATOMIC_ACQUIRE) ||
+            nvmeBlock || pcieTunnelActive) return kPortBusyError;
         if (!treeValid) {
             const int32_t rc = startAndEnumerate(parent);
             if (rc != 0) return rc;
@@ -3015,6 +4084,8 @@ struct R1Context {
         tbip.reset();
         deriveLocalMacFromUid(tree.root.uid, localMac);
         pathsEnabled = false;
+        tbipE2eActive = false;
+        tbipPathsPending = false;
         localLoginSent = false;
         localLoginLastTxNs = 0ULL;
         localLoginRetries = 0u;
@@ -3062,6 +4133,10 @@ struct R1Context {
         bool activeRetimer = false;
         if (queryPanPort(targetPort, panWord, panExt)) {
             const auto p = x1e_typec_dp::unpackPort(panWord);
+            if (p.valid && (p.mux == 2u || p.mux == 3u)) {
+                monitorPendingConnection();
+                return 0;
+            }
             ori = p.orientation;
             activeRetimer = ((panExt >> 3) & 1u) != 0u;
             IOLog("[x1e-usb4-r2] PAN port=%u word=%#x ext=%#x ori=%u mux=%u svid=%#x\n",
@@ -3071,11 +4146,19 @@ struct R1Context {
         }
 
         // 2. PS8830 切到 USB4 模式（Port 2 = GENI I2C2 @ 0x00B84000, addr 0x08）
+        if (!sameUsb4Cable()) {
+            monitorPendingConnection();
+            return 0;
+        }
         ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
         IOLog("[x1e-usb4-r2] PS8830 rc=%d before=%02x.%02x.%02x target=%02x.%02x.%02x after=%02x.%02x.%02x\n",
               ps8830Rc, psBefore[0], psBefore[1], psBefore[2],
               psTarget[0], psTarget[1], psTarget[2], psAfter[0], psAfter[1], psAfter[2]);
 
+        if (ps8830Rc != 0 || !sameUsb4Cable()) {
+            monitorPendingConnection();
+            return 0;
+        }
         // 3. 置位 Host Router CS3 Topology ID Valid (BIT31)
         const uint32_t cs3Val = 0x80000000u;
         uint32_t cs3Rb = 0u;
@@ -3133,13 +4216,16 @@ struct R1Context {
         const uint8_t off1 = resolveLaneCapOff(3u);
         char entry[96];
         bool sawLink = false;
+        bool confirmedCld = false;
         int32_t lastCrc = 0;
         for (unsigned s = 0u; s < nSteps; ++s) {
             if (s > 0u) {
                 IOLog("[x1e-usb4-r2] auto-neg step %u (%s) still CLd (l0=%#x), trying %s\n",
                       s, plan[s - 1u].label, lane0Cs[1], plan[s].label);
-                (void)r1McuDisconnect(bus, boot);
-                IOSleep(300u);
+                if (!prepareLinkRetry(plan[s - 1u].gen3 && plan[s].gen3, confirmedCld, ori, activeRetimer)) {
+                    monitorPendingConnection();
+                    return 0;
+                }
             }
             lastCrc = r1McuConnectMode(bus, plan[s].mode, ori, plan[s].gen3, activeRetimer, boot);
             sampleMcuDiag();
@@ -3149,9 +4235,11 @@ struct R1Context {
             if (lastCrc != 0) continue;
             pumpEventsWaitCl0(plan[s].waitMs);
             if (ringLock) IOLockLock(ringLock);
-            (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+            const bool readOk = ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
             if (ringLock) IOLockUnlock(ringLock);
-            if (LaneStatus(lane0Cs[1]).state == 2u || xdom.rxUuidReq > 0u) {
+            confirmedCld = s == 0u && readOk && LaneStatus(lane0Cs[1]).state == 7u;
+            if ((readOk && LaneStatus(lane0Cs[1]).state == 2u) || xdom.rxUuidReq > 0u) {
+                dpRetimerPending = false;
                 negotiatedModeLabel = plan[s].label;
                 sawLink = true;
                 break;
@@ -3160,9 +4248,9 @@ struct R1Context {
             if (queryPanPort(targetPort, chkPan, chkExt) && x1e_typec_dp::unpackPort(chkPan).mux != 4u)
                 break;
         }
-        snprintf(entry, sizeof(entry), "o=%u,c=%#x/%#x,m=%s", unsigned(ori), boot.connectCmd, boot.connectMbox, negotiatedModeLabel);
-        appendTrace(entry);
         if (!sawLink && lastCrc != 0) {
+            snprintf(entry, sizeof(entry), "o=%u,c=%#x/%#x,m=%s", unsigned(ori), boot.connectCmd, boot.connectMbox, negotiatedModeLabel);
+            appendTrace(entry);
             bus.pollSmmuFaults();
             boot.step = "mcu-connect-failed";
             boot.err = -130 + lastCrc;
@@ -3175,24 +4263,50 @@ struct R1Context {
             IOLog("[x1e-usb4-r2] auto-neg TX UuidReq mode=%s len=%u\n", negotiatedModeLabel, reqLen);
         }
         if (ringLock) IOLockUnlock(ringLock);
-        pumpEventsUntilReady(6000u);
+        // 先等待 800ms 判断对端是 XDomain 主机还是下游 USB4/雷电 Device Router
+        pumpEventsUntilReady(800u);
+        bool isXDomainPeer = (xdom.rxUuidReq > 0u || xdom.rxUuidResp > 0u || xdom.peerUuidValid);
+        if (isXDomainPeer) {
+            pumpEventsUntilReady(5200u);
+        }
 
         if (ringLock) IOLockLock(ringLock);
-        (void)ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+        bool laneRead = ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
         (void)ctl->readConfig(ConfigRead{0, off1, 2, 3, 0, Space::Adapter}, lane1Cs, 100000u);
         readPortCs18_19();
         if (ringLock) IOLockUnlock(ringLock);
+        if (laneRead && tryOneShotGen3Upgrade(ori, activeRetimer, panSvid, preferGen3)) {
+            if (ringLock) IOLockLock(ringLock);
+            reqLen = 0u;
+            if (xdom.buildUuidRequest(2ULL, 0u, txScratch, reqLen)) {
+                (void)ctl->sendRawPacket(6u, txScratch, reqLen);
+                IOLog("[x1e-usb4-r2] auto-neg-up TX UuidReq mode=%s len=%u\n", negotiatedModeLabel, reqLen);
+            }
+            if (ringLock) IOLockUnlock(ringLock);
+            pumpEventsUntilReady(800u);
+            isXDomainPeer = (xdom.rxUuidReq > 0u || xdom.rxUuidResp > 0u || xdom.peerUuidValid);
+            if (isXDomainPeer) pumpEventsUntilReady(5200u);
+            if (ringLock) IOLockLock(ringLock);
+            laneRead = ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, lane0Cs, 100000u);
+            (void)ctl->readConfig(ConfigRead{0, off1, 2, 3, 0, Space::Adapter}, lane1Cs, 100000u);
+            readPortCs18_19();
+            if (ringLock) IOLockUnlock(ringLock);
+        }
+        snprintf(entry, sizeof(entry), "o=%u,c=%#x/%#x,m=%s", unsigned(ori), boot.connectCmd, boot.connectMbox, negotiatedModeLabel);
+        appendTrace(entry);
         sampleMcuDiag();
         peerValid = xdom.peerUuidValid;
         updateLanePanelProps();
-        if (!xdomPanelPublished && xdom.peerUuidValid && xdom.peerPropsComplete) publishPeerXDomainPanel();
+        if (isXDomainPeer && !xdomPanelPublished && xdom.peerUuidValid && xdom.peerPropsComplete)
+            publishPeerXDomainPanel();
         bus.pollSmmuFaults();
-        const bool up = (LaneStatus(lane0Cs[1]).state == 2u);
+        const bool up = laneRead && LaneStatus(lane0Cs[1]).state == 2u;
         snprintf(entry, sizeof(entry), "l0=%x,p=%u,ur=%u,pr=%u",
                  lane0Cs[1], xdom.peerPropTotal, xdom.rxUuidReq, xdom.rxPropReq);
         appendTrace(entry);
-        IOLog("[x1e-usb4-trace] auto-neg-done up=%d mode=%s l0=%08x/%08x rx=%u hpAck=%u txXd=%u uReq=%u pReq=%u pChg=%u lsReq=%u lcReq=%u uRsp=%u pRsp=%u pProps=%u/%u pPanel=%d fsr=%#x gfsr=%#x\n",
-              up ? 1 : 0, negotiatedModeLabel, lane0Cs[0], lane0Cs[1],
+        bus.regPicture(targetPort, "negotiated", true);
+        IOLog("[x1e-usb4-trace] auto-neg-done up=%d xd=%d mode=%s l0=%08x/%08x rx=%u hpAck=%u txXd=%u uReq=%u pReq=%u pChg=%u lsReq=%u lcReq=%u uRsp=%u pRsp=%u pProps=%u/%u pPanel=%d fsr=%#x gfsr=%#x\n",
+              up ? 1 : 0, isXDomainPeer ? 1 : 0, negotiatedModeLabel, lane0Cs[0], lane0Cs[1],
               ctl->stats().rxCount, ctl->stats().txHpAck, ctl->stats().txXdomain,
               xdom.rxUuidReq, xdom.rxPropReq, xdom.rxPropChanged, xdom.rxLinkStatReq,
               xdom.rxLinkChgReq, xdom.rxUuidResp, xdom.rxPropResp,
@@ -3205,13 +4319,18 @@ struct R1Context {
                   xdom.firstReqWords[4], xdom.firstReqWords[5], xdom.firstReqWords[6], xdom.firstReqWords[7]);
         }
         if (up) {
-            const uint32_t gbps = calcNegotiatedSpeedGbps(lane0Cs[1]);
-            if (gbps > 0u) lastBondSpeedGbps = gbps;
-            setPanelPowerState(true);
-            updateLanePanelProps();
-            if (pathsEnabled && tbip.peerLoggedIn && tbip.localLoggedIn)
-                ensureNetIfAndLink(true);
-            if (usb4Net) usb4Net->setLinkSpeedGbps(lastBondSpeedGbps);
+            dpRetimerPending = false;
+            if (!isXDomainPeer) {
+                (void)attachDownstreamDevice();
+            } else {
+                const uint32_t gbps = calcNegotiatedSpeedGbps(lane0Cs[1]);
+                if (gbps > 0u) lastBondSpeedGbps = gbps;
+                setPanelPowerState(true);
+                updateLanePanelProps();
+                if (pathsEnabled && tbip.peerLoggedIn && tbip.localLoggedIn)
+                    ensureNetIfAndLink(true);
+                if (usb4Net) usb4Net->setLinkSpeedGbps(lastBondSpeedGbps);
+            }
             __atomic_store_n(&linkActive, true, __ATOMIC_RELEASE);
             hotplugMonitorEnabled = true;
             lastUnplugSeen = xdom.rxUnplugCount;
@@ -3219,19 +4338,13 @@ struct R1Context {
             hotplugProtectUntilNs = monotonicNs() + 5000000000ULL;
             healthBadStreak = 0u;
             lastHealthCheckNs = monotonicNs();
+            boot.step = "link-up";
+            boot.err = 0;
             startKeepaliveThread();
         } else {
             // Run 34: 首插未进 CL0 也必须启动热插拔守护线程，杜绝该口永久变砖
-            __atomic_store_n(&linkActive, false, __ATOMIC_RELEASE);
-            unpublishPeerXDomainPanel();
-            setPanelPowerState(false);
-            hotplugMonitorEnabled = true;
-            reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
-            startKeepaliveThread();
-            IOLog("[x1e-usb4-hp] p%u initial connect did not reach CL0, hotplug monitor armed for retry\n", targetPort);
+            monitorPendingConnection();
         }
-        boot.step = up ? "link-up" : "connect-wait";
-        boot.err = 0;
         return 0;
     }
 
@@ -3247,6 +4360,8 @@ struct R1Context {
         tbip.reset();
         deriveLocalMacFromUid(tree.root.uid, localMac);
         pathsEnabled = false;
+        tbipE2eActive = false;
+        tbipPathsPending = false;
         localLoginSent = false;
         localLoginLastTxNs = 0ULL;
         localLoginRetries = 0u;
@@ -3439,10 +4554,13 @@ struct R1Context {
         if (dataRing && dataRing->isStarted()) dataRing->stop();
         if (txRingLock) IOLockUnlock(txRingLock);
         pauseAndResetRxQueue();
+        detachDownstreamDevice(true);
         unpublishPeerXDomainPanel();
         setPanelPowerState(false);
         __atomic_store_n(&linkActive, false, __ATOMIC_RELEASE);
         pathsEnabled = false;
+        tbipE2eActive = false;
+        tbipPathsPending = false;
         localLoginSent = false;
         localLoginLastTxNs = 0ULL;
         localLoginRetries = 0u;
@@ -3462,7 +4580,7 @@ struct R1Context {
         boot.step = (rc == 0) ? "disconnected" : "disconnect-failed";
         boot.err = rc;
         IOLog("[x1e-usb4-r2] MCU disconnect rc=%d mbox=%#x irqEn=%#x\n",
-              rc, bus.rtr.va ? bus.rtrRd(kRouterMcuCommand) : 0xFFFFFFFFu, mcuIrqReg[1]);
+              rc, bus.rtr.va && routerReachable(bus, targetPort) ? bus.rtrRd(kRouterMcuCommand) : 0xFFFFFFFFu, mcuIrqReg[1]);
         return rc;
     }
 
@@ -3476,13 +4594,14 @@ struct R1Context {
 
     void shutdown()
     {
-        hotplugMonitorEnabled = false;
         stopKeepaliveThread();
+        hotplugMonitorEnabled = false;
+        retimerRetry = false;
         if (usb4Net) usb4Net->setLinkUp(false);
         ensureLock();
         if (txRingLock) IOLockLock(txRingLock);
         disableAllNhiIrq();
-        if (dataRing && dataRing->isStarted()) dataRing->stop();
+        if (dataRing) dataRing->stop(routerOnline());
         if (txRingLock) IOLockUnlock(txRingLock);
         pauseAndResetRxQueue();
         if (rxQueue) {
@@ -3491,18 +4610,29 @@ struct R1Context {
         }
         __atomic_store_n(&linkActive, false, __ATOMIC_RELEASE);
         pathsEnabled = false;
+        tbipE2eActive = false;
+        tbipPathsPending = false;
         localLoginSent = false;
         localLoginLastTxNs = 0ULL;
         localLoginRetries = 0u;
-        unpublishPanel();
+        // A failed start can leave the control channel marked started even after
+        // loss of the system clock. Disarm it before tearing down tunnel paths.
+        const bool accessible = routerOnline();
+        if (!accessible && ctl) ctl->stop(false);
+        unpublishPanel(accessible);
         treeValid = false;
-        if (boot.connected) (void)r1McuDisconnect(bus, boot);
-        if (ctl) ctl->stop();
-        r1PowerOffPort(bus, targetPort, boot);
+        if (boot.connected && routerOnline()) (void)r1McuDisconnect(bus, boot);
+        if (ctl) ctl->stop(routerOnline());
+        const uint32_t offMode = __atomic_load_n(&gUsb4OffMode, __ATOMIC_ACQUIRE);
+        r1PowerOffPort(bus, targetPort, boot, offMode);
         peerValid = false;
         cs3Valid = false;
         bus.pollSmmuFaults();
-        IOLog("[x1e-usb4-r1] shutdown port=%u done fsr=%#x gfsr=%#x\n", targetPort, bus.smmuFsr, bus.smmuGfsr);
+        if (!claimPort(false)) IOLog("[x1e-usb4-r1] port=%u could not be returned to the display driver\n", targetPort);
+        IOLog("[x1e-usb4-r1] shutdown port=%u mode=%#x done fsr=%#x gfsr=%#x phyBack=%d com=%#x typec=%#x\n", targetPort, offMode,
+              bus.smmuFsr, bus.smmuGfsr, boot.restored,
+              boot.restored < 0 ? 0u : bus.phyRd(kQmpComOff + kComPhyModeCtrl),
+              boot.restored < 0 ? 0u : bus.phyRd(kQmpComOff + kComTypecCtrl));
     }
 
     void format(char *buf, size_t cap) const
@@ -3511,7 +4641,7 @@ struct R1Context {
         char netName[16] = "-";
         if (usb4Net) usb4Net->interfaceName(netName, sizeof(netName));
         int pos = snprintf(buf, cap,
-                 "r1 port=%u step=%s err=%d powered=%d phyOn=%d mcu=%d preset=%d conn=%d\n"
+                 "r1 port=%u step=%s err=%d powered=%d phyOn=%d mcu=%d preset=%d conn=%d offMode=%#x dpResets=%u\n"
                  "r1 gdscr=%#x cfg=%#x caps=%#x pcs=%#x phyErr=%d rpmh=%#x mcuSt=%#x sh=%#x\n"
                  "r1 mCfg=%#x tCfg=%#x gpll=%#x sAxi=%#x bcm=%#x/%#x nc=%d\n"
                  "r1 presetCmd=%#x mbox=%#x connCmd=%#x/%#x irqEn=%#x\n"
@@ -3528,6 +4658,7 @@ struct R1Context {
                  "r2 trace=%s\n",
                  targetPort, boot.step, boot.err, boot.powered ? 1 : 0, boot.phyOn ? 1 : 0,
                  boot.mcuRunning ? 1 : 0, boot.presetAcked ? 1 : 0, boot.connected ? 1 : 0,
+                 __atomic_load_n(&gUsb4OffMode, __ATOMIC_ACQUIRE), dpRetimerResets,
                  boot.gdscr, boot.cfgGdscr, boot.hostCaps, boot.phyPcsStatus, boot.phyErr,
                  boot.rpmhVoteMask, boot.mcuStatus, boot.sharedOff,
                  boot.masterCfg, boot.tmuCfg, boot.gpllDiag, boot.usbSouthAxiCbcr,
@@ -3581,7 +4712,63 @@ struct R1Context {
                 else
                     pos += snprintf(buf + pos, cap - size_t(pos), "%u:%#x ", p, a.type);
             }
-            if (size_t(pos) < cap) snprintf(buf + pos, cap - size_t(pos), "\n");
+            if (size_t(pos) < cap) pos += snprintf(buf + pos, cap - size_t(pos), "\n");
+        }
+        if (size_t(pos) < cap && (devRouterValid || devSummary[0] != '\0' || pcieTunnel.diag.err != 0 || nvmeBlock != nullptr || lastR3Snapshot[0] != '-')) {
+            pos += snprintf(buf + pos, cap - size_t(pos),
+                            "r3 ds=%d cr=%d sum=%s vid=%04x:%04x %s/%s %uG bond=%d pcie(path=%s step=%s err=%d ltssm=%#x lnkSta=%#x f48=%#x clkHalt=%#x devs=%u mps=%uB mrrs=%uB) nvme(%s bdf=%02x:%02x.%u bar0=%#llx link=G%ux%u q=%ux%u mdts=%u maxB=%u r=%llu/%lluM w=%llu/%lluM zc=%llu bc=%llu hmb=%u/%uKiB sc=%d minds=%u maxd=%u feat=ps:%#x,vwc:%#x/%u,apst:%#x,nq:%#x tm=%llu/%llu/%llu/%llu gap=%llu/%llu)\nlastR3=%s\n",
+                            devRouterValid ? 1 : 0, devRouter.configReady ? 1 : 0,
+                            devSummary[0] ? devSummary : "-",
+                            devRouter.vendor, devRouter.device,
+                            devRouter.vendorName, devRouter.deviceName, devLinkSpeedGbps, devRouter.bonded ? 1 : 0,
+                            pciePathFailStep, pcieTunnel.diag.step, pcieTunnel.diag.err,
+                            pcieTunnel.diag.ltssm, pcieTunnel.diag.rootLnkSta, pcieTunnel.diag.rootF48,
+                            pcieTunnel.diag.clkHaltMask, pcieTunnel.diag.scanDevices,
+                            128u << (pcieTunnel.diag.tunedMpsCode & 7u),
+                            128u << (pcieTunnel.diag.tunedMrrsCode & 7u),
+                            nvmeBlock ? nvmeBlock->fProduct : "-",
+                            pcieTunnel.diag.nvme.bus, pcieTunnel.diag.nvme.dev, pcieTunnel.diag.nvme.fn,
+                            static_cast<unsigned long long>(pcieTunnel.diag.nvme.bar0Phys),
+                            unsigned(pcieTunnel.diag.nvme.pcieLinkSpeed), unsigned(pcieTunnel.diag.nvme.pcieLinkWidth),
+                            nvmeBlock ? nvmeBlock->fNumQueues : 0u,
+                            nvmeBlock ? nvmeBlock->fIoEntries : 0u,
+                            nvmeBlock ? unsigned(nvmeBlock->fMdts) : 0u,
+                            nvmeBlock ? nvmeBlock->fMaxCmdBlks : 0u,
+                            nvmeBlock ? static_cast<unsigned long long>(nvmeBlock->fReadOps) : 0ULL,
+                            nvmeBlock ? static_cast<unsigned long long>(nvmeBlock->fReadBytes >> 20) : 0ULL,
+                            nvmeBlock ? static_cast<unsigned long long>(nvmeBlock->fWriteOps) : 0ULL,
+                            nvmeBlock ? static_cast<unsigned long long>(nvmeBlock->fWriteBytes >> 20) : 0ULL,
+                            nvmeBlock ? static_cast<unsigned long long>(nvmeBlock->fZeroCopyOps) : 0ULL,
+                            nvmeBlock ? static_cast<unsigned long long>(nvmeBlock->fBounceOps) : 0ULL,
+                            nvmeBlock ? unsigned(nvmeBlock->fHmbEnabled) : 0u,
+                            nvmeBlock ? (nvmeBlock->fHmbEnabled ? nvmeBlock->fHmbPages * 4u : nvmeBlock->fHmpre * 4u) : 0u,
+                            nvmeBlock ? int(nvmeBlock->fHmbLastSc) : 0,
+                            nvmeBlock ? nvmeBlock->fHmminds : 0u,
+                            nvmeBlock ? unsigned(nvmeBlock->fHmmaxd) : 0u,
+                            nvmeBlock ? nvmeBlock->fFeat[0] : 0u,
+                            nvmeBlock ? nvmeBlock->fFeat[1] : 0u,
+                            nvmeBlock ? unsigned(nvmeBlock->fVwcPresent) : 0u,
+                            nvmeBlock ? nvmeBlock->fFeat[2] : 0u,
+                            nvmeBlock ? nvmeBlock->fFeat[3] : 0u,
+                            nvmeBlock ? (unsigned long long)nvmeBlock->fTmN : 0ULL,
+                            nvmeBlock ? (unsigned long long)(nvmeBlock->fTmPrepNs / 1000ULL) : 0ULL,
+                            nvmeBlock ? (unsigned long long)(nvmeBlock->fTmDevNs / 1000ULL) : 0ULL,
+                            nvmeBlock ? (unsigned long long)(nvmeBlock->fTmCplNs / 1000ULL) : 0ULL,
+                            nvmeBlock ? (unsigned long long)nvmeBlock->fTmGapN : 0ULL,
+                            nvmeBlock ? (unsigned long long)(nvmeBlock->fTmGapNs / 1000ULL) : 0ULL,
+                            lastR3Snapshot);
+            if (size_t(pos) < cap && pcieTunnel.diag.nodeCount > 0u) {
+                pos += snprintf(buf + pos, cap - size_t(pos), "r3 pciePipe=%#x->%#x pcieCaps=",
+                                pcieTunnel.diag.pipeRcgPre, pcieTunnel.diag.pipeRcgPost);
+                for (uint8_t i = 0u; i < pcieTunnel.diag.nodeCount && size_t(pos) < cap; ++i) {
+                    const auto &nd = pcieTunnel.diag.nodes[i];
+                    pos += snprintf(buf + pos, cap - size_t(pos),
+                                    "%02x:%02x.%u(c=%#x,dc=%#x,ctl=%#x->%#x) ",
+                                    nd.bus, nd.dev, nd.fn, unsigned(nd.cap), nd.devCap,
+                                    unsigned(nd.preCtl), unsigned(nd.postCtl));
+                }
+                if (size_t(pos) < cap) pos += snprintf(buf + pos, cap - size_t(pos), "\n");
+            }
         }
     }
 
@@ -3591,11 +4778,11 @@ struct R1Context {
         if (usb4Net) usb4Net->interfaceName(netName, sizeof(netName));
         const NhiDataRingStats ds = dataRing ? dataRing->stats() : NhiDataRingStats{};
         return snprintf(buf, cap,
-                        "r6 p%u live mode=%s l0=%08x spd=%uG cr=%u/%u qFull=%u peerPanel=%d hp=%u/%u irq=%d/%llu(e=%u,fb=%d) pcs=%#x/%#x eq=%#x rev=%d pVen=%s pDev=%s net=%s(up=%d tx=%u/%u rx=%u csOk=%u tso=%u/%u) ring1(on=%d tx=%u rx=%u eth=%u drop=%u crc=%u ovf=%u txFull=%u multi=%u reasm=%u/%u trunc=%u)\n",
+                        "r6 p%u live mode=%s l0=%08x spd=%uG cr=%u/%u qFull=%u peerPanel=%d ds=%d hp=%u/%u irq=%d/%llu(e=%u,fb=%d) pcs=%#x/%#x eq=%#x rev=%d pVen=%s pDev=%s net=%s(up=%d tx=%u/%u rx=%u csOk=%u tso=%u/%u) ring1(on=%d tx=%u rx=%u eth=%u drop=%u crc=%u ovf=%u txFull=%u multi=%u reasm=%u/%u trunc=%u e2e=%d) frag=%u\n",
                         targetPort,
                         negotiatedModeLabel, lane0Cs[1], lastBondSpeedGbps,
                         unsigned(txPathCredits), unsigned(rxPathCredits), rxQueueFull,
-                        xdomPanelPublished ? 1 : 0, hotplugDisconnects, hotplugReconnects,
+                        xdomPanelPublished ? 1 : 0, devPanelPublished ? 1 : 0, hotplugDisconnects, hotplugReconnects,
                         __atomic_load_n(&irqAttached, __ATOMIC_ACQUIRE) ? 1 : 0,
                         static_cast<unsigned long long>(__atomic_load_n(&irqCount, __ATOMIC_RELAXED)),
                         __atomic_load_n(&irqEmpty, __ATOMIC_RELAXED),
@@ -3607,7 +4794,8 @@ struct R1Context {
                         netTxOk, netTxDrop, netRxDelivered, usb4Net ? usb4Net->rxCsumTagged() : 0u, netTxTso, netTxMultiFrags,
                         (dataRing && dataRing->isStarted()) ? 1 : 0,
                         ds.txPkts, ds.rxPkts, dataRxEth, ds.rxDrops, ds.rxCrcErr, ds.rxOverrun, ds.txFull,
-                        dataRxMulti, reasmOk, reasmDrop, dataRxTrunc);
+                        dataRxMulti, reasmOk, reasmDrop, dataRxTrunc,
+                        (dataRing && dataRing->e2eEnabled()) ? 1 : 0, unsigned(txFragPayload));
     }
 };
 

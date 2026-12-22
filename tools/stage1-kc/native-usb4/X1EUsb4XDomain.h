@@ -121,6 +121,17 @@ inline void packPropKey(const char *key, uint32_t &hi, uint32_t &lo)
 //   dw[1] = rootEntries * 4 (root 目录内 entry 总 dword 数)
 //   dw[2 .. 2 + rootEntries*4 - 1] = root entries (每项 4 dwords: key_hi, key_lo, (type<<24)|len, value/offset)
 //   data/subdir 区从 offset = rootEntries * 4 开始，相对 dw[2]（rootdir->entries）计偏移
+// ThunderboltIP "prtcstns" 协议设置位（规格来源：Linux drivers/net/thunderbolt/main.c 的
+// TBNET_E2E=BIT(0) / TBNET_MATCH_FRAGS_ID=BIT(1) / TBNET_64K_FRAMES=BIT(2)，只读对照，未复制代码）。
+// 实测 M1 Max MacBook Pro (26B131) 宣告 prtcstns=0x80000003 = E2E | MATCH_FRAGS_ID | bit31。
+static constexpr uint32_t kTbNetPrtcE2E          = 1u << 0;
+static constexpr uint32_t kTbNetPrtcMatchFragsId = 1u << 1;
+// 实测启用 E2E 搭配 2032 B 分片，Yoga 到 Mac 单流达 17.1 Gb/s。
+// Apple 见到 E2E 后其 TX Ring 会等本端 RX 回授 credit，所以本端必须读完对端属性再建 Path（R1Kernel tbipPathsPending）。
+// 在 X1E_USB4_LAB 构建中，ctrl=15 只宣告 MATCH_FRAGS_ID，ctrl=16 恢复默认设置。
+static constexpr uint32_t kTbNetLocalPrtcstnsDefault = kTbNetPrtcE2E | kTbNetPrtcMatchFragsId;
+static constexpr uint32_t kTbNetLocalPrtcstnsE2E     = kTbNetPrtcE2E | kTbNetPrtcMatchFragsId;
+
 struct XDomainPropBlock {
     static constexpr size_t kMaxDwords = 128u;
     uint32_t dwords[kMaxDwords] = {};
@@ -129,7 +140,8 @@ struct XDomainPropBlock {
 
     void buildDefault(uint16_t vendorId = 0x05C6u, uint16_t deviceId = 0x0938u,
                       const char *vendorName = "Qualcomm",
-                      const char *deviceName = "Yoga Slim 7x")
+                      const char *deviceName = "Yoga Slim 7x",
+                      uint32_t prtcstns = kTbNetLocalPrtcstnsDefault)
     {
         memset(dwords, 0, sizeof(dwords));
         // 6 个根目录条目：vendorid, vendor, deviceid, device, devicerv, network
@@ -186,7 +198,7 @@ struct XDomainPropBlock {
         writeSubVal(0u, "prtcid",   1u); // ThunderboltIP / USB4NET protocol id
         writeSubVal(1u, "prtcvers", 1u);
         writeSubVal(2u, "prtcrevs", 1u);
-        writeSubVal(3u, "prtcstns", 0u);
+        writeSubVal(3u, "prtcstns", prtcstns);
         cursor += netLenDw;
 
         // 填根目录头与 6 个条目
@@ -256,6 +268,7 @@ struct XDomainPeerInfo {
     uint32_t netProtoId = 0u;
     uint32_t netProtoVer = 0u;
     uint32_t netProtoRev = 0u;
+    uint32_t netProtoSettings = 0u; // 对端 "prtcstns"（bit0 = E2E）
 };
 
 // 安全解码大端 dword 文本块为 NUL 结尾 C 字符串
@@ -322,6 +335,7 @@ inline bool parsePeerProperties(const uint32_t *dwords, uint16_t count, XDomainP
                         if (!strcmp(sk, "prtcid")) out.netProtoId = sv;
                         else if (!strcmp(sk, "prtcvers")) out.netProtoVer = sv;
                         else if (!strcmp(sk, "prtcrevs")) out.netProtoRev = sv;
+                        else if (!strcmp(sk, "prtcstns")) out.netProtoSettings = sv;
                     }
                 }
             }
@@ -375,6 +389,9 @@ struct XDomainResponder {
     uint16_t lastPropReqOff = 0u;
     uint8_t  currentTlw = 1u;
 
+    // 本端宣告的 ThunderboltIP prtcstns；须在 init() 前设置，init() 时写入 Properties Block
+    uint32_t localPrtcstns = kTbNetLocalPrtcstnsDefault;
+
     void init(uint64_t uid, uint16_t vendorId = 0x05C6u, uint16_t deviceId = 0x0938u)
     {
         // 确定性 RFC 4122 v4 风格 UUID（前 8 字节固定命名空间，后 8 字节来自 Router UID；按 USB4/TB le-dword 传输）
@@ -420,7 +437,7 @@ struct XDomainResponder {
         activeProtoUuid[1] = kXdpProtoUuid[1];
         activeProtoUuid[2] = kXdpProtoUuid[2];
         activeProtoUuid[3] = kXdpProtoUuid[3];
-        props.buildDefault(vendorId, deviceId);
+        props.buildDefault(vendorId, deviceId, "Qualcomm", "Yoga Slim 7x", localPrtcstns);
     }
 
     // 主动构建 PDF=6 UUID Request 帧（36 字节含 CRC32C）

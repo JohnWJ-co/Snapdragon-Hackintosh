@@ -249,4 +249,92 @@ inline void qmpUsb4PowerOff(Bus &bus)
         bus.phyWr(kQmpUsb4PcsOff + kPcsPowerDownCtrl, (pd & 0xFFu) & ~kComSwPwrdnBit);
 }
 
+/*
+ * USB4 rewrites the lane blocks that USB3 and DP Alt Mode share, and its reset pulse drops the USB3 set-up. The port therefore
+ * keeps a copy of what was there before, and gets it back when USB4 lets go of it.
+ */
+struct QmpRange {
+    uint16_t base;
+    uint16_t words;
+};
+static constexpr QmpRange kQmpSharedRanges[] = {
+    {0x0400u, 0x128u / 4u}, {0x0600u, 0x318u / 4u}, // TXA, RXA
+    {0x0A00u, 0x128u / 4u}, {0x0C00u, 0x318u / 4u}, // TXB, RXB
+    {0x1000u, 0x1D0u / 4u},                         // USB3 SerDes, up to its status registers
+    {0x1400u, 0x200u / 4u},                         // USB3 PCS
+};
+static constexpr uint32_t kQmpSharedWords = 2u * (0x128u + 0x318u) / 4u + 0x1D0u / 4u + 0x200u / 4u;
+
+struct QmpSnapshot {
+    bool    valid = false;
+    uint8_t mode = 0, swReset = 0, powerDown = 0, swi = 0, typec = 0, resetOvrd = 0, clamp = 0;
+    uint8_t shared[kQmpSharedWords] = {};
+};
+
+inline bool qmpPcsControl(uint32_t off)
+{
+    return off == kQmpUsb3PcsOff + kPcsSwReset || off == kQmpUsb3PcsOff + kPcsStatus1 ||
+           off == kQmpUsb3PcsOff + kPcsPowerDownCtrl || off == kQmpUsb3PcsOff + kPcsStartCtrl;
+}
+
+template <class Bus>
+inline bool qmpSaveShared(Bus &bus, QmpSnapshot &snap)
+{
+    if (snap.valid) return true;
+    const uint32_t mode = bus.phyRd(kQmpComOff + kComPhyModeCtrl);
+    if (mode == 0xFFFFFFFFu || (mode & (kComModeUsb4 | kComModeDpTunClk))) return false; // already a USB4 state
+    snap.mode      = uint8_t(mode);
+    snap.swReset   = uint8_t(bus.phyRd(kQmpComOff + kComSwReset));
+    snap.powerDown = uint8_t(bus.phyRd(kQmpComOff + kComPowerDownCtrl));
+    snap.swi       = uint8_t(bus.phyRd(kQmpComOff + kComSwiCtrl));
+    snap.typec     = uint8_t(bus.phyRd(kQmpComOff + kComTypecCtrl));
+    snap.resetOvrd = uint8_t(bus.phyRd(kQmpComOff + kComResetOvrdCtrl));
+    snap.clamp     = uint8_t(bus.phyRd(kQmpPcsAonOff + kPcsAonUsb4Clamp));
+    uint32_t n = 0;
+    for (const QmpRange &r : kQmpSharedRanges)
+        for (uint32_t i = 0; i < r.words; ++i) snap.shared[n++] = uint8_t(bus.phyRd(r.base + i * 4u));
+    snap.valid = true;
+    return true;
+}
+
+// The caller has just pulsed the PHY resets. Returns how many shared registers had to be written back, or -1 without a copy.
+template <class Bus>
+inline int qmpRestoreShared(Bus &bus, QmpSnapshot &snap)
+{
+    if (!snap.valid) return -1;
+    bus.phyWr(kQmpComOff + kComPowerDownCtrl, snap.powerDown | kComSwPwrdnBit);
+    bus.phyWr(kQmpComOff + kComResetOvrdCtrl, 0x3Fu);
+    bus.phyWr(kQmpComOff + kComSwReset, kComSwResetBit);
+    bus.phyWr(kQmpUsb3PcsOff + kPcsSwReset, kComSwResetBit);
+    int wrote = 0;
+    uint32_t n = 0;
+    uint8_t pcs[4] = {}; // SW_RESET, STATUS1 (unused), POWER_DOWN, START
+    for (const QmpRange &r : kQmpSharedRanges) {
+        for (uint32_t i = 0; i < r.words; ++i, ++n) {
+            const uint32_t off = r.base + i * 4u;
+            if (qmpPcsControl(off)) {
+                const uint32_t rel = off - kQmpUsb3PcsOff;
+                pcs[rel == kPcsSwReset ? 0 : rel == kPcsStatus1 ? 1 : rel == kPcsPowerDownCtrl ? 2 : 3] = snap.shared[n];
+                continue;
+            }
+            if (uint8_t(bus.phyRd(off)) == snap.shared[n]) continue;
+            bus.phyWr(off, snap.shared[n]);
+            ++wrote;
+        }
+    }
+    bus.phyWr(kQmpPcsAonOff + kPcsAonUsb4Clamp, snap.clamp);
+    bus.phyWr(kQmpComOff + kComTypecCtrl, snap.typec);
+    bus.phyWr(kQmpComOff + kComPhyModeCtrl, snap.mode);
+    bus.phyWr(kQmpComOff + kComSwiCtrl, snap.swi);
+    bus.phyWr(kQmpComOff + kComResetOvrdCtrl, snap.resetOvrd);
+    bus.phyWr(kQmpUsb3PcsOff + kPcsPowerDownCtrl, pcs[2]);
+    bus.udelay(20u);
+    bus.phyWr(kQmpComOff + kComSwReset, snap.swReset);
+    bus.phyWr(kQmpUsb3PcsOff + kPcsSwReset, pcs[0]);
+    bus.phyWr(kQmpUsb3PcsOff + kPcsStartCtrl, pcs[3]);
+    bus.phyWr(kQmpComOff + kComPowerDownCtrl, snap.powerDown);
+    snap.valid = false;
+    return wrote;
+}
+
 } // namespace x1e_usb4

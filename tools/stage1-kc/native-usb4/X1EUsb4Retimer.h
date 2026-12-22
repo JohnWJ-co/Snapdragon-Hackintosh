@@ -134,8 +134,23 @@ inline int geniI2cXfer(I2cBus &io, uint8_t addr,
 }
 
 template <class I2cBus>
+inline int ps8830SetSafe(I2cBus &io, uint32_t settleUs = 50000u)
+{
+    // 安全逆序：先清 USB4/TBT 与 DP 状态位，最后撤下 CONNECTION_PRESENT
+    constexpr uint8_t seq[3] = { 2u, 1u, 0u };
+    for (uint8_t r : seq) {
+        uint8_t pkt[2] = { r, 0x00u };
+        const int rc = geniI2cXfer(io, kPs8830Addr, pkt, 2u, nullptr, 0u);
+        if (rc != 0) return rc;
+    }
+    if (settleUs > 0u) io.udelay(settleUs);
+    return 0;
+}
+
+template <class I2cBus>
 inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetimer,
-                              uint8_t outBefore[3], uint8_t outTarget[3], uint8_t outAfter[3])
+                              uint8_t outBefore[3], uint8_t outTarget[3], uint8_t outAfter[3],
+                              bool forceReset = false)
 {
     for (int i = 0; i < 3; ++i) { outBefore[i] = outTarget[i] = outAfter[i] = 0u; }
     outTarget[0] = uint8_t(1u | ((orientation & 1u) << 1) | ((activeRetimer ? 1u : 0u) << 2));
@@ -146,15 +161,27 @@ inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetime
     int rc = geniI2cXfer(io, kPs8830Addr, &reg0, 1u, outBefore, 3u);
     if (rc != 0) return rc;
 
-    for (uint8_t r = 0; r < 3u; ++r) {
+    const bool changed = (outBefore[0] != outTarget[0] ||
+                          outBefore[1] != outTarget[1] ||
+                          outBefore[2] != outTarget[2]);
+    const bool wasConnected = (outBefore[0] & 0x01u) != 0u;
+    const bool flipChanged  = wasConnected && ((outBefore[0] & 0x02u) != (outTarget[0] & 0x02u));
+    const bool legacyActive = ((outBefore[0] & 0x20u) != 0u) || (outBefore[1] != 0u) ||
+                              (wasConnected && ((outBefore[2] & 0x80u) == 0u));
+    const bool needCleanReset = forceReset || flipChanged || legacyActive;
+    if (needCleanReset) {
+        rc = ps8830SetSafe(io, 50000u);
+        if (rc != 0) return rc;
+    }
+
+    // 无毛刺顺序：先就位 reg1/reg2 模式位，最后拉起 reg0 (CONNECTION_PRESENT + FLIP)
+    constexpr uint8_t wrOrder[3] = { 1u, 2u, 0u };
+    for (uint8_t r : wrOrder) {
         uint8_t pkt[2] = { r, outTarget[r] };
         rc = geniI2cXfer(io, kPs8830Addr, pkt, 2u, nullptr, 0u);
         if (rc != 0) return rc;
     }
-    const bool changed = (outBefore[0] != outTarget[0] ||
-                          outBefore[1] != outTarget[1] ||
-                          outBefore[2] != outTarget[2]);
-    io.udelay(changed ? 200000u : 30000u);
+    io.udelay((changed || needCleanReset) ? 200000u : 30000u);
 
     rc = geniI2cXfer(io, kPs8830Addr, &reg0, 1u, outAfter, 3u);
     if (rc != 0) return rc;
