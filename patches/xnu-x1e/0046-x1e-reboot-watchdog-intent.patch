@@ -1,0 +1,110 @@
+Subject: [PATCH] x1e: preserve the requested shutdown action in the watchdog
+
+Pass the RB_HALT bit explicitly across the BSD and ARM boundary. Allow
+45 seconds for halt and 30 seconds for restart by default. Keep the
+x1e-shutdown-timeout override and the explicit x1e-halt-timeout-reboot
+opt-in. A failed or missing halt handler must never fall through to a
+second request for restart.
+
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -184,7 +184,7 @@
+ 
+ #if defined(BCM2837)
+ extern void x1e_reboot_mark(const char *stage);
+-extern void x1e_reboot_arm_watchdog(void);
++extern void x1e_reboot_arm_watchdog(int is_halt);
+ #endif
+ 
+ int
+@@ -205,7 +205,7 @@
+ 	}
+ 
+ #if defined(BCM2837)
+-	x1e_reboot_arm_watchdog();
++	x1e_reboot_arm_watchdog((howto & RB_HALT) != 0);
+ 	x1e_reboot_mark("reboot_kernel_enter");
+ #endif
+ 
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -1091,15 +1091,17 @@
+ #if defined(BCM2837)
+ extern int (*PE_halt_restart)(unsigned int type);
+ extern void (* volatile x1e_klog_flush_fn)(void);
++#define X1E_PE_HALT_CPU    0
+ #define X1E_PE_RESTART_CPU 1
+ 
+ static thread_call_t x1e_reset_call;
+ static thread_call_t x1e_shutdown_wd_call;
+-static uint32_t x1e_shutdown_wd_secs = 15;
++static uint32_t x1e_shutdown_wd_secs = 45;
++static volatile int x1e_reboot_is_halt = 0;
+ static volatile const char *x1e_reboot_last_stage = "none";
+ 
+ void x1e_reboot_mark(const char *stage);
+-void x1e_reboot_arm_watchdog(void);
++void x1e_reboot_arm_watchdog(int is_halt);
+ 
+ void
+ x1e_reboot_mark(const char *stage)
+@@ -1111,31 +1113,51 @@
+ static void
+ x1e_shutdown_wd_cb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
++	uint32_t allow_halt_reboot = 0;
++	(void)PE_parse_boot_argn("x1e-halt-timeout-reboot", &allow_halt_reboot, sizeof(allow_halt_reboot));
++	/* 关机请求超时默认只能转入 PSCI SYSTEM_OFF，禁止擅自复写成重启 */
++	if (x1e_reboot_is_halt && allow_halt_reboot == 0) {
++		printf("[x1e-reboot] WATCHDOG: halt stuck at stage=%s >%us -> forcing PSCI SYSTEM_OFF\n",
++		    x1e_reboot_last_stage ? x1e_reboot_last_stage : "unknown", x1e_shutdown_wd_secs);
++		if (x1e_klog_flush_fn != NULL) {
++			x1e_klog_flush_fn();
++		}
++		if (PE_halt_restart != NULL) {
++			PE_halt_restart(X1E_PE_HALT_CPU);
++		}
++		return;
++	}
+ 	printf("[x1e-reboot] WATCHDOG: stuck at stage=%s >%us -> forcing PSCI SYSTEM_RESET\n",
+ 	    x1e_reboot_last_stage ? x1e_reboot_last_stage : "unknown", x1e_shutdown_wd_secs);
++	if (x1e_klog_flush_fn != NULL) {
++		x1e_klog_flush_fn();
++	}
+ 	if (PE_halt_restart != NULL) {
+ 		PE_halt_restart(X1E_PE_RESTART_CPU);
+ 	}
+ }
+ 
+ void
+-x1e_reboot_arm_watchdog(void)
+-{
+-	uint32_t secs = 15;
++x1e_reboot_arm_watchdog(int is_halt)
++{
++	x1e_reboot_is_halt = is_halt ? 1 : 0;
++
++	/* 关机默认给予 45 秒以完成 APFS 数据卷卸载，避免 15 秒过短截断清理流程 */
++	uint32_t secs = is_halt ? 45u : 30u;
+ 	PE_parse_boot_argn("x1e-shutdown-timeout", &secs, sizeof(secs));
+ 	if (secs == 0 || x1e_shutdown_wd_call == NULL) {
+ 		return;
+ 	}
+ 	if (secs < 5) {
+ 		secs = 5;
+-	} else if (secs > 120) {
+-		secs = 120;
++	} else if (secs > 180) {
++		secs = 180;
+ 	}
+ 	x1e_shutdown_wd_secs = secs;
+ 	uint64_t deadline = 0;
+ 	clock_interval_to_deadline(secs, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(x1e_shutdown_wd_call, deadline);
+-	printf("[x1e-reboot] armed shutdown watchdog (%u s)\n", secs);
++	printf("[x1e-reboot] armed %s watchdog (%u s)\n", is_halt ? "halt" : "reboot", secs);
+ }
+ 
+ static thread_call_t x1e_boot_wd_call;
