@@ -51,7 +51,11 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include "../native-wifi/X1EWifiEthernet.h"
+#include "../native-wifi/X1EWifiQuality.h"
 #include "../native-wifi/WifiAwdlIoucRing.h"
+
+// kpi_interface.h's KERNEL_PRIVATE setter (Private.exports; com.apple.kpi.private is already a dependency).
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 
 namespace {
 constexpr UInt64 kLinkSpeed = 1000 * 1000000ULL;
@@ -580,6 +584,9 @@ class X1EEthernet : public IOEthernetController {
     static void wifiInputPacket(void *context, size_t length, x1e_wifi_packet_reader reader);
     static void wifiInputFlush();
     static void wifiLink(int up);
+    static void wifiQuality(bool stationUp, int dbm);
+    static IOReturn gatedQuality(OSObject *owner, void *sample, void *, void *, void *);
+    int fLastQuality = -3;
     static void wifiAddress(const uint8_t mac[6]);
     static void awdlLink(int up);
     static ifnet_t awdlIfnet(void);
@@ -900,6 +907,40 @@ IOReturn X1EEthernet::gatedLink(OSObject *owner, void *up, void *, void *, void 
     return kIOReturnSuccess;
 }
 
+namespace {
+struct X1EWifiSample {
+    bool stationUp;
+    int dbm;
+};
+}
+
+// An active IONetwork link and an Apple80211 RSSI event do not publish
+// State:/Network/Interface/en0/LinkQuality. XNU sends the corresponding
+// KEV_DL notification on a changed metric and coalesces identical reports.
+IOReturn X1EEthernet::gatedQuality(OSObject *owner, void *sample, void *, void *, void *)
+{
+    auto *self = static_cast<X1EEthernet *>(owner);
+    const auto &s = *static_cast<const X1EWifiSample *>(sample);
+    ifnet_t ifp = self->bsdIfnet();
+    if (!ifp || self->fIsAwdl || !gWifiAttached)
+        return kIOReturnNotReady;
+    const int quality = x1eWifiQuality(self->fEnabled, gWifiLink, s.stationUp, s.dbm);
+    if (ifnet_set_link_quality(ifp, quality) != 0)
+        return kIOReturnNotReady;
+    if (quality != self->fLastQuality) {
+        IOLog("[x1e-net] en0 link quality %d\n", quality);
+        self->fLastQuality = quality;
+    }
+    return kIOReturnSuccess;
+}
+
+void X1EEthernet::wifiQuality(bool stationUp, int dbm)
+{
+    X1EWifiSample s{stationUp, dbm};
+    if (gEth && gEth->getCommandGate())
+        gEth->getCommandGate()->runAction(gatedQuality, &s);
+}
+
 void X1EEthernet::wifiLink(int up)
 {
     gWifiLink = up != 0;
@@ -985,6 +1026,7 @@ IOReturn X1EEthernet::callPlatformFunction(const OSSymbol *name, bool waitForFun
         ops->inputFlush = wifiInputFlush;
         ops->link = wifiLink;
         ops->address = wifiAddress;
+        ops->quality = wifiQuality;
         gWifiRequest = ops->request;
         gWifiKernelRequest = ops->kernelRequest;
         gWifiOutput = ops->output;

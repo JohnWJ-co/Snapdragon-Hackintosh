@@ -1465,6 +1465,10 @@ void worker(void *, wait_result_t)
         }
         nw_wifi_status st;
         nw_wifi_status_get(&st);
+        // Recheck on the existing stats tick so enabling en0 again or a
+        // delayed ifnet attachment cannot leave the last OFF value stuck.
+        if ((st.state != lastState || now >= nextStats) && gEthAttached && gEth.quality)
+            gEth.quality(st.state == NW_STA_UP, st.signal_dbm);
         if (st.state != lastState) {
             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
             lastState = st.state;
