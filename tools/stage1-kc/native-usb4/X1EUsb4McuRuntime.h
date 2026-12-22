@@ -156,16 +156,23 @@ struct R1BootState {
     bool mcuRunning = false;
     bool presetAcked = false;
     bool connected = false;
+    int32_t restored = -1; // shared PHY registers written back at power-off
+    QmpSnapshot phySaved{};
+    SidebandSnapshot pinsSaved{};
 };
 
 // Bus 契约:
 //   gccRd/gccWr, tcsrRd/tcsrWr, rtrRd/rtrWr, tlmmRd/tlmmWr,
-//   phyRd/phyWr, auxRd/auxWr, hasAux(), votePhyRails(), udelay(us)
+//   phyRd/phyWr, auxRd/auxWr, hasAux(), votePhyRails(), udelay(us), regPicture(port, point, usb4PhyOn)
 template <class Bus, class Hash>
 inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, size_t fwSize, Hash sha256,
                                uint32_t serial, bool reverse, R1BootState &st, uint8_t rxEqOverride = 0u)
 {
+    const QmpSnapshot phySaved = st.phySaved; // a restart without a power-off must not copy USB4's own state
+    const SidebandSnapshot pinsSaved = st.pinsSaved;
     st = {};
+    st.phySaved = phySaved;
+    st.pinsSaved = pinsSaved;
     st.portIdx = portIdx;
     const PortRuntimeCfg *cfg = portRuntimeCfg(portIdx);
     if (!cfg) {
@@ -279,7 +286,7 @@ inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, si
     }
     const uint32_t gpllAfter = (gpll8Locked ? 2u : 0u) | (gpll7Locked ? 1u : 0u);
     st.gpllDiag  = (gpllAfter << 16) | gpllBefore;
-    st.masterCfg = gpll8Locked ? ((2u << 8) | 7u) : kCfgRcgrBiTcxoDiv1; // 175 MHz vs 19.2 MHz
+    st.masterCfg = gpll8Locked ? ((2u << 8) | 3u) : kCfgRcgrBiTcxoDiv1; // 350 MHz (GPLL8/2) vs 19.2 MHz；175 MHz 时 NVMe 顺序吞吐减半（2026-12-21 实测）
     st.tmuCfg    = gpll7Locked ? ((2u << 8) | 7u) : kCfgRcgrBiTcxoDiv1; // 250 MHz vs 19.2 MHz
     if (!configRcg(hw.gccBase + kOffMasterCmdRcgr, st.masterCfg) ||
         !configRcg(hw.gccBase + kOffTmuCmdRcgr, st.tmuCfg) ||
@@ -371,6 +378,9 @@ inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, si
     enableCbcr(hw.gccBase + kOffPhyUsbPipeCbcr, true);
     st.phyAuxCbcr    = bus.gccRd(cfg->usb3AuxCbcr);
     st.phyComAuxCbcr = bus.gccRd(cfg->usb3ComAuxCbcr);
+    bus.regPicture(portIdx, "before", false);
+    (void)qmpSaveShared(bus, st.phySaved);
+    saveSidebandPins(bus, portIdx, st.pinsSaved);
     st.phyErr = qmpUsb4Prepare(bus, st.phyMode, st.phyClamp);
     if (st.phyErr) return fail("phy-prepare", -30 + st.phyErr);
 
@@ -530,6 +540,7 @@ inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, si
     st.phyComModeAfter = phyDiag.comMode;
     if (st.phyErr) return fail("phy-power-on", -50 + st.phyErr);
     st.phyOn = true;
+    bus.regPicture(portIdx, "phy-on", true);
 
     // 19. 使能适配器组 (clear 0xD000 bits[23:21] & 0xD064 bit6)
     st.step = "adapter-enable";
@@ -622,7 +633,7 @@ inline unsigned buildNegotiationPlan(uint16_t panSvid, bool preferGen3, LinkNego
     }
     if (preferGen3) {
         out[0] = { LinkProtoMode::Usb4, true,  2200u, "usb4-gen3" };
-        out[1] = { LinkProtoMode::Usb4, true,  2500u, "usb4-gen3-r" };
+        out[1] = { LinkProtoMode::Usb4, true,  3000u, "usb4-gen3-r" };
         out[2] = { LinkProtoMode::Usb4, false, 2200u, "usb4-gen2" };
         out[3] = { LinkProtoMode::Tbt3, true,  1800u, "tbt3-gen3" };
         out[4] = { LinkProtoMode::Tbt3, false, 2000u, "tbt3-gen2" };
@@ -687,8 +698,32 @@ inline int32_t r1McuDisconnect(Bus &bus, R1BootState &st)
     return -2;
 }
 
+// Router MMIO without its clocks hangs the bus and the machine resets (measured 2026-12-22: a start that had failed at the
+// system clock, then a display plugged into the port). Ask the clock controller first; that is always reachable.
 template <class Bus>
-inline void r1PowerOffPort(Bus &bus, uint32_t portIdx, R1BootState &st)
+inline bool routerReachable(Bus &bus, uint32_t portIdx)
+{
+    if (portIdx >= kPortCount) return false;
+    const uint32_t base = kPorts[portIdx].gccBase;
+    const uint32_t gdscr = bus.gccRd(base + kOffGdscr);
+    if (gdscr == 0xFFFFFFFFu || !(gdscr & kGdscPwrOn) || (gdscr & kGdscSwCollapse)) return false;
+    if (bus.gccRd(base + kOffBcr) & kBcrAssert) return false;
+    const uint32_t clocks[] = { kOffCfgAhbCbcr, kOffSysCbcr, kOffMasterCbcr, kOffAggreAxiCbcr };
+    for (uint32_t clk : clocks) {
+        const uint32_t v = bus.gccRd(base + clk);
+        if (!(v & kCbcrEnable) || (v & kCbcrClkOff)) return false;
+    }
+    return true;
+}
+
+// Variations of the stop, to find out which step leaves the system clock without a source. 0 = the v5 order.
+static constexpr uint32_t kOffHoldMisc    = 1u << 0; // hold the eleven MISC resets while the PHY goes down
+static constexpr uint32_t kOffNoPhyBack   = 1u << 1; // leave the PHY off: no reset pulse, no USB3 / DP set-up
+static constexpr uint32_t kOffNoCoreReset = 1u << 2; // no router core reset pulse
+static constexpr uint32_t kOffRouteFirst  = 1u << 3; // clear the route while the PHY clock still runs
+
+template <class Bus>
+inline void r1PowerOffPort(Bus &bus, uint32_t portIdx, R1BootState &st, uint32_t mode = kOffHoldMisc)
 {
     const PortRuntimeCfg *cfg = portRuntimeCfg(portIdx);
     if (!cfg) return;
@@ -704,15 +739,27 @@ inline void r1PowerOffPort(Bus &bus, uint32_t portIdx, R1BootState &st)
 
     if (st.powered) {
         // 1. 停止 MCU 并清零共享偏移/邮箱/中断使能，保障下次冷启动 owner-check 通过
-        rtrUpd(kRouterMcuCtrl, kMcuRunBit, 0u);
-        rtrUpd(kRouterHostControl, kMcuReadyBit, 0u);
-        bus.rtrWr(kRouterMcuShared, 0u);
-        bus.rtrWr(kRouterMcuCommand, 0u);
-        bus.rtrWr(kRouterMcuIrqEnable, 0u);
-        (void)bus.rtrRd(kRouterHostControl);
+        if (routerReachable(bus, portIdx)) {
+            rtrUpd(kRouterMcuCtrl, kMcuRunBit, 0u);
+            rtrUpd(kRouterHostControl, kMcuReadyBit, 0u);
+            bus.rtrWr(kRouterMcuShared, 0u);
+            bus.rtrWr(kRouterMcuCommand, 0u);
+            bus.rtrWr(kRouterMcuIrqEnable, 0u);
+            (void)bus.rtrRd(kRouterHostControl);
+        }
         st.mcuRunning = false;
         st.presetAcked = false;
         st.connected = false;
+
+        if (mode & kOffHoldMisc) {
+            bus.gccWr(hw.miscBcr, kMiscAllMask);
+            bus.udelay(100u);
+        }
+        if (mode & kOffRouteFirst) {
+            bus.tcsrWr(kTcsrRouteOff, bus.tcsrRd(kTcsrRouteOff) & ~(1u << hw.tcsrRouteBit));
+            (void)bus.tcsrRd(kTcsrRouteOff);
+            bus.udelay(100u);
+        }
 
         // 2. RX 时钟切回 REFERENCE，关闭 PHY
         gccUpd(hw.gccBase + kOffPhyRx0Cbcr, kCbcrEnable, 0u);
@@ -733,9 +780,30 @@ inline void r1PowerOffPort(Bus &bus, uint32_t portIdx, R1BootState &st)
         // 4. 红线 2：确保 phy_sys_clk_src 归 0
         gccUpd(hw.gccBase + kOffPhySysMux, kPhyMuxMask, kSysMuxInternal);
 
+        // 4b. Give the PHY and the sideband pins back to USB3 / DP: same reset pulse as at power-on, then the saved set-up
+        restoreSidebandPins(bus, portIdx, st.pinsSaved);
+        if (st.phySaved.valid && !(mode & kOffNoPhyBack)) {
+            gccUpd(cfg->usb3PhyBcr, kBcrAssert, kBcrAssert);
+            gccUpd(cfg->dp0PhyBcr, kBcrAssert, kBcrAssert);
+            bus.udelay(20u);
+            gccUpd(cfg->dp0PhyBcr, kBcrAssert, 0u);
+            gccUpd(cfg->usb3PhyBcr, kBcrAssert, 0u);
+            bus.udelay(20u);
+            st.restored = qmpRestoreShared(bus, st.phySaved);
+        }
+
         // 5. 脉冲并释放 MISC / PCIE_N_TUNNEL_BCR（绝不带着复位进下电）
         bus.gccWr(hw.miscBcr, 0u);
         gccUpd(hw.pcieTunnelBcr, kBcrAssert, 0u);
+
+        // 5b. Router core reset while its clocks still run, so the next cold start finds an idle controller
+        if (!(mode & kOffNoCoreReset)) {
+            gccUpd(hw.gccBase + kOffBcr, kBcrAssert, kBcrAssert);
+            bus.udelay(100u);
+            gccUpd(hw.gccBase + kOffBcr, kBcrAssert, 0u);
+            bus.udelay(100u);
+        }
+        bus.regPicture(portIdx, "stopping", false);
 
         // 6. 关闭分支时钟
         const uint32_t clks[] = {
@@ -747,13 +815,9 @@ inline void r1PowerOffPort(Bus &bus, uint32_t portIdx, R1BootState &st)
         };
         for (uint32_t off : clks) gccUpd(off, kCbcrEnable, 0u);
 
-        // 7. 塌陷 GDSC
-        gccUpd(hw.gccBase + kOffGdscr, kGdscSwCollapse, kGdscSwCollapse);
-        for (unsigned i = 0; i < 1000u; ++i) {
-            const uint32_t g = bus.gccRd(hw.gccBase + kOffGdscr);
-            if ((g & (kGdscPwrOn | kGdscSwCollapse)) == kGdscSwCollapse) break;
-            bus.udelay(50u);
-        }
+        // 7. The GDSC stays on. Once collapsed after real use it did not come back before a reboot (gdsc-timeout, measured
+        //    2026-12-22), which left the port without USB4.
+        bus.regPicture(portIdx, "off", false);
         st.powered = false;
     }
     st.step = "off";

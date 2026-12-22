@@ -66,9 +66,9 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | OV02C10 前置相機 | ✅ | 選配驅動程式和 CMIO 延伸功能，Photo Booth 與 FaceTime 可接收影像，實體開關控制感測器供電 |
 | [Hexagon NPU](docs/zh-TW/npu.md) | 🔧 | 原況文字 K1B `630 ms`、Super Resolution 整圖卸載快 `2.4x`、Face Tracking VTCM 分塊 `21.6 ms`，開啟 `NM_V2_NPU_OFFLOAD=1` 時 Geekbench 7 Metal 達 **22,418** |
 | 4K 影片硬體加速 | ✅ | H.264 / HEVC 硬體編解碼，VP9 / AV1 硬體解碼 |
-| 外接顯示器（USB-C DP） | ✅ | 3 個 USB-C 埠都能輸出，最高 2560×1600 144 Hz；鏡像或延伸桌面，60 / 120 / 144 Hz 切換，10 檔 HiDPI |
+| 外接顯示器（USB-C DP） | ✅ | 三個連接埠均實測 **3840×2400 60 Hz** 延伸桌面，內建螢幕維持 90 Hz。2560×1600 螢幕支援鏡像與延伸、60 / 120 / 144 Hz 切換和 10 種 HiDPI 縮放比例。 |
 | 一線通觸控顯示器 | ✅ | 一條 USB-C 線同時傳輸畫面、觸控與 USB，觸控綁定外接螢幕，最多 10 指（實測 CYS 2560×1600 觸控螢幕） |
-| Thunderbolt / USB4 通道 | 🔧 | 實驗性獨立建置（尚未合入日用 KC）：三埠 Host Router 冷啟動與系統資訊列舉、CL0 穩定建鏈、與 MacBook Pro 雙向 XDomain 發現及 ThunderboltIP 網路橋接 `en5`（雙向 `ping` 0% 遺失，Yoga→Mac **3.189 Gbps**）；RX 4096 B TSO 分片、x2 20G、PCIe/USB3/DP 通道與熱插拔開發中 |
+| Thunderbolt / USB4 | 🔧 | 26C60 選用建置。三埠均實測 **40 Gb/s** NVMe 外接盒（PCIe Gen3 x4），支援熱插拔與同埠換接螢幕。ThunderboltIP 直連 MacBook Pro，單一串流實測 **17.1 Gb/s**。 [安裝](docs/zh-TW/install.md#usb4) · [實測](docs/zh-TW/benchmarks.md#dec23) |
 | 睡眠與喚醒 | ⏳ | 待驗證 |
 | iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
 

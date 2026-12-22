@@ -26,6 +26,29 @@ The [branch retest](npu.md#retest) used three alternating pairs on one bundle. M
 
 In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
 
+<a id="dec23"></a>
+
+### USB4 / Thunderbolt and external display tests on December 23
+
+On a Lenovo Yoga Slim 7x running macOS 27.3 (26C60), all three USB-C ports negotiated **40 Gb/s** with a USB4 NVMe enclosure. The drive used PCIe Gen3 x4 and both volumes mounted automatically each time. In extended desktop mode, each port drove the external monitor at **3840×2400 (60 Hz)** while the built-in display ran at **2944×1840 (90 Hz)**. The external display reported zero underruns at each check.
+
+On test build v7, switching the lower-left port from DisplayPort to the enclosure stalled link training in `CLd`. After 14 unsuccessful retries, a manual retimer reset restored the link. In v8, the driver resets the retimer once if the first Gen3 attempt stalls there after DisplayPort use. The lower-left port passed **3/3 consecutive display → enclosure → display cycles** across both plug orientations. The display came back each time after we ejected the drive and reconnected the monitor.
+
+| Enclosure port | Monitor location | v8 link setup time | Full USB4 restarts passed |
+|---|---|---|---|
+| Lower left (Port 1) | Unplugged from this port | 4.458, 4.517, 4.563 s (median **4.517 s**) | v7 · 5/5 |
+| Right (Port 2) | Lower left | 1.783 s (one run) | v8 · 3/3 |
+| Upper left (Port 0) | Right | 2.188 s (one run) | v6 · 3/3 |
+
+We timed each connection from cable detection until the driver reported success. In separate tests, we ejected the drive and left the enclosure plugged in while we shut down and restarted USB4. Every restart restored the 40 Gb/s link and both volumes.
+
+An earlier v1 test measured disk read throughput. Four parallel reads totaling 8 GiB took 3.28 s (about **2.62 GB/s**) both with and without an animation running on the external display.
+
+#### Separate December 21 tests on earlier USB4 builds (before v8)
+
+- **ThunderboltIP** used the default 2032 B fragment payload and end-to-end flow control (E2E). Over a direct connection from the Yoga to an M1 Max MacBook Pro, iperf3 measured **17.1 Gb/s** with one TCP stream for 10 s and **16.6 Gb/s** total with four streams for 60 s.
+- **USB4 enclosure (exFAT)** read/write medians over three runs were **2177/1684 MiB/s** with one thread and **2502/2255 MiB/s** with four. Each test transferred 1 GiB. Write timing stopped before the final flush. In a follow-up, single-thread writes reached about 1350 MiB/s when the file cache filled memory and 1775 MiB/s after we cleared it.
+
 <a id="dec19"></a>
 
 ### Hardware results from December 20

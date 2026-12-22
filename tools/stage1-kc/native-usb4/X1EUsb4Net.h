@@ -178,9 +178,22 @@ public:
         return kIOReturnSuccess;
     }
 
+    // TSO 包上限：16 片 x 1514 B 以太网负载 - 14 B 以太网头（见 X1EUsb4NhiDataRing.h kRing1TxFragPayload）
+    static constexpr uint32_t kTsoMtu = 16u * 1514u - 14u; // 24210
+
     IOReturn enable(IONetworkInterface * /*interface*/) override
     {
         fEnabled = true;
+        // XNU kpi_interface.c：须在 if_hwassist 含 IFNET_TSO_IPV4 后设置才生效（start() 中调用返回 EINVAL）
+        if (fInterface) {
+            if (ifnet_t ifp = fInterface->getIfnet()) {
+                const errno_t tsoErr = ifnet_set_tso_mtu(ifp, AF_INET, kTsoMtu);
+                uint32_t rb = 0u;
+                const errno_t gErr = ifnet_get_tso_mtu(ifp, AF_INET, &rb);
+                IOLog("[x1e-usb4-net] %s [enable] ifnet_set_tso_mtu(AF_INET, %u) err=%d rb=%u(gerr=%d)\n",
+                      fIfName, kTsoMtu, tsoErr, rb, gErr);
+            }
+        }
         const bool up = fLinkUp;
         setLinkStatus(kIONetworkLinkValid | (up ? kIONetworkLinkActive : 0),
                       fMedium, up ? UInt64(fLinkSpeedGbps) * 1000ULL * 1000ULL * 1000ULL : 0);

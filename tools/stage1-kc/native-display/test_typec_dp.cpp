@@ -283,7 +283,31 @@ struct MockSink {
     uint32_t intr = 0u;
     int      eqAdjustsNeeded = 1;
     bool     neverReady = false;
+    uint8_t  rep[0x100] = {};      /* DPCD 0xF0000.. */
+    uint8_t  repeaters = 0u;
+    int      defer = 0;            /* AUX replies to hold back */
+    char     order[8] = {};        /* segments in the order they finished equalisation */
+    uint8_t *at(uint32_t addr, uint32_t len)
+    {
+        if (addr >= 0xF0000u) { assert(addr - 0xF0000u + len <= sizeof(rep)); return rep + (addr - 0xF0000u); }
+        assert(addr + len <= sizeof(dpcd));
+        return dpcd + addr;
+    }
 };
+void repeaterEval(MockSink &m)
+{
+    for (uint8_t n = m.repeaters; n > 0u; --n) {
+        uint8_t *b = m.rep + 0x10u + (n - 1u) * 0x50u;
+        const uint8_t pat = b[0] & 0xFu;
+        const uint8_t lane = pat == 1u ? 0x11u : pat >= 2u ? 0x77u : 0u;
+        b[0x20] = b[0x21] = lane;
+        b[0x22] = pat >= 2u ? 1u : 0u;
+        if (pat >= 2u) {
+            const size_t len = strlen(m.order);
+            if (!len || m.order[len - 1u] != char('0' + n)) m.order[len] = char('0' + n);
+        }
+    }
+}
 void sinkEval(MockSink &m)
 {
     const uint8_t pat = m.dpcd[0x102] & 0x0Fu;
@@ -326,17 +350,19 @@ void sinkWr(void *c, uint32_t off, uint32_t v)
         assert(!(v & kDpAuxTransI2c));
         const uint32_t addr = (uint32_t(m->fifo[0] & 0xFu) << 16) | (uint32_t(m->fifo[1]) << 8) | m->fifo[2];
         const uint32_t len = uint32_t(m->fifo[3]) + 1u;
-        assert(addr + len <= sizeof(m->dpcd));
+        if (m->defer > 0) { --m->defer; m->intr |= kDpIntrNackDefer; return; }
+        uint8_t *mem = m->at(addr, len);
         if (m->fifo[0] & 0x10u) {
             m->reply[0] = 0u;
-            for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = m->dpcd[addr + i];
+            for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = mem[i];
         } else {
             assert(m->fifoLen == 4u + len);
-            for (uint32_t i = 0; i < len; ++i) m->dpcd[addr + i] = m->fifo[4u + i];
+            for (uint32_t i = 0; i < len; ++i) mem[i] = m->fifo[4u + i];
             if (addr <= 0x103u && addr + len > 0x103u && (m->dpcd[0x102] & 0xFu) >= 2u && m->eqAdjustsNeeded > 0 &&
                 (m->dpcd[0x103] & 0x18u))
                 --m->eqAdjustsNeeded; /* host applied the requested pre-emphasis */
             sinkEval(*m);
+            repeaterEval(*m);
         }
         m->intr |= kDpIntrAuxDone;
     }
@@ -369,6 +395,13 @@ void testPortRouting()
     assert(phy.regs[power] == original.regs[power]);
     const uint32_t after = phy.writes;
     assert(restorePortRouting(io, route) && phy.writes == after);
+}
+
+static uint32_t gLongestDelay = 0u, gLongDelays = 0u;
+static void countingDelay(void *, uint32_t us)
+{
+    if (us > gLongestDelay) gLongestDelay = us;
+    if (us >= 16000u) ++gLongDelays;
 }
 
 void testPhyAndLinkTrain()
@@ -440,6 +473,54 @@ void testPhyAndLinkTrain()
     assert(!validSinkCaps(invalidCaps));
     assert(dpLinkTrain(nio, pio, r, 4u, invalidCaps).rc == -22);
     assert(dpLinkTrain(nio, pio, r, 3u, caps).rc == -22);
+
+    /* DPCD 1.4 sink asking for 16 ms: only equalisation may wait that long. DPCD 1.2 keeps it for both. */
+    gLongestDelay = gLongDelays = 0u;
+    uint8_t slow[16] = {0x14u, 0x1Eu, 0xC4u, 0x81u};
+    slow[14] = 0x84u;
+    MockSink s14{};
+    MmioOps io14{&s14, sinkRd, sinkWr, countingDelay};
+    dpAuxInit(io14);
+    lt = dpLinkTrain(io14, pio, r, 4u, slow);
+    assert(lt.rc == 0 && lt.auxRc == 0 && gLongestDelay == 16000u && gLongDelays == lt.eqLoops);
+    slow[0] = 0x12u;
+    gLongDelays = 0u;
+    MockSink s12{};
+    MmioOps io12{&s12, sinkRd, sinkWr, countingDelay};
+    dpAuxInit(io12);
+    lt = dpLinkTrain(io12, pio, r, 4u, slow);
+    assert(lt.rc == 0 && gLongDelays == uint32_t(lt.eqLoops + lt.crLoops));
+
+    /* Two repeaters: found, switched to per-segment training, nearest one first, the sink last, patterns cleared */
+    MockSink rs{};
+    MmioOps rio{&rs, sinkRd, sinkWr, auxDelay};
+    dpAuxInit(rio);
+    assert(dpLttprInit(rio).count == 0u && rs.rep[3] == 0u); /* nothing there: nothing written */
+    const uint8_t repCaps[8] = {0x14u, 0x1Eu, 0x40u, 0x55u, 0x04u};
+    memcpy(rs.rep, repCaps, sizeof(repCaps));
+    rs.repeaters = 2u;
+    const LttprInfo info = dpLttprInit(rio);
+    assert(info.count == 2u && info.raw[1] == 0x1Eu && rs.rep[3] == 0xAAu);
+    ph.regs[(kQmpTxaOff + kQmpTxDrvLvl) >> 2] = 0u;
+    rs.defer = 20; /* more than the 7 tries that used to be the limit */
+    lt = dpLinkTrain(rio, pio, r, 4u, caps, info.count);
+    assert(lt.rc == 0 && lt.repeaters == 2u && lt.segment == 0u && !strcmp(rs.order, "21"));
+    assert(rs.rep[0x10] == 0u && rs.rep[0x60] == 0u && rs.dpcd[0x102] == 0u);
+    /* the sink asked its repeater for more swing; our own output stays at the level the near repeater accepted */
+    assert(lt.v == 1u && (rs.dpcd[0x103] & 3u) == 1u);
+    assert((ph.regs[(kQmpTxaOff + kQmpTxDrvLvl) >> 2] & 0xffu) == 0x22u);
+    dpControllerOff(rio);
+    assert(rs.regs[kDpStateCtrl >> 2] == 0u && !(rs.regs[kDpMainlinkCtrl >> 2] & 1u) && !(rs.regs[0x10u >> 2] & 1u));
+    assert(!(rs.regs[kDpAuxCtrl >> 2] & (kDpAuxCtrlEnable | kDpAuxCtrlReset)));
+    /* and it comes back on its own at the next transfer */
+    assert(dpLttprInit(rio).count == 2u && (rs.regs[kDpAuxCtrl >> 2] & kDpAuxCtrlEnable));
+    /* a repeater that never locks is named */
+    MockSink deaf{};
+    MmioOps deafIo{&deaf, sinkRd, sinkWr, auxDelay};
+    dpAuxInit(deafIo);
+    lt = dpLinkTrain(deafIo, pio, r, 4u, caps, 1u);
+    assert(lt.rc == -71 && lt.segment == 1u && lt.stage == 1);
+    assert(lttprCount(0x80u) == 1u && lttprCount(0x01u) == 8u && lttprCount(0x03u) == 0u && lttprCount(0u) == 0u);
 }
 
 struct MockGeniState {
@@ -582,8 +663,14 @@ void testQmpComInitDp()
 void testVideoStreamMath()
 {
     using namespace x1e_typec_dp;
-    /* Real EDID block 0 of the lab monitor (research/2026-12-12-x1e-541) */
-    static const uint8_t kEdid[128] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x0f, 0x33, 0x5a, 0xbc, 0x25, 0x01, 0x01, 0x01, 0x05, 0x21, 0x01, 0x04, 0xb5, 0x3d, 0x00, 0x78, 0x2f, 0x82, 0x37, 0xa5, 0x53, 0x4a, 0x9e, 0x26, 0x0f, 0x50, 0x57, 0x21, 0x08, 0x00, 0xd1, 0x00, 0xb3, 0x00, 0x95, 0x00, 0x81, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x9c, 0x68, 0x00, 0xa0, 0xa0, 0x40, 0x29, 0x60, 0x30, 0x20, 0x35, 0x00, 0x68, 0xbe, 0x10, 0x00, 0x00, 0x1a, 0x3a, 0xd1, 0x00, 0xa0, 0xa0, 0x40, 0x29, 0x60, 0x30, 0x20, 0x35, 0x00, 0x68, 0xbe, 0x10, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x54, 0x59, 0x50, 0x45, 0x43, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0xa5, 0xfe, 0xfe, 0x48, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x01, 0x6a};
+    // Recreate the panel timing without embedding a monitor identifier.
+    uint8_t kEdid[128] = {0, 255, 255, 255, 255, 255, 255, 0};
+    writeDtd(kEdid + 54, 26780, 2560, 160, 1600, 41);
+    kEdid[62] = 48;
+    kEdid[63] = 32;
+    kEdid[64] = 0x35;
+    kEdid[71] = 0x1a;
+    fillEdidChecksum(kEdid);
     EdidSummary e{};
     assert(parseEdidBlock0(kEdid, e) && e.valid);
     assert(e.pixelClkKhz == 267800u && e.hActive == 2560u && e.vActive == 1600u);
@@ -790,6 +877,135 @@ void testFastMirror()
     edid[80]++;
     fillEdidChecksum(edid);
     assert(!fastMirrorMode(edid, normal, fast));
+}
+
+/* EDID read on the target from the monitor that stayed dark: BOE 0x0A52, 3840x2400, 60 Hz DTD + 120 Hz DisplayID */
+void boeEdid(uint8_t out[256])
+{
+    static const char hex[] =
+        "00ffffffffffff0009e5520a000000001b1f0104a5221578030f95ae5243b0260f505400000001010101010101010101010101010101"
+        "b0e500a0f06032903020350058d71000001a000000fd0c3c78262676010a20202020202000000000000000000000000000000000"
+        "000000000002000c3dff1978fa2d2955fa00000001bc701379000003011460cb0185ff0e9f002f001f005f0931000200040000";
+    memset(out, 0, 256);
+    auto digit = [](char c) { return uint8_t(c <= '9' ? c - '0' : c - 'a' + 10); };
+    for (uint32_t i = 0; hex[2 * i]; ++i) out[i] = uint8_t(digit(hex[2 * i]) << 4 | digit(hex[2 * i + 1]));
+    uint32_t sum = 0;
+    for (uint32_t i = 128; i < 255; ++i) sum += out[i];
+    out[255] = uint8_t(0u - sum);
+}
+
+void testGenericModes()
+{
+    using namespace x1e_typec_dp;
+    uint8_t edid[256];
+    boeEdid(edid);
+    EdidSummary summary{};
+    assert(parseEdidBlock0(edid, summary) && !strcmp(summary.mfg, "BOE") && summary.product == 0x0a52);
+    assert(!isCysPanel(summary));
+    /* Both timings are seen, only 60 Hz can be carried: 1176 MHz x 24 bpp exceeds even HBR3 x4 */
+    uint32_t seen = 0;
+    bool fast = false;
+    forEachEdidMode(edid, 256, [&](const VideoMode &m) {
+        ++seen;
+        if (modeMilliHz(m) > 119000u) {
+            fast = true;
+            assert(m.pclkKhz == 1176010u && m.hdisplay == 3840 && m.vdisplay == 2400 && m.htotal == 4000 && m.vtotal == 2450);
+            assert(!externalModeFits(m, 5400, 4) && !externalModeFits(m, 8100, 4));
+        }
+    });
+    assert(seen == 2 && fast);
+    const uint32_t caps[] = {240u, 120u, 60u};
+    for (uint32_t cap : caps) {
+        VideoMode mode{};
+        assert(bestExternalMode(edid, 256, 5400, 4, cap, mode));
+        assert(mode.pclkKhz == 588000 && mode.hdisplay == 3840 && mode.vdisplay == 2400);
+        assert(mode.htotal == 4000 && mode.vtotal == 2450 && modeMilliHz(mode) == 60000);
+        const DpuIntfRegs timing = dpuIntfRegsFor(mode, true);
+        assert((timing.hsync >> 16) == 2000u && timing.vPeriod == 2000u * 2450u);
+        uint32_t m, n;
+        assert(rcgComputeMn(1350000, mode.pclkKhz / 2, m, n) && uint64_t(m) * 1350000u == uint64_t(n) * 294000u);
+        TuParams tu{};
+        assert(dpComputeTu(mode.pclkKhz, 24, 4, 5400, tu) && tu.ratioPpm == 816666u);
+    }
+    VideoMode none{};
+    assert(!bestExternalMode(edid, 256, 2700, 4, 240, none) && !bestExternalMode(edid, 256, 5400, 2, 240, none));
+    assert(!bestExternalMode(edid, 127, 5400, 4, 240, none) && !bestExternalMode(nullptr, 256, 5400, 4, 240, none));
+    edid[200] ^= 1;                                     /* damaged extension: the base block still works */
+    assert(bestExternalMode(edid, 256, 5400, 4, 240, none) && none.pclkKhz == 588000);
+    boeEdid(edid);
+
+    ExternalIdentity id{};
+    assert(externalIdentity(edid, 256, id));
+    assert(!strcmp(id.mfg, "BOE") && !strcmp(id.name, "BOE 0A52") && id.product == 0x0a52 && id.serial == 0x09e50a52u);
+    assert(id.week == 27 && id.year == 2021 && id.widthMm == 344 && id.heightMm == 215);
+    assert(id.red[0] > 39000 && id.red[0] < 46000 && id.green[1] > 40000 && id.white[0] > 20000 && id.white[0] < 21000);
+
+    /* 4K 16:9 desktop monitor: 4K60 only as CTA code 97, DTD is 4K at a rate the link cannot carry */
+    uint8_t tv[256] = {};
+    memcpy(tv, edid, 128);
+    writeDtd(tv + 54, 65535, 3840, 560, 2160, 90);
+    tv[62] = 48; tv[63] = 32; tv[64] = 0x35;
+    fillEdidChecksum(tv);
+    uint8_t *cta = tv + 128;
+    cta[0] = 2; cta[1] = 3; cta[2] = 8;
+    cta[4] = (2u << 5) | 3u; cta[5] = 0x90; cta[6] = 97; cta[7] = 63;
+    fillEdidChecksum(cta);
+    VideoMode mode{};
+    assert(bestExternalMode(tv, 256, 5400, 4, 240, mode) && mode.pclkKhz == 594000 && mode.vdisplay == 2160);
+    assert(bestExternalMode(tv, 256, 2700, 4, 240, mode) && mode.hdisplay == 1920 && modeMilliHz(mode) == 120000);
+    assert(bestExternalMode(tv, 256, 2700, 4, 60, mode) && mode.pclkKhz == 148500);
+    cta[4] = (2u << 5) | 31u;                           /* block runs past the DTD offset */
+    fillEdidChecksum(cta);
+    assert(!bestExternalMode(tv, 256, 5400, 4, 240, mode));
+
+    /* Malformed timings never reach the hardware */
+    VideoMode bad = none;
+    assert(externalModeFits(bad, 5400, 4));
+    bad.hdisplay = 3838; assert(!externalModeFits(bad, 5400, 4)); bad = none;
+    bad.hsyncEnd = bad.hsyncStart; assert(!externalModeFits(bad, 5400, 4)); bad = none;
+    bad.htotal = 4001; assert(!externalModeFits(bad, 5400, 4)); bad = none;
+    bad.vdisplay = 2600; assert(!externalModeFits(bad, 5400, 4)); bad = none;
+    bad.pclkKhz = 0; assert(!externalModeFits(bad, 5400, 4));
+}
+
+void testPortArbitration()
+{
+    using namespace x1e_typec_dp;
+    const uint32_t dp = packPort(0, 2, 3, 0xff01, true), usb4 = packPort(0, 4, 0, 0, false);
+    for (uint32_t index = 0; index < kPortCount; ++index) {
+        DpConnectors c{};
+        c.update(index, dp);                            /* a monitor alone must be selected: the reported failure */
+        assert(c.candidate() == index && !c.claim(index) && !c.excludes(index));
+        c.update(index, usb4);
+        assert(c.candidate() == kPortCount && c.claim(index) && c.claim(index) && c.excludes(index));
+        const uint32_t generation = c.changes();
+        c.update(index, dp);                            /* swapped to a monitor while USB4 still owns the port */
+        assert(c.candidate() == kPortCount && c.changes() == generation && c.info(index).mux == 2);
+        const uint32_t other = (index + 1) % kPortCount;
+        c.update(other, dp);
+        assert(c.candidate() == other);
+        c.release(index);                               /* does not steal the active display */
+        assert(c.candidate() == other && !c.excludes(index));
+        c.update(other, 0);
+        assert(c.candidate() == index);
+        c.release(index);
+        assert(c.candidate() == index);
+    }
+    DpConnectors c{};
+    assert(c.claim(1));
+    c.update(1, dp);
+    assert(!c.request());
+    c.release(1);
+    assert(c.candidate() == 1 && c.changes() == 1);
+    assert(!c.claim(kPortCount));
+#if X1E_USB4_HANDOFF
+    DpConnectors held{};
+    held.reservedMask = 1;
+    held.update(0, dp);
+    assert(!held.request() && !held.info(0).valid && held.claim(0));
+    held.release(0);
+    assert(held.excludes(0));
+#endif
 }
 
 void testConnectorSelection()
@@ -1010,13 +1226,24 @@ void testDpuMirror()
     dpuMirrorCursor(mdp, dual);
     assert(mdp[(kMdpDma1 + kSsppOutXy) / 4] == ((800u << 16) | 1920u));
     const uint32_t independent = dual | kIndependentFetch;
-    assert(!dpuExternalGeometry(mdp, kDesktopOptions, 2560, 1600));
-    assert(!dpuExternalGeometry(mdp, independent, 2560, 1440));
-    assert(!dpuExternalGeometry(mdp, independent, 5120, 3200));
-    assert(dpuExternalGeometry(mdp, independent, 3840, 2400));
+    assert(!dpuExternalGeometry(mdp, kDesktopOptions, 2560, 1600, 2560, 1600));
+    assert(!dpuExternalGeometry(mdp, independent, 5122, 3200, 3840, 2400));
+    assert(!dpuExternalGeometry(mdp, independent, 5120, 3202, 3840, 2400));
+    assert(!dpuExternalGeometry(mdp, independent, 3841, 2400, 3840, 2400));
+    assert(!dpuExternalGeometry(mdp, independent, 3840, 2400, 0, 0));
+    assert(!dpuExternalGeometry(mdp, independent, 3840, 2160, 1280, 720));    /* 3:1 is beyond the scaler setup */
+    /* 3840x2400 panel: native, then the 5120x3200 canvas of the "more space" mode */
+    assert(dpuExternalGeometry(mdp, independent, 3840, 2400, 3840, 2400));
+    assert(mdp[(kMdpVig2 + kSsppOutSize) / 4] == ((2400u << 16) | 1920u));
+    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1920u && mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1920u);
+    assert(mdp[(kMdpVig3 + 0xa04) / 4] == 1u << 14);
+    assert(dpuExternalGeometry(mdp, independent, 5120, 3200, 3840, 2400));
+    assert(mdp[(kMdpVig3 + kSsppSrcSize) / 4] == ((3200u << 16) | 2560u));
+    assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 2560u && mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1920u);
+    assert(dpuExternalGeometry(mdp, independent, 3840, 2400, 2560, 1600));
     assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1920u);
     assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1280u);
-    assert(dpuExternalGeometry(mdp, independent, 2560, 1600));
+    assert(dpuExternalGeometry(mdp, independent, 2560, 1600, 2560, 1600));
     assert(mdp[(kMdpVig2 + kSsppSrcSize) / 4] == 0x06400500u);
     assert(mdp[(kMdpVig3 + kSsppSrcXy) / 4] == 1280u);
     assert(mdp[(kMdpVig3 + kSsppOutXy) / 4] == 1280u);
@@ -1123,6 +1350,8 @@ int main()
     testDpuMirror();
     testFastMirror();
     testConnectorSelection();
+    testGenericModes();
+    testPortArbitration();
     testGeniI2cMock();
     testClockAndGdscOffsets();
     testQmpComInitDp();

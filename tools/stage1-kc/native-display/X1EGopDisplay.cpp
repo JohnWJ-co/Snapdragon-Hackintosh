@@ -426,6 +426,8 @@ private:
     volatile uint32_t fExternalIrqBit = 0;
     void setExternalVsync(bool enabled);
     uint32_t fExternalWidth = 0, fExternalHeight = 0;
+    x1e_typec_dp::ExternalIdentity fExternalId{};   // from the sink's EDID; empty mfg = the original CYS panel
+    void setExternalPanel(const x1e_typec_dp::Dp0State &link);
     x1e_typec_dp::ExternalTimings fExternalTimings{};
     IOReturn switchExternalRate(uint32_t hz);
     void setExternalTiming(const x1e_typec_dp::VideoMode &mode);
@@ -742,7 +744,7 @@ private:
     static constexpr uint32_t kDpuCursorIova      = 0x18000000u;               // L2[192] -> page 66 (16 x 4K = 64 KiB)
     static constexpr uint32_t kDpuSmmuTotalPages  = 2u + kDpuSmmuSlots * kDpuSmmuSlotL3s + 1u; // 67 pages = 268 KiB
     static constexpr uint32_t kExternalWindow = 0x20000000u;
-    static constexpr uint32_t kExternalSlotBytes = 48u << 20;
+    static constexpr uint32_t kExternalSlotBytes = 64u << 20;   // 5120x3200x4 = 62.5 MiB
     static constexpr uint32_t kExternalTables = kDpuSmmuSlots * (kExternalSlotBytes >> 21);
     uint32_t slotBytes() const { return fPanel ? kExternalSlotBytes : kDpuSmmuSlotBytes; }
     static_assert(kExternalWindow >= kDpuCursorIova + (2u << 20) &&
@@ -1963,6 +1965,9 @@ static x1e_tsens::Snapshot x1eTsensSampleAndUpdate()
 }
 
 static int gX1EInputBoost = 1;
+// 存储 I/O 保底档位（0=关，1..12=kX1EOppKhz 档位）：单流 I/O 线程大部分时间阻塞，按利用率看不到它，
+// 钉页/解钉等 CPU 工作会停在 ~0.8 GHz（2026-12-21 USB4 NVMe 单流读实测）。
+static int gX1EIoBoostLvl = 12;
 
 static void x1eWakeCpuGovAsync(void)
 {
@@ -2034,6 +2039,20 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | 
             nullptr, 0, x1eInputBoostSysctl, "I",
             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
 
+static int x1eIoBoostSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    int val = __atomic_load_n(&gX1EIoBoostLvl, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 12) return EINVAL;
+    __atomic_store_n(&gX1EIoBoostLvl, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_io_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eIoBoostSysctl, "I",
+            "X1E gov=3 storage I/O floor level for active clusters within 30ms of I/O (0=off, 1..12)");
+
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -2054,6 +2073,15 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             if (dtNs <= 550000000ULL)
                 inputBoost = true;
         }
+    }
+
+    // 存储 I/O 保底：30 ms 内有 I/O 时，把有活动（maxU >= 5%）的簇抬到 gX1EIoBoostLvl
+    const uint32_t ioBoostLvl = static_cast<uint32_t>(__atomic_load_n(&gX1EIoBoostLvl, __ATOMIC_RELAXED));
+    bool ioBoost = false;
+    if (gov == 3 && shared && ioBoostLvl != 0u) {
+        const uint32_t lastIo = __atomic_load_n(&shared->storageIoLastMs, __ATOMIC_ACQUIRE);
+        if (lastIo != 0u && static_cast<uint32_t>(x1eUptimeMs32() - lastIo) <= 30u)
+            ioBoost = true;
     }
 
     static uint64_t lastThermalSample = 0;
@@ -2140,6 +2168,8 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
                 uint32_t curL = gX1EClusterHwLvl[d];
                 uint32_t wantL = x1eClusterTargetLvl(d, maxU, sumU, totalBusyPct, busiestCluster, uiActive,
                                                      inputBoost, animBoost, top1Cluster, top2Cluster);
+                if (ioBoost && maxU[d] >= 5u && wantL < ioBoostLvl)
+                    wantL = ioBoostLvl;
                 if (wantL > thermalMaxLvl)
                     wantL = thermalMaxLvl;
 
@@ -2197,7 +2227,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_ACQUIRE) != 0) {
         uint64_t dl = 0;
-        uint32_t ms = (gov == 3) ? ((inputBoost || animBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
+        uint32_t ms = (gov == 3) ? ((inputBoost || animBoost || ioBoost) ? 8u : 16u) : ((gov == 2) ? 500u : 100u);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
     }
@@ -4760,6 +4790,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_ftrace_enable);
     sysctl_register_oid(&sysctl__debug_x1e_arm64_mm_regs);
     sysctl_register_oid(&sysctl__debug_x1e_input_boost);
+    sysctl_register_oid(&sysctl__debug_x1e_io_boost);
     sysctl_register_oid(&sysctl__debug_x1e_dpu_90hz);
     sysctl_register_oid(&sysctl__debug_x1e_dpu_ubwc);
     sysctl_register_oid(&sysctl__debug_x1e_dpu_10bit_test);
@@ -4954,8 +4985,10 @@ bool XnuDisplay::start(IOService *provider)
     uint32_t portMask = 0;
     PE_parse_boot_argn("x1e-usb4", &portMask, sizeof(portMask));
     gX1EDpConnectors.reserved = x1e_usb4::reserveAtBoot(portMask);
-    // 同步按掩码避让 Port 0 / Port 2（硬屏蔽 bit 1 管理网卡口）
-    gX1EDpConnectors.reservedMask = ((portMask & ~0x7u) == 0u) ? portMask : 0u;
+    // 旧的单口实验保留到重启。多口模式下由 USB4 驱动在接管某个口时申请、关闭后归还（X1EUsb4PortClaimV1），
+    // 其余时间该口可以走 DP Alt Mode。以前这里把掩码内的口永久划走，三口 USB4 一开，外接显示器就全部失效。
+    gX1EDpConnectors.reservedMask = gX1EDpConnectors.reserved ? portMask : 0u;
+    setProperty("X1EUsb4PortArbitration", gX1EDpConnectors.reserved ? "reserved" : "dynamic");
     if (gX1EDpConnectors.reserved || gX1EDpConnectors.reservedMask != 0u) {
         setProperty("X1EUsb4DisplayReserved", true);
         setProperty("X1EUsb4DisplayPort", (unsigned long long)x1e_usb4::kReservedPort, 32);
@@ -5240,6 +5273,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_ftrace_enable);
             sysctl_unregister_oid(&sysctl__debug_x1e_arm64_mm_regs);
             sysctl_unregister_oid(&sysctl__debug_x1e_input_boost);
+            sysctl_unregister_oid(&sysctl__debug_x1e_io_boost);
             sysctl_unregister_oid(&sysctl__debug_x1e_dpu_90hz);
             sysctl_unregister_oid(&sysctl__debug_x1e_surface_fence);
             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
@@ -6223,6 +6257,39 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
             if (!param1) return kIOReturnBadArgument;
             const bool valid = x1eReservedPanSnapshot(*static_cast<x1e_usb4::ReservedPan *>(param1));
             return valid ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+        // 完整版 ADSP 接管进度（<0 失败，0 未开始，12 完成）：接管前 Type-C 口一律报非 USB4，不能据此判断
+        if (functionName->isEqualTo("X1EAdspStageV1")) {
+            if (!param1) return kIOReturnBadArgument;
+            *static_cast<int32_t *>(param1) = __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE);
+            return kIOReturnSuccess;
+        }
+        // param1 = 口号，param2 = 1 申请 / 0 归还。DP 仍占用该口的 PHY 或重定时器时拒绝，调用方稍后重试。
+        if (functionName->isEqualTo("X1EUsb4PortClaimV1")) {
+            const uintptr_t index = reinterpret_cast<uintptr_t>(param1);
+            if (index >= x1e_typec_dp::kPortCount) return kIOReturnBadArgument;
+            if (!gX1EBattLock) return kIOReturnNotReady;
+            IOLockLock(gX1EBattLock);
+            bool ok = true;
+            if (!param2) {
+                gX1EDpConnectors.release(uint32_t(index));
+            } else {
+                auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
+                const bool locked = link && link->lock && IOLockTryLock(link->lock);
+                if (link && (!locked || (link->portIndex == index &&
+                                         (link->pipeActive || link->route.saved || link->retimerSaved)))) ok = false;
+                if (ok) ok = gX1EDpConnectors.claim(uint32_t(index));
+                // Optional output for the new owner. Keep the history until a successful claim.
+                if (ok && locked && param3) {
+                    *static_cast<bool *>(param3) = link->retimerUsedForDp[index];
+                    link->retimerUsedForDp[index] = false;
+                }
+                if (locked) IOLockUnlock(link->lock);
+            }
+            const uint32_t claimed = __atomic_load_n(&gX1EDpConnectors.claimed, __ATOMIC_ACQUIRE);
+            IOLockUnlock(gX1EBattLock);
+            setProperty("X1EUsb4ClaimedPorts", (unsigned long long)claimed, 32);
+            return ok ? kIOReturnSuccess : kIOReturnBusy;
         }
         if (functionName->isEqualTo("X1EUsb4PanPortV1")) {
             const uintptr_t portIdx = reinterpret_cast<uintptr_t>(param1);
@@ -9297,7 +9364,7 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         const uint64_t w = ioSurfaceWidth(surface);
         const uint64_t h = ioSurfaceHeight(surface);
         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
-        const bool sizeValid = fPanel ? (w >= 1280u && w <= 4096u && !(w & 1u) && h <= 2560u && w * 5u == h * 8u)
+        const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height))
                                       : (w == fVideo.v_width && h == fVideo.v_height);
         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
             fDpuLastFbW = static_cast<uint32_t>(w);
@@ -9625,8 +9692,8 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         char err[128] = {};
         uint32_t opts = static_cast<uint32_t>(__atomic_load_n(&gX1EDp0MirrorOpt, __ATOMIC_ACQUIRE));
         const bool extend = __atomic_load_n(&gX1EExtend, __ATOMIC_ACQUIRE) && fExternalHead &&
-            fExternalHead->fDpuRefreshGate && st->edidSum.product == 0xbc5au && !strcmp(st->edidSum.mfg, "CYS") &&
-            st->mode.hdisplay == 2560u && st->mode.vdisplay == 1600u && opts == kDesktopOptions;
+            fExternalHead->fDpuRefreshGate && externalModeFits(st->mode, st->linkMbps, st->linkLanes) &&
+            opts == kDesktopOptions;
         if ((extend || st->mode.pclkKhz > 300000u) && (opts & kMirOptScale) && (opts & kMirOptSplit) &&
             !(opts & (kMirOptDma1 | kMirOptBorderOnly))) opts |= kMirOptDualFetch;
         const uint32_t control = mirrorCtl(opts);
@@ -9634,8 +9701,9 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         const bool conflict = ((opts & (kMirOptDma1 | kMirOptCursor)) && (!(gX1ECursorFix & 8) ||
                               (internalFetch & 2u))) || ((opts & (kMirOptDualFetch | kMirOptCursor)) &&
                               gX1ECursorPipe == 1) || ((opts & kMirOptDualFetch) && (internalFetch & (1u << 18)));
-        const bool supported = st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
-            (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay));
+        // 扩展模式不要求与内屏同比例：首帧到来之前先 1:1 显示内屏的一部分，之后由外屏自己的画面接管。
+        const bool supported = extend || (st->mode.hdisplay <= 2560u && st->mode.vdisplay <= 1840u &&
+            (!(opts & kMirOptScale) || dpuMirrorFit(fVideo.v_width, fVideo.v_height, st->mode.hdisplay, st->mode.vdisplay)));
         rc = (on || conflict) ? EBUSY : (!supported ? EINVAL : dp0PrepDpuSourceLocked(st, err, sizeof(err), opts));
         if (rc != 0) {
             snprintf(st->status, sizeof(st->status), "mirror %s", on ? "err=already_on" : conflict ?
@@ -10470,9 +10538,12 @@ bool XnuDisplay::createDisplayAttributes()
         IOLog("[x1e-g5-2] TimingElements (1 mode, 90hz_mode=%u): %u Hz\n",
               fDpu90HzMode, fTimingCount > 0u ? fTimingHz[0] : 0u);
     }
+    const x1e_typec_dp::ExternalIdentity *sink = fPanel && fExternalId.mfg[0] ? &fExternalId : nullptr;
+    const bool sinkColors = sink && sink->red[0] && sink->green[1] && sink->blue[0] && sink->blue[1] && sink->white[1];
     bool done = false;
     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
-    OSDictionary *chromaticity = OSDictionary::withCapacity(3), *whitePoint = point(20493, 21561);
+    OSDictionary *chromaticity = OSDictionary::withCapacity(3), *whitePoint = sinkColors ?
+        point(sink->white[0], sink->white[1]) : point(20493, 21561);
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2);
     OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(fTimingCount), *timingColors = OSArray::withCapacity(1);
@@ -10482,7 +10553,7 @@ bool XnuDisplay::createDisplayAttributes()
     // displayUUID binding remains invariant across x1e-notch-mode 0/1/2.
     const uint32_t serialW = fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width);
     const uint32_t serialH = fRenderHeight ? fRenderHeight : static_cast<uint32_t>(fVideo.v_height);
-    const uint32_t displaySerial = fPanel ? 0x01010125u :
+    const uint32_t displaySerial = sink ? sink->serial : fPanel ? 0x01010125u :
         ((serialW == 1280 && serialH == 800) ? 0 : (serialW << 16 | serialH));
     do {
         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !colors ||
@@ -10522,18 +10593,19 @@ bool XnuDisplay::createDisplayAttributes()
         }
         if (!timingsOk)
             break;
-        if (!(appendString(product, "ManufacturerID", fPanel ? "CYS" : "APP") &&
-              appendNumber(product, "ProductID", fPanel ? 0xbc5a : 0xa068) &&
+        if (!(appendString(product, "ManufacturerID", sink ? sink->mfg : fPanel ? "CYS" : "APP") &&
+              appendNumber(product, "ProductID", sink ? sink->product : fPanel ? 0xbc5a : 0xa068) &&
               appendNumber(product, "SerialNumber", displaySerial) &&
-              appendString(product, "ProductName", fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
-              appendNumber(product, "WeekOfManufacture", fPanel ? 5 : 42) &&
-              appendNumber(product, "YearOfManufacture", fPanel ? 2023 : 2026)))
+              appendString(product, "ProductName", sink ? sink->name : fPanel ? "TYPEC" : "Built-in PROLED XDR Display") &&
+              appendNumber(product, "WeekOfManufacture", sink ? sink->week : fPanel ? 5 : 42) &&
+              appendNumber(product, "YearOfManufacture", sink ? sink->year : fPanel ? 2023 : 2026)))
             break;
         // Native Samsung OLED SDC ATNA45DC02-0 hardware EDID chromaticity (100% DCI-P3 / 10-bit):
         // Measured from /sys/class/drm/card0-eDP-1/edid:
         //   R=(0.6836, 0.3164), G=(0.2402, 0.7139), B=(0.1396, 0.0439), W=(0.3125, 0.3291), gamma=2.20
-        if (!(appendDictionary(chromaticity, "Red", point(44800, 20736)) && appendDictionary(chromaticity, "Green", point(15744, 46784)) &&
-              appendDictionary(chromaticity, "Blue", point(9152, 2880))))
+        if (!(appendDictionary(chromaticity, "Red", sinkColors ? point(sink->red[0], sink->red[1]) : point(44800, 20736)) &&
+              appendDictionary(chromaticity, "Green", sinkColors ? point(sink->green[0], sink->green[1]) : point(15744, 46784)) &&
+              appendDictionary(chromaticity, "Blue", sinkColors ? point(sink->blue[0], sink->blue[1]) : point(9152, 2880))))
             break;
         if (!appendNumber(whitePoint, "Gamma", 144179))   // 2.2
             break;
@@ -10541,8 +10613,8 @@ bool XnuDisplay::createDisplayAttributes()
               attributes->setObject("Chromaticity", chromaticity) && attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanFalse) &&
               attributes->setObject("DefaultWhitePoint", whitePoint) && attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
               appendNumber(attributes, "ContinuousFrequencySupport", 3) &&
-              appendNumber(attributes, "MaxHorizontalImageSize", fPanel ? 34u : (kWidthMM + 5) / 10) &&
-              appendNumber(attributes, "MaxVerticalImageSize", fPanel ? 22u : (kHeightMM + 5) / 10) &&
+              appendNumber(attributes, "MaxHorizontalImageSize", sink ? (sink->widthMm + 5) / 10 : fPanel ? 34u : (kWidthMM + 5) / 10) &&
+              appendNumber(attributes, "MaxVerticalImageSize", sink ? (sink->heightMm + 5) / 10 : fPanel ? 22u : (kHeightMM + 5) / 10) &&
               appendNumber(attributes, "NativeFormatHorizontalPixels", width) && appendNumber(attributes, "NativeFormatVerticalPixels", height) &&
               appendNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(width) << 16) / height)))
             break;
@@ -10550,7 +10622,7 @@ bool XnuDisplay::createDisplayAttributes()
               appendString(transport, "Downstream", fPanel ? "DisplayPort" : "Other")))
             break;
         if (!(appendNumber(sourceLimits, "MaxSrcBufferWidth", 16384) && appendNumber(sourceLimits, "MaxSrcBufferHeight", 16384) &&
-              appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
+              appendNumber(sourceLimits, "MaxSrcRectWidth", sink ? x1e_typec_dp::kExternalMaxSrcWidth : 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
             break;
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
@@ -10717,7 +10789,7 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
 IOReturn XnuDisplay::get_dot_pitch(unsigned int *pitch)
 {
     const uint32_t dispW = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
-    *pitch = static_cast<unsigned int>(dispW * 25.46 / (fPanel ? 344u : kWidthMM) + 0.5);
+    *pitch = static_cast<unsigned int>(dispW * 25.46 / (fPanel ? (fExternalId.mfg[0] && fExternalId.widthMm ? fExternalId.widthMm : 344u) : kWidthMM) + 0.5);
     return kIOReturnSuccess;
 }
 

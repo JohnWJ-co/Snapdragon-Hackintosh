@@ -100,9 +100,60 @@ static bool powered(const uint32_t *r)
     return (r[0] & 0x80000001u) == 0x80000000u && (r[1] & 0x80000001u) == 0x80000000u &&
            !((r[2] | r[3]) & 0x80000000u) && !((r[4] | r[5] | r[6] | r[7]) & 1u);
 }
-static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOService *usb = nullptr)
+// The auto worker holds the P0 reservation until its own claim is returned.
+// A failed release must not turn into a free pass for the next caller.
+static bool releasePending = false;
+static bool retryRelease(x1e_usb4_r1::R1Context &c)
 {
-    if (!ready(c))
+    if (!releasePending)
+        return true;
+    if (c.targetPort || !c.claimPort(false) || c.portClaimed)
+        return false;
+    releasePending = false;
+    return true;
+}
+static bool awake()
+{
+    return gAllowedMask == 7u && !__atomic_load_n(&gAutoStop, __ATOMIC_ACQUIRE) &&
+           !x1e_usb4_r1::R1Context::isSystemSleeping();
+}
+static bool ready(const x1e_usb4_r1::R1Context &c, bool claimed = false)
+{
+    return awake() && !releasePending && !c.targetPort && c.portClaimed == claimed &&
+           !c.treeValid && !c.hotplugMonitorEnabled && !c.dockTraffic() &&
+           !c.boot.powered && !c.boot.mcuRunning && !c.boot.phyOn && !c.boot.connected;
+}
+static bool matches(IOService *d, IOService *usb, Snapshot &p)
+{
+    uint32_t epoch = 0;
+    return track.phase == 5 && pan(d, p) && active(p) && p.generation == track.gen &&
+           p.orientation == track.ori && isIdle(usb, epoch) && epoch == track.idleEpoch &&
+           nowMs() - track.started <= 1000u;
+}
+static bool idleNow(IO &io, Capture &s)
+{
+    s.cmd = io.root.rd(0x20u);
+    s.sts = io.root.rd(0x24u);
+    s.usb2 = io.root.rd(0x420u);
+    s.usb3 = io.root.rd(0x430u);
+    return (s.cmd & 3u) == 1u && !(s.sts & 0x1805u) && io.root.rd(0xc120u) == 0x33313130u &&
+           s.usb2 == 0x0e0002a0u && s.usb3 == 0x0e0002a0u;
+}
+static constexpr uint32_t offsets[] = {0x39004, 0x50024, 0x39060, 0x39064, 0x50000, 0x50004,
+                                       0x5000c, 0x50010, 0x23000, 0x23004, 0x423b4};
+static bool rootsBeforeShutdown(Capture &s)
+{
+    IO io{};
+    if (!io.gcc.open(kGccPhys, kGccSize, true))
+        return false;
+    for (unsigned i = 0; i < 8; ++i)
+        s.clocks[i] = io.gcc.rd(offsets[i]);
+    return powered(s.clocks) && io.root.open(0x0a600000ULL, 0x10000u, true) && idleNow(io, s);
+}
+static unsigned sampleClaimed(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOService *usb,
+                              uint32_t saved)
+{
+    if (!ready(c, true))
         return 2;
     if (disabled)
         return 41;
@@ -112,8 +163,6 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
     IO io{};
     if (!io.gcc.open(kGccPhys, kGccSize, true))
         return 4;
-    const uint32_t offsets[] = {0x39004, 0x50024, 0x39060, 0x39064, 0x50000, 0x50004,
-                                0x5000c, 0x50010, 0x23000, 0x23004, 0x423b4};
     for (unsigned i = 0; i < 11; ++i)
         s.clocks[i] = io.gcc.rd(offsets[i]);
     if (!powered(s.clocks))
@@ -122,7 +171,7 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
         return 6;
     auto stable = [&]() {
         Snapshot p{};
-        if (!ready(c) || !pan(d, p) || !active(p) || p.generation != s.port.generation ||
+        if (!ready(c, true) || !pan(d, p) || !active(p) || p.generation != s.port.generation ||
             p.orientation != s.port.orientation)
             return false;
         uint32_t e = 0;
@@ -133,12 +182,7 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
             g[i] = io.gcc.rd(offsets[i]);
         if (!powered(g))
             return false;
-        s.cmd = io.root.rd(0x20u);
-        s.sts = io.root.rd(0x24u);
-        s.usb2 = io.root.rd(0x420u);
-        s.usb3 = io.root.rd(0x430u);
-        return (s.cmd & 3u) == 1u && !(s.sts & 0x1805u) && io.root.rd(0xc120u) == 0x33313130u &&
-               s.usb2 == 0x0e0002a0u && s.usb3 == 0x0e0002a0u;
+        return idleNow(io, s);
     };
     if (!stable())
         return 7;
@@ -160,8 +204,11 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
     if (!profile(s.com))
         return 11;
     const unsigned flip = s.port.orientation;
-    if ((s.com[1] & 1u) == flip)
-        return 44; // Already selected. Leave I2C alone.
+    const bool changeQmp = (s.com[1] & 1u) != flip;
+    if (!changeQmp && !saved)
+        return 44; // Native USB3 already selected. USB4 teardown would have cleared PS8830.
+    if (saved && ((saved >> 17) & 1u) != (s.com[1] & 1u))
+        return 47;
     if ((s.clocks[8] | s.clocks[9] | s.clocks[10]) & 0x80000000u)
         return 12;
     if (!io.se.open(0x00b8c000ULL, kGeniI2cSize))
@@ -185,9 +232,9 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
     s.ps = (uint32_t(value[0]) << 16) | (uint32_t(value[1]) << 8) | value[2];
     if (!stable())
         return 17;
-    if (s.ps != 0x218500u && s.ps != 0x238500u)
+    if (saved ? s.ps != 0u : (s.ps != 0x218500u && s.ps != 0x238500u))
         return 22;
-    if ((s.com[1] & 1u) != ((s.ps >> 17) & 1u))
+    if (!saved && (s.com[1] & 1u) != ((s.ps >> 17) & 1u))
         return 43;
     if (flip > 1u || !stable())
         return 24;
@@ -206,13 +253,25 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
     // could race link training if the idle epoch has ended.
     disabled = true;
     // Keep the observed shared reset, DP, power, clock and TX/RX choices.
-    // The QMP selector is written first, then PS register 0 bit 1 only.
-    io.qmp.wr(kComTypecCtrl, 2u | flip);
-    s.com[1] = io.qmp.rd(kComTypecCtrl);
-    if (s.com[1] != (2u | flip) * 0x1010101u)
-        return 28;
-    if (!stable())
-        return 29;
+    if (changeQmp) {
+        io.qmp.wr(kComTypecCtrl, 2u | flip);
+        s.com[1] = io.qmp.rd(kComTypecCtrl);
+        if (s.com[1] != (2u | flip) * 0x1010101u)
+            return 28;
+        if (!stable())
+            return 29;
+    }
+    if (saved) {
+        // USB4 detach ran ps8830SetSafe. Restore the saved mode while
+        // CONNECTION_PRESENT is still low, never synthesize a new profile.
+        uint8_t mode[2] = {1, uint8_t(saved >> 8)};
+        s.result = geniI2cXfer(io, kPs8830Addr, mode, 2u, nullptr, 0u);
+        if (s.result || !stable())
+            return 48;
+        s.result = geniI2cXfer(io, kPs8830Addr, &reg, 1u, value, 3u);
+        if (s.result || value[0] || value[1] != mode[1] || value[2] || !stable())
+            return 48;
+    }
     uint8_t pkt[2] = {0, target};
     s.result = geniI2cXfer(io, kPs8830Addr, pkt, 2u, nullptr, 0u);
     if (s.result)
@@ -232,6 +291,57 @@ static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOSe
             return 37;
     disabled = false;
     return 40;
+}
+// Called under the P0 and hardware-init locks. The R1 claim of a
+// dormant tree belongs to that tree, never to the orientation operation.
+static unsigned sample(Capture &s, IOService *d, x1e_usb4_r1::R1Context &c, IOService *usb = nullptr)
+{
+    if (disabled)
+        return 41;
+    if (releasePending || !awake() || c.targetPort)
+        return 2;
+    if (!matches(d, usb, s.port))
+        return 42;
+    uint32_t saved = 0;
+    if (c.treeValid) {
+        if (!__atomic_load_n(&c.dockDetached, __ATOMIC_ACQUIRE) || !c.portClaimed || !c.hotplugMonitorEnabled ||
+            c.boot.connected || c.dockTraffic() || !c.retimerIdle())
+            return 2;
+        saved = c.dockProfileSaved;
+        if ((saved != 0x218500u && saved != 0x238500u) || !rootsBeforeShutdown(s) ||
+            !matches(d, usb, s.port) || !awake())
+            return 47;
+        // Only the existing R1 shutdown path may restore the shared PHY.
+        // Do not tear down standby on open CC, normal USB4 retries or DP.
+        c.shutdown();
+        // QMP is now restored but the retimer is still in Safe. On
+        // failure do not let a later equal selector report false success.
+        if (c.portClaimed) {
+            releasePending = true;
+            disabled = true;
+            return 46;
+        }
+        if (c.boot.restored < 0 || !ready(c) || !matches(d, usb, s.port)) {
+            disabled = true;
+            return 47;
+        }
+    }
+    if (!ready(c)) {
+        disabled = saved != 0;
+        return 2;
+    }
+    if (!c.claimPort(true)) {
+        disabled = saved != 0;
+        return 45;
+    }
+    // X1EUsb4PortClaimV1 checks the DP candidate, live pipe, saved route
+    // and saved retimer under the display driver's locks. Check PAN and
+    // both roots again inside the claim, including after every sleep.
+    const unsigned rc = sampleClaimed(s, d, c, usb, saved);
+    if (saved && rc != 40)
+        disabled = true;
+    releasePending = true;
+    return retryRelease(c) ? rc : 46;
 }
 static void resetTrack()
 {

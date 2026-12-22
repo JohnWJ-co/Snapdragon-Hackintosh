@@ -1,12 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * X1EUsb4.cpp: Lenovo Yoga Slim 7x (X1E80100) USB4 Host Router U1 驱动。
+ * X1EUsb4.cpp: Lenovo Yoga Slim 7x (X1E80100) USB4 Host Router 驱动。
  *
- * 默认完全惰性关闭（x1e-usb4=0）。通过 boot-arg `x1e-usb4=<掩码>` 启用允许测试的端口：
- *   bit 0 = Port 0（左后, UBF0.PRT0 @ 0x15600000）
- *   只接受 1，保护 Port 1（当前有线管理网卡）和 Port 2。启动不自动碰硬件。
- *   管理员确认端口空闲后用 debug.x1e_usb4_u1_cycle=1..100 触发。
- *   debug.x1e_usb4_status 只读取缓存。
+ * x1e-usb4 默认值为 0。R1 构建按位启用左上、左下、右侧（1、2、4），
+ * 自动处理插拔并与 DP 交接端口。早期 U1 探测构建仅接受 Port 0。
+ * debug.x1e_usb4_status 只读取缓存。硬件调试入口需单独编译 X1E_USB4_LAB=1。
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -182,6 +180,8 @@ IOLock *gPortLocks[kPortCount] = {};
 IOLock *gHwInitLock = nullptr;
 volatile uint32_t gPortBusy[kPortCount] = {};
 uint32_t gPortAutoAttempts[kPortCount] = {};
+uint32_t gPortDpSamples[kPortCount] = {};
+constexpr uint32_t kDpHandbackSamples = 4u;     // 连续 1 s，避开协商过程中的瞬时状态
 int32_t gR1LastCmd = 0;
 volatile uint32_t gAutoStop = 0u;
 volatile uint32_t gAutoRunning = 0u;
@@ -268,12 +268,6 @@ static bool pan(IOService *disp, Snapshot &p)
            disp->callPlatformFunction("X1ETypecPanSnapshotV1", false, nullptr, &p, nullptr, nullptr) ==
                kIOReturnSuccess;
 }
-static bool ready(const x1e_usb4_r1::R1Context &c)
-{
-    return gAllowedMask == 7u && !c.targetPort && !c.treeValid && !c.linkActive && !c.hotplugMonitorEnabled &&
-           !c.pathsEnabled && !c.boot.powered && !c.boot.mcuRunning && !c.boot.phyOn &&
-           !__atomic_load_n(&gAutoStop, __ATOMIC_ACQUIRE) && !x1e_usb4_r1::R1Context::isSystemSleeping();
-}
 #include "X1EP0Orientation.inc"
 static IOService *findService(const char *name)
 {
@@ -284,9 +278,25 @@ static IOService *findService(const char *name)
     match->release();
     return service;
 }
+static void returnPendingClaim()
+{
+    if (!releasePending || !IOLockTryLock(gPortLocks[0]))
+        return;
+    if (retryRelease(*gR1Ports[0])) {
+        IOLog("[x1e-usb4-auto] P0 deferred display handback succeeded\n");
+        __atomic_store_n(&gPortBusy[0], 0u, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(gPortLocks[0]);
+}
 static void step()
 {
-    if (disabled || gAllowedMask != 7u || !gR1Ports[0] || !gPortLocks[0] || !gHwInitLock)
+    if (!gR1Ports[0] || !gPortLocks[0] || !gHwInitLock)
+        return;
+    if (releasePending) {
+        returnPendingClaim();
+        return;
+    }
+    if (disabled || !awake())
         return;
     auto *disp = findService("AppleParavirtDisplay");
     Snapshot p{};
@@ -311,12 +321,22 @@ static void step()
                                             __ATOMIC_ACQUIRE)) {
                 if (IOLockTryLock(gPortLocks[0])) {
                     if (IOLockTryLock(gHwInitLock)) {
+                        const bool hadTree = c->treeValid;
                         s.code = sample(s, disp, *c, usb);
                         IOLockUnlock(gHwInitLock);
+                        if (hadTree && !c->treeValid) {
+                            gPortAutoAttempts[0] = 0;
+                            if (const uint32_t id = c->readSocSerial())
+                                c->publishIdlePanel(gService, id);
+                            updateStatusCacheFromPort(0);
+                        }
                     }
                     IOLockUnlock(gPortLocks[0]);
                 }
-                __atomic_store_n(&gPortBusy[0], 0u, __ATOMIC_RELEASE);
+                if (releasePending)
+                    IOLog("[x1e-usb4-auto] P0 display handback deferred, port remains reserved\n");
+                else
+                    __atomic_store_n(&gPortBusy[0], 0u, __ATOMIC_RELEASE);
             }
             resetTrack();
             s.publish();
@@ -382,10 +402,35 @@ void autoPlugWorker(void *, wait_result_t)
         p0Orientation::step();
         for (uint32_t p = 0u; p < kPortCount && !__atomic_load_n(&gAutoStop, __ATOMIC_ACQUIRE); ++p) {
             auto *ctx = gR1Ports[p];
-            if (!ctx || !gPortLocks[p] || ctx->treeValid) continue;
+            if (!ctx || !gPortLocks[p]) continue;
             uint32_t panWord = 0u, panExt = 0u;
             const bool panOk = ctx->queryPanPort(p, panWord, panExt);
             const auto info = x1e_typec_dp::unpackPort(panWord);
+            // USB4 线拔掉后控制器保持待命。若同一个口改插了显示器，就关掉它并把口交还给 DP。
+            const bool wantsDp = panOk && ctx->portClaimed && info.mux == 2u && info.svid == 0xff01u;
+            gPortDpSamples[p] = wantsDp ? gPortDpSamples[p] + 1u : 0u;
+            if (gPortDpSamples[p] >= kDpHandbackSamples) {
+                uint32_t idle = 0u;
+                if (!__atomic_compare_exchange_n(&gPortBusy[p], &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    continue;
+                // A link retry can outlast this PAN sample. Poll the cable again instead of queuing a stale handback.
+                if (!IOLockTryLock(gPortLocks[p])) {
+                    __atomic_store_n(&gPortBusy[p], 0u, __ATOMIC_RELEASE);
+                    continue;
+                }
+                gPortDpSamples[p] = 0u;
+                IOLog("[x1e-usb4-auto] p%u now carries DP Alt Mode (pan=%#x), releasing the port\n", p, panWord);
+                ctx->shutdown();
+                if (const uint32_t serial = ctx->readSocSerial()) ctx->publishIdlePanel(gService, serial);
+                updateStatusCacheFromPort(int(p));
+                __atomic_store_n(&gPortBusy[p], 0u, __ATOMIC_RELEASE);
+                IOLockUnlock(gPortLocks[p]);
+                continue;
+            }
+            if (ctx->treeValid) {
+                if (ctx->linkActive) gPortAutoAttempts[p] = 0u; // Also covers later hotplug recovery.
+                continue;
+            }
             if (!panOk || info.mux != 4u) {
                 gPortAutoAttempts[p] = 0u;
                 continue;
@@ -401,19 +446,25 @@ void autoPlugWorker(void *, wait_result_t)
             int32_t rc = 0;
             if (!ctx->treeValid) rc = ctx->startAndEnumerate(gService);
             if (rc == 0 && !ctx->linkActive) rc = ctx->connectLink(gService, false, true);
+            const bool dpBusy = rc == x1e_usb4_r1::R1Context::kPortBusyError;
+            if (dpBusy) gPortAutoAttempts[p]--;   // 等 DP 放开，不算失败次数
+            const bool connected = rc == 0 && ctx->linkActive;
+            if (connected) gPortAutoAttempts[p] = 0u;
             gR1LastCmd = rc;
             updateStatusCacheFromPort(int(p));
             __atomic_store_n(&gLastCycleCode, rc, __ATOMIC_RELEASE);
             __atomic_store_n(&gPortBusy[p], 0u, __ATOMIC_RELEASE);
             IOLockUnlock(gPortLocks[p]);
-            if (rc == 0 && ctx->linkActive) {
+            if (connected) {
                 IOLog("[x1e-usb4-auto] p%u auto bring-up succeeded (hotplug monitor active)\n", p);
             } else {
                 IOLog("[x1e-usb4-auto] p%u auto bring-up attempt %u rc=%d\n", p, gPortAutoAttempts[p], rc);
+                if (dpBusy) IOSleep(1000u);
             }
         }
         IOSleep(250u);
     }
+    p0Orientation::returnPendingClaim();
     __atomic_store_n(&gAutoRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -595,6 +646,29 @@ void cycleWorker(void *arg, wait_result_t)
                 IOLog("[x1e-usb4] p%u ctrl=%u disabled: use x1e-usb4-rxcr=<1..16> boot-arg (protects peer DART)\n", portIdx, r1cmd);
                 rc = -2;
             }
+#if X1E_USB4_LAB
+            else if (r1cmd == 15u) rc = ctx->setTbIpE2e(false);
+            else if (r1cmd == 16u) rc = ctx->setTbIpE2e(true);
+            else if (r1cmd == 17u) rc = ctx->setHotplugPreferGen3(false);
+            else if (r1cmd == 18u) rc = ctx->setHotplugPreferGen3(true);
+            else if (r1cmd == 19u) rc = ctx->setTxFragPayload(x1e_usb4::kTbIpTxFragPayloadLarge);
+            else if (r1cmd == 20u) rc = ctx->setTxFragPayload(x1e_usb4::kTbIpTxFragPayload);
+            else if (r1cmd == 21u) rc = ctx->probePcieClocks();
+            else if (r1cmd == 22u) rc = ctx->attachPcieAndNvme();
+            else if (r1cmd >= 31u && r1cmd <= 37u) rc = ctx->runPcieStep(r1cmd - 30u);
+            else if (r1cmd >= 40u && r1cmd <= 45u) rc = ctx->setNvmeMrrs(uint8_t(r1cmd - 40u));
+            else if (r1cmd == 46u) rc = ctx->setNvmeHmb(true, 128u);
+            else if (r1cmd == 47u) rc = ctx->setNvmeHmb(false);
+            else if (r1cmd == 48u) rc = ctx->setNvmeHmb(true, 16u);
+            else if (r1cmd == 49u) rc = ctx->setNvmeHmb(true, 1024u); // = HMPRE 全量
+            else if (r1cmd == 50u) rc = ctx->nvmeFeatureCmd(0u); // 只读查询 Get Features
+            else if (r1cmd == 51u) rc = ctx->nvmeFeatureCmd(1u); // 打开易失写缓存
+            else if (r1cmd == 52u) rc = ctx->nvmeFeatureCmd(100u + 128u); // 每条命令 128 KiB
+            else if (r1cmd == 53u) rc = ctx->nvmeFeatureCmd(100u + 256u); // 256 KiB
+            else if (r1cmd == 54u) rc = ctx->nvmeFeatureCmd(100u + 512u); // 512 KiB（MDTS 上限，默认）
+            else if (r1cmd == 63u || r1cmd == 64u) rc = ctx->abruptDrop(r1cmd == 64u); // 仅调试：突然断链
+            else if (r1cmd >= 55u && r1cmd <= 62u) rc = ctx->nvmeFeatureCmd(r1cmd - 45u); // 上报的写 / 读单请求上限
+#endif
             gR1LastCmd = rc;
             updateStatusCacheFromPort(int(portIdx));
             __atomic_store_n(&gLastCycleCode, rc, __ATOMIC_RELEASE);
@@ -737,6 +811,189 @@ int enqueueR1Worker(uint32_t portIdx, uint32_t r1cmd)
     return 0;
 }
 
+#if X1E_USB4_LAB
+char gBcmLastResult[512] = "unset";
+
+// 读：上次 BCM 投票结果；写："SH0=0x6fffffff,MC0=..." 或 "ALL=0x..."（只投 RPMh，不碰 USB4 硬件）
+int usb4BcmSysctl SYSCTL_HANDLER_ARGS
+{
+    char spec[256] = {};
+    if (!req->newptr) return SYSCTL_OUT(req, gBcmLastResult, strlen(gBcmLastResult) + 1u);
+    const size_t len = req->newlen;
+    if (len == 0u || len >= sizeof(spec)) return EINVAL;
+    const int err = SYSCTL_IN(req, spec, len);
+    if (err) return err;
+    spec[len] = '\0';
+    const int pri = primaryR1Port();
+    if (pri < 0 || !gR1Ports[pri]) return ENXIO;
+    char res[512] = {};
+    const int rc = gR1Ports[pri]->bus.voteBcmSpec(spec, res, sizeof(res));
+    snprintf(gBcmLastResult, sizeof(gBcmLastResult), "rc=%d boot=%#x %s", rc,
+             __atomic_load_n(&x1e_usb4_r1::gUsb4BcmBootVote, __ATOMIC_ACQUIRE), res);
+    return rc == 0 ? 0 : EIO;
+}
+
+// 读：单流计时环（每行 entry_ns 及相对 entry 的 prep/db/done/cb0/cb1/end ns、字节数、命令数）
+// 写："early=0" / "early=1" 切换首条命令先发；"reset" 清空计时环。只碰内存变量，不碰硬件。
+int usb4NvmeTmSysctl SYSCTL_HANDLER_ARGS
+{
+    using namespace x1e_usb4_r1;
+    if (req->newptr) {
+        char cmd[32] = {};
+        const size_t len = req->newlen;
+        if (len == 0u || len >= sizeof(cmd)) return EINVAL;
+        const int err = SYSCTL_IN(req, cmd, len);
+        if (err) return err;
+        cmd[len] = '\0';
+        if (strncmp(cmd, "early=0", 7) == 0) __atomic_store_n(&gTbNvmeEarlySubmit, 0u, __ATOMIC_RELEASE);
+        else if (strncmp(cmd, "early=1", 7) == 0) __atomic_store_n(&gTbNvmeEarlySubmit, 1u, __ATOMIC_RELEASE);
+        else if (strncmp(cmd, "reset", 5) == 0) {
+            TbNvmeTmRec *ring = __atomic_load_n(&gTbNvmeTmRing, __ATOMIC_ACQUIRE);
+            if (!ring) {
+                ring = static_cast<TbNvmeTmRec *>(IOMallocZero(kTbNvmeTmRing * sizeof(TbNvmeTmRec)));
+                if (!ring) return ENOMEM;
+                TbNvmeTmRec *expected = nullptr;
+                if (!__atomic_compare_exchange_n(&gTbNvmeTmRing, &expected, ring, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    IOFree(ring, kTbNvmeTmRing * sizeof(TbNvmeTmRec));
+                    ring = expected;
+                }
+            } else {
+                bzero(ring, kTbNvmeTmRing * sizeof(TbNvmeTmRec));
+            }
+            __atomic_store_n(&gTbNvmeTmIdx, 0u, __ATOMIC_RELEASE);
+        } else return EINVAL;
+        return 0;
+    }
+    const uint32_t idx = __atomic_load_n(&gTbNvmeTmIdx, __ATOMIC_ACQUIRE);
+    TbNvmeTmRec *ring = __atomic_load_n(&gTbNvmeTmRing, __ATOMIC_ACQUIRE);
+    constexpr size_t kBufLen = 8192u;
+    char *gNvmeTmBuf = static_cast<char *>(IOMalloc(kBufLen));
+    if (!gNvmeTmBuf) return ENOMEM;
+    size_t off = 0u;
+    off += size_t(snprintf(gNvmeTmBuf + off, kBufLen - off, "early=%u n=%u\n",
+                           __atomic_load_n(&gTbNvmeEarlySubmit, __ATOMIC_RELAXED), idx));
+    const uint32_t cnt = !ring ? 0u : ((idx < kTbNvmeTmRing) ? idx : kTbNvmeTmRing);
+    for (uint32_t i = 0u; i < cnt && off + 256u < kBufLen; ++i) {
+        const TbNvmeTmRec r = ring[(idx - cnt + i) % kTbNvmeTmRing];
+        if (r.entry == 0ULL) continue;
+        auto d = [&](uint64_t t) -> long long { return (t == 0ULL) ? -1LL : (long long)(t - r.entry); };
+        off += size_t(snprintf(gNvmeTmBuf + off, kBufLen - off, "%llu %lld %lld %lld %lld %lld %lld %u %u\n",
+                               (unsigned long long)r.entry, d(r.prep), d(r.db), d(r.done), d(r.cb0), d(r.cb1), d(r.end),
+                               r.bytes, r.cmds));
+    }
+    const int rc = SYSCTL_OUT(req, gNvmeTmBuf, off + 1u);
+    IOFree(gNvmeTmBuf, kBufLen);
+    return rc;
+}
+
+// Register pictures as text, one block per line, for diffing on the host. Reads memory only.
+int usb4RegLogSysctl SYSCTL_HANDLER_ARGS
+{
+    using namespace x1e_usb4_r1;
+    if (req->newptr) return EPERM;
+    RegPicture *ring = __atomic_load_n(&gRegPictures, __ATOMIC_ACQUIRE);
+    if (!ring) return ENXIO;
+    constexpr size_t kCap = 192u * 1024u;
+    char *text = static_cast<char *>(IOMalloc(kCap));
+    if (!text) return ENOMEM;
+    size_t n = 0;
+    text[0] = 0;
+    for (uint32_t r = 0; r < kRegPictures; ++r) {
+        const RegPicture &pic = ring[r];
+        if (!pic.seq) continue;
+        uint32_t w = 0;
+        for (const RegSpan &s : kRegSpans) {
+            if (n + 64u + s.words * 9u > kCap) break;
+            n += size_t(snprintf(text + n, kCap - n, "%u p%u %s %s", pic.seq, pic.port, pic.point, s.name));
+            for (uint32_t i = 0; i < s.words; ++i) n += size_t(snprintf(text + n, kCap - n, " %x", pic.words[w++]));
+            text[n++] = '\n';
+            text[n] = 0;
+        }
+        if (n + 256u > kCap) break;
+        n += size_t(snprintf(text + n, kCap - n, "%u p%u %s retimer(%d)", pic.seq, pic.port, pic.point, pic.retimerRc));
+        for (uint8_t b : pic.retimer) n += size_t(snprintf(text + n, kCap - n, " %x", b));
+        text[n++] = '\n';
+        text[n] = 0;
+    }
+    const int rc = SYSCTL_OUT(req, text, n + 1u);
+    IOFree(text, kCap);
+    return rc;
+}
+
+// "r <port> <win> <off>", "w <port> <win> <off> <mask> <val>", "s <port>" (register picture), "m <bits>" (stop variation)
+// "p <port>" reads the PS8830 reset pin. "h <port>" pulses it once, only between failed connection attempts.
+char gLabReply[160] = "-";
+
+int usb4LabSysctl SYSCTL_HANDLER_ARGS
+{
+    using namespace x1e_usb4_r1;
+    if (!req->newptr) return SYSCTL_OUT(req, gLabReply, strlen(gLabReply) + 1u);
+    char in[80] = {};
+    if (req->newlen == 0u || req->newlen >= sizeof(in)) return EINVAL;
+    const int err = SYSCTL_IN(req, in, req->newlen);
+    if (err) return err;
+    char op = 0, win = 0;
+    unsigned port = 0, off = 0, mask = 0, val = 0;
+    if (in[0] == 'm') {
+        if (sscanf(in, "m %x", &val) != 1 || val > 0xFu) return EINVAL;
+        __atomic_store_n(&gUsb4OffMode, val, __ATOMIC_RELEASE);
+        snprintf(gLabReply, sizeof(gLabReply), "off mode %#x", val);
+        return 0;
+    }
+    const int n = sscanf(in, "%c %u %c %x %x %x", &op, &port, &win, &off, &mask, &val);
+    const bool write = op == 'w' && n == 6;
+    const bool pinOp = (op == 'p' || op == 'h') && n == 2 && (port == 1u || port == 2u) &&
+                       in[1] == ' ' && in[3] == 0 && (req->newlen == 3u || req->newlen == 4u);
+    if (!(pinOp || write || (op == 'r' && n == 4) || (op == 's' && n == 2))) return EINVAL;
+    if (port >= kPortCount || !gR1Ports[port] || !gPortLocks[port]) return ENXIO;
+    auto *ctx = gR1Ports[port];
+    if (!IOLockTryLock(gPortLocks[port])) return EBUSY;
+    if (write && __atomic_load_n(&gPortBusy[port], __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gPortLocks[port]);
+        return EBUSY;
+    }
+    if (pinOp) {
+        const bool pulse = op == 'h';
+        if (pulse && (ctx->retimerRetry || __atomic_load_n(&gPortBusy[port], __ATOMIC_ACQUIRE) ||
+                      !ctx->canResetStalledRetimer())) {
+            IOLockUnlock(gPortLocks[port]);
+            return EBUSY;
+        }
+        RetimerPinSample pin{};
+        const auto action = pulse ? RetimerPinOp::DisconnectAndReset : RetimerPinOp::Read;
+        const int result = ctx->bus.tlmm.open(kTlmmPhys, kTlmmSize)
+            ? retimerPin(ctx->bus, port, ctx->boot, action, pin, [ctx] { return ctx->canResetStalledRetimer(); })
+            : kLabBus;
+        if (pulse && result == kLabOk) {
+            ctx->dpRetimerPending = false;
+            ctx->retimerRetry = true;
+        }
+        snprintf(gLabReply, sizeof(gLabReply), "p%u %c rc=%d cfg=%#x before=%#x low=%#x released=%#x",
+                 port, op, result, pin.cfg, pin.before, pin.low, pin.released);
+        if (pulse) IOLog("[x1e-usb4-lab] %s\n", gLabReply);
+        IOLockUnlock(gPortLocks[port]);
+        return result == kLabOk ? 0 : EIO;
+    }
+    int rc = 0;
+    ctx->bus.targetPort = port;
+    if (!ctx->bus.mapAll()) rc = ENXIO;
+    const bool held = ctx->portClaimed;
+    if (!rc && write && !ctx->claimPort(true)) rc = EBUSY; // a display uses the port
+    if (!rc && op == 's') {
+        ctx->bus.regPicture(port, "asked", ctx->boot.phyOn);
+        snprintf(gLabReply, sizeof(gLabReply), "picture p%u", port);
+    } else if (!rc) {
+        uint32_t before = 0u, after = 0u;
+        const int lab = labAccess(ctx->bus, port, win, off, write, mask, val, ctx->boot.phyOn, before, after);
+        snprintf(gLabReply, sizeof(gLabReply), "p%u %c+%#x rc=%d %#x -> %#x", port, win, off, lab, before, after);
+        if (write) IOLog("[x1e-usb4-lab] %s\n", gLabReply);
+    }
+    if (!rc && write && !held) (void)ctx->claimPort(false);
+    IOLockUnlock(gPortLocks[port]);
+    return rc;
+}
+#endif
+
 int usb4CtrlSysctl SYSCTL_HANDLER_ARGS
 {
     int value = __atomic_load_n(&gR1LastCmd, __ATOMIC_ACQUIRE);
@@ -751,8 +1008,37 @@ int usb4CtrlSysctl SYSCTL_HANDLER_ARGS
     } else {
         portIdx = primaryR1Port();
     }
+#if X1E_USB4_LAB
+    if (value >= 401 && value <= 427) {
+        const int p = (value - 400) / 10;
+        const int sub = (value - 400) % 10;
+        if (p < 0 || p >= int(kPortCount) || sub < 1 || sub > 7) return EINVAL;
+        portIdx = p;
+        cmd = 30 + sub; // runPcieStep(1..7)
+    } else if (value >= 450 && value <= 455) {
+        cmd = 40 + (value - 450); // setNvmeMrrs(0..5)
+    } else if (value >= 466 && value <= 468) {
+        cmd = 52 + (value - 466); // NVMe 每条命令大小：466=128K 467=256K 468=512K
+    } else if (value >= 470 && value <= 479) {
+        cmd = 55 + (value - 470); // 470..473=写上限 1/2/4/16 MiB，474..477=读上限 1/2/4/16 MiB，478/479=调试断链 / 断隧道
+    } else if (value == 464 || value == 465) {
+        cmd = (value == 464) ? 50 : 51; // 464=查询 NVMe 特性 465=开 VWC
+    } else if (value >= 460 && value <= 463) {
+        cmd = 46 + (value - 460); // NVMe HMB：460=128 MiB 461=关 462=16 MiB 463=HMPRE 全量
+    } else if (value >= 310 && value <= 312) {
+        portIdx = value - 310;
+        cmd = 21; // probePcieClocks()
+    } else if (value >= 320 && value <= 322) {
+        portIdx = value - 320;
+        cmd = 22; // attachPcieAndNvme()
+    }
+#endif
     if (portIdx < 0 || portIdx >= int(kPortCount)) return ENXIO;
+#if X1E_USB4_LAB
+    if (!((cmd >= 1 && cmd <= 22) || (cmd >= 31 && cmd <= 37) || (cmd >= 40 && cmd <= 64))) return EINVAL;
+#else
     if (cmd < 1 || cmd > 14) return EINVAL;
+#endif
     return enqueueR1Worker(uint32_t(portIdx), uint32_t(cmd));
 }
 #endif
@@ -781,6 +1067,24 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_ctrl,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, usb4CtrlSysctl, "I",
                   "X1E USB4 R1 control (1=cold-start+enum, 2=stress10k, 9=poweroff)");
+#if X1E_USB4_LAB
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_reglog,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, usb4RegLogSysctl, "A",
+                  "PHY, clock, pin and retimer registers at the last USB4 starts");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_lab,
+                  CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, usb4LabSysctl, "A",
+                  "One register of a port's USB4 clocks, resets, PHY or retimer (root)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_nvme_tm,
+                  CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, usb4NvmeTmSysctl, "A",
+                  "X1E USB4 NVMe per-request timing ring (write early=0|1 or reset)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_bcm,
+                  CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, usb4BcmSysctl, "A",
+                  "X1E USB4 runtime NoC BCM vote (NAME=0xVAL[,..] or ALL=0xVAL)");
+#endif
 #endif
 
 class X1EUsb4 : public IOService {
@@ -791,6 +1095,9 @@ public:
 };
 
 OSDefineMetaClassAndStructors(X1EUsb4, IOService)
+#if X1E_USB4_R1
+#include "X1EUsb4UsbHold.h"
+#endif
 
 bool X1EUsb4::start(IOService *provider)
 {
@@ -822,6 +1129,7 @@ bool X1EUsb4::start(IOService *provider)
         if (!gR1Ports[p]) gR1Ports[p] = new x1e_usb4_r1::R1Context;
         if (gR1Ports[p]) {
             gR1Ports[p]->targetPort = p;
+            gR1Ports[p]->portLock = gPortLocks[p];
             gR1Ports[p]->hwInitLock = gHwInitLock;
             if (bootRxEq >= 1u && bootRxEq <= 0xFFu) gR1Ports[p]->desiredRxEq = uint8_t(bootRxEq);
             if (bootRxCr >= 1u && bootRxCr <= 16u) gR1Ports[p]->desiredRxCredits = uint8_t(bootRxCr);
@@ -848,6 +1156,15 @@ bool X1EUsb4::start(IOService *provider)
 #endif
 #if X1E_USB4_R1
         sysctl_register_oid(&sysctl__debug_x1e_usb4_ctrl);
+#if X1E_USB4_LAB
+        sysctl_register_oid(&sysctl__debug_x1e_usb4_bcm);
+        sysctl_register_oid(&sysctl__debug_x1e_usb4_nvme_tm);
+        __atomic_store_n(&x1e_usb4_r1::gRegPictures,
+                         static_cast<x1e_usb4_r1::RegPicture *>(IOMallocZero(x1e_usb4_r1::kRegPictures * sizeof(x1e_usb4_r1::RegPicture))),
+                         __ATOMIC_RELEASE);
+        sysctl_register_oid(&sysctl__debug_x1e_usb4_reglog);
+        sysctl_register_oid(&sysctl__debug_x1e_usb4_lab);
+#endif
         sysctl_register_oid(&sysctl__debug_x1e_flip_status);
 #endif
         gSysctlsRegistered = true;

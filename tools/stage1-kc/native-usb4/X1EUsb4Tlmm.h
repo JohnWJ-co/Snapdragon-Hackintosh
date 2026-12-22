@@ -117,4 +117,39 @@ inline void applySidebandPin(Bus &bus, uint32_t port, SbPinStep step)
     }
 }
 
+struct SidebandSnapshot {
+    bool     valid = false;
+    uint32_t cfg[3] = {};
+    uint32_t out[3] = {};
+};
+
+// The same pins carry nothing for USB4 once it is gone, so they go back to the pulls and drivers the firmware chose.
+template <class Bus>
+inline void saveSidebandPins(Bus &bus, uint32_t port, SidebandSnapshot &snap)
+{
+    if (port >= 3u || snap.valid) return;
+    const SidebandPins &p = kSidebandPins[port];
+    const uint16_t pins[3] = {p.rx, p.txa, p.txb};
+    for (uint32_t i = 0; i < 3u; ++i) {
+        snap.cfg[i] = bus.tlmmRd(uint32_t(pins[i]) * 0x1000u);
+        snap.out[i] = bus.tlmmRd(uint32_t(pins[i]) * 0x1000u + 0x4u);
+        if (snap.cfg[i] == 0xFFFFFFFFu) return;
+    }
+    snap.valid = true;
+}
+
+template <class Bus>
+inline void restoreSidebandPins(Bus &bus, uint32_t port, SidebandSnapshot &snap)
+{
+    if (port >= 3u || !snap.valid) return;
+    const SidebandPins &p = kSidebandPins[port];
+    const uint16_t pins[3] = {p.rx, p.txa, p.txb};
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const uint32_t off = uint32_t(pins[i]) * 0x1000u;
+        bus.tlmmWr(off + 0x4u, (bus.tlmmRd(off + 0x4u) & ~kTlmmOutBit) | (snap.out[i] & kTlmmOutBit));
+        bus.tlmmWr(off, snap.cfg[i]);
+    }
+    snap.valid = false;
+}
+
 } // namespace x1e_usb4

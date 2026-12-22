@@ -139,9 +139,11 @@ public:
         return 0;
     }
 
-    void stop()
+    void stop(bool routerAccessible = true)
     {
         if (!started_) return;
+        started_ = false;
+        if (!routerAccessible) return; // A clock failure leaves only the software state to clear.
         bus_.nhiWr(kNhiIrqMask, 0xFFFFFFFFu);
         bus_.nhiWr(kNhiIrqMask1, 0xFFFFFFFFu);
         bus_.nhiWr(kNhiIrqAck, 0xFFFFFFFFu);
@@ -151,7 +153,6 @@ public:
         bus_.nhiWr(kNhiTxRingBase + 0xCu, 0u);
         bus_.nhiWr(kNhiRxRingBase + 0xCu, 0u);
         (void)bus_.nhiRd(kNhiDmaMisc);
-        started_ = false;
     }
 
     void recordEvent(uint8_t pdf, const uint8_t *buf, unsigned len)

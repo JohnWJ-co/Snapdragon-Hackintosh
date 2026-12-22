@@ -90,7 +90,7 @@ lsblk -o NAME,SIZE,PARTTYPENAME,PARTLABEL /dev/nvme0n1
 ```
 
 > [!NOTE]
-> The NVMe driver in the kernel only writes to **these two Apple partitions**, and only inside the safe range computed in step 5. The driver rejects every other write (Windows, Linux, ESP, GPT).
+> The internal NVMe driver in the kernel only writes to **these two Apple partitions**, and only inside the safe range computed in step 5. The driver rejects every other write (Windows, Linux, ESP, GPT).
 
 ## 4. Toolchain, kernelcache and system disk
 
@@ -414,11 +414,39 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 | **Stand-in daemon & Apple Account (`x1e-absentd`)** | `k27-deny-exec` in `config/unixnu.toml` redirects `mobileactivationd`, `ospredictiond`, `dasd` and `watchdogd` to `/usr/local/libexec/x1e-absentd` so their Mach service connections close immediately. Run `tools/stage4-absentd/build.sh` on a Mac or on the Yoga and install the signed binary with `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`; if migrating an older system image where `com.apple.mobileactivationd`, `com.apple.apsd` or `com.apple.fairplayd` were disabled in `launchd`, re-enable them with `sudo launchctl enable` (otherwise `akd` blocks for 60s × 3 waiting on synchronous XPC to `mobileactivationd` during Apple Account sign-in) |
 | **Shared Metal shader / PCM cache** | Optional: run `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` on macOS to pre-seed `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` for sandboxed apps (Chromium/WebKit), and `tools/stage4-native-metal/sync-shared-air-cache.sh` to share compiled IR3 shaders |
 
+<a id="usb4"></a>
+
+### USB4 / Thunderbolt and external displays
+
+For a display alone, install the two display helpers above and select `macos-dp`. For USB4 storage or ThunderboltIP, prepare the 26C60 kernel and trust cache in section 6.1. On Linux, substitute your **read-only** Windows mount for `/mnt/windows-ro` and use the following KC build command in place of the one in 6.1. The firmware stays in the local `build/` directory.
+
+```bash
+tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"
+X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
+python3 tools/check-bootargs-len.py
+```
+
+Keep the default `WIFI_ADDON=1` to package the USB4 microcontroller firmware. The build runs `verify_26c60.py --usb4-u1`. Deploy the matching KC, ADT, trust cache and GPU addon together as described in section 7. Install the audio and sensor firmware for ADSP and the display helpers above. Choose `macos-usb4` in the boot menu. It includes `x1e-usb4=7` and the DP settings, using 1020 of the 1023 available bytes.
+
+**Check the connection on macOS.** Port 0 is upper left, Port 1 lower left and Port 2 on the right. Plug the monitor directly into USB-C. To switch to storage, unplug the monitor and connect the enclosure. Eject the entire external drive and wait for all volumes to disappear before switching back.
+
+```bash
+sysctl debug.x1e_typec_status debug.x1e_dp0_status
+sysctl -n debug.x1e_usb4_status
+diskutil list external
+system_profiler SPDisplaysDataType
+```
+
+For the tested ASM246x enclosure with a WD Blue SN570, look for `m=4` on the selected port, `ds=1`, `spd=40G` and `link=G3x4`. Check that the expected volumes mounted in Finder. The last speed can remain visible after disconnect. A display reports `m=2`, `hpd=1` and its current resolution and refresh rate. [Test results](benchmarks.md#dec23)
+
+With Python 3 on the Yoga, `python3 tools/usb4/check_panel.py` compares the Thunderbolt tree in IORegistry with System Information and reports counts only. Add `--require-device` to check an enclosure or `--require-peer` to check a direct ThunderboltIP link.
+
+If USB4 startup fails, leave that port free and use a working port for the display. To return to DP alone, choose `macos-dp` at the next boot. The build defaults to `X1E_USB4=0`. Hardware experiments such as manual register writes and forced link drops require a separate build with `X1E_USB4_LAB=1` alongside `X1E_USB4=1`.
+
 ## 9. Recovery and troubleshooting
 
 - **Metal shader or Clang PCM cache troubleshooting**: sandboxed browsers store compiled MSL/IR3 shaders inside `<app cache>/com.apple.metal/x1e-nmv2-v1/` and reuse `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>` read-only. Set `NATIVE_METAL_DISABLE_RO_PCM=1` to bypass the shared read-only PCM cache or `NATIVE_METAL_DISABLE_DISK_CACHE=1` to disable persistent shader caching for diagnostics.
 - **Parallel Metal AIR-to-IR3 shader compiler tuning**: `NativeAdrenoMetalV2` defaults to 4 parallel AIR-to-IR3 compiler workers (`NATIVE_METAL_AIR_COMPILER_WORKERS=1..8`) and overlaps cold vertex/fragment stage compilation. Set `NATIVE_METAL_AIR_COMPILER_WORKERS=1` to serialize compilation for debugging, or `NATIVE_METAL_AIR_COMPILER_IDLE_MS=<ms>` to tune idle worker teardown.
-- **Optional 3-port USB4 / Thunderbolt 4 (`X1E_USB4=1`)**: from Linux, extract and verify the local uC firmware from a **read-only** Windows mount (never committed to git): `tools/usb4/extract-uc-fw.sh <readonly-mount>/Windows/System32/drivers/QcUsb4Filter8380.sys`. Build with `X1E_KC_PROFILE=26C60 X1E_USB4=1 bash tools/stage1-kc/build-kc-x1e.sh`, and boot the `macos-usb4` entry with `x1e-usb4=7` in `config/unixnu.toml` (bitmask for ports 0/1/2; `verify_26c60.py --usb4-u1` checks `com.x1e.driver.Usb4`).
 - **Photos quits on launch or shows blank thumbnails ([community measurement #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5))**. `main` includes Photos/Color XR extended-range pixel fixes (PR #10, `b7acd86`), and the opt-in `X1E_PHOTOS_XR=1` build now also fixes blank All Photos / Months / Years thumbnails and speeds up NEON 554 writeback under Color LCD (see [Photos XR notes](../../tools/stage4-native-metal/photos/README.en.md); default remains `X1E_PHOTOS_XR=0`). On older builds encountering `unsupported extended range format`, temporarily switch the internal display from Color LCD to sRGB IEC61966-2.1, launch Photos, and decline window restoration.
 - **16 GiB 83ED memory layout ([community measurement #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9))**. Community measurement on a 16 GiB Yoga Slim 7x (83ED) shows the same `dram-base` (`0x880000000`) with physical DRAM spanning `0x800000000 .. 0xC00000000` (vs `0x800000000 .. 0x1000000000` on 32 GiB). Adjust the upper window bound accordingly and verify on hardware.
 - **Other boards ([porting discussion #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7))**. Run `python3 tools/board-info.py` on Linux for board, CPU topology, NVMe controller and panel modes. The current ADT assumes the 12 cores, three clusters and 32 GiB DRAM layout of the 83ED; X1P-42-100 and 16 GiB porting reports are tracked in #7.

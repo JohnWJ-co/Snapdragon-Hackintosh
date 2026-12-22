@@ -42,7 +42,9 @@ struct X1EPlatformShared {
 
     // Stage 5 AirDrop A3: 2.4 GHz Wi-Fi/AWDL <-> BLE scan duty-cycle coexistence
     volatile uint32_t wifiBtCoex2gActive;
-    volatile uint32_t reservedCoex;
+    // 原 reservedCoex（无人使用），同偏移同大小复用，不改结构布局：多个预编译 kext 会按旧 sizeof 分配本结构。
+    // 存储最近一次 I/O 的 uptime 毫秒低 32 位（0 = 从未），gov=3 据此给发起 I/O 的簇保底（debug.x1e_io_boost）。
+    volatile uint32_t storageIoLastMs;
     void (*volatile wifiBtCoexNotifyFn)(uint32_t active);
     volatile int displayTouchMode;
     volatile uint32_t displayHubSeen;
@@ -147,6 +149,29 @@ static inline void x1eNoteUserInteraction()
                 wakeFn();
             }
         }
+    }
+}
+
+static inline uint32_t x1eUptimeMs32()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint32_t ms = static_cast<uint32_t>(ns / 1000000ULL);
+    return ms ? ms : 1u;
+}
+
+// 存储驱动每个 I/O 请求调用：记下时间；从空闲进入 I/O（>30 ms 无 I/O）时立即叫醒调频器，不等下一个 tick
+static inline void x1eNoteStorageIo()
+{
+    X1EPlatformShared *s = x1ePlatformShared();
+    if (!s)
+        return;
+    const uint32_t nowMs = x1eUptimeMs32();
+    const uint32_t prev = __atomic_exchange_n(&s->storageIoLastMs, nowMs, __ATOMIC_ACQ_REL);
+    if (prev == 0u || static_cast<uint32_t>(nowMs - prev) > 30u) {
+        void (*wakeFn)(void) = __atomic_load_n(&s->wakeCpuGovFn, __ATOMIC_ACQUIRE);
+        if (wakeFn)
+            wakeFn();
     }
 }
 

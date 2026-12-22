@@ -1026,6 +1026,8 @@ if os.environ.get("X1E_USB4_U1") == "1":
         usb4_flags.append("-DX1E_USB4_COLD_CHECK=1")
     if os.environ.get("X1E_USB4_R1") == "1":
         usb4_flags.append("-DX1E_USB4_R1=1")
+        if os.environ.get("X1E_USB4_LAB") == "1":
+            usb4_flags.append("-DX1E_USB4_LAB=1")
         if not port2_observer:
             usb4_flags.append(f"-I{net_inc}")
         usb4_rpmh_obj = usb4_out / "QcomRpmh.o"
@@ -1062,13 +1064,34 @@ if os.environ.get("X1E_USB4_U1") == "1":
     }
     if os.environ.get("X1E_USB4_R1") == "1" and not port2_observer:
         usb4_libs["com.apple.iokit.IONetworkingFamily"] = "1.0.0b1"
-        usb4_manifest["vtable"] = [{
-            "class": "X1EUsb4Net",
-            "base": "IOEthernetController",
-            "base_kext": "com.apple.iokit.IONetworkingFamily",
-            "slots": 400,
-            "ignore_slots": [16]
-        }]
+        usb4_libs["com.apple.iokit.IOStorageFamily"] = "1.0.0"
+        # 雷电盒先以 USB 存储枚举时占住接口，等 USB4 接管（X1EUsb4UsbHold.h）
+        usb4_manifest["personalities"]["X1EUsb4UsbHoldASM246x"] = {
+            "CFBundleIdentifier": "com.x1e.driver.Usb4",
+            "IOClass": "X1EUsb4UsbHold",
+            "IOProviderClass": "IOUSBHostInterface",
+            "idVendor": 0x174C,
+            "idProduct": 0x2463,
+            "bInterfaceNumber": 0,
+            "bConfigurationValue": 1,
+            "IOProbeScore": 100000,
+        }
+        usb4_manifest["vtable"] = [
+            {
+                "class": "X1EUsb4Net",
+                "base": "IOEthernetController",
+                "base_kext": "com.apple.iokit.IONetworkingFamily",
+                "slots": 400,
+                "ignore_slots": [16]
+            },
+            {
+                "class": "X1EUsb4NvmeBlock",
+                "base": "IOBlockStorageDevice",
+                "base_kext": "com.apple.iokit.IOStorageFamily",
+                "slots": 150,
+                "ignore_slots": [16]
+            }
+        ]
     (usb4_out / "X1EUsb4.json").write_text(json.dumps(usb4_manifest, indent=2) + "\n")
 
 PY
