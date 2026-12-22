@@ -2796,6 +2796,23 @@ static void x1eBattObserveRateLocked(bool changedSource, uint64_t deadline)
     gX1EBattTime.observe(snap.amperageMa, mach_absolute_time(), deadline, changedSource);
 }
 
+static void x1eBattPublishServicesLocked();
+
+static void x1eBattInvalidateSamplesLocked()
+{
+    gX1EBattSnap.amperageMa = 0;
+    gX1EBattSnap.times = {};
+    gX1EBattTime = {};
+    // Withdraw live readings from existing services before the validity checks
+    // block publication. A closed PMIC channel may never send another packet.
+    if (gX1ESmartBattery) x1eBattPublishServicesLocked();
+    gX1EBattSnap.infoValid = false;
+    gX1EBattSnap.statusValid = false;
+    gX1EBattNeedInfo = true;
+    gX1EBattNeedStatus = true;
+    gX1EBattNeedTime = true;
+}
+
 static void x1eBattInvalidateTelemetryLocked()
 {
     if (gX1EBattSnap.desiredStop < 55u || gX1EBattSnap.desiredStop > 100u) {
@@ -2804,18 +2821,11 @@ static void x1eBattInvalidateTelemetryLocked()
         gX1EBattSnap.appliedStop = 100u;
         gX1EBattSnap.appliedResume = 95u;
     }
-    gX1EBattSnap.infoValid = false;
-    gX1EBattSnap.statusValid = false;
-    gX1EBattSnap.amperageMa = 0;
-    gX1EBattSnap.times = {};
-    gX1EBattTime = {};
+    x1eBattInvalidateSamplesLocked();
     gX1EBattSnap.appliedStop = 100u;
     gX1EBattSnap.appliedResume = 95u;
     gX1EBattSnap.limitHeld = false;
     gX1EBattNotifSent = false;
-    gX1EBattNeedInfo = true;
-    gX1EBattNeedStatus = true;
-    gX1EBattNeedTime = true;
     gX1EBattNeedLimit = true;
     gX1EBattNextInfo = 0;
     gX1EBattNextStatus = 0;
@@ -3116,12 +3126,9 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         notification &= 0xFFu;
         gX1EBattSnap.notificationCount++;
         if (notification == x1e_batt::kNotifBatInfo) {
-            gX1EBattSnap.infoValid = false;
-            gX1EBattNeedInfo = true;
-        }
-        if (notification == x1e_batt::kNotifBatStatus ||
-            notification == x1e_batt::kNotifBatInfo ||
-            notification == x1e_batt::kNotifChargeState) {
+            x1eBattInvalidateSamplesLocked();
+        } else if (notification == x1e_batt::kNotifBatStatus ||
+                   notification == x1e_batt::kNotifChargeState) {
             gX1EBattNeedStatus = true;
             gX1EBattNeedTime = true;
         }

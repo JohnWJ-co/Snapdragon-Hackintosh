@@ -196,7 +196,7 @@ static_assert(sizeof(BattInfoPayload) == 724u, "X1E battery info payload must be
 struct __attribute__((packed)) BattStatusPayload {
     uint32_t battery_state;       // BIT(0)=discharging, BIT(1)=charging, BIT(2)=critical
     uint32_t capacity;            // mWh or mAh
-    uint32_t rate;                // mW or mA (unsigned magnitude)
+    uint32_t rate;                // signed mW or mA carried in a 32-bit wire field
     uint32_t battery_voltage;     // mV
     uint32_t power_state;         // BIT(0)=online, BIT(1)=discharging, BIT(2)=charging
     uint32_t charging_source;     // 1=AC, 2=USB, 3=Wireless
