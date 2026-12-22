@@ -239,6 +239,8 @@ tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw --out "bui
 X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 ```
 
+If WindowServer aborts in a loop of about 5 seconds and its crash report names a `b3a8` framebuffer (menu bar blank, no desktop), rebuild with `X1E_ADT_GAMUT=sRGB`. Leave it unset otherwise: the default gamut is Rec2020 on 27.3. The workaround comes from the community (#63) and was not needed on our 83ED.
+
 For the control, set `profile` to `26C60-control` and repeat both commands with the input from step 4.1. Each profile writes to `build/xnu-x1e/<profile>/efi/`. Back up as in step 2 and use `sudo tools/deploy-esp.sh --kc-profile 26C60` in step 7 to select the experimental build. To roll back, boot Linux and use the default command with a prepared `legacy` build. The first hardware boot had an unexpected reset. See [measurements](benchmarks.md).
 
 - **Battery**. For charge limits, place `tools/macos/x1e-smc-boot.sh` in `/usr/local/libexec/` and `com.x1e.smc-enable.plist` in `/Library/LaunchDaemons/`, both owned by `root:wheel`. After reboot check `system_profiler SPPowerDataType`. To query or adjust charge thresholds from the CLI, compile and ad-hoc sign `clang -O2 -arch arm64 -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` on the Yoga. For optional battery history and CPU monitoring, `x1e-powerlog.sh` supports `status`, `enable`, `disable` and `guard 300 60`.
