@@ -8,7 +8,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 cp "$probe"/{air-test.cpp,pm-test.cpp,fence.cpp,pso.mm} .
-cp "$WORK/X1ESurfaceFence.hpp" "$WORK/X1EThreadgroup.hpp" .
+cp "$WORK/X1ESurfaceFence.hpp" "$WORK/X1EThreadgroup.hpp" "$WORK/X1EMipWrite.hpp" .
 xcrun clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all "$probe/../threadgroup_layout.cpp" -o layout
 ./layout
 # The standalone AIR probe links the compiler without the Metal frontend.
