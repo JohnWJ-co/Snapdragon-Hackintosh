@@ -147,6 +147,7 @@ struct MockAux {
     uint32_t goCount = 0u;
     uint32_t phyClearWrites = 0u;
     bool     nackI2c = false;
+    bool     failDsc = false;
     uint8_t  reply[17] = {};
 };
 
@@ -199,10 +200,19 @@ void auxWr(void *c, uint32_t off, uint32_t v)
                 m->edidPtr += len;
             }
         } else {
-            assert(rd && m->fifo[0] == 0x10u && m->fifo[1] == 0u && m->fifo[2] == 0u);
+            assert(rd && m->fifo[0] == 0x10u);
+            const uint32_t address = (uint32_t(m->fifo[1]) << 8) | m->fifo[2];
+            assert((address == 0x90u && len == 1u) ||
+                   ((address == 0u || address == 0x2200u || address == 0x60u) && len == 16u));
+            if (address == 0x60u && m->failDsc) {
+                m->intr |= kDpIntrWrongAddr;
+                return;
+            }
             m->reply[0] = 0x00u;
             const uint8_t dpcd[4] = {0x12u, 0x14u, 0xC4u, 0x01u};
             for (uint32_t i = 0; i < len; ++i) m->reply[1u + i] = (i < 4u) ? dpcd[i] : 0u;
+            if (address == 0x2200u) m->reply[1] = 0x14u;
+            if (address == 0x60u || address == 0x90u) m->reply[1] = 1u;
         }
         m->intr |= kDpIntrAuxDone;
     }
@@ -231,6 +241,17 @@ void testAuxEdidMock()
     assert(dpAuxTransfer(io, kAuxNativeRd, 0u, dpcd, 16u, false) == 0);
     assert(dpcd[0] == 0x12u && dpcd[1] == 0x14u && dpcd[2] == 0xC4u && dpcd[3] == 0x01u);
     assert(m.goLog[0] == 0x200u);
+    assert(readReceiverFeatures(io, dpcd).dscRc == -1 && m.goCount == 1u);
+    dpcd[14] = 0x80u;
+    auto features = readReceiverFeatures(io, dpcd);
+    assert(features.extendedRc == 0 && features.extended[0] == 0x14u);
+    assert(features.dscRc == 0 && features.dsc[0] == 1u && features.fecRc == 0 && features.fec == 1u);
+    assert(m.goCount == 4u);
+    m.failDsc = true;
+    dpcd[14] = 0u;
+    dpcd[0] = 0x14u;
+    features = readReceiverFeatures(io, dpcd);
+    assert(features.extendedRc == -1 && features.dscRc != 0 && features.fecRc == 0);
 
     uint8_t out[128] = {};
     m.goCount = 0u;

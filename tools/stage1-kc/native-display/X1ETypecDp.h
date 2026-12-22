@@ -944,6 +944,27 @@ static inline bool validSinkCaps(const uint8_t caps[16])
            (lanes == 1u || lanes == 2u || lanes == 4u);
 }
 
+/* Optional DP 1.4 receiver capabilities. Preserve the AUX return codes so a
+ * failed read cannot be mistaken for a sink advertising no DSC or FEC. */
+struct ReceiverFeatures {
+    uint8_t extended[16] = {};
+    uint8_t dsc[16] = {};
+    uint8_t fec = 0;
+    int extendedRc = -1, dscRc = -1, fecRc = -1;
+};
+
+static inline ReceiverFeatures readReceiverFeatures(const MmioOps &dp, const uint8_t caps[16])
+{
+    ReceiverFeatures info{};
+    if (caps[14] & 0x80u)
+        info.extendedRc = dpAuxTransfer(dp, kAuxNativeRd, 0x2200u, info.extended, 16u, false);
+    if (caps[0] >= 0x14u || (info.extendedRc == 0 && info.extended[0] >= 0x14u)) {
+        info.dscRc = dpAuxTransfer(dp, kAuxNativeRd, 0x60u, info.dsc, 16u, false);
+        info.fecRc = dpAuxTransfer(dp, kAuxNativeRd, 0x90u, &info.fec, 1u, false);
+    }
+    return info;
+}
+
 static inline bool dpLaneCrOk(const uint8_t st[6], uint8_t lanes)
 {
     for (uint8_t l = 0; l < lanes; ++l)
@@ -2902,6 +2923,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     if (edidRc == 0 && edid[126] != 0u)
         edid1Rc = dpAuxReadEdidBlock(dio, 1u, edid1, nullptr, nullptr);
     const uint32_t auxSt = mmioRd32(dp0, kDpPhyAuxIntrStatus);
+    const ReceiverFeatures features = dpcdRc == 0 && edidRc == 0 ? readReceiverFeatures(dio, dpcd) : ReceiverFeatures{};
     mDp0->release();
     mPhy0->release();
 
@@ -2941,6 +2963,15 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
              edidOk ? 1 : 0, es.mfg, es.product, es.monitorName,
              es.hActive, es.vActive, es.refreshMilliHz / 1000u, es.refreshMilliHz % 1000u,
              es.pixelClkKhz);
+    const size_t used = strlen(st->status);
+    const auto &d = features.dsc;
+    const auto &e = features.extended;
+    snprintf(st->status + used, sizeof(st->status) - used,
+             " extcaps(%d)=%02x.%02x.%02x.%02x dsc(%d)=%02x%02x%02x%02x%02x%02x%02x%02x"
+             "%02x%02x%02x%02x%02x%02x%02x%02x fec(%d)=%02x",
+             features.extendedRc, e[0], e[1], e[2], e[3], features.dscRc,
+             d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
+             d[12], d[13], d[14], d[15], features.fecRc, features.fec);
     return (dpcdRc == 0 && edidOk) ? 0 : EIO;
 }
 
