@@ -504,8 +504,10 @@ public:
     }
 
     // 单步 416: Router 0xE008 + LTSSM 训练到 L0 + ECAM/MEM32 iATU + PARF 0x360..0x3B4 + 拓扑扫描
-    template <class Bus>
-    bool stepTrainAndScan(Bus &bus, uint32_t portIdx)
+    struct NoLateProbe { bool operator()() const { return false; } };
+
+    template <class Bus, class Live = NoLateProbe>
+    bool stepTrainAndScan(Bus &bus, uint32_t portIdx, Live live = Live{})
     {
         if (!cfg_ || !parf_.va || !dbi_.va) {
             diag.step = "not-mapped";
@@ -637,6 +639,8 @@ public:
         const uint8_t maxBus = (nextBus_ > 1u) ? uint8_t(nextBus_ - 1u) : 1u;
         dbi_.wr(0x18u, 0x00000100u | (uint32_t(maxBus) << 16));
 
+        if (!diag.nvme.found && portIdx <= 1u && cfg_->portIndex == portIdx)
+            probeLateAsmNvme(live);
         if (!diag.nvme.found) {
             diag.step = "no-nvme";
             diag.err = -9;
@@ -657,8 +661,8 @@ public:
         return true;
     }
 
-    template <class Bus>
-    bool bringUpAndScan(Bus &bus, uint32_t portIdx)
+    template <class Bus, class Live = NoLateProbe>
+    bool bringUpAndScan(Bus &bus, uint32_t portIdx, Live live = Live{})
     {
         teardown(bus);
         if (!probeClocksOnly(bus, portIdx)) return false;
@@ -675,7 +679,7 @@ public:
             teardown(bus);
             return false;
         }
-        return stepTrainAndScan(bus, portIdx);
+        return stepTrainAndScan(bus, portIdx, live);
     }
 
     template <class Bus>
@@ -704,6 +708,7 @@ private:
         uint8_t dev = 0u;
         uint8_t fn = 0u;
         uint8_t pcieCap = 0u;
+        bool asmBridge = false;
     };
     const PcieTunnelHwCfg *cfg_ = nullptr;
     PcieTunnelMmio dbi_{}, cfgWin_{}, parf_{};
@@ -862,6 +867,134 @@ private:
         return a;
     }
 
+    void configureNvme(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t id, uint32_t classRev)
+    {
+        // 探测 64-bit / 32-bit BAR0 大小
+        const uint32_t origLo = cfgRd32(bus, dev, fn, 0x10u);
+        const bool is64 = ((origLo & 0x6u) == 0x4u);
+        cfgWr32(bus, dev, fn, 0x10u, 0xFFFFFFFFu);
+        const uint32_t maskLo = cfgRd32(bus, dev, fn, 0x10u) & ~0xFu;
+        cfgWr32(bus, dev, fn, 0x10u, origLo);
+        if (maskLo == 0u || maskLo == 0xFFFFFFF0u) return;
+        const uint32_t size = (~maskLo) + 1u;
+        const uint32_t barAlign = (size < 0x1000u) ? 0x1000u : size;
+        const uint32_t barAddr = allocMem(barAlign, barAlign);
+        if (barAddr == 0u) return;
+        cfgWr32(bus, dev, fn, 0x10u, barAddr);
+        if (is64) cfgWr32(bus, dev, fn, 0x14u, 0u);
+        // 使能 MEM | BUS MASTER | INTX_DISABLE
+        cfgWr16(bus, dev, fn, 0x04u, 0x0406u);
+
+        uint8_t ptr = uint8_t(cfgRd32(bus, dev, fn, 0x34u) & 0xFFu);
+        uint8_t spd = 0u, wid = 0u;
+        for (unsigned s = 0u; s < 32u && ptr >= 0x40u && (ptr & 3u) == 0u; ++s) {
+            const uint32_t cap = cfgRd32(bus, dev, fn, ptr);
+            if ((cap & 0xFFu) == 0x10u) {
+                const uint32_t lnkSta = cfgRd32(bus, dev, fn, uint16_t(ptr + 0x10u)) >> 16;
+                spd = uint8_t(lnkSta & 0xFu);
+                wid = uint8_t((lnkSta >> 4) & 0x3Fu);
+                break;
+            }
+            ptr = uint8_t((cap >> 8) & 0xFFu);
+        }
+        diag.nvme.found = true;
+        diag.nvme.bus = bus;
+        diag.nvme.dev = dev;
+        diag.nvme.fn = fn;
+        diag.nvme.vendor = uint16_t(id & 0xFFFFu);
+        diag.nvme.device = uint16_t(id >> 16);
+        diag.nvme.classRev = classRev;
+        diag.nvme.bar0Phys = barAddr;
+        diag.nvme.bar0Size = barAlign;
+        diag.nvme.pcieLinkSpeed = spd;
+        diag.nvme.pcieLinkWidth = wid;
+    }
+
+    // The initial scan closes both empty bridge windows to a single MiB.
+    // A late endpoint must fit that reservation. Never reopen either bridge.
+    const char *asmRouteFault()
+    {
+        if ((parf_.rd(0x1b0u) & 0x3fu) != 0x11u) return "root-ltssm";
+        if ((dbi_.rd(0x18u) & 0xffffffu) != 0x030100u) return "root-route";
+        constexpr uint32_t mask = 0xfff0fff0u;
+        const uint32_t win = computeRootMemWindowReg(cfg_->mem32Base, 0x100000u);
+        for (uint8_t b = 1; b <= 2u; ++b) {
+            const uint32_t route = b | ((b + 1u) << 8) | (3u << 16);
+            if (cfgRd32(b, 0, 0, 0) != 0x24631b21u ||
+                (cfgRd32(b, 0, 0, 8) >> 8) != 0x060400u ||
+                ((cfgRd32(b, 0, 0, 0x0cu) >> 16) & 0x7fu) != 1u) return "bridge-id";
+            if ((cfgRd32(b, 0, 0, 0x18u) & 0xffffffu) != route) return "bridge-route";
+            if ((cfgRd32(b, 0, 0, 0x20u) & mask) != (win & mask)) return "bridge-window";
+        }
+        return nullptr;
+    }
+
+    // Only P0/P1 with exactly 01:00.0 and 02:00.0 ASMedia bridges, no endpoint.
+    // No BAR sizing, writes, rescans, resets or retraining while waiting.
+    template <class Live>
+    void probeLateAsmNvme(Live live)
+    {
+        if (diag.nvme.found || diag.scanDevices != 2u || scannedCount_ != 2u || nextBus_ != 4u ||
+            !cfg_ || cfg_->portIndex > 1u || nextMem_ != cfg_->mem32Base + 0x100000u) return;
+        for (unsigned i = 0; i < 2u; ++i) {
+            const auto &n = scanned_[i];
+            if (!n.asmBridge || n.bus != i + 1u || n.dev || n.fn) return;
+        }
+        if (!live()) return;
+        IOLog("[x1e-usb4-pcie] ASM empty 01/02:00.0, polling 03:00.0 p%u\n", cfg_->portIndex);
+        diag.step = "asm-wait";
+        uint32_t seen = 0u, rev = 0u, lastId = 0u, bridgeLink = 0u;
+        for (unsigned i = 1u; i <= 30u; ++i) {
+            IOSleep(50u);
+            if (!live()) return;
+            if (const char *why = asmRouteFault()) {
+                IOLog("[x1e-usb4-pcie] ASM wait stopped at poll %u: %s\n", i, why);
+                return;
+            }
+            if ((i == 1u || i == 30u) && scanned_[1].pcieCap)
+                bridgeLink = cfgRd32(2, 0, 0, uint16_t(scanned_[1].pcieCap + 0x10u));
+            const uint32_t id = cfgRd32(3, 0, 0, 0);
+            lastId = id;
+            if (!seen && (id == 0xffffffffu || !id || id == 0xffff0001u)) continue;
+            const uint32_t vendor = id & 0xffffu;
+            if (vendor <= 1u || vendor == 0xffffu || (seen && id != seen)) {
+                IOLog("[x1e-usb4-pcie] ASM poll=%u unstable id=%#x prev=%#x\n", i, id, seen);
+                return;
+            }
+            const uint32_t cls = cfgRd32(3, 0, 0, 8);
+            const uint32_t hdr = (cfgRd32(3, 0, 0, 0x0cu) >> 16) & 0xffu;
+            if ((cls >> 8) != 0x010802u || hdr || (seen && cls != rev)) {
+                IOLog("[x1e-usb4-pcie] ASM rejected poll=%u id=%#x cls=%#x hdr=%#x\n", i, id, cls, hdr);
+                return;
+            }
+            if (!seen) { seen = id; rev = cls; continue; }
+
+
+            const uint8_t cap = findPcieCapCfg(3, 0, 0);
+            if (!live()) return;
+            const char *why = asmRouteFault();
+            if (why || cfgRd32(3, 0, 0, 0) != id || cfgRd32(3, 0, 0, 8) != cls ||
+                ((cfgRd32(3, 0, 0, 0x0cu) >> 16) & 0xffu) || cfgRd32(3, 0, 0, 0x10u) == 0xffffffffu) {
+                IOLog("[x1e-usb4-pcie] ASM commit cancelled: %s\n", why ? why : "leaf-changed");
+                return;
+            }
+            // Commit the one stable leaf through the normal endpoint path once.
+            const uint32_t end = memEnd_;
+            memEnd_ = nextMem_;
+            nextMem_ = cfg_->mem32Base;
+            configureNvme(3, 0, 0, id, cls);
+            nextMem_ = memEnd_;
+            memEnd_ = end;
+            ++diag.scanDevices;
+            scanned_[scannedCount_++] = ScannedPciDev{3, 0, 0, cap, false};
+            IOLog("[x1e-usb4-pcie] ASM 03:00.0 id=%#x poll=%u configured=%u\n",
+                  id, i, unsigned(diag.nvme.found));
+            return;
+        }
+        IOLog("[x1e-usb4-pcie] ASM wait expired after 30 polls id=%#x bridgeLnk=%#x\n",
+              lastId, bridgeLink);
+    }
+
     void scanBus(uint8_t bus)
     {
         if (bus > 4u) return;
@@ -880,7 +1013,9 @@ private:
                 const uint32_t classCode = classRev >> 8;
 
                 if (scannedCount_ < 16u) {
-                    scanned_[scannedCount_++] = ScannedPciDev{ bus, dev, fn, findPcieCapCfg(bus, dev, fn) };
+                    scanned_[scannedCount_++] = ScannedPciDev{
+                        bus, dev, fn, findPcieCapCfg(bus, dev, fn),
+                        id == 0x24631b21u && classCode == 0x060400u && hdrType == 1u };
                 }
 
                 IOLog("[x1e-usb4-pcie] scan %02x:%02x.%u vid=%04x did=%04x class=%06x hdr=%u\n",
@@ -903,45 +1038,7 @@ private:
                     cfgWr32(bus, dev, fn, 0x20u, computeRootMemWindowReg(bridgeMemStart, bridgeEnd - bridgeMemStart));
                     nextMem_ = bridgeEnd;
                 } else if (hdrType == 0u && classCode == 0x010802u && !diag.nvme.found) {
-                    // 探测 64-bit / 32-bit BAR0 大小
-                    const uint32_t origLo = cfgRd32(bus, dev, fn, 0x10u);
-                    const bool is64 = ((origLo & 0x6u) == 0x4u);
-                    cfgWr32(bus, dev, fn, 0x10u, 0xFFFFFFFFu);
-                    const uint32_t maskLo = cfgRd32(bus, dev, fn, 0x10u) & ~0xFu;
-                    cfgWr32(bus, dev, fn, 0x10u, origLo);
-                    if (maskLo == 0u || maskLo == 0xFFFFFFF0u) continue;
-                    const uint32_t size = (~maskLo) + 1u;
-                    const uint32_t barAlign = (size < 0x1000u) ? 0x1000u : size;
-                    const uint32_t barAddr = allocMem(barAlign, barAlign);
-                    if (barAddr == 0u) continue;
-                    cfgWr32(bus, dev, fn, 0x10u, barAddr);
-                    if (is64) cfgWr32(bus, dev, fn, 0x14u, 0u);
-                    // 使能 MEM | BUS MASTER | INTX_DISABLE
-                    cfgWr16(bus, dev, fn, 0x04u, 0x0406u);
-
-                    uint8_t ptr = uint8_t(cfgRd32(bus, dev, fn, 0x34u) & 0xFFu);
-                    uint8_t spd = 0u, wid = 0u;
-                    for (unsigned s = 0u; s < 32u && ptr >= 0x40u && (ptr & 3u) == 0u; ++s) {
-                        const uint32_t cap = cfgRd32(bus, dev, fn, ptr);
-                        if ((cap & 0xFFu) == 0x10u) {
-                            const uint32_t lnkSta = cfgRd32(bus, dev, fn, uint16_t(ptr + 0x10u)) >> 16;
-                            spd = uint8_t(lnkSta & 0xFu);
-                            wid = uint8_t((lnkSta >> 4) & 0x3Fu);
-                            break;
-                        }
-                        ptr = uint8_t((cap >> 8) & 0xFFu);
-                    }
-                    diag.nvme.found = true;
-                    diag.nvme.bus = bus;
-                    diag.nvme.dev = dev;
-                    diag.nvme.fn = fn;
-                    diag.nvme.vendor = uint16_t(id & 0xFFFFu);
-                    diag.nvme.device = uint16_t(id >> 16);
-                    diag.nvme.classRev = classRev;
-                    diag.nvme.bar0Phys = barAddr;
-                    diag.nvme.bar0Size = barAlign;
-                    diag.nvme.pcieLinkSpeed = spd;
-                    diag.nvme.pcieLinkWidth = wid;
+                    configureNvme(bus, dev, fn, id, classRev);
                 }
             }
         }

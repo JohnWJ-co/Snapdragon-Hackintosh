@@ -35,6 +35,7 @@
 #include "X1EUsb4PcieTunnel.h"
 #include "X1EUsb4NvmeBlock.h"
 #include "../native-display/X1EPanPort.h"
+#include "../native-display/X1ETypecPanSnapshot.h"
 #include "QcomRpmh.h"
 #include "X1EPlatformShared.h"
 
@@ -2849,7 +2850,47 @@ struct R1Context {
         }
         if (nvmeBlock) return 0;
         IOSleep(30u);
-        if (pcieTunnel.bringUpAndScan(bus, targetPort) && pcieTunnel.diag.nvme.found) {
+        // Only a failed scan of the known P0/P1 ASM246x chain asks for this guard.
+        // PAN generation catches an unplug/replug in the same orientation.
+        uint64_t cableGen = 0;
+        const uint32_t asmPort = targetPort;
+        auto sameAsmCable = [this, asmPort, &cableGen]() {
+            if (asmPort > 1u || targetPort != asmPort ||
+                devRouter.vendor != 0x174cu || devRouter.device != 0x2463u ||
+                !portClaimed || !treeValid || !devRouterValid || !pcieTunnelActive || nvmeBlock ||
+                !__atomic_load_n(&linkActive, __ATOMIC_ACQUIRE) ||
+                !__atomic_load_n(&downstreamActive, __ATOMIC_ACQUIRE) || !panWord) {
+                IOLog("[x1e-usb4-pcie] ASM refused state claim=%d tree=%d router=%d path=%d link=%d ds=%d pan=%#x\n",
+                      portClaimed, treeValid, devRouterValid, pcieTunnelActive, linkActive, downstreamActive, panWord);
+                return false;
+            }
+            const auto pan = x1e_typec_dp::unpackPort(panWord);
+            if (!pan.valid || pan.mux != 4u || !sameUsb4Cable()) {
+                IOLog("[x1e-usb4-pcie] ASM cable unavailable pan=%#x ext=%#x\n", panWord, panExt);
+                return false;
+            }
+            OSDictionary *match = IOService::serviceMatching("AppleParavirtDisplay");
+            if (!match) { IOLog("[x1e-usb4-pcie] ASM no match\n"); return false; }
+            IOService *disp = IOService::copyMatchingService(match);
+            match->release();
+            if (!disp) { IOLog("[x1e-usb4-pcie] ASM no provider\n"); return false; }
+            x1e_typec::PanSnapshot snap{};
+            const auto kr = disp->callPlatformFunction("X1ETypecPanSnapshotV1", false,
+                                                       reinterpret_cast<void *>(uintptr_t(asmPort)),
+                                                       &snap, nullptr, nullptr);
+            disp->release();
+            if (kr != kIOReturnSuccess || !snap.valid || snap.port != asmPort || !snap.generation || snap.open ||
+                snap.mux != 4u || snap.orientation != pan.orientation || snap.svid != pan.svid ||
+                snap.ext != panExt || (cableGen && snap.generation != cableGen)) {
+                IOLog("[x1e-usb4-pcie] ASM PAN rejected p%u got=%u kr=%#x gen=%llu/%llu valid=%u mux=%u ext=%#x\n",
+                      asmPort, unsigned(snap.port), unsigned(kr), (unsigned long long)snap.generation, (unsigned long long)cableGen,
+                      unsigned(snap.valid), unsigned(snap.mux), unsigned(snap.ext));
+                return false;
+            }
+            if (!cableGen) cableGen = snap.generation;
+            return true;
+        };
+        if (pcieTunnel.bringUpAndScan(bus, targetPort, sameAsmCable) && pcieTunnel.diag.nvme.found) {
             const auto &ne = pcieTunnel.diag.nvme;
             auto *blk = new X1EUsb4NvmeBlock;
             if (blk) {
