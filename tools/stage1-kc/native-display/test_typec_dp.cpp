@@ -337,7 +337,8 @@ void sinkEval(MockSink &m)
     if (pat == 1u) {
         laneSt = (v >= 1u) ? 0x1u : 0x0u;
         adj = 0x1u; /* request swing level 1 */
-    } else if (pat == 2u || pat == 3u) {
+    } else if (pat == 2u || pat == 3u || pat == 7u) {
+        if (pat == 7u) assert(!(m.dpcd[0x102] & 0x20u));  /* TPS4 goes out scrambled */
         if (m.eqAdjustsNeeded > 0) { laneSt = 0x1u; adj = 0x1u | (1u << 2); }
         else laneSt = 0x7u;
     }
@@ -430,7 +431,8 @@ void testPhyAndLinkTrain()
     using namespace x1e_typec_dp;
     DpRate r{};
     assert(dpRateFor(5400u, r) && r.bwCode == 0x14u && r.vcoDiv == 2u && r.vcoDivKhz == 1350000u);
-    assert(!dpRateFor(8100u, r));
+    assert(dpRateFor(8100u, r) && r.bwCode == 0x1Eu && r.vcoDiv == 0u && r.linkKhz == 810000u && r.vcoDivKhz == 1350000u);
+    assert(!dpRateFor(10000u, r));
 
     /* PHY power-on writes the x1e tables and the 4-lane/normal mode values */
     MockPhy ph{};
@@ -482,6 +484,34 @@ void testPhyAndLinkTrain()
     assert(sk.regs[kDpMainlinkCtrl >> 2] & (1u << 25));
     assert(sk.regs[kDpStateCtrl >> 2] == 0u);
     assert(lt.status[0] == 0x77u && lt.status[1] == 0x77u && (lt.status[2] & 1u));
+
+    /* HBR3: its own PLL table, TPS4 on the sink and on the repeater, never on a slower link */
+    {
+        DpRate fast{};
+        assert(dpRateFor(8100u, fast));
+        MockPhy phy3{};
+        MmioOps phyIo{&phy3, phyRd, phyWr, auxDelay};
+        assert(qmpDpPhyPowerOn(phyIo, fast, 4u, false).err == kPhyErrNone);
+        assert(phy3.regs[(kQmpDpSerdesOff + 0x060u) >> 2] == 0x92u && phy3.regs[(kQmpDpSerdesOff + 0x088u) >> 2] == 0x34u);
+        assert(phy3.regs[(kQmpDpPhyOff + kQmpDpPhyVcoDiv) >> 2] == 0u);
+        const uint8_t caps3[16] = {0x14u, 0x1Eu, 0xC4u, 0x81u};
+        MockSink direct{};
+        MmioOps directIo{&direct, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(directIo);
+        LinkTrainResult t = dpLinkTrain(directIo, phyIo, fast, 4u, caps3);
+        assert(t.rc == 0 && t.tps == 4u && direct.dpcd[0x100] == 0x1Eu && direct.dpcd[0x102] == 0u);
+        MockSink behind{};
+        MmioOps behindIo{&behind, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(behindIo);
+        behind.repeaters = 1u;
+        t = dpLinkTrain(behindIo, phyIo, fast, 4u, caps3, 1u);
+        assert(t.rc == 0 && t.tps == 4u && t.repeaters == 1u && !strcmp(behind.order, "1"));
+        MockSink slower{};
+        MmioOps slowerIo{&slower, sinkRd, sinkWr, auxDelay};
+        dpAuxInit(slowerIo);
+        assert(dpLinkTrain(slowerIo, phyIo, r, 4u, caps3).tps == 3u);
+        assert(dpLinkTrain(slowerIo, phyIo, fast, 4u, caps).rc == -22);     /* HBR2 sink */
+    }
 
     /* Controller never reports pattern ready -> -110 at CR stage */
     MockSink nr{}; nr.neverReady = true;
@@ -923,7 +953,7 @@ void testGenericModes()
     EdidSummary summary{};
     assert(parseEdidBlock0(edid, summary) && !strcmp(summary.mfg, "BOE") && summary.product == 0x0a52);
     assert(!isCysPanel(summary));
-    /* Both timings are seen, only 60 Hz can be carried: 1176 MHz x 24 bpp exceeds even HBR3 x4 */
+    /* Both timings are seen. 1176 MHz x 24 bpp exceeds even HBR3 x4; at 18 bpp it fits there, and nowhere else. */
     uint32_t seen = 0;
     bool fast = false;
     forEachEdidMode(edid, 256, [&](const VideoMode &m) {
@@ -931,7 +961,8 @@ void testGenericModes()
         if (modeMilliHz(m) > 119000u) {
             fast = true;
             assert(m.pclkKhz == 1176010u && m.hdisplay == 3840 && m.vdisplay == 2400 && m.htotal == 4000 && m.vtotal == 2450);
-            assert(!externalModeFits(m, 5400, 4) && !externalModeFits(m, 8100, 4));
+            assert(!externalModeFits(m, 5400, 4) && !externalModeFits(m, 8100, 2) && externalModeFits(m, 8100, 4));
+            assert(externalBpp(m.pclkKhz, 8100, 4) == 18u && externalMixerKhz(m) == 564485u);
         }
     });
     assert(seen == 2 && fast);
@@ -987,6 +1018,142 @@ void testGenericModes()
     bad.htotal = 4001; assert(!externalModeFits(bad, 5400, 4)); bad = none;
     bad.vdisplay = 2600; assert(!externalModeFits(bad, 5400, 4)); bad = none;
     bad.pclkKhz = 0; assert(!externalModeFits(bad, 5400, 4));
+}
+
+struct MockCc {
+    uint32_t regs[0x9000 / 4] = {};
+    bool ack = true;
+    uint32_t rcgStuck = 0;
+    uint32_t peak = 0;
+    char order[16] = {};
+};
+uint32_t ccRd(void *c, uint32_t off) { return static_cast<MockCc *>(c)->regs[off >> 2]; }
+void ccWr(void *c, uint32_t off, uint32_t v)
+{
+    using namespace x1e_typec_dp;
+    auto *m = static_cast<MockCc *>(c);
+    static uint32_t liveL, liveAlpha;       /* what the PLL runs at: L/alpha only count once latched */
+    static uint32_t liveCfg;
+    m->regs[off >> 2] = v;
+    if (off == 0u) {
+        const bool latch = (v & (1u << 14)) != 0u;
+        if (latch && m->ack) {
+            m->regs[0] |= 1u << 13;
+            liveL = m->regs[0x10 >> 2]; liveAlpha = m->regs[0x14 >> 2];
+            strcat(m->order, "P");
+        } else if (!latch) m->regs[0] &= ~(1u << 13);
+    }
+    if (off == kMdpRcg && (v & 1u) && !m->rcgStuck) {
+        m->regs[off >> 2] = v & ~1u;
+        liveCfg = m->regs[(kMdpRcg + 4u) >> 2];
+        strcat(m->order, "D");
+    }
+    if (liveL && liveCfg) {
+        MdpClock now{liveCfg, liveL, liveAlpha, 0x80000001u, 1u};
+        if (now.khz() > m->peak) m->peak = now.khz();
+    }
+}
+
+void testMdpClock()
+{
+    using namespace x1e_typec_dp;
+    const struct { uint32_t div, l, alpha, khz; const char *raise, *restore; } starts[] = {
+        {5u, 80u, 0x5000u, 514000u, "P", "P"},              /* 1542 / 3, one of the driver's table rates */
+        {7u, 78u, 0x2000u, 374400u + 600u, "PD", "DP"},    /* 1500 / 4 */
+        {3u, 52u, 0x1555u, 500799u, "DP", "PD"},            /* 1001.6 / 2: divider has to move first */
+    };
+    for (const auto &start : starts) {
+        MockCc cc{};
+        MmioOps io{&cc, ccRd, ccWr, auxDelay};
+        cc.regs[0] = 0x80000005u; cc.regs[1] = 1u;
+        ccWr(&cc, 0x10u, 0x44440000u | start.l);
+        ccWr(&cc, 0x14u, start.alpha);
+        ccWr(&cc, 0u, 0x80004005u);
+        ccWr(&cc, 0u, 0x80000005u);
+        ccWr(&cc, kMdpRcg + 4u, 0x100u | start.div);
+        ccWr(&cc, kMdpRcg, 1u);
+        const MdpClock before = readMdpClock(io);
+        assert(before.known() && before.khz() + 1000u > start.khz && before.khz() < start.khz + 1000u);
+        cc.order[0] = 0; cc.peak = 0;
+        MdpClock saved{};
+        bool changed = false;
+        assert(raiseMdpClock(io, saved, changed) && changed);
+        MdpClock now = readMdpClock(io);
+        assert(now.khz() == 575000u && now.cfg == 0x105u && (now.l >> 16) == 0x4444u && !(now.mode & (3u << 13)));
+        assert(cc.peak <= 575000u && !strcmp(cc.order, start.raise));
+        assert(raiseMdpClock(io, saved, changed) && !changed);              /* already there: nothing written */
+        cc.order[0] = 0;
+        assert(switchMdpClock(io, readMdpClock(io), saved));
+        now = readMdpClock(io);
+        assert(now.khz() == before.khz() && now.cfg == before.cfg && now.l == before.l && now.alpha == before.alpha);
+        assert(cc.peak <= 575000u && !strcmp(cc.order, start.restore));
+        cc.ack = false;                                                     /* PLL refuses: old values are back */
+        assert(!raiseMdpClock(io, saved, changed) && !changed);
+        now = readMdpClock(io);
+        assert(now.cfg == before.cfg && now.l == before.l && now.alpha == before.alpha);
+    }
+    MockCc cc{};
+    MmioOps io{&cc, ccRd, ccWr, auxDelay};
+    MdpClock saved{};
+    bool changed = false;
+    cc.regs[(kMdpRcg + 4u) >> 2] = 0x405u;                                  /* another source, PLL off: hands off */
+    const MockCc untouched = cc;
+    assert(!raiseMdpClock(io, saved, changed) && !changed && !memcmp(cc.regs, untouched.regs, sizeof(cc.regs)));
+}
+
+void testFastModes()
+{
+    using namespace x1e_typec_dp;
+    uint8_t edid[256];
+    boeEdid(edid);
+    VideoMode fast{}, slow{};
+    assert(externalWantsHbr3(edid, 256, 4) && !externalWantsHbr3(edid, 256, 2) && !externalWantsHbr3(edid, 128, 4));
+    assert(bestExternalMode(edid, 256, 8100, 4, 240, fast) && fast.pclkKhz == 1176010u && externalIsFast(fast));
+    assert(externalSlowTiming(fast, edid, 256, slow) && slow.pclkKhz == 588000u && !externalSlowTiming(slow, edid, 256, fast));
+    ExternalTimings menu{};
+    menu.build(fast, edid, 256, 8100, 4);
+    assert(menu.count == 2 && menu.hz(0) == 120 && menu.hz(1) == 60);
+    menu.build(fast, edid, 256, 0, 4);                                      /* rate switching off */
+    assert(menu.count == 1);
+    menu.build(slow, edid, 256, 5400, 4);
+    assert(menu.count == 1);
+
+    uint32_t m = 0, n = 0, mvid = 0, nvid = 0;
+    assert(rcgComputeMn(1350000u, fast.pclkKhz, m, n));
+    dpMvidNvid(8100u, m, n, mvid, nvid);
+    const uint64_t back = uint64_t(810000u) * mvid / nvid;                  /* link symbol clock x M/N */
+    assert(mvid < (1u << 24) && nvid < (1u << 24) && back + 20u > fast.pclkKhz && back < fast.pclkKhz + 20u);
+    assert(rcgComputeMn(1350000u, fast.pclkKhz / 2u, m, n));
+    const MsaRegs msa = dpMsaRegs(fast, 18u);
+    assert(msa.misc == 0x01u && dpMsaRegs(fast).misc == 0x21u);
+    TuParams a{}, b{};
+    assert(dpComputeTu(fast.pclkKhz, 18u, 4, 8100, a) && dpComputeTu(588000u, 24u, 4, 5400, b));
+    assert(a.validUpper == b.validUpper && a.validLower == b.validLower && a.tuSize == b.tuSize);
+    assert(externalBpp(slow.pclkKhz, 8100, 4) == 24u && externalBpp(slow.pclkKhz, 5400, 4) == 24u);
+
+    VideoMode relaxed = fast;
+    assert(relaxFastMode(relaxed) && relaxed.vtotal == 2420 && relaxed.htotal == fast.htotal);
+    assert((modeMilliHz(relaxed) + 500u) / 1000u == 120u && externalModeFits(relaxed, 8100, 4));
+    assert(externalMixerKhz(relaxed) < 558000u && !relaxFastMode(relaxed));
+    relaxed = slow;
+    assert(!relaxFastMode(relaxed) && relaxed.vtotal == slow.vtotal);
+
+    VideoMode heavy = fast;                                                 /* two mixers cannot pass this */
+    heavy.pclkKhz = 1200000u;
+    assert(!externalModeFits(heavy, 8100, 4));
+    assert(dpuExternalSourceFits(5120, 3200, 3840, 2400) && !dpuFastSourceFits(5120, 3200, 3840, 2400));
+    assert(dpuFastSourceFits(3840, 2400, 3840, 2400));
+
+    static uint32_t mdp[0x70000 / 4];
+    memset(mdp, 0, sizeof(mdp));
+    dpuExternalDither(mdp, true);
+    assert(mdp[0x6B0E0 / 4] == 1u && mdp[0x6C0E0 / 4] == 1u && mdp[0x6B0E8 / 4] == 0x5D7Fu && mdp[0x6C0F4 / 4] == 0xA280u);
+    uint32_t seen = 0;
+    for (uint32_t row = 0; row < 4; ++row)
+        for (uint32_t column = 0; column < 4; ++column) seen |= 1u << ((mdp[0x6B0E8 / 4 + row] >> (column * 4)) & 15u);
+    assert(seen == 0xFFFFu);                                                /* every threshold once */
+    dpuExternalDither(mdp, false);
+    assert(mdp[0x6B0E0 / 4] == 0u && mdp[0x6C0E0 / 4] == 0u);
 }
 
 void testPortArbitration()
@@ -1372,6 +1539,8 @@ int main()
     testFastMirror();
     testConnectorSelection();
     testGenericModes();
+    testFastModes();
+    testMdpClock();
     testPortArbitration();
     testGeniI2cMock();
     testClockAndGdscOffsets();

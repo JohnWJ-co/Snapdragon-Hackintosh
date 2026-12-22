@@ -498,6 +498,7 @@ static bool voteRpmhVideoRails(bool enable)
         IOLog("[x1e-vpu33] rpmh skip unvote: shared mxc/mmcx/MM1 rails kept alive for MDSS\n");
         return true;
     }
+    X1ERpmhLockGuard rpmhGuard;     /* TCS 1 is shared with the display, ADSP, CDSP and camera votes */
     MmioWin dbW{};
     if (!dbW.open(kCmdDbPhys, kCmdDbSize, kIOMapInhibitCache)) {
         snprintf(gVpu.detail, sizeof(gVpu.detail), "rpmh: cmd-db map failed");

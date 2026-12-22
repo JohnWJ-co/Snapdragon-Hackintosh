@@ -372,7 +372,8 @@ bool AppleParavirtGPU::start(IOService *provider)
     gX1EExternalIrq = gX1ESecondPort && irqs == 2u;
     uint32_t rates = 0;
     PE_parse_boot_argn("x1e-dpr", &rates, sizeof(rates));
-    gX1EExternalRates = gX1ESecondPort && rates == 1u;
+    gX1EExternalRates = gX1ESecondPort && rates >= 1u && rates <= 3u;
+    x1e_typec_dp::gDpFastMode = gX1ESecondPort && rates >= 2u && rates <= 3u ? static_cast<int>(rates - 1u) : 0;   // 2: HBR3, 3: HBR3 with a shorter blank
     gX1EExtend = gX1ESecondPort ? 1 : 0;
     setProperty("DisplayPortCount", gX1ESecondPort ? 2ULL : 1ULL, 32);
     registerService();
@@ -431,6 +432,7 @@ private:
     x1e_typec_dp::ExternalIdentity fExternalId{};   // from the sink's EDID; empty mfg = the original CYS panel
     void setExternalPanel(const x1e_typec_dp::Dp0State &link);
     x1e_typec_dp::ExternalTimings fExternalTimings{};
+    bool fExternalFast;
     IOReturn switchExternalRate(uint32_t hz);
     void setExternalTiming(const x1e_typec_dp::VideoMode &mode);
     bool createExternalHead(IOService *provider);
@@ -4452,6 +4454,24 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFL
             &gX1EExternalIrq, 0, x1eExtendSysctl, "I", "Use DP vsync for the external IOMFB (change while stopped)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_rates, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EExternalRates, 0, x1eExtendSysctl, "I", "Publish validated DP refresh rates (change while stopped)");
+static int x1eDpFastSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = __atomic_load_n(&x1e_typec_dp::gDpFastMode, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (!error && req->newptr != USER_ADDR_NULL) {
+        if (value < 0 || value > 2 || (value && !gX1ESecondPort)) return EINVAL;
+        if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE)) return EBUSY;
+        __atomic_store_n(&x1e_typec_dp::gDpFastMode, value, __ATOMIC_RELEASE);
+        if (auto *state = x1e_typec_dp::dp0State()) {
+            IOLockLock(state->lock);
+            state->fastFailed = false;
+            IOLockUnlock(state->lock);
+        }
+    }
+    return error;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_fast, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eDpFastSysctl, "I", "HBR3 external modes: 0=off, 1=EDID timing, 2=shorter blank (change while stopped)");
 static int x1eDpTouchSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     auto *shared = x1ePlatformShared();
@@ -4605,6 +4625,17 @@ static int x1eDpClocksSysctl(struct sysctl_oid *, void *, int, struct sysctl_req
             display.dLnk, display.dLnkIntf, display.dPix);
         if (count < 0 || static_cast<size_t>(count) >= sizeof(buffer) - used) break;
         used += static_cast<size_t>(count);
+    }
+    volatile uint8_t *dispcc = nullptr;
+    IOMemoryMap *displayClocks = (mmioRd32(gcc, kGccDispAhbCbcr) & kClkOffBit) ? nullptr :
+                                 mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+    if (displayClocks) {
+        KernMmioCtx context{dispcc};
+        const MdpClock mdp = readMdpClock(MmioOps{&context, kernRd32, kernWr32, kernDelayUs});
+        const int count = snprintf(buffer + used, sizeof(buffer) - used, "mdp=%u kHz cfg=%x l=%x alpha=%x mode=%x op=%x\n",
+                                   mdp.khz(), mdp.cfg, mdp.l, mdp.alpha, mdp.mode, mdp.opmode);
+        if (count > 0 && static_cast<size_t>(count) < sizeof(buffer) - used) used += static_cast<size_t>(count);
+        displayClocks->release();
     }
     mapping->release();
     return SYSCTL_OUT(req, buffer, used + 1u);
@@ -4870,6 +4901,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_extend);
     sysctl_register_oid(&sysctl__debug_x1e_dp_irq);
     sysctl_register_oid(&sysctl__debug_x1e_dp_rates);
+    sysctl_register_oid(&sysctl__debug_x1e_dp_fast);
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
     {
@@ -4989,6 +5021,36 @@ static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
     auto *display = static_cast<XnuDisplay *>(p0);
     if (display)
         display->runDpu90HzSwitchAsync(reinterpret_cast<uintptr_t>(p1) != 0);
+}
+
+bool x1e_typec_dp::raiseDisplayRails()
+{
+    using namespace x1e_vpu33;
+    X1ERpmhLockGuard guard;
+    MmioWin database{}, rsc{};
+    if (!database.open(kCmdDbPhys, kCmdDbSize, kIOMapInhibitCache)) return false;
+    auto *copy = static_cast<uint8_t *>(IOMalloc(kCmdDbSize));
+    if (!copy) { database.close(); return false; }
+    for (uint32_t at = 0; at < kCmdDbSize; at += 4u) {
+        const uint32_t word = database.rd32(at);
+        memcpy(copy + at, &word, 4u);
+    }
+    database.close();
+    static const char *const names[2] = {"mxc.lvl", "mmcx.lvl"};
+    uint32_t addresses[2] = {}, levels[2] = {};
+    bool found = true;
+    for (uint32_t index = 0; index < 2u; ++index) {
+        QcomRpmhResource rail{};
+        found = found && !qcom_cmd_db_find(copy, kCmdDbSize, names[index], &rail) &&
+                !qcom_rpmh_level_index(&rail, 0xFFFFFFFFu, &levels[index]);
+        addresses[index] = rail.address;
+    }
+    IOFree(copy, kCmdDbSize);
+    if (!found || !rsc.open(kAppsRscPhys, kAppsRscSize, kIOMapInhibitCache)) return false;
+    const bool done = sendRpmhActiveBatch(rsc, qcom_rsc_layout(rsc.rd32(0)), 1u, addresses, levels, 2u);
+    rsc.close();
+    IOLog("X1EDp: display rails mxc=%u mmcx=%u done=%d\n", levels[0], levels[1], done ? 1 : 0);
+    return done;
 }
 
 #include "X1EExternalDisplay.h"
@@ -9386,7 +9448,9 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         const uint64_t w = ioSurfaceWidth(surface);
         const uint64_t h = ioSurfaceHeight(surface);
         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
-        const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height))
+        const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)) &&
+                                        (!__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) ||
+                                         x1e_typec_dp::dpuFastSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)))
                                       : (w == fVideo.v_width && h == fVideo.v_height);
         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
             fDpuLastFbW = static_cast<uint32_t>(w);
@@ -9700,9 +9764,11 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         IOSleep(40);
         if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
         dpuMirrorDetach(fDpuMdp, st->activeOptions, hw);
+        if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, false);
         if (fDpuCtlLock) IOLockUnlock(fDpuCtlLock);
         st->pipeActive = st->streamReady = st->desktopPrepared = false;
         st->activeOptions = 0u;
+        restoreMdpClockLocked(st);
     };
     if (cmd == 15) {
         snapshot(on);
@@ -9736,6 +9802,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             if (opts & kMirOptEarlySend) dp0WriteStateCtrl(hw, kDpStateSendVideo);
             fDpuMdp[kMdpIntrClear / 4u] = hw.underrun;
             if (fDpuCtlLock) IOLockLock(fDpuCtlLock);
+            if (st->linkMbps == 8100u) dpuExternalDither(fDpuMdp, st->bpp == 18u);
             dpuMirrorEnable(fDpuMdp, (opts & kMirOptNoVbif) ? nullptr : vbif, st->mode, opts, rep, hw);
             __asm__ volatile("dsb sy" ::: "memory");
             if (!(opts & kMirOptBorderOnly)) {
@@ -9781,6 +9848,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             snapshot(true);
             IOLog("XnuDisplay: DP0 %s\n", st->status);
             if (!valid) {
+                if (externalIsFast(st->mode)) st->failFast();
                 detach();
                 rc = EIO;
             } else if (extend) {
@@ -10644,7 +10712,7 @@ bool XnuDisplay::createDisplayAttributes()
               appendString(transport, "Downstream", fPanel ? "DisplayPort" : "Other")))
             break;
         if (!(appendNumber(sourceLimits, "MaxSrcBufferWidth", 16384) && appendNumber(sourceLimits, "MaxSrcBufferHeight", 16384) &&
-              appendNumber(sourceLimits, "MaxSrcRectWidth", sink ? x1e_typec_dp::kExternalMaxSrcWidth : 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
+              appendNumber(sourceLimits, "MaxSrcRectWidth", sink ? (fExternalFast ? width : x1e_typec_dp::kExternalMaxSrcWidth) : 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
             break;
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))

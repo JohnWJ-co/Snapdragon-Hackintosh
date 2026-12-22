@@ -148,6 +148,7 @@ void XnuDisplay::setExternalTiming(const x1e_typec_dp::VideoMode &mode)
     fDpuVTotal = mode.vtotal;
     fDpuVStart = mode.vtotal - mode.vdisplay;
     fDpuMilliHz = x1e_typec_dp::modeMilliHz(mode);
+    __atomic_store_n(&fExternalFast, x1e_typec_dp::externalIsFast(mode), __ATOMIC_RELEASE);
     fRefreshHz = (fDpuMilliHz + 500u) / 1000u;
     fDpuPll = true;
     fVBLDue = fPrevVblTs = fLastVSyncStamp = 0;
@@ -164,7 +165,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
         !__atomic_load_n(&gX1EExternalRates, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
     if (!IOLockTryLock(link->lock)) return kIOReturnBusy;
     auto connected = [&]() {
-        return link->pipeActive && link->linkTrained && link->linkMbps == 5400u && link->linkLanes == 4u &&
+        return link->pipeActive && link->linkTrained && (link->linkMbps == 5400u || link->linkMbps == 8100u) && link->linkLanes == 4u &&
                link->activeOptions == (kDesktopOptions | kMirOptDualFetch) &&
                gX1EDpConnectors.candidate() == link->portIndex &&
                gX1EDpConnectors.changes() == link->generation &&
@@ -206,6 +207,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
             dp0PrepDpuSourceLocked(link, clock, sizeof(clock), link->activeOptions) || !connected()) return false;
         dp0WriteStateCtrl(hardware, kDpStateSendVideo);
         IOLockLock(fDpuCtlLock);
+        if (link->linkMbps == 8100u) dpuExternalDither(fDpuMdp, link->bpp == 18u);
         dpuRetiming(fDpuMdp, link->mode, hardware);
         __asm__ volatile("dsb sy" ::: "memory");
         IOLockUnlock(fDpuCtlLock);
@@ -227,8 +229,8 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
                            fDpuMdp[(fDpuIntfOff + kIntfTimingEn) / 4u] && !(fDpuCb[0x58u / 4u] & kDpuSmmuFaultMask) &&
                            validFrameSample(frames, elapsed, target) && connected();
         snprintf(link->status, sizeof(link->status),
-                 "extend %s port=%u intf=%u hz=%u pclk=%u frames=%u elapsedUs=%llu under=%u flush=%x pixels=%u %s %s",
-                 valid ? "on" : "failed", link->portIndex, hardware.intf, target, link->mode.pclkKhz,
+                 "extend %s port=%u intf=%u hz=%u bpp=%u pclk=%u frames=%u elapsedUs=%llu under=%u flush=%x pixels=%u %s %s",
+                 valid ? "on" : "failed", link->portIndex, hardware.intf, target, link->bpp, link->mode.pclkKhz,
                  frames, (unsigned long long)(elapsed / 1000u), underrun, flush, pixels, health, clock);
         IOLog("X1EExternal: %s\n", link->status);
         return valid;
@@ -275,6 +277,8 @@ bool XnuDisplay::flipExternalLocked(uint32_t iova, uint32_t stride, uint32_t fmt
     if (!__atomic_load_n(&fExternalOnline, __ATOMIC_ACQUIRE) || !options || (options & kRetiming) || !fPanel->fDpuSmmuReady)
         return false;
     if (!(options & kIndependentFetch) || width != fExternalWidth || height != fExternalHeight) {
+        if (__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) &&
+            !dpuFastSourceFits(width, height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height))) return false;
         if (!dpuExternalGeometry(fDpuMdp, options, width, height, uint32_t(fVideo.v_width),
                                  uint32_t(fVideo.v_height))) return false;
         fExternalWidth = width;

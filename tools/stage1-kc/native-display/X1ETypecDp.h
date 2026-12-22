@@ -727,6 +727,10 @@ static const RegVal kQmpV6N4DpSerdesHbr2[] = {
     {0x03C,0x01},{0x088,0x46},{0x120,0x08},{0x098,0x05},{0x080,0x0F},{0x084,0x0E},{0x058,0x97},
     {0x05C,0x10},{0x0C0,0x01},{0x0C4,0x00},{0x0CC,0x6B},{0x0D0,0x02},{0x060,0x18},{0x064,0x02},
 };
+static const RegVal kQmpV6N4DpSerdesHbr3[] = {
+    {0x03C,0x00},{0x088,0x34},{0x120,0x08},{0x098,0x0B},{0x080,0x17},{0x084,0x15},{0x058,0x71},
+    {0x05C,0x0C},{0x0C0,0x01},{0x0C4,0x00},{0x0CC,0x6B},{0x0D0,0x02},{0x060,0x92},{0x064,0x01},
+};
 static const RegVal kQmpV6N4DpTx[] = {
     {0x0B0,0x40},{0x020,0x00},{0x0E4,0xFF},{0x008,0x0F},{0x01C,0x03},
     {0x0AC,0x0F},{0x054,0x00},{0x030,0x11},{0x034,0x11},{0x0D8,0x01},
@@ -749,7 +753,7 @@ static constexpr uint32_t kPhyErrNone = 0, kPhyErrCReady = 1, kPhyErrCmn = 2, kP
                           kPhyErrStatus1 = 4, kPhyErrFinal = 5, kPhyErrRate = 6;
 
 struct DpRate {
-    uint16_t mbps;      /* per lane: 1620 / 2700 / 5400 */
+    uint16_t mbps;      /* per lane: 1620 / 2700 / 5400 / 8100 */
     uint8_t  bwCode;    /* DPCD 0x100 */
     uint8_t  vcoDiv;    /* DP_PHY VCO_DIV */
     uint32_t linkKhz;   /* PHY link clock = mbps * 100 kHz */
@@ -762,6 +766,7 @@ static inline bool dpRateFor(uint16_t mbps, DpRate &out)
     case 1620: out = {1620, 0x06, 1, 162000, 810000}; return true;
     case 2700: out = {2700, 0x0A, 1, 270000, 1350000}; return true;
     case 5400: out = {5400, 0x14, 2, 540000, 1350000}; return true;
+    case 8100: out = {8100, 0x1E, 0, 810000, 1350000}; return true;
     default: return false;
     }
 }
@@ -815,6 +820,7 @@ static inline PhyBringUp qmpDpPhyPowerOn(const MmioOps &io, const DpRate &r, uin
     if (r.mbps == 1620) phyWriteTbl(io, S, kQmpV6N4DpSerdesRbr, 14);
     else if (r.mbps == 2700) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr, 14);
     else if (r.mbps == 5400) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr2, 14);
+    else if (r.mbps == 8100) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr3, 14);
     else { res.err = kPhyErrRate; return res; }
     phyWriteTbl(io, kQmpTxaOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
     phyWriteTbl(io, kQmpTxbOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
@@ -892,6 +898,97 @@ static inline bool rcgComputeMn(uint32_t parentKhz, uint32_t targetKhz, uint32_t
     if (q1 == 0u || p1 == 0u) return false;
     m = static_cast<uint32_t>(p1); n = static_cast<uint32_t>(q1);
     return true;
+}
+
+/* ---- MDP clock: DISP_CC PLL0 (Lucid OLE) through the mdss_mdp RCG ---- */
+static constexpr uint32_t kMdpRcg = 0x80DCu;            /* CMD, CFG at +4 */
+static constexpr uint32_t kMdpDivThree = 5u;            /* half-integer divider: rate = PLL * 2 / (field + 1) */
+static constexpr uint32_t kMdpTopL = 89u, kMdpTopAlpha = 0xD800u;   /* 1725 MHz, / 3 = 575 MHz */
+
+struct MdpClock {
+    uint32_t cfg = 0, l = 0, alpha = 0, mode = 0, opmode = 0;
+
+    uint32_t div() const { return cfg & 0x1Fu; }
+    uint32_t pllKhz() const { return 19200u * (l & 0xFFFFu) + static_cast<uint32_t>((uint64_t(19200u) * (alpha & 0xFFFFu)) >> 16); }
+    /* Running from a locked PLL0 without M/N: the only state this driver changes. */
+    bool known() const {
+        return ((cfg >> 8) & 7u) == 1u && !((cfg >> 12) & 3u) && (mode & (1u << 31)) && (mode & 1u) && (opmode & 1u) &&
+               (l & 0xFFFFu) >= 8u && (l & 0xFFFFu) <= 120u;
+    }
+    uint32_t khz() const { return known() ? (div() ? pllKhz() * 2u / (div() + 1u) : pllKhz()) : 0u; }
+};
+
+static inline MdpClock readMdpClock(const MmioOps &cc)
+{
+    MdpClock c{};
+    c.cfg = cc.rd32(cc.ctx, kMdpRcg + 4u);
+    c.mode = cc.rd32(cc.ctx, 0x00u);
+    c.opmode = cc.rd32(cc.ctx, 0x04u);
+    c.l = cc.rd32(cc.ctx, 0x10u);
+    c.alpha = cc.rd32(cc.ctx, 0x14u);
+    return c;
+}
+
+static inline bool writeMdpDivider(const MmioOps &cc, uint32_t cfg)
+{
+    cc.wr32(cc.ctx, kMdpRcg + 4u, cfg);
+    cc.wr32(cc.ctx, kMdpRcg, cc.rd32(cc.ctx, kMdpRcg) | 1u);
+    for (uint32_t i = 0; i < 200u; ++i) {
+        if (!(cc.rd32(cc.ctx, kMdpRcg) & 1u)) return true;
+        cc.delayUs(cc.ctx, 10u);
+    }
+    return false;
+}
+
+/* New L/alpha on the running PLL: latch them in, wait for the acknowledge, then for the lock. */
+static inline bool writeMdpPll(const MmioOps &cc, uint32_t l, uint32_t alpha)
+{
+    constexpr uint32_t kLatch = 1u << 14, kLatchAck = 1u << 13, kLock = 1u << 31;
+    cc.wr32(cc.ctx, 0x10u, (cc.rd32(cc.ctx, 0x10u) & 0xFFFF0000u) | (l & 0xFFFFu));
+    cc.wr32(cc.ctx, 0x14u, alpha & 0xFFFFu);
+    cc.wr32(cc.ctx, 0x00u, cc.rd32(cc.ctx, 0x00u) | kLatch);
+    bool acked = false;
+    for (uint32_t i = 0; i < 20u && !acked; ++i) {
+        cc.delayUs(cc.ctx, 1u);
+        acked = (cc.rd32(cc.ctx, 0x00u) & kLatchAck) != 0u;
+    }
+    cc.wr32(cc.ctx, 0x00u, cc.rd32(cc.ctx, 0x00u) & ~kLatch);
+    for (uint32_t i = 0; i < 100u; ++i) {
+        cc.delayUs(cc.ctx, 10u);
+        if (cc.rd32(cc.ctx, 0x00u) & kLock) return acked;
+    }
+    return false;
+}
+
+/* The internal panel scans out of the same clock, so the divider moves first when it grows and last when it
+ * shrinks: the MDP never runs above the higher of the two rates. */
+static inline bool switchMdpClock(const MmioOps &cc, const MdpClock &from, const MdpClock &to)
+{
+    const bool dividerFirst = to.div() > from.div();
+    if (dividerFirst && !writeMdpDivider(cc, to.cfg)) return false;
+    if (!writeMdpPll(cc, to.l, to.alpha)) return false;
+    return dividerFirst || to.div() == from.div() || writeMdpDivider(cc, to.cfg);
+}
+
+/* Raises the MDP clock to its 575 MHz maximum. The rail has to be up already. saved is filled only when something changed. */
+static inline bool raiseMdpClock(const MmioOps &cc, MdpClock &saved, bool &changed)
+{
+    changed = false;
+    const MdpClock now = readMdpClock(cc);
+    if (!now.known()) return false;
+    if (now.khz() >= 574000u) return true;
+    MdpClock top = now;
+    top.cfg = (now.cfg & ~0x1Fu) | kMdpDivThree;
+    top.l = kMdpTopL;
+    top.alpha = kMdpTopAlpha;
+    if (now.div() < kMdpDivThree && now.pllKhz() / 3u < 200000u) return false;  /* would starve the internal panel */
+    saved = now;
+    changed = true;
+    if (switchMdpClock(cc, now, top)) return true;
+    (void)writeMdpPll(cc, now.l, now.alpha);
+    (void)writeMdpDivider(cc, now.cfg);
+    changed = false;
+    return false;
 }
 
 struct LinkTrainResult {
@@ -1058,8 +1155,8 @@ static inline int dpReadLaneStatus(const MmioOps &dp, const TrainSegment &seg, u
     return 0;
 }
 
-/* Clock recovery (TPS1), then equalisation (TPS3, else TPS2) on one segment. */
-static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, const DpRate &r, uint8_t lanes, bool tps3,
+/* Clock recovery (TPS1), then equalisation (TPS4, TPS3 or TPS2) on one segment. */
+static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, const DpRate &r, uint8_t lanes, uint8_t tps,
                                      const TrainSegment &seg, LinkTrainResult &res)
 {
     res.rc = -1;
@@ -1090,9 +1187,10 @@ static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, cons
     if (!crOk) { if (res.rc == -1) res.rc = -71; return; }
 
     res.stage = 2;
-    res.tps = tps3 ? 3u : 2u;
-    const uint32_t stBit = tps3 ? 0x4u : 0x2u;
-    const uint8_t pat = static_cast<uint8_t>((tps3 ? 0x03u : 0x02u) | 0x20u);
+    res.tps = tps;
+    const uint32_t stBit = 1u << (tps - 1u);
+    /* TPS4 is the only pattern sent scrambled, and its DPCD code is 7 */
+    const uint8_t pat = tps == 4u ? 0x07u : static_cast<uint8_t>(tps | 0x20u);
     if (!dpSetPatternState(dp, stBit, &res.readyFail)) { res.rc = -110; return; }
     if (!apply(pat, v, p, true)) { res.rc = -5; return; }
     bool eqOk = false;
@@ -1124,7 +1222,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
     LinkTrainResult res{};
     res.repeaters = repeaters;
     const bool enh  = (caps[0] >= 0x11u) && (caps[2] & 0x80u);
-    const bool tps3 = (caps[2] & 0x40u) != 0u;
+    const uint8_t tps = (r.mbps == 8100u && (caps[3] & 0x80u)) ? 4u : (caps[2] & 0x40u) ? 3u : 2u;
     const bool ssc  = (caps[3] & 0x01u) != 0u;
 
     /* Controller: mainlink reset/enable, config, identity lane map */
@@ -1147,7 +1245,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
         uint8_t interval = 0u;
         (void)dpcdR(dp, lttprBase(n) + 0x10u, &interval, 1u);
         const TrainSegment seg{n, n == repeaters, 100u, dpTrainInterval(interval, 400u)};
-        dpTrainOneSegment(dp, phy, r, lanes, tps3, seg, res);
+        dpTrainOneSegment(dp, phy, r, lanes, tps, seg, res);
         uint8_t off = 0u;
         if (!dpcdW(dp, seg.pattern(), &off, 1u) && !res.rc) res.rc = -5;
         if (res.rc != 0) return res;
@@ -1156,7 +1254,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
     /* From DPCD 1.4 on the sink's interval only covers equalisation; clock recovery is read after 100 us. */
     const TrainSegment sink{0u, repeaters == 0u, caps[0] < 0x14u ? dpTrainInterval(caps[14], 100u) : 100u,
                             dpTrainInterval(caps[14], 400u)};
-    dpTrainOneSegment(dp, phy, r, lanes, tps3, sink, res);
+    dpTrainOneSegment(dp, phy, r, lanes, tps, sink, res);
     return res;
 }
 
@@ -1291,6 +1389,8 @@ static inline uint32_t modeMilliHz(const VideoMode &mode)
     return total ? (uint64_t(mode.pclkKhz) * 1000000u + total / 2u) / total : 0u;
 }
 
+static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow);
+
 struct ExternalTimings {
     VideoMode modes[3]{};
     uint32_t count = 0;
@@ -1301,6 +1401,7 @@ struct ExternalTimings {
     {
         count = 1;
         modes[0] = active;
+        if (mbps == 8100u && lanes == 4u && externalSlowTiming(active, edid, length, modes[1])) count = 2;
         if (mbps != 5400u || lanes != 4u || !edid || length < 128u) return;
         EdidSummary summary{};
         VideoMode normal{}, fast{}, highest{};
@@ -1330,7 +1431,7 @@ static inline bool validFrameSample(uint32_t frames, uint64_t elapsedNs, uint32_
 
 struct MsaRegs { uint32_t total, start, syncPol, active, misc; };
 
-static inline MsaRegs dpMsaRegs(const VideoMode &m)
+static inline MsaRegs dpMsaRegs(const VideoMode &m, uint32_t bpp = 24u)
 {
     MsaRegs r{};
     r.total   = (uint32_t(m.vtotal) << 16) | m.htotal;
@@ -1338,7 +1439,7 @@ static inline MsaRegs dpMsaRegs(const VideoMode &m)
     r.syncPol = (uint32_t(m.vsyncEnd - m.vsyncStart) << 16) | uint32_t(m.hsyncEnd - m.hsyncStart) |
                 (m.hNeg ? (1u << 15) : 0u) | (m.vNeg ? (1u << 31) : 0u);
     r.active  = (uint32_t(m.vdisplay) << 16) | m.hdisplay;
-    r.misc    = 0x21u; /* MISC0: synchronous clock, RGB, 8 bpc */
+    r.misc    = bpp == 18u ? 0x01u : 0x21u; /* MISC0: synchronous clock, RGB, 6 or 8 bpc */
     return r;
 }
 
@@ -1355,6 +1456,7 @@ static inline void dpMvidNvid(uint16_t rateMbps, uint32_t m, uint32_t n, uint32_
         nvid *= k;
     }
     if (rateMbps == 5400u) nvid *= 2u;
+    if (rateMbps == 8100u) nvid *= 3u;
 }
 
 struct TuParams {
@@ -1421,19 +1523,52 @@ static constexpr uint32_t kExternalMaxSrcWidth  = 5120u;
 static constexpr uint32_t kExternalMaxSrcHeight = 3200u;
 static constexpr uint32_t kTrainPclkKhz         = 148500u;
 
+/* HBR3 only: each of the two mixers has to pass half a line within one line time, and the MDP clock tops out at
+ * 575 MHz. 3840x2400@120 with reduced blanking needs 564.5 MHz of it. */
+static constexpr uint32_t kMdpMaxKhz            = 575000u;
+static constexpr uint32_t kExternalMaxMixerKhz  = 570000u;
+static constexpr uint32_t kExternalFastPclkKhz  = 1350000u;     /* half of it on the wide bus: 675 MHz */
+
+static inline uint32_t externalMixerKhz(const VideoMode &m)
+{
+    return m.htotal ? static_cast<uint32_t>((uint64_t(m.pclkKhz) * (m.hdisplay / 2u) + m.htotal - 1u) / m.htotal) : ~0u;
+}
+
+static inline bool externalIsFast(const VideoMode &m) { return m.pclkKhz > kExternalMaxPclkKhz; }
+
+/* Bits per pixel this link can carry: 8 bpc, or 6 bpc (which every sink must accept) for fast modes on HBR3. 0 = neither. */
+static inline uint32_t externalBpp(uint32_t pclkKhz, uint32_t mbps, uint32_t lanes)
+{
+    TuParams tu{};
+    if (mbps != 8100u) return dpComputeTu(pclkKhz, 24u, lanes, mbps, tu) ? 24u : 0u;
+    if (dpComputeTu(pclkKhz, 24u, lanes, mbps, tu) && tu.ratioPpm <= 985000u) return 24u;
+    return dpComputeTu(pclkKhz, 18u, lanes, mbps, tu) && tu.ratioPpm <= 985000u ? 18u : 0u;
+}
+
+/* Same picture and rate with a 20 line vertical blank: about 1% less for the mixers. Not a timing the sink advertised. */
+static inline bool relaxFastMode(VideoMode &m)
+{
+    const uint32_t milliHz = modeMilliHz(m), lines = m.vdisplay + 20u;
+    const uint32_t front = m.vsyncStart - m.vdisplay, sync = m.vsyncEnd - m.vsyncStart;
+    if (!externalIsFast(m) || lines >= m.vtotal || front + sync >= 20u) return false;
+    m.vtotal = static_cast<uint16_t>(lines);
+    m.pclkKhz = static_cast<uint32_t>((uint64_t(milliHz) * m.htotal * lines + 500000u) / 1000000u);
+    return true;
+}
+
 static inline bool isCysPanel(const EdidSummary &e) { return e.product == 0xbc5au && !strcmp(e.mfg, "CYS"); }
 
 static inline bool externalModeFits(const VideoMode &m, uint32_t mbps, uint32_t lanes)
 {
-    TuParams tu{};
-    if (!m.pclkKhz || m.pclkKhz > kExternalMaxPclkKhz || m.hdisplay < 640u || m.hdisplay > kExternalMaxWidth ||
+    if (!m.pclkKhz || m.pclkKhz > (mbps == 8100u ? kExternalFastPclkKhz : kExternalMaxPclkKhz) || m.hdisplay < 640u || m.hdisplay > kExternalMaxWidth ||
         m.vdisplay < 480u || m.vdisplay > kExternalMaxHeight) return false;
     if (m.hsyncStart < m.hdisplay || m.hsyncEnd <= m.hsyncStart || m.htotal < m.hsyncEnd || m.htotal <= m.hdisplay ||
         m.vsyncStart < m.vdisplay || m.vsyncEnd <= m.vsyncStart || m.vtotal < m.vsyncEnd || m.vtotal <= m.vdisplay)
         return false;
     /* The wide bus carries two pixels per clock, and the image is split between two mixers. */
     if ((m.hdisplay & 3u) || ((m.hsyncStart | m.hsyncEnd | m.htotal) & 1u)) return false;
-    return dpComputeTu(m.pclkKhz, 24u, lanes, mbps, tu);
+    if (externalIsFast(m) && externalMixerKhz(m) > kExternalMaxMixerKhz) return false;
+    return externalBpp(m.pclkKhz, mbps, lanes) != 0u;
 }
 
 static inline bool edidBlockSumOk(const uint8_t *block)
@@ -1542,6 +1677,26 @@ static inline bool bestExternalMode(const uint8_t *edid, uint32_t length, uint32
         if (score > best) { best = score; out = m; }
     });
     return best != 0;
+}
+
+/* True when HBR3 opens a mode that HBR2 on the same lanes cannot carry. */
+static inline bool externalWantsHbr3(const uint8_t *edid, uint32_t length, uint32_t lanes)
+{
+    EdidSummary summary{};
+    VideoMode now{}, fast{};
+    if (!edid || length < 128u || lanes != 4u || !parseEdidBlock0(edid, summary) || isCysPanel(summary)) return false;
+    return bestExternalMode(edid, length, 8100u, lanes, 240u, fast) && externalIsFast(fast) &&
+           (!bestExternalMode(edid, length, 5400u, lanes, 240u, now) ||
+            uint64_t(fast.hdisplay) * fast.vdisplay >= uint64_t(now.hdisplay) * now.vdisplay);
+}
+
+/* The second refresh rate to publish next to a fast mode: same picture, at most 60 Hz. dpuRetiming only changes
+ * vertical timings, polarity and the pixel clock, so the horizontal ones have to match. */
+static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow)
+{
+    return externalIsFast(fast) && bestExternalMode(edid, length, 8100u, 4u, 60u, slow) && !externalIsFast(slow) &&
+           slow.hdisplay == fast.hdisplay && slow.vdisplay == fast.vdisplay && slow.htotal == fast.htotal &&
+           slow.hsyncStart == fast.hsyncStart && slow.hsyncEnd == fast.hsyncEnd;
 }
 
 struct ExternalIdentity {
@@ -1890,6 +2045,12 @@ static inline bool dpuExternalSourceFits(uint64_t width, uint64_t height, uint32
            width <= 2ull * targetWidth && height <= 2ull * targetHeight;
 }
 
+/* The dual fetch has no headroom left to scale down while a fast mode is on. */
+static inline bool dpuFastSourceFits(uint64_t width, uint64_t height, uint32_t targetWidth, uint32_t targetHeight)
+{
+    return width <= targetWidth && height <= targetHeight;
+}
+
 static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height,
                                        uint32_t targetWidth, uint32_t targetHeight)
 {
@@ -1959,6 +2120,22 @@ static inline void dpuMirrorCursor(volatile uint32_t *mdp, uint32_t opts)
             outer[(0x108u + channel * 0x10u) / 4u] = size;
     }
     dpuExternalCursorLayer(mdp, opts, show);
+}
+
+/* 4x4 ordered dither in PINGPONG_2/3, only for 6 bpc output. Register layout and matrix as in the sc7280+ pingpong. */
+static constexpr uint32_t kMdpPp2 = 0x6B000u, kMdpPp3 = 0x6C000u, kPpDither = 0xE0u;
+
+static inline void dpuExternalDither(volatile uint32_t *mdp, bool sixBit, bool split = true)
+{
+    static constexpr uint32_t kMatrix[4] = {0x5D7Fu, 0x91B3u, 0x6E4Cu, 0xA280u};
+    for (uint32_t side = 0; side <= static_cast<uint32_t>(split); ++side) {
+        volatile uint32_t *dither = mdp + ((side ? kMdpPp3 : kMdpPp2) + kPpDither) / 4u;
+        if (sixBit) {
+            dither[1] = 0u;                                     /* 6 bits on all components */
+            for (uint32_t row = 0; row < 4u; ++row) dither[2u + row] = kMatrix[row];
+        }
+        dither[0] = sixBit ? 1u : 0u;
+    }
 }
 
 /* Programs the external mirror and starts the selected timing engine.
@@ -2342,7 +2519,19 @@ struct Dp0State {
     uint16_t linkMbps = 0;
     uint8_t  linkLanes = 0;
     uint32_t pixM = 0, pixN = 0;
+    /* HBR3 modes: a sink that failed one stays on HBR2 until it is plugged in again */
+    uint32_t bpp = 24u;
+    bool     fastFailed = false, mdpRaised = false;
+    uint32_t fastFailedGeneration = 0;
+    MdpClock mdpSaved{};
+
+    bool fastAllowed() const { return !fastFailed || fastFailedGeneration != generation; }
+    void failFast() { fastFailed = true; fastFailedGeneration = generation; }
 };
+
+/* 0 = HBR2 only (default), 1 = HBR3 and 6 bpc for modes HBR2 cannot carry, 2 = the same with a shorter vertical blank */
+static int gDpFastMode = 0;
+bool raiseDisplayRails();       /* MMCX/MXC to the top corner over RPMh; never lowered again, as for the video engine */
 
 static Dp0State *gDp0State = nullptr;
 
@@ -2479,6 +2668,20 @@ static inline bool ensureGdscOn(volatile uint8_t *ccBase, uint32_t gdscrOff, uin
     }
     if (outVal) *outVal = mmioRd32(ccBase, gdscrOff);
     return false;
+}
+
+static inline void restoreMdpClockLocked(Dp0State *st)
+{
+    if (!st->mdpRaised) return;
+    volatile uint8_t *dispcc = nullptr;
+    IOMemoryMap *map = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+    if (!map) return;
+    KernMmioCtx ctx{dispcc};
+    MmioOps cc{&ctx, kernRd32, kernWr32, kernDelayUs};
+    const bool ok = switchMdpClock(cc, readMdpClock(cc), st->mdpSaved);
+    IOLog("X1EDp%u: mdp clock restored to %u kHz ok=%d\n", st->portIndex, readMdpClock(cc).khz(), ok ? 1 : 0);
+    if (ok) st->mdpRaised = false;
+    map->release();
 }
 
 static inline void qmpPhy0InitDpAux(volatile uint8_t *phyBase)
@@ -3053,22 +3256,31 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
         return EIO;
     }
 
+    const bool askFast = wantMbps == 5400u && __atomic_load_n(&gDpFastMode, __ATOMIC_ACQUIRE) && st->fastAllowed();
+    if (askFast && (caps[14] & 0x80u)) {
+        uint8_t extended[16] = {};
+        if (!dpAuxTransfer(dio, kAuxNativeRd, 0x2200u, extended, 16u, false) && validSinkCaps(extended) &&
+            extended[0] >= caps[0]) memcpy(caps, extended, sizeof(caps));
+    }
     const uint8_t sinkMaxBw = (rep.count && rep.raw[1] && rep.raw[1] < caps[1]) ? rep.raw[1] : caps[1];
     uint16_t mbps = wantMbps;
     if (sinkMaxBw < 0x14u && mbps > 2700u) mbps = 2700u;
     if (sinkMaxBw < 0x0Au && mbps > 1620u) mbps = 1620u;
-    DpRate r{};
-    (void)dpRateFor(mbps, r);
     const uint8_t pinLanes = (p0.pinAssign == 4u || p0.pinAssign == 6u) ? 2u : 4u;
     uint8_t lanes = caps[2] & 0x1Fu;
     if (lanes == 0u || lanes > pinLanes) lanes = pinLanes;
     if (rep.count && (rep.raw[4] & 0x1Fu) && lanes > (rep.raw[4] & 0x1Fu)) lanes = rep.raw[4] & 0x1Fu;
     if (lanes == 3u) lanes = 2u;
+    if (askFast && sinkMaxBw >= 0x1Eu && lanes == 4u && (caps[3] & 0x80u) &&
+        externalWantsHbr3(st->edid, st->edidLen, lanes) && raiseDisplayRails()) mbps = 8100u;
+    DpRate r{};
+    (void)dpRateFor(mbps, r);
     const bool flipped = (p0.orientation == 1u);
 
     const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped);
     if (pb.err != kPhyErrNone) {
         unmapAll();
+        if (mbps == 8100u) st->failFast();
         snprintf(st->status, sizeof(st->status),
                  "lt %u.%ux%u phy_err=%u cReady=0x%x cmn=0x%x dpSt=0x%x pwrRc=%d capRc=%d",
                  r.mbps / 1000u, (r.mbps % 1000u) / 100u, lanes, pb.err, pb.cReady, pb.cmn, pb.status,
@@ -3121,6 +3333,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     unmapAll();
     st->streamReady = false;
     st->linkTrained = (lt.rc == 0) && pixRcgOk && ((cPix & kClkOffBit) == 0u);
+    if (!st->linkTrained && r.mbps == 8100u) st->failFast();
     st->linkMbps = r.mbps;
     st->linkLanes = lanes;
     st->pixM = m;
@@ -3157,8 +3370,9 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
     if (enable && desktop && !isCysPanel(st->edidSum)) {
         /* 144 = fastest mode, 120 = capped, 0 = the safe 60 Hz class */
         const uint32_t cap = hz >= 144u ? 240u : hz ? hz : 60u;
-        if (!bestExternalMode(st->edid, st->edidLen, st->linkMbps, st->linkLanes, cap, vm) ||
-            !dpRateFor(st->linkMbps, rate) ||
+        const bool found = bestExternalMode(st->edid, st->edidLen, st->linkMbps, st->linkLanes, cap, vm);
+        if (found && __atomic_load_n(&gDpFastMode, __ATOMIC_ACQUIRE) == 2) (void)relaxFastMode(vm);
+        if (!found || !dpRateFor(st->linkMbps, rate) ||
             !rcgComputeMn(rate.vcoDivKhz, vm.pclkKhz, pixelNumerator, pixelDenominator)) {
             snprintf(st->status, sizeof(st->status), "desktop err=no_mode_for_link %ux%u cap=%uHz preferred=%ux%u pclk=%u",
                      st->linkMbps, st->linkLanes, cap, st->edidSum.hActive, st->edidSum.vActive, st->edidSum.pixelClkKhz);
@@ -3190,6 +3404,24 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
     }
     const uint32_t cPix = mmioRd32(dispcc, hw.pixelCbcr);
     const uint32_t cLink = mmioRd32(dispcc, hw.linkCbcr);
+    KernMmioCtx clockCtx{dispcc};
+    MmioOps clockIo{&clockCtx, kernRd32, kernWr32, kernDelayUs};
+    if (enable && desktop && externalIsFast(vm)) {
+        MdpClock before{};
+        bool changed = false;
+        const bool raised = raiseMdpClock(clockIo, before, changed);
+        if (changed) { st->mdpSaved = before; st->mdpRaised = true; }
+        if (!raised) {
+            const MdpClock now = readMdpClock(clockIo);
+            mDisp->release();
+            mDp0->release();
+            st->failFast();
+            snprintf(st->status, sizeof(st->status), "desktop err=mdp_clock cfg=0x%x l=0x%x alpha=0x%x mode=0x%x op=0x%x",
+                     now.cfg, now.l, now.alpha, now.mode, now.opmode);
+            return EIO;
+        }
+    }
+    const uint32_t mdpKhz = enable ? readMdpClock(clockIo).khz() : 0u;
     mDisp->release();
     if ((cPix & kClkOffBit) || (cLink & kClkOffBit)) {
         mDp0->release();
@@ -3208,11 +3440,12 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
         return 0;
     }
 
-    const MsaRegs msa = dpMsaRegs(vm);
+    const uint32_t bpp = desktop ? externalBpp(vm.pclkKhz, st->linkMbps, st->linkLanes) : 24u;
+    const MsaRegs msa = dpMsaRegs(vm, bpp);
     uint32_t mvid = 0, nvid = 0;
     dpMvidNvid(st->linkMbps, pixelNumerator, pixelDenominator, mvid, nvid);
     TuParams tu{};
-    const bool tuOk = dpComputeTu(vm.pclkKhz, 24u, st->linkLanes, st->linkMbps, tu);
+    const bool tuOk = dpComputeTu(vm.pclkKhz, bpp, st->linkLanes, st->linkMbps, tu);
     const TpgRegs tp = dpTpgRegs(vm);
     if (!tuOk) {
         mDp0->release();
@@ -3224,7 +3457,7 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
     mmioWr32(dp0, kDpStateCtrl, 0u);
     mmioWr32(dp0, P + kDpP0TimingEngineEn, 0u);
     uint32_t cfg = mmioRd32(dp0, kDpConfigurationCtrl) & ~0x1B80u;
-    cfg |= (1u << 8); /* 8 bpc */
+    if (bpp != 18u) cfg |= (1u << 8); /* 8 bpc; 0 = 6 bpc */
     mmioWr32(dp0, kDpConfigurationCtrl, cfg);
     mmioWr32(dp0, kDpTotalHorVer, msa.total);
     mmioWr32(dp0, kDpStartHorVer, msa.start);
@@ -3243,8 +3476,9 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
         mDp0->release();
         st->desktopPrepared = true;
         st->mode = vm;
-        snprintf(st->status, sizeof(st->status), "desktop prepared %ux%u@%u.%03u pclk=%u mvid=%u nvid=%u", vm.hdisplay, vm.vdisplay,
-                 modeMilliHz(vm) / 1000u, modeMilliHz(vm) % 1000u, vm.pclkKhz, mvid, nvid);
+        st->bpp = bpp;
+        snprintf(st->status, sizeof(st->status), "desktop prepared %ux%u@%u.%03u pclk=%u bpp=%u mdp=%u mvid=%u nvid=%u",
+                 vm.hdisplay, vm.vdisplay, modeMilliHz(vm) / 1000u, modeMilliHz(vm) % 1000u, vm.pclkKhz, bpp, mdpKhz, mvid, nvid);
         return 0;
     }
 
