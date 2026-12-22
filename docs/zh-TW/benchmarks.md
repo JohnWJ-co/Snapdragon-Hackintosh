@@ -36,7 +36,7 @@ CPU 成績實測於 12 月 12 日；純 GPU 最高成績為 12 月 14 日不同�
 ### 12 月 19 日實機進度
 
 - **照片（Photos XR）與 Color LCD 色彩描述檔**：修復 Color LCD 下零平面 554 路徑的「所有照片 / 月 / 年」圖庫格狀檢視縮圖空白（先發布線性收據再喚醒、依批次限定實際寫者並觸發圖庫切層，搭配 ARM64 NEON 554 寫回 ~2.2–2.4 ms）。在 26C60 完成 TRACE 版與正式版各 3 次冷啟動、30 次圖庫往返、單張檢視、編輯及完整 HDR 開關實測，GPU 重設 `0`。預設仍為 `X1E_PHOTOS_XR=0`（實體螢幕短幀閃爍與 HDR 色準仍建議目視核對）。詳見 [Photos XR 說明](../../tools/stage4-native-metal/photos/README.zh-TW.md)。
-- **靈動島與矮選單列（`compact_menubar.py`）**：原位替換本機 `SystemAppearance.bundle/Contents/Resources/Assets.car` 中的 `Eraserhead_1986` 向量圖，選單列由 `45 pt` 降至 `35 pt` 並保留活躍靈動島（`57×28 pt`、離頂 `4 pt`），不改可執行檔、無需重建信任快取（見[安裝教學 §6.3](install.md#compact-menubar)）。
+- **靈動島與矮選單列（`compact_menubar.py`）**：原位替換本機 `SystemAppearance.bundle/Contents/Resources/Assets.car` 中的 `Eraserhead_1986` 向量圖，選單列由 `45 pt` 降至 `35 pt` 並保留活躍靈動島（`57×28 pt`、離頂 `4 pt`），支援 `26C60`/`26C62`（原始 SVG 雜湊相同）；26C62 重開機實測 `35 pt`，WindowServer/MenuBarAgent 無新增錯誤。不改可執行檔、無需重建信任快取（見[安裝教學 §6.3](install.md#compact-menubar)）。
 - **USB4 / Thunderbolt 4（階段里程碑，原始碼已於 12 月 20 日合入儲存庫）**：完成 Port 0/1/2 三埠 Host Router 冷啟動（10,000 次控制讀 0 錯，系統資訊顯示 `Qualcomm 0x05C6:0x0938`）、根治 CL0 硬重設、與 M1 Max MacBook Pro 完成雙向 XDomain 發現（列舉 `Qualcomm / Yoga Slim 7x` 與 `Internet Protocol`）及 ThunderboltIP 網路橋接 `en5`（雙向 `ping` 10/10 0% 遺失，64 MiB TCP Yoga→Mac 實測 **380.13 MiB/s / 3.189 Gbps**）。PCIe/USB3/DP 通道及多埠並發壓測仍在推進中。
 - **社群修復（`6ba03ad`，`#21/#22/#23/#24`）**：`mockfs` 型別號改為 `24`（`vfs.generic.maxtypenum` `1836016492 → 29`，`lsvfs 0.00s`）、6 處 SMMU GR0 `TLBIALLNSNH` 偏移修正（`0x78 → 0x68`）、ELAN `0x04f3:0x3303` 觸控板支援與 `SnapI2CHID` 葉鎖保護環形佇列加固。已於 83ED `26C60` 實機驗收通過（三看門狗與 GPU 重設為 `0`，零新增當機）。
 

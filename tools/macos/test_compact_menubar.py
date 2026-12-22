@@ -109,23 +109,24 @@ class CompactMenubarTests(unittest.TestCase):
             self.assertAlmostEqual(a, b, places=3)
 
     def test_prepare_writes_only_build_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            core = root / 'System/Library/CoreServices'
-            (root / cm.CATALOG).parent.mkdir(parents=True)
-            (root / cm.CATALOG).write_bytes(self.car)
-            (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26C60'}))
-            output = root / 'build/compact-menubar'
-            cm.prepare(root, True, cm.DEFAULTS, output)
-            self.assertFalse(output.exists())
-            cm.prepare(root, False, cm.DEFAULTS, output)
-            self.assertEqual((root / cm.CATALOG).read_bytes(), self.car)
-            self.assertEqual(sorted(p.name for p in output.iterdir()), ['Assets.car', 'Eraserhead_1986.svg', 'SHA256SUMS'])
-            with self.assertRaisesRegex(ValueError, 'move the previous output'):
-                cm.prepare(root, False, cm.DEFAULTS, output)
-            (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26D1'}))
-            with self.assertRaisesRegex(ValueError, 'unsupported system build'):
+        for build in ('26C60', '26C62'):
+            with self.subTest(build=build), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                core = root / 'System/Library/CoreServices'
+                (root / cm.CATALOG).parent.mkdir(parents=True)
+                (root / cm.CATALOG).write_bytes(self.car)
+                (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': build}))
+                output = root / 'build/compact-menubar'
                 cm.prepare(root, True, cm.DEFAULTS, output)
+                self.assertFalse(output.exists())
+                cm.prepare(root, False, cm.DEFAULTS, output)
+                self.assertEqual((root / cm.CATALOG).read_bytes(), self.car)
+                self.assertEqual(sorted(p.name for p in output.iterdir()), ['Assets.car', 'Eraserhead_1986.svg', 'SHA256SUMS'])
+                with self.assertRaisesRegex(ValueError, 'move the previous output'):
+                    cm.prepare(root, False, cm.DEFAULTS, output)
+                (core / 'SystemVersion.plist').write_bytes(plistlib.dumps({'ProductBuildVersion': '26D1'}))
+                with self.assertRaisesRegex(ValueError, 'unsupported system build'):
+                    cm.prepare(root, True, cm.DEFAULTS, output)
 
 
 if __name__ == '__main__':
