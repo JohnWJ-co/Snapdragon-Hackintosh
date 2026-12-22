@@ -5820,6 +5820,13 @@ void XnuDisplay::vblTick(uint64_t hwTs)
         if (fPanel) {
             setProperty("X1EExternalTicks", tickNum, 64);
             setProperty("X1EExternalIrqs", __atomic_load_n(&fDpuIrqCount, __ATOMIC_RELAXED), 64);
+            // externalLinkGated pairs each VSYNC bit with the adjacent sticky underrun bit.
+            // Sample it without clearing the evidence used by the link and rate checks.
+            const uint32_t underrun = __atomic_load_n(&fExternalIrqBit, __ATOMIC_ACQUIRE) >> 1u;
+            if (fDpuMdp && underrun) {
+                const uint32_t status = fDpuMdp[x1e_typec_dp::kMdpIntrStatus / 4u];
+                setProperty("X1EExternalUnderrun", (status & underrun) != 0u);
+            }
             setProperty("X1EExternalWaits", fWaitLatchHeld, 64);
             setProperty("X1EDpuFlips", fDpuFlips, 64);
             setProperty("X1EExternalSwaps", fFrames, 64);
