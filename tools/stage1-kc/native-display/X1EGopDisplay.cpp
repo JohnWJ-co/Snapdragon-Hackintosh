@@ -9775,6 +9775,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
         if (!on) snprintf(st->status, sizeof(st->status), "dpudump mirror=0");
     } else if (cmd == 14) {
         detach();
+        restoreMdpClockLocked(st);      // also when the stream was prepared but never started
         snprintf(st->status, sizeof(st->status), "mirror off");
     } else {
         char err[128] = {};
