@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Stage a compact-menu-bar SystemAppearance Assets.car for 26C60 (keeps the Dynamic Island).
+"""Stage a compact-menu-bar SystemAppearance Assets.car for 26C60/26C62 (keeps the Dynamic Island).
 
 SkyLight takes the menu bar height from the display shape Eraserhead_<subtype>. The island
 shape (1986) has no notch part, so SkyLight falls back to a fixed ~92 physical pixels (45 pt
@@ -10,7 +10,7 @@ centres the CenterHUD in that bar. This script adds an island-sized notch group 
 active island (measured on a Yoga Slim 7x).
 
 Reads the user's own System volume and writes only under build/. The target SVG must match
-the pinned 26C60 original. The new block is written in place in a copy of the catalog and
+the pinned 26C60/26C62 original. The new block is written in place in a copy of the catalog and
 the index length is updated. Nothing else changes and the file size stays the same. Needs
 /usr/bin/compression_tool (macOS) or the lzfse CLI. See install.md §6.3.
 """
@@ -25,8 +25,9 @@ from pathlib import Path
 
 OUTPUT = Path(__file__).resolve().parents[2] / 'build/compact-menubar'
 CATALOG = Path('System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car')
-# SHA-256 of the decompressed 26C60 Eraserhead_1986 vector rendition (Apple's K114-bezels SVG).
+# SHA-256 of the decompressed 26C60/26C62 Eraserhead_1986 vector rendition (Apple's K114-bezels SVG).
 ORIGINAL_SVG = '45d4e796ce270210779885e7ad8ea55eb3f33b257f6e8134bb4793238b4d443b'
+SUPPORTED_BUILDS = ('26C60', '26C62')
 # Shape parameters, in SVG user units (1/72 inch). Measured result: 35 pt bar, island 57x28 pt.
 DEFAULTS = dict(depth=21.2, width=30.0, radius=3.85, island_scale=0.85, island_bottom=19.4)
 
@@ -188,7 +189,7 @@ def hybrid_svg(svg, depth, width, radius, island_scale, island_bottom):
 def patch_catalog(car, shape):
     hits = find_svg(car, ORIGINAL_SVG)
     if len(hits) != 1:
-        raise ValueError(f'expected exactly one original 26C60 Eraserhead_1986 SVG, found {len(hits)}'
+        raise ValueError(f'expected exactly one original 26C60/26C62 Eraserhead_1986 SVG, found {len(hits)}'
                          ' (already patched, or a different build)')
     i, entry, addr, length = hits[0]
     old = car[addr:addr + length]
@@ -212,14 +213,14 @@ def patch_catalog(car, shape):
 def prepare(system, check_only, shape, output=OUTPUT):
     import plistlib
     build = plistlib.loads((system / 'System/Library/CoreServices/SystemVersion.plist').read_bytes())['ProductBuildVersion']
-    if build != '26C60':
-        raise ValueError(f'unsupported system build {build}, expected 26C60')
+    if build not in SUPPORTED_BUILDS:
+        raise ValueError(f'unsupported system build {build}, expected {" / ".join(SUPPORTED_BUILDS)}')
     src = system / CATALOG
     if src.resolve() != src.absolute():
         raise ValueError('Assets.car path must not contain symlinks')
     car = src.read_bytes()
     patched, svg, (index, old_len, new_len) = patch_catalog(car, shape)
-    print(f'26C60 Eraserhead_1986 original found (BOM block #{index}); new block {old_len} -> {new_len} B')
+    print(f'{build} Eraserhead_1986 original found (BOM block #{index}); new block {old_len} -> {new_len} B')
     if check_only:
         return
     if output.exists() or output.is_symlink():
@@ -239,7 +240,7 @@ def prepare(system, check_only, shape, output=OUTPUT):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--system', required=True, type=Path, help='mounted 26C60 System volume root (or /)')
+    parser.add_argument('--system', required=True, type=Path, help='mounted 26C60/26C62 System volume root (or /)')
     parser.add_argument('--check', action='store_true', help='only check the build and the original SVG')
     for name, value in DEFAULTS.items():
         parser.add_argument('--' + name.replace('_', '-'), type=float, default=value, help=f'default {value}')

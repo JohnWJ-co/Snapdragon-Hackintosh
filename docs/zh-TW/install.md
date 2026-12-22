@@ -303,9 +303,9 @@ pgrep -x MenuBarAgent
 
 <a id="compact-menubar"></a>
 
-### 6.3 選配：壓低選單列並保留靈動島（僅限 26C60）
+### 6.3 選配：壓低選單列並保留靈動島（26C60、26C62）
 
-**實測**（Yoga Slim 7x，macOS 27.3 26C60，預設機型 `Mac17,11`，1472×920 HiDPI）：選單列從 45 pt 降到 35 pt，靈動島仍在。活動卡片約 57×28 pt，上方留約 4 pt 空隙。實測期間 WindowServer 和 MenuBarAgent 沒有新增當機。本節只替換一個資源檔，不改執行檔，也不必重新產生信任快取。與第 6.2 節一起使用的情況尚未實測。
+**實測**（Yoga Slim 7x，macOS 27.3 26C60/26C62，預設機型 `Mac17,11`，1472×920 HiDPI）：選單列從 45 pt 降到 35 pt。26C62 的 `Eraserhead.svg` 與 26C60 相同（同一固定 SHA-256）；在已套用第 6.2 節 `MenuBarAgent` 補丁的 26C62 機器上重開機實測 `NSScreen.visibleFrame` 頂部內縮 35 pt，WindowServer/MenuBarAgent 啟動初期無 error/fault，靈動島活動卡片目視檢查仍待使用者確認。活動卡片約 57×28 pt，上方留約 4 pt 空隙。本節只替換一個資源檔，不改執行檔，也不必重新產生信任快取。與第 6.2 節一起使用僅做過快速驗證。
 
 **原理**。WindowServer 從 `SystemAppearance.bundle/Contents/Resources/Assets.car` 裡的向量圖 `Eraserhead_1986` 讀取螢幕形狀：
 - 只有靈動島時，選單列固定約 92 個實體像素（45 pt）；
@@ -336,8 +336,8 @@ python3 tools/macos/compact_menubar.py --system /
 
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
-sudo mkdir -p /var/root/SystemAppearance-26C60-orig &&
-sudo cp -p "$car" /var/root/SystemAppearance-26C60-orig/ &&
+sudo mkdir -p /var/root/SystemAppearance-26C62-orig &&
+sudo cp -p "$car" /var/root/SystemAppearance-26C62-orig/ &&
 sudo mount -uw / &&
 sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
@@ -348,7 +348,7 @@ sudo reboot
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
 sudo mount -uw / &&
-sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C60-orig/Assets.car "$car" &&
+sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C62-orig/Assets.car "$car" &&
 sudo reboot
 ```
 

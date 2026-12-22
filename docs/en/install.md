@@ -315,9 +315,9 @@ Start Screen Sharing and check for the activity. Disconnect, wait at least 15 se
 
 <a id="compact-menubar"></a>
 
-### 6.3 Optional: lower the menu bar and keep the Dynamic Island (26C60 only)
+### 6.3 Optional: lower the menu bar and keep the Dynamic Island (26C60, 26C62)
 
-**Measured** on the Yoga Slim 7x (macOS 27.3 26C60, default model `Mac17,11`, 1472×920 HiDPI): the menu bar drops from 45 pt to 35 pt and the Dynamic Island stays. The active card is about 57×28 pt, with about 4 pt of space above it. No new WindowServer or MenuBarAgent crashes appeared during testing. This step replaces one resource file. It changes no executables and needs no new trust cache. Using it together with step 6.2 has not been tested.
+**Measured** on the Yoga Slim 7x (macOS 27.3 26C60/26C62, default model `Mac17,11`, 1472×920 HiDPI): the menu bar drops from 45 pt to 35 pt. The active card is about 57×28 pt, with about 4 pt of space above it. The 26C62 SVG is identical (same pinned SHA-256), and a 26C62 reboot confirmed the 35 pt `visibleFrame` top inset with the step 6.2 MenuBarAgent patch active and no new WindowServer/MenuBarAgent errors; the activity-card visual check remains pending. This step replaces one resource file. It changes no executables and needs no new trust cache. Using it together with step 6.2 has only been smoke-tested.
 
 **How it works.** WindowServer reads the screen shape from the vector image `Eraserhead_1986` in `SystemAppearance.bundle/Contents/Resources/Assets.car`:
 - With only an island, the menu bar is fixed at about 92 physical pixels (45 pt).
@@ -352,8 +352,8 @@ python3 tools/macos/compact_menubar.py --system /
 
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
-sudo mkdir -p /var/root/SystemAppearance-26C60-orig &&
-sudo cp -p "$car" /var/root/SystemAppearance-26C60-orig/ &&
+sudo mkdir -p /var/root/SystemAppearance-26C62-orig &&
+sudo cp -p "$car" /var/root/SystemAppearance-26C62-orig/ &&
 sudo mount -uw / &&
 sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
@@ -371,7 +371,7 @@ To restore the original, copy the backup back and reboot:
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
 sudo mount -uw / &&
-sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C60-orig/Assets.car "$car" &&
+sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C62-orig/Assets.car "$car" &&
 sudo reboot
 ```
 
