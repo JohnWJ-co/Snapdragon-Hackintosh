@@ -9,7 +9,7 @@ OUT="$ROOT/build/stage5-camera"
 APP="$OUT/X1E Camera Extension.app"
 EXT_ID=com.x1e.camera.sysext.Extension
 EXT="$APP/Contents/Library/SystemExtensions/$EXT_ID.systemextension"
-VERSION="${C5_VERSION:-1}"
+VERSION="${C5_VERSION:-2}"
 # registerassistantservice: the Mach service name must start with one of the extension's App Groups (measured, 27.3)
 APP_GROUP=com.x1e.camera
 # launchd runs CMIO extensions under the system "cmioextension" sandbox profile whatever the entitlements say (measured);

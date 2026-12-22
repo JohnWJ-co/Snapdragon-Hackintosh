@@ -1,14 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * X1ECameraExtension: the CoreMediaIO camera extension (C5) that makes the X1E front camera a system camera for
- * FaceTime / Photo Booth / QuickTime / browsers.
+ * FaceTime / Photo Booth / QuickTime / browsers / video-call clients.
  *
  *   frames   the X1ECamera kext's level 4 stream (X1ECameraABI.h) through its read-only sysctls: reading
  *            debug.x1e_camera_next starts the stream and returns the next RAW10 frame, reading debug.x1e_camera_release
  *            stops it. The system runs CMIO extensions under the "cmioextension" sandbox, which denies sysctl writes.
  *   ISP      x1e_isp.h (gray-world white balance, demosaic, colour matrix, sRGB) into a 1920x1080 BGRA scratch,
- *            then vImage scales / crops it into the client's format
- *   formats  BGRA 1280x720 (default), 1920x1080, 640x480 (centre 4:3 crop); 30 fps max, 15 fps min
+ *            then scale/crop and publish as BT.709 420v (preferred, video-call path) or BGRA (compatibility fallback).
+ *   formats  420v BT.709 1280x720 (default), 1920x1080, 640x480; BGRA 1280x720, 1920x1080, 640x480; 15..30 fps.
+ *   pools    IOSurface-backed, Metal-compatible, minimum 24 buffers, 24-buffer allocation threshold.
  *
  * Written for this project from Apple's CMIOExtension headers; no code from other camera extensions.
  */
@@ -24,14 +25,11 @@
 #include <sys/sysctl.h>
 
 #include "../../stage1-kc/native-camera/X1ECameraABI.h"
-#include "../x1e_isp.h"
+#include "X1ECameraFormats.h"
 
 enum { SW = 1920, SH = 1080 };  /* ISP scratch: the sensor's centred 16:9 window */
 
 static os_log_t gLog;
-
-static const struct { int32_t w, h; } kFormats[] = { { 1280, 720 }, { 1920, 1080 }, { 640, 480 } };
-#define NFORMATS (sizeof(kFormats) / sizeof(kFormats[0]))
 
 static void releaseStream(void)
 {
@@ -50,37 +48,58 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
 
 @implementation X1EStreamSource {
     NSArray<CMIOExtensionStreamFormat *> *_formats;
-    CMVideoFormatDescriptionRef _desc[NFORMATS];
-    CVPixelBufferPoolRef _pool[NFORMATS];
+    CMFormatDescriptionRef _desc[X1E_CMIO_FORMAT_COUNT];
+    CVPixelBufferPoolRef _pool[X1E_CMIO_FORMAT_COUNT];
+    NSObject *_stateLock;
     NSUInteger _active;
     CMTime _duration;
     NSThread *_worker;
     atomic_bool _running;
+    atomic_bool _finished;
     _Atomic uint64_t _gen;  /* bumped per start: a worker left over from a quick stop/start exits quietly */
 }
 
 - (instancetype)init
 {
     if (!(self = [super init])) return nil;
-    NSMutableArray *formats = [NSMutableArray array];
-    for (NSUInteger i = 0; i < NFORMATS; ++i) {
-        CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCVPixelFormatType_32BGRA, kFormats[i].w, kFormats[i].h,
-                                       NULL, &_desc[i]);
-        NSDictionary *attrs = @{
-            (id)kCVPixelBufferWidthKey : @(kFormats[i].w),
-            (id)kCVPixelBufferHeightKey : @(kFormats[i].h),
-            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
-            (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
-        };
-        CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, &_pool[i]);
+    _stateLock = [NSObject new];
+    _active = 0;  /* 1280x720 420v BT.709 */
+    _duration = CMTimeMake(1, X1E_CMIO_DEFAULT_FPS);
+    atomic_init(&_running, false);
+    atomic_init(&_finished, true);
+    atomic_init(&_gen, 0);
+
+    NSMutableArray<CMIOExtensionStreamFormat *> *formats = [NSMutableArray array];
+    for (NSUInteger i = 0; i < X1E_CMIO_FORMAT_COUNT; ++i) {
+        const X1ECameraFormatSpec *spec = &kX1ECameraFormats[i];
+        if (!x1eCmioMakeFormatDescription(spec, &_desc[i]) || !x1eCmioMakePool(spec, &_pool[i])) {
+            os_log_error(gLog, "failed to create format/pool %lu", (unsigned long)i);
+            for (NSUInteger j = 0; j < i; ++j) {
+                if (_desc[j]) CFRelease(_desc[j]);
+                if (_pool[j]) CVPixelBufferPoolRelease(_pool[j]);
+                _desc[j] = NULL;
+                _pool[j] = NULL;
+            }
+            return nil;
+        }
         [formats addObject:[CMIOExtensionStreamFormat streamFormatWithFormatDescription:_desc[i]
-                                                                       maxFrameDuration:CMTimeMake(1, 15)
-                                                                       minFrameDuration:CMTimeMake(1, 30)
+                                                                       maxFrameDuration:CMTimeMake(1, X1E_CMIO_MIN_FPS)
+                                                                       minFrameDuration:CMTimeMake(1, X1E_CMIO_DEFAULT_FPS)
                                                             validFrameDurations:nil]];
     }
     _formats = formats;
-    _duration = CMTimeMake(1, 30);
     return self;
+}
+
+- (void)dealloc
+{
+    [self stopStreamAndReturnError:NULL];
+    for (NSUInteger i = 0; i < X1E_CMIO_FORMAT_COUNT; ++i) {
+        if (_desc[i]) CFRelease(_desc[i]);
+        if (_pool[i]) CVPixelBufferPoolRelease(_pool[i]);
+        _desc[i] = NULL;
+        _pool[i] = NULL;
+    }
 }
 
 - (NSArray<CMIOExtensionStreamFormat *> *)formats { return _formats; }
@@ -96,23 +115,53 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
 {
     (void)outError;
     CMIOExtensionStreamProperties *p = [CMIOExtensionStreamProperties streamPropertiesWithDictionary:@{}];
-    if ([properties containsObject:CMIOExtensionPropertyStreamActiveFormatIndex]) p.activeFormatIndex = @(_active);
-    if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration]) p.frameDuration = timeDict(_duration);
+    NSUInteger active;
+    CMTime duration;
+    @synchronized(_stateLock) {
+        active = _active;
+        duration = _duration;
+    }
+    if ([properties containsObject:CMIOExtensionPropertyStreamActiveFormatIndex])
+        p.activeFormatIndex = @(active);
+    if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration])
+        p.frameDuration = timeDict(duration);
     if ([properties containsObject:CMIOExtensionPropertyStreamMaxFrameDuration])
-        p.maxFrameDuration = timeDict(CMTimeMake(1, 15));
+        p.maxFrameDuration = timeDict(CMTimeMake(1, X1E_CMIO_MIN_FPS));
     return p;
 }
 
 - (BOOL)setStreamProperties:(CMIOExtensionStreamProperties *)p error:(NSError **)outError
 {
-    (void)outError;
-    if (p.activeFormatIndex && p.activeFormatIndex.unsignedIntegerValue < NFORMATS) {
-        _active = p.activeFormatIndex.unsignedIntegerValue;
-        os_log(gLog, "active format %lu (%dx%d)", (unsigned long)_active, kFormats[_active].w, kFormats[_active].h);
+    NSUInteger nextActive = _active;
+    CMTime nextDuration = _duration;
+    if (p.activeFormatIndex) {
+        NSInteger idx = p.activeFormatIndex.integerValue;
+        if (idx < 0 || (NSUInteger)idx >= X1E_CMIO_FORMAT_COUNT) {
+            if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:paramErr userInfo:nil];
+            return NO;
+        }
+        nextActive = (NSUInteger)idx;
     }
     if (p.frameDuration) {
         CMTime t = CMTimeMakeFromDictionary((__bridge CFDictionaryRef)p.frameDuration);
-        if (CMTIME_IS_VALID(t)) _duration = t;  /* the sensor's AE sets the real rate; this is advisory */
+        if (!CMTIME_IS_NUMERIC(t) || t.value <= 0 || t.timescale <= 0) {
+            if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:paramErr userInfo:nil];
+            return NO;
+        }
+        const CMTime minD = CMTimeMake(1, X1E_CMIO_DEFAULT_FPS);
+        const CMTime maxD = CMTimeMake(1, X1E_CMIO_MIN_FPS);
+        if (CMTimeCompare(t, minD) < 0) t = minD;
+        if (CMTimeCompare(t, maxD) > 0) t = maxD;
+        nextDuration = t;
+    }
+    @synchronized(_stateLock) {
+        _active = nextActive;
+        _duration = nextDuration;
+    }
+    if (p.activeFormatIndex) {
+        const X1ECameraFormatSpec *spec = &kX1ECameraFormats[nextActive];
+        os_log(gLog, "active format %lu (%ux%u %s)", (unsigned long)nextActive, spec->width, spec->height,
+               spec->is420v ? "420v" : "BGRA");
     }
     return YES;
 }
@@ -132,13 +181,17 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         if (outError) *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil];
         return NO;
     }
+    atomic_store(&_finished, false);
     atomic_store(&_running, true);
     const uint64_t gen = atomic_fetch_add(&_gen, 1) + 1;
     _worker = [[NSThread alloc] initWithTarget:self selector:@selector(loop:) object:@(gen)];
     _worker.qualityOfService = NSQualityOfServiceUserInteractive;
     _worker.name = @"x1e-camera";
     [_worker start];
-    os_log(gLog, "stream started (%dx%d)", kFormats[_active].w, kFormats[_active].h);
+    NSUInteger active;
+    @synchronized(_stateLock) { active = _active; }
+    const X1ECameraFormatSpec *spec = &kX1ECameraFormats[active];
+    os_log(gLog, "stream started (%ux%u %s)", spec->width, spec->height, spec->is420v ? "420v" : "BGRA");
     return YES;
 }
 
@@ -146,29 +199,13 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
 {
     (void)outError;
     atomic_store(&_running, false);
-    _worker = nil;  /* the loop stops the sensor on its way out */
+    if (_worker) {
+        /* Give the loop a bounded time to leave sysctl reads and exit before we drop its worker. */
+        for (int i = 0; i < 500 && !atomic_load(&_finished); ++i) usleep(2000);
+        _worker = nil;
+    }
     os_log(gLog, "stream stop requested");
     return YES;
-}
-
-/* scale the 16:9 scratch (or its centre 4:3 for 640x480) into the client's buffer */
-static void scaleInto(const uint8_t *scratch, CVPixelBufferRef pb)
-{
-    CVPixelBufferLockBaseAddress(pb, 0);
-    const size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb);
-    vImage_Buffer dst = { CVPixelBufferGetBaseAddress(pb), h, w, CVPixelBufferGetBytesPerRow(pb) };
-    size_t sw = SW, sx = 0;
-    if (w * SH != h * SW) {  /* other aspect: centre crop of the scratch with the destination's aspect */
-        sw = (size_t)SH * w / h;
-        if (sw > SW) sw = SW;
-        sx = (SW - sw) / 2u;
-    }
-    vImage_Buffer src = { (void *)(scratch + sx * 4u), SH, sw, (size_t)SW * 4u };
-    if (sw == w && h == SH)
-        vImageCopyBuffer(&src, &dst, 4, kvImageNoFlags);
-    else
-        vImageScale_ARGB8888(&src, &dst, NULL, kvImageHighQualityResampling);
-    CVPixelBufferUnlockBaseAddress(pb, 0);
 }
 
 - (void)loop:(NSNumber *)genObj
@@ -177,19 +214,34 @@ static void scaleInto(const uint8_t *scratch, CVPixelBufferRef pb)
     size_t cap = 0;
     if (sysctlbyname("debug.x1e_camera_next", NULL, &cap, NULL, 0) != 0) {
         os_log_error(gLog, "debug.x1e_camera_next unavailable: %{public}s", strerror(errno));
+        if (atomic_load(&_gen) == gen) atomic_store(&_finished, true);
         return;
     }
     uint8_t *buf = malloc(cap);
     uint8_t *scratch = malloc((size_t)SW * SH * 4u);
     uint8_t *acc = calloc((size_t)SW * SH, 4u);
+    uint8_t *bgraTemp = malloc((size_t)SW * SH * 4u);
     struct x1e_isp *isp = calloc(1, sizeof(*isp));
+    if (!buf || !scratch || !acc || !bgraTemp || !isp) {
+        os_log_error(gLog, "buffer allocation failed");
+        free(isp);
+        free(bgraTemp);
+        free(acc);
+        free(scratch);
+        free(buf);
+        if (atomic_load(&_gen) == gen) atomic_store(&_finished, true);
+        return;
+    }
     x1e_isp_init(isp, 64);
     const struct x1e_cam_live_header *hd = (const struct x1e_cam_live_header *)buf;
-    uint32_t seq = 0, lastSeq = 0, frames = 0, fails = 0;  /* seq: the kernel's frame counter */
+    uint32_t seq = 0, prevSeq = 0, frames = 0, fails = 0, poolFails = 0;
+    BOOL haveSeq = NO, hadDrop = NO, sentAny = NO;
+    uint64_t lastPtsNs = 0;
     float boost = 1.0f;
     BOOL first = YES;
     BOOL shutterWasClosed = NO;
     uint64_t tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSDictionary *poolAux = @{ (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey : @(X1E_CMIO_POOL_BUFFERS) };
     while (atomic_load(&_running) && atomic_load(&_gen) == gen) {
         size_t len = cap;
         if (sysctlbyname("debug.x1e_camera_next", buf, &len, NULL, 0) != 0) {
@@ -203,6 +255,9 @@ static void scaleInto(const uint8_t *scratch, CVPixelBufferRef pb)
         fails = 0;
         if (hd->magic != X1E_CAM_LIVE_MAGIC || hd->header_bytes + hd->frame_bytes > len) break;
         seq = hd->seq;
+        if (haveSeq && seq != prevSeq + 1u) hadDrop = YES;
+        prevSeq = seq;
+        haveSeq = YES;
         const BOOL closed = (hd->shutter & X1E_CAM_SHUTTER_CLOSED) != 0;
         if (closed != shutterWasClosed) {
             os_log(gLog, "camera shutter %{public}s", closed ? "closed: sending black" : "opened");
@@ -236,43 +291,68 @@ static void scaleInto(const uint8_t *scratch, CVPixelBufferRef pb)
         x1e_isp_temporal(acc, scratch, (size_t)SW * SH * 4u, first ? 256u : weight < 64u ? 64u : weight);
         first = NO;
     publish:;
-        const NSUInteger fi = _active;
+        NSUInteger fi;
+        CMTime duration;
+        @synchronized(_stateLock) {
+            fi = _active;
+            duration = _duration;
+        }
+        if (fi >= X1E_CMIO_FORMAT_COUNT) { hadDrop = YES; continue; }
+        const X1ECameraFormatSpec *spec = &kX1ECameraFormats[fi];
         CVPixelBufferRef pb = NULL;
-        if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, _pool[fi], &pb) != kCVReturnSuccess) continue;
-        scaleInto(acc, pb);
-        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
-                              kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB,
-                              kCVAttachmentMode_ShouldPropagate);
-
-        const uint64_t hostNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        CMSampleTimingInfo timing = { _duration, CMTimeMake((int64_t)hostNs, 1000000000), kCMTimeInvalid };
+        CVReturn cvr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+            kCFAllocatorDefault, _pool[fi], (__bridge CFDictionaryRef)poolAux, &pb);
+        if (cvr != kCVReturnSuccess || !pb) {
+            if (pb) CVPixelBufferRelease(pb);
+            hadDrop = YES;
+            if ((++poolFails % 150u) == 1u)
+                os_log_error(gLog, "pixel buffer pool exhausted/failed (cv=%d, format %lu)", cvr, (unsigned long)fi);
+            continue;
+        }
+        x1eCmioAttachColorSpace(pb, spec);
+        if (!x1eCmioRenderInto(acc, bgraTemp, pb, spec)) {
+            CVPixelBufferRelease(pb);
+            hadDrop = YES;
+            continue;
+        }
+        const uint64_t hostNsRaw = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint64_t hostNs = hostNsRaw > lastPtsNs ? hostNsRaw : lastPtsNs + 1000ull;
+        lastPtsNs = hostNs;
+        CMSampleTimingInfo timing = { duration, CMTimeMake((int64_t)hostNs, 1000000000), kCMTimeInvalid };
+        CMIOExtensionStreamDiscontinuityFlags disc = CMIOExtensionStreamDiscontinuityFlagNone;
+        if (!sentAny) disc |= CMIOExtensionStreamDiscontinuityFlagTime;
+        if (hadDrop) {
+            disc |= CMIOExtensionStreamDiscontinuityFlagSampleDropped;
+            hadDrop = NO;
+        }
         CMSampleBufferRef sb = NULL;
-        CMVideoFormatDescriptionRef desc = NULL;
-        CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &desc);
-        const OSStatus st =
-            CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pb, desc, &timing, &sb);
-        if (desc) CFRelease(desc);
+        const OSStatus st = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL,
+                                                               _desc[fi], &timing, &sb);
         CVPixelBufferRelease(pb);
         if (st == noErr && sb) {
-            const BOOL gap = lastSeq && seq != lastSeq + 1u;
             [self.stream sendSampleBuffer:sb
-                            discontinuity:gap ? CMIOExtensionStreamDiscontinuityFlagSampleDropped
-                                              : CMIOExtensionStreamDiscontinuityFlagNone
+                            discontinuity:disc
                     hostTimeInNanoseconds:hostNs];
             CFRelease(sb);
+            sentAny = YES;
+            ++frames;
+        } else {
+            hadDrop = YES;
         }
-        lastSeq = seq;
-        ++frames;
         if (hostNs - tick >= 5000000000ull) {
-            os_log(gLog, "%u frames in 5 s, kernel fps %u.%02u, gain x%u/16, boost %.1f, format %lu", frames,
-                   hd->fps_x100 / 100u, hd->fps_x100 % 100u, hd->again_x16, (double)boost, (unsigned long)fi);
+            os_log(gLog, "%u frames in 5 s, kernel fps %u.%02u, gain x%u/16, boost %.1f, format %lu (%s)", frames,
+                   hd->fps_x100 / 100u, hd->fps_x100 % 100u, hd->again_x16, (double)boost, (unsigned long)fi,
+                   spec->is420v ? "420v" : "BGRA");
             frames = 0;
             tick = hostNs;
         }
     }
-    if (atomic_load(&_gen) == gen) releaseStream();  /* not if a newer start owns the stream */
+    if (atomic_load(&_gen) == gen) {
+        releaseStream();  /* not if a newer start owns the stream */
+        atomic_store(&_finished, true);
+    }
     free(isp);
+    free(bgraTemp);
     free(acc);
     free(scratch);
     free(buf);
