@@ -206,12 +206,14 @@ void pFree(void *p)
 // ---------------------------------------------------------------- DMA pool (buddy, naturally aligned blocks)
 static constexpr unsigned kMinOrder = 6; // 64 B
 static constexpr unsigned kMaxOrders = 32;
-struct FreeBlk { FreeBlk *next; };
+// 空闲链表放在普通内存里（按 64 B 单元编号 + 1，0 = 空），绝不写进 DMA 块：Wi-Fi 固件崩溃后可能还在往刚释放的
+// RDDM 段（512 KiB）写转储，块内指针会被冲掉，下次分配即内核 panic（2026-12-21 实测 far=0x20800000001）
+uint32_t *gNextOf = nullptr;
 IOBufferMemoryDescriptor *gPoolMd = nullptr;
 uint8_t *gPoolVa = nullptr;
 uint64_t gPoolPa = 0, gPoolLen = 0;
 unsigned gPoolOrder = 0;
-FreeBlk *gFree[kMaxOrders];
+uint32_t gFree[kMaxOrders];
 uint8_t *gOrderOf = nullptr; // per 64 B unit: order+1 of an allocated block starting there, 0 otherwise
 size_t gOrderOfLen = 0;
 IOSimpleLock *gPoolLock = nullptr;
@@ -235,9 +237,10 @@ bool poolTail(const char *what)
     gOrderOfLen = gPoolLen >> kMinOrder;
     gOrderOf = static_cast<uint8_t *>(IOMallocZero(gOrderOfLen));
     gPoolLock = IOSimpleLockAlloc();
-    auto *b = reinterpret_cast<FreeBlk *>(gPoolVa);
-    b->next = nullptr;
-    gFree[gPoolOrder] = b;
+    gNextOf = static_cast<uint32_t *>(IOMallocZero(gOrderOfLen * sizeof(uint32_t)));
+    if (!gNextOf)
+        return false;
+    gFree[gPoolOrder] = 1u; // 单元 0
     xlog("DMA pool %llu MiB @ pa %#llx (coherent, cacheable, %s)\n", gPoolLen >> 20, gPoolPa, what);
     return gOrderOf != nullptr && gPoolLock != nullptr;
 }
@@ -338,23 +341,23 @@ void *pDmaAlloc(size_t n, uint64_t *bus)
         IOSimpleLockUnlock(gPoolLock);
         return nullptr;
     }
-    FreeBlk *b = gFree[o];
-    gFree[o] = b->next;
+    size_t unit = gFree[o] - 1u;
+    gFree[o] = gNextOf[unit];
     while (o > order) { // split, keep the low half
         o--;
-        auto *buddy = reinterpret_cast<FreeBlk *>(reinterpret_cast<uint8_t *>(b) + (size_t(1) << o));
-        buddy->next = gFree[o];
-        gFree[o] = buddy;
+        const size_t buddy = unit + (size_t(1) << (o - kMinOrder));
+        gNextOf[buddy] = gFree[o];
+        gFree[o] = uint32_t(buddy) + 1u;
     }
-    size_t unit = size_t(reinterpret_cast<uint8_t *>(b) - gPoolVa) >> kMinOrder;
     gOrderOf[unit] = static_cast<uint8_t>(order + 1);
     gPoolUsed += size_t(1) << order;
     if (gPoolUsed > gPoolPeak)
         gPoolPeak = gPoolUsed;
     IOSimpleLockUnlock(gPoolLock);
+    uint8_t *b = gPoolVa + (unit << kMinOrder);
     bzero(b, size_t(1) << order);
     if (bus)
-        *bus = gPoolPa + uint64_t(reinterpret_cast<uint8_t *>(b) - gPoolVa);
+        *bus = gPoolPa + (uint64_t(unit) << kMinOrder);
     return b;
 }
 
@@ -377,18 +380,19 @@ void pDmaFree(size_t, void *p, uint64_t)
     gPoolUsed -= size_t(1) << order;
     while (order < gPoolOrder) { // merge with free buddy
         size_t buddyOff = off ^ (size_t(1) << order);
-        FreeBlk **pp = &gFree[order];
-        while (*pp && reinterpret_cast<uint8_t *>(*pp) != gPoolVa + buddyOff)
-            pp = &(*pp)->next;
+        const uint32_t want = uint32_t(buddyOff >> kMinOrder) + 1u;
+        uint32_t *pp = &gFree[order];
+        while (*pp && *pp != want)
+            pp = &gNextOf[*pp - 1u];
         if (!*pp)
             break;
-        *pp = (*pp)->next;
+        *pp = gNextOf[want - 1u];
         off &= ~(size_t(1) << order);
         order++;
     }
-    auto *b = reinterpret_cast<FreeBlk *>(gPoolVa + off);
-    b->next = gFree[order];
-    gFree[order] = b;
+    unit = off >> kMinOrder;
+    gNextOf[unit] = gFree[order];
+    gFree[order] = uint32_t(unit) + 1u;
     IOSimpleLockUnlock(gPoolLock);
 }
 

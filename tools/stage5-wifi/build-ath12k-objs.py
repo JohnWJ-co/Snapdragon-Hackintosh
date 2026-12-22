@@ -12,6 +12,7 @@
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -26,6 +27,8 @@ SRC = ROOT / "build/ath12k/src"
 OBJ = ROOT / "build/ath12k/obj"
 CLANG = os.environ.get("CLANG") or shutil.which("clang-22") or shutil.which("clang-23") or shutil.which("clang") or "clang-23"
 AWDL_UNIT = "src/nw_awdl_bridge.c"
+AWDL_MAC_UNIT = "ath12k:mac.c"
+AWDL_RESTART = Path(__file__).with_name("ath12k_awdl_restart.py")
 AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 
@@ -92,9 +95,9 @@ def compile_one(j):
     source, dest, extra = j
     unit = [str(source)]
     contents = None
-    if source == SRC / AWDL_UNIT:
+    if source in (SRC / AWDL_UNIT, SRC / "out/ath12k-src/mac.c"):
         try:
-            contents = patched_bridge(source)
+            contents = patched_bridge(source) if source == SRC / AWDL_UNIT else patched_mac(source)
         except ValueError as error:
             return str(error)
         unit = ["-x", "c", "-"]
@@ -166,18 +169,27 @@ def patch_dp_peer_id_zero():
     p.write_text(s)
 
 
-def bridge_signature(source, extra):
+def patched_mac(source):
+    # Patch in memory so a generated symlink can never modify upstream sources.
+    spec = importlib.util.spec_from_file_location("ath12k_awdl_restart", AWDL_RESTART)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.patch(source.read_text())
+
+
+def awdl_signature(source, extra):
     digest = hashlib.sha256()
     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
     digest.update(subprocess.check_output([CLANG, "--version"]))
-    for path in (source, AWDL_FIX, AWDL_SESSION, Path(__file__)):
+    patches = (AWDL_FIX, AWDL_SESSION) if source == SRC / AWDL_UNIT else (AWDL_RESTART,)
+    for path in (source, *patches, Path(__file__)):
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
 
 
-def refresh_bridge():
-    source, dest, extra = job(AWDL_UNIT)
-    signature = bridge_signature(source, extra)
+def refresh_awdl_unit(unit):
+    source, dest, extra = job(unit)
+    signature = awdl_signature(source, extra)
     stamp = dest.with_suffix(".sha256")
     if dest.is_file() and stamp.is_file():
         if stamp.read_text().split() == [signature, hashlib.sha256(dest.read_bytes()).hexdigest()]:
@@ -188,7 +200,7 @@ def refresh_bridge():
         if error:
             print(error, file=sys.stderr)
             return 1
-        if signature != bridge_signature(source, extra):
+        if signature != awdl_signature(source, extra):
             raise RuntimeError("编译期间 AWDL 输入改变，保留旧对象")
         updated = Path(directory) / stamp.name
         updated.write_text(f"{signature} {hashlib.sha256(candidate.read_bytes()).hexdigest()}\n")
@@ -205,7 +217,7 @@ def build(incremental):
     objects = [str(dest) for _, dest, _ in jobs]
     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
         if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
-            return refresh_bridge()
+            return refresh_awdl_unit(AWDL_UNIT) or refresh_awdl_unit(AWDL_MAC_UNIT)
     patch_bhie_hooks()
     patch_reg_freq_range()
     patch_dp_peer_id_zero()
