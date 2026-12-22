@@ -4,6 +4,7 @@
 #
 #   src/                 UniXNU/NativeMetal f884d7e (MIT) + v59 + compat (see LICENSE.NativeMetal)
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
+#                        + patches/mesa-85fda3b-loop-fmad.patch (keep loop fmad on the vector ALU)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
 #   venv/                Python with meson's mako dependency
 #
@@ -20,7 +21,7 @@ FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
 ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
-scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,mesa-85fda3b-x1e-ir3.patch} \
+scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch} \
   "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
@@ -45,6 +46,12 @@ if [ ! -d mesa ]; then
   git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa
   git -C mesa checkout -q 85fda3b36405bcaea8bffc64aa4f2651dc90770d
   git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-x1e-ir3.patch"
+  git -C mesa apply --whitespace=nowarn "$WORK/patches/mesa-85fda3b-loop-fmad.patch"
+fi
+
+if ! git -C mesa apply -R --check "$WORK/patches/mesa-85fda3b-loop-fmad.patch"; then
+  echo "Mesa needs the loop-fmad patch. Save local changes before preparing again with --force." >&2
+  exit 1
 fi
 
 BREW_PREFIX="$(brew --prefix 2>/dev/null || ([ -x /opt/homebrew/bin/brew ] && echo /opt/homebrew || echo /usr/local))"
@@ -55,8 +62,8 @@ if [ ! -x venv/bin/python3 ]; then
   venv/bin/pip install -q mako pyyaml packaging
 fi
 
-if [ ! -f build-mesa-arm64e/src/freedreno/ir3/libfreedreno_ir3.a ]; then
-  export PATH="$WORK/venv/bin:$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/bin:$PATH"
+export PATH="$WORK/venv/bin:$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/bin:$PATH"
+if [ ! -f build-mesa-arm64e/build.ninja ]; then
   SDK=$(xcrun --sdk macosx --show-sdk-path)
   MESON_ARGS=(
     -Dbuildtype=release -Dplatforms= -Dgallium-drivers=softpipe -Dvulkan-drivers= -Dglx=disabled -Degl=disabled
@@ -98,11 +105,11 @@ CROSS_EOF
     LDFLAGS="-target arm64e-apple-macos27.0 -isysroot $SDK" \
     meson setup build-mesa-arm64e mesa --native-file "$WORK/mesa-native.ini" "${MESON_ARGS[@]}"
   fi
-  ninja -C build-mesa-arm64e \
-    src/c11/impl/libmesa_util_c11.a src/compiler/isaspec/libisaspec.a src/compiler/libcompiler.a \
-    src/compiler/nir/libnir.a src/freedreno/common/libfreedreno_common.a src/freedreno/ir3/libfreedreno_ir3.a \
-    src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
-    src/util/libmesa_util.a src/util/libmesa_util_simd.a
 fi
+ninja -C build-mesa-arm64e \
+  src/c11/impl/libmesa_util_c11.a src/compiler/isaspec/libisaspec.a src/compiler/libcompiler.a \
+  src/compiler/nir/libnir.a src/freedreno/common/libfreedreno_common.a src/freedreno/ir3/libfreedreno_ir3.a \
+  src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
+  src/util/libmesa_util.a src/util/libmesa_util_simd.a
 echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + compat, Mesa 85fda3b + ir3 fixes"
 REMOTE_EOF

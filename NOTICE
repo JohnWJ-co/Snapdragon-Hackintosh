@@ -8,7 +8,8 @@ file's header or in the upstream project, for example:
 - tools/stage1-kc/native-input/: based on Snapintosh SnapI2CHID (MIT, see its LICENSE)
 - files adapted from xnulinux / UniXNU (BSD-2-Clause-Patent, APSL-2.0, MIT)
 - tools/stage4-native-metal/: patches to UniXNU NativeMetal (MIT, NativeMetal-x1e-v59.patch
-  against f884d7e) and Mesa (MIT, mesa-85fda3b-x1e-ir3.patch)
+  against f884d7e) and Mesa (MIT, mesa-85fda3b-x1e-ir3.patch;
+  mesa-85fda3b-loop-fmad.patch by GuangYiDing, from UniXNU cd5d1f5d)
 - patches/drivers/Ath12kWifi-*: patches to UniXNU Ath12kWifi (GPL-2.0;
   Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
