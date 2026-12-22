@@ -55,6 +55,24 @@ Model and RAM, macOS version and build, boot entry and boot args, commit hashes,
 - Kernel changes go into `patches/xnu-x1e/` as patch files and must be added to `series`.
 - If you change user-visible behavior, update the docs in all three languages (简体中文, 繁體中文, English). If translating is a problem, ask a maintainer for help in the PR.
 
+### 7. Regression, same-cause and evidence rules
+
+- **Host tests must be able to fail.** New deterministic tests should fail on the pre-fix code (or on a plausible mistake) and pass after the fix; run them under ASan/UBSan where supported. A test that only restates a constant or cannot fail is not evidence.
+- **Device regression must state scope.** For an affected scenario, record before/after results on the Yoga and list the basic checks that were run (boot to desktop, display/input, Wi-Fi reconnection, audio, charging, camera when relevant). If a physical check (GUI app, hotplug, unplug, reboot) cannot be performed, mark it `PENDING_USER` and give the exact command/step; do not claim it passed.
+- **Fix the class, not one instance.** Name the root cause and list every other site with the same cause (or say none found with paths checked); remove delays, retries, slower polling or special cases that the root-cause fix made unnecessary.
+- **Performance and power need comparable numbers.** State the metric, tool and conditions; give before/after results and, where available, the same-machine Ubuntu reference; for a varying metric take at least five samples per set and report median and range; also show related metrics did not regress.
+- **Mark claims.** Use `[measured]`, `[upstream]` or `[inference]` in evidence notes; state unverified scope and stale/blocked items explicitly.
+
+## Regression and same-cause evidence checklist
+
+Before opening a PR, confirm:
+
+1. Affected host tests were run after the last edit; new tests fail before the fix.
+2. The affected device scenario and any basic checks are listed before/after; unexecuted physical checks are `PENDING_USER`.
+3. Same-cause sites are fixed or listed, and workarounds removed by the fix are named.
+4. Benchmark/power numbers have method, sample count, median/range and related metrics.
+5. Untested scope is explicit; nothing is marked passed unless actually run.
+
 ## Reporting issues
 
 Use the issue template and include your model, macOS version, boot entry, and the log from `sudo tools/fetch-xnu-log.sh` (**with serials and UUIDs removed**).
