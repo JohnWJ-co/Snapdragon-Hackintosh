@@ -441,6 +441,8 @@ For the tested ASM246x enclosure with a WD Blue SN570, look for `m=4` on the sel
 
 With Python 3 on the Yoga, `python3 tools/usb4/check_panel.py` compares the Thunderbolt tree in IORegistry with System Information and reports counts only. Add `--require-device` to check an enclosure or `--require-peer` to check a direct ThunderboltIP link.
 
+**ASM246x enclosure appears after a reconnect but its disk is missing.** On P0 and P1, if the USB4 router is `174c:2463` and the first scan finds only two `1b21:2463` PCIe bridges, the driver checks `03:00.0` every 50 ms for up to 30 attempts. It configures the NVMe endpoint only after two matching observations with the same connection generation and route. Check the disk and mounted volumes with `diskutil list external` and Finder. Neither `spd=40G` nor an enclosure in the Thunderbolt panel confirms that the disk is ready. P2 retains its existing behavior.
+
 If USB4 startup fails, leave that port free and use a working port for the display. To return to DP alone, choose `macos-dp` at the next boot. The build defaults to `X1E_USB4=0`. Hardware experiments such as manual register writes and forced link drops require a separate build with `X1E_USB4_LAB=1` alongside `X1E_USB4=1`.
 
 ## 9. Recovery and troubleshooting

@@ -418,6 +418,8 @@ system_profiler SPDisplaysDataType
 
 在装有 Python 3 的 Yoga 上运行 `python3 tools/usb4/check_panel.py`，可对照 IORegistry 与系统信息中的雷电设备树，输出仅含状态和数量。检查硬盘盒时加 `--require-device`，检查雷电网桥直连时加 `--require-peer`。
 
+**ASM246x 重插后能看到硬盘盒但找不到磁盘**。在 P0 或 P1，若 USB4 路由器为 `174c:2463`，且初次扫描只发现两级 `1b21:2463` PCIe 桥，驱动会每隔 50 毫秒复查一次 `03:00.0`，最多 30 次。只有连接代次和路由仍匹配、连续两次读到同一 NVMe 端点，才配置它。用 `diskutil list external` 和访达核对磁盘及挂载状态。单凭 `spd=40G` 或雷电面板中的硬盘盒无法确认磁盘已就绪。P2 沿用原流程。
+
 若 USB4 启动失败，留空该口，显示器改用工作正常的端口。下次启动可选 `macos-dp` 回到单独使用 DP 的配置。默认构建为 `X1E_USB4=0`。手动写寄存器、强制断链等硬件实验需要在 `X1E_USB4=1` 的基础上另加 `X1E_USB4_LAB=1` 编译。
 
 ## 9. 恢复与排错
