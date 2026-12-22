@@ -35,6 +35,7 @@
 #endif
 #if X1E_USB4_R1
 #include "X1EUsb4R1Kernel.h"
+#include "../native-display/X1ETypecPanSnapshot.h"
 #endif
 
 extern "C" {
@@ -212,6 +213,153 @@ void updateStatusCacheFromPort(int p)
     IOFree(tmp, 4096u);
 }
 
+// P0 USB3 + DP Pin D dock only. The existing auto worker owns the tracker.
+// A fresh open interval and both PAN transitions are required on every attach.
+namespace p0Orientation
+{
+using Snapshot = x1e_typec::PanSnapshot;
+static unsigned serial;
+static bool isIdle(IOService *usb, uint32_t &epoch)
+{
+    epoch = 0;
+    return usb && !usb->isInactive() &&
+           usb->callPlatformFunction("X1EIdleEpochV1", false, nullptr, &epoch, nullptr, nullptr) ==
+               kIOReturnSuccess &&
+           epoch;
+}
+static char status[768] = "not sampled";
+struct IO {
+    Win gcc{}, qmp{}, root{}, se{};
+    ~IO()
+    {
+        for (auto *w : wins)
+            if (w->map)
+                w->map->release();
+    }
+    Win *wins[4] = {&se, &root, &qmp, &gcc};
+    uint32_t i2cRd(uint32_t off) { return se.rd(off); }
+    void i2cWr(uint32_t off, uint32_t value) { se.wr(off, value); }
+    void udelay(uint32_t us) { IODelay(us); }
+};
+struct Capture {
+    Snapshot port{};
+    uint32_t n = 0, mode = 0, code = 0, usb2 = 0, usb3 = 0, cmd = 0, sts = 0;
+    uint32_t clocks[11]{}, com[13]{}, fw = 0, busy = 0, ios = 0, irq = 0, ps = 0;
+    int result = -999;
+    void publish()
+    {
+        IOLockLock(gCacheLock);
+        snprintf(status, sizeof(status),
+                 "n=%u action=%u code=%u gen=%llu pan=%u/%u/%u/%u/%u/%x/%x "
+                 "root=%x/%x/%x/%x power=%x/%x aux=%x/%x rst=%x/%x/%x/%x qup=%x/%x/%x "
+                 "com=%x/%x/%x/%x/%x/%x pcs=%x/%x/%x/%x/%x/%x/%x i2c=%x/%x/%x/%x rc=%d ps=%06x\n",
+                 n, mode, code, (unsigned long long)port.generation, unsigned(port.valid),
+                 unsigned(port.orientation), unsigned(port.mux), unsigned(port.pin), unsigned(port.hpd),
+                 unsigned(port.svid), unsigned(port.ext), cmd, sts, usb2, usb3, clocks[0], clocks[1],
+                 clocks[2], clocks[3], clocks[4], clocks[5], clocks[6], clocks[7], clocks[8], clocks[9],
+                 clocks[10], com[0], com[1], com[2], com[3], com[4], com[5], com[6], com[7], com[8], com[9],
+                 com[10], com[11], com[12], fw, busy, ios, irq, result, ps);
+        IOLockUnlock(gCacheLock);
+    }
+};
+static bool pan(IOService *disp, Snapshot &p)
+{
+    return disp && !disp->isInactive() &&
+           disp->callPlatformFunction("X1ETypecPanSnapshotV1", false, nullptr, &p, nullptr, nullptr) ==
+               kIOReturnSuccess;
+}
+#include "X1EP0Orientation.inc"
+static IOService *findService(const char *name)
+{
+    auto *match = IOService::serviceMatching(name);
+    if (!match)
+        return nullptr;
+    auto *service = IOService::copyMatchingService(match);
+    match->release();
+    return service;
+}
+static void returnPendingClaim()
+{
+    if (!releasePending || !IOLockTryLock(gPortLocks[0]))
+        return;
+    if (retryRelease(*gR1Ports[0])) {
+        IOLog("[x1e-usb4-auto] P0 deferred display handback succeeded\n");
+        __atomic_store_n(&gPortBusy[0], 0u, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(gPortLocks[0]);
+}
+static void step()
+{
+    if (!gR1Ports[0] || !gPortLocks[0] || !gHwInitLock)
+        return;
+    if (releasePending) {
+        returnPendingClaim();
+        return;
+    }
+    if (disabled || !awake())
+        return;
+    auto *disp = findService("AppleParavirtDisplay");
+    Snapshot p{};
+    IOService *usb = nullptr;
+    uint32_t epoch = 0;
+    if (!pan(disp, p))
+        resetTrack();
+    else {
+        // No root query on an already attached or unrelated port.
+        if (p.open || track.phase >= 2) {
+            usb = findService("X1EUsbManager");
+            (void)isIdle(usb, epoch);
+        }
+        if (track.update(p, nowMs(), epoch)) {
+            Capture s{};
+            s.n = ++serial;
+            s.mode = 31u + track.ori;
+            s.code = 19;
+            auto *c = gR1Ports[0];
+            unsigned free = 0;
+            if (__atomic_compare_exchange_n(&gPortBusy[0], &free, 1u, false, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+                if (IOLockTryLock(gPortLocks[0])) {
+                    if (IOLockTryLock(gHwInitLock)) {
+                        const bool hadTree = c->treeValid;
+                        s.code = sample(s, disp, *c, usb);
+                        IOLockUnlock(gHwInitLock);
+                        if (hadTree && !c->treeValid) {
+                            gPortAutoAttempts[0] = 0;
+                            if (const uint32_t id = c->readSocSerial())
+                                c->publishIdlePanel(gService, id);
+                            updateStatusCacheFromPort(0);
+                        }
+                    }
+                    IOLockUnlock(gPortLocks[0]);
+                }
+                if (releasePending)
+                    IOLog("[x1e-usb4-auto] P0 display handback deferred, port remains reserved\n");
+                else
+                    __atomic_store_n(&gPortBusy[0], 0u, __ATOMIC_RELEASE);
+            }
+            resetTrack();
+            s.publish();
+        }
+        __atomic_store_n(&trackState, track.phase, __ATOMIC_RELEASE);
+    }
+    if (usb)
+        usb->release();
+    if (disp)
+        disp->release();
+}
+static int readStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char buf[832];
+    if (!gCacheLock)
+        return ENXIO;
+    IOLockLock(gCacheLock);
+    snprintf(buf, sizeof(buf), "phase=%u %s", __atomic_load_n(&trackState, __ATOMIC_ACQUIRE), status);
+    IOLockUnlock(gCacheLock);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+} // namespace p0Orientation
+
 void autoPlugWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "x1e-usb4-auto");
@@ -247,9 +395,11 @@ void autoPlugWorker(void *, wait_result_t)
     // 常驻轮询三口 PAN：仅对 mux==4（真正插入 USB4/雷电设备）的口按需冷启，绝不干扰空口或充电口
     while (!__atomic_load_n(&gAutoStop, __ATOMIC_ACQUIRE)) {
         if (!gService || x1e_usb4_r1::R1Context::isSystemSleeping()) {
+            p0Orientation::resetTrack();
             IOSleep(1000u);
             continue;
         }
+        p0Orientation::step();
         for (uint32_t p = 0u; p < kPortCount && !__atomic_load_n(&gAutoStop, __ATOMIC_ACQUIRE); ++p) {
             auto *ctx = gR1Ports[p];
             if (!ctx || !gPortLocks[p]) continue;
@@ -314,6 +464,7 @@ void autoPlugWorker(void *, wait_result_t)
         }
         IOSleep(250u);
     }
+    p0Orientation::returnPendingClaim();
     __atomic_store_n(&gAutoRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -797,6 +948,10 @@ int usb4LabSysctl SYSCTL_HANDLER_ARGS
     if (port >= kPortCount || !gR1Ports[port] || !gPortLocks[port]) return ENXIO;
     auto *ctx = gR1Ports[port];
     if (!IOLockTryLock(gPortLocks[port])) return EBUSY;
+    if (write && __atomic_load_n(&gPortBusy[port], __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gPortLocks[port]);
+        return EBUSY;
+    }
     if (pinOp) {
         const bool pulse = op == 'h';
         if (pulse && (ctx->retimerRetry || __atomic_load_n(&gPortBusy[port], __ATOMIC_ACQUIRE) ||
@@ -906,6 +1061,8 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_preflight,
                   "Port 0 exclusive read-only GCC/DWC3 verification (1)");
 #endif
 #if X1E_USB4_R1
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_flip_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, p0Orientation::readStatus, "A", "P0 automatic dock orientation result");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_ctrl,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, usb4CtrlSysctl, "I",
@@ -1008,6 +1165,7 @@ bool X1EUsb4::start(IOService *provider)
         sysctl_register_oid(&sysctl__debug_x1e_usb4_reglog);
         sysctl_register_oid(&sysctl__debug_x1e_usb4_lab);
 #endif
+        sysctl_register_oid(&sysctl__debug_x1e_flip_status);
 #endif
         gSysctlsRegistered = true;
     }

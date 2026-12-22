@@ -32,6 +32,9 @@
 #include "DroidVMVirtioGpu.h"
 #include "X1EDpuTiming.h"
 #include "X1EEdpAux.h"
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+#include "X1ETypecPanSnapshot.h"
+#endif
 #include "X1ETypecDp.h"
 #if X1E_USB4_HANDOFF
 #include "../native-usb4/X1EUsb4Reservation.h"
@@ -148,6 +151,9 @@ static int gX1EExternalIrq = 0;
 static int gX1EExternalRates = 0;
 static uint32_t gX1EDpRecoveries = 0;
 static bool gX1ESecondPort = false;
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+static x1e_typec::PanPublisher gTypecSnapshots{};
+#endif
 static x1e_typec_dp::DpConnectors gX1EDpConnectors{};
 #if X1E_USB4_HANDOFF
 static x1e_usb4::ReservedPan gUsb4Pan{};
@@ -2938,6 +2944,9 @@ static void x1ePmicStateCb(void *, QcomGlinkChannel *, int up)
 #if X1E_USB4_HANDOFF
     gUsb4Pan.invalidate();
 #endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+    gTypecSnapshots.invalidateAll();
+#endif
     gX1EPmicUp = (up != 0);
     x1eBattInvalidateTelemetryLocked();
     if (auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE)) {
@@ -3015,6 +3024,14 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
     if (hdr.owner == x1e_batt::kOwnerAltmode) {
         if (auto *tp = x1eTypecState()) {
             tp->rxTotal++;
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+            // Polling may receive a late response before the timeout check.
+            const bool panExpired = tp->panReplyDeadline && mach_absolute_time() >= tp->panReplyDeadline;
+            if (panExpired || (hdr.opcode & 0xffu) == 0x13u ||
+                ((hdr.opcode & 0xffu) == x1e_batt::kOpPanNotif &&
+                 (len != sizeof(x1e_batt::PanNotifMsg) || data[12] >= 3u)))
+                gTypecSnapshots.invalidateAll();
+#endif
             if (hdr.opcode == x1e_batt::kOpPanCmd) {
 #if X1E_USB4_HANDOFF
                 // GLINK 收包先于轮询超时处理，迟到的回复不能让旧快照重新有效。
@@ -3085,6 +3102,14 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                               pm.orientation, pm.mux, pm.reserved, pm.vid, pm.svid, pm.flags,
                               pm.ext[0], pm.ext[1], (unsigned long long)gUsb4Pan.generation, gUsb4Pan.samples);
 #endif
+#endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+                    const bool snapshotOK = !panExpired && !restarting && gX1EPmicUp &&
+                        !__atomic_load_n(&gX1ECpuGovSleeping,__ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gX1ETypecPanEnable,__ATOMIC_ACQUIRE) != 0 &&
+                        pm.type == 2u && !pm.reserved && !(hdr.opcode & 0xff00u) &&
+                        pm.svid == svid && !pm.ext[0] && !pm.ext[1];
+                    gTypecSnapshots.notify(port,pm.orientation,pm.mux,svid,pm.flags,snapshotOK);
 #endif
                     gX1EDpConnectors.update(port, packed, restarting);
                     tp->pendingAckMask |= (1u << port);
@@ -3425,6 +3450,9 @@ static void x1eBattPollStepLocked()
                 if (tp->panReplyDeadline && now >= tp->panReplyDeadline) {
 #if X1E_USB4_HANDOFF
                     gUsb4Pan.invalidate();
+#endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+                    gTypecSnapshots.invalidateAll();
 #endif
                     tp->panReplyDeadline = 0;
                     tp->enableSent = false;
@@ -3821,6 +3849,9 @@ static void x1eAdspPauseGlinkCb(void *)
 #if X1E_USB4_HANDOFF
     gUsb4Pan.invalidate();
 #endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+    gTypecSnapshots.invalidateAll();
+#endif
     gX1EBattRunning = false;
     IOLockUnlock(gX1EBattLock);
     if (gX1EBattCall)
@@ -3833,6 +3864,9 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     IOLockLock(gX1EBattLock);
     if (reinit) {
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        gTypecSnapshots.invalidateAll();
+#endif
         gX1EUcsiDeferred = false;
         gX1EPmicChan = nullptr;
         gX1EAudioChan = nullptr;
@@ -4197,6 +4231,16 @@ static void x1eInvalidateReservedPan()
 }
 #endif
 
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+// The single-port USB4 lease is not a predicate for this three-port feed.
+static void x1eInvalidateTypecSnapshotsForPower()
+{
+    if (!gX1EBattLock) return;
+    IOLockLock(gX1EBattLock);
+    gTypecSnapshots.invalidateAll();
+    IOLockUnlock(gX1EBattLock);
+}
+#endif
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4281,6 +4325,10 @@ static int x1eTypecPanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
 #if X1E_USB4_HANDOFF
         // 同锁提交模式和代数，避免 2 -> 3 的读者看见上一次会话的通知。
         if (lock && gX1EDpConnectors.reserved) gUsb4Pan.invalidate();
+#endif
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        if (lock && val != __atomic_load_n(&gX1ETypecPanEnable,__ATOMIC_RELAXED))
+            gTypecSnapshots.invalidateAll();
 #endif
         __atomic_store_n(&gX1ETypecPanEnable, val, __ATOMIC_RELEASE);
         if (val && lock) {
@@ -4677,6 +4725,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 gpuFn();
         }
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        x1eInvalidateTypecSnapshotsForPower();
+#endif
 #if X1E_USB4_HANDOFF
         x1eInvalidateReservedPan();
 #endif
@@ -4689,6 +4740,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     case kIOMessageSystemWillPowerOn: {
         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        x1eInvalidateTypecSnapshotsForPower();
+#endif
 #if X1E_USB4_HANDOFF
         x1eInvalidateReservedPan();
 #endif
@@ -6207,6 +6261,19 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
                                           void *param1, void *param2, void *param3, void *param4)
 {
     if (functionName) {
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        if (functionName->isEqualTo("X1ETypecPanSnapshotV1")) {
+            const uintptr_t port = reinterpret_cast<uintptr_t>(param1);
+            if (port >= 3u || !param2) return kIOReturnBadArgument;
+            auto &out = *static_cast<x1e_typec::PanSnapshot *>(param2);
+            const bool valid = gTypecSnapshots.copy(unsigned(port),out);
+            if (isInactive() || __atomic_load_n(&gX1ECpuGovSleeping,__ATOMIC_ACQUIRE)) {
+                out = {};
+                return kIOReturnNotReady;
+            }
+            return valid ? kIOReturnSuccess : kIOReturnNotReady;
+        }
+#endif
 #if X1E_USB4_HANDOFF
         if (functionName->isEqualTo(x1e_usb4::kPanFunction)) {
             if (!param1) return kIOReturnBadArgument;
