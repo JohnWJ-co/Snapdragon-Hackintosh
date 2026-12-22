@@ -61,7 +61,7 @@ The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniX
 - **Storage.** For the tested ASM246x enclosure, `X1EUsb4UsbHold` temporarily reserves the USB storage interface while Type-C negotiates. The USB4 driver discovers the downstream router, establishes a PCIe tunnel and publishes the SSD through `X1EUsb4NvmeBlock`. The separate Wi-Fi component protects DMA allocation metadata and defers AWDL operations during firmware recovery after a disconnect.
 - **Networking.** XDomain discovers the peer and its network service. ThunderboltIP negotiates end-to-end flow control and uses a default transmit payload of 2032 bytes per fragment.
 
-**Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. USB4 display tunnels, USB3 tunnels, docks combining USB3 with two-lane DP, and DSC for 3840×2400 at 120 Hz remain unsupported. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
+**Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. USB4 display tunnels, USB3 tunnels, docks combining USB3 with two-lane DP, and DSC remain unsupported. 3840×2400 at 120 Hz runs uncompressed over four HBR3 lanes at 6 bits per channel. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
 
 ## Safety design
 

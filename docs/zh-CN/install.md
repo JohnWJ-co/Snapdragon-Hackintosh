@@ -368,7 +368,7 @@ sudo reboot
 
 ## 7. 部署并启动
 
-部署脚本在写入 ESP 前会检查各启动项的参数。按 [DarwinBoot 源码](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c)，参数只能用 ASCII，含空格最多 1023 字节。可先运行 `python3 tools/check-bootargs-len.py`。`macos-dp` 还剩 32 字节，临时扩容请在 `macos` 项追加 `x1e-apfs-grow=1`，扩容后移除。
+部署脚本在写入 ESP 前会检查各启动项的参数。按 [DarwinBoot 源码](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c)，参数只能用 ASCII，含空格最多 1023 字节。可先运行 `python3 tools/check-bootargs-len.py`。`macos-dp` 还剩 22 字节，临时扩容请在 `macos` 项追加 `x1e-apfs-grow=1`，扩容后移除。
 
 ```bash
 sudo tools/deploy-esp.sh
@@ -392,7 +392,7 @@ sudo tools/deploy-esp.sh
 | 项目 | 做法 |
 | --- | --- |
 | **APFS 扩容** | 在启动参数里临时加上 `x1e-apfs-grow=1`，启动一次，容器就会扩满整个分区；**扩容完成后务必从 `unixnu.toml` 移除该参数** |
-| **启动参数长度限制** | 仅限 ASCII，有效长度 **≤ 1,023 字节**（XNU `BOOT_LINE_LENGTH` = 1,024；`macos-dp` 占 991 字节，最长启动项占 1,002 字节，余 21 字节）。追加 `x1e-camera=3`、`x1e-apfs-grow=1` 等参数前先运行 `python3 tools/check-bootargs-len.py` |
+| **启动参数长度限制** | 仅限 ASCII，有效长度 **≤ 1,023 字节**（XNU `BOOT_LINE_LENGTH` = 1,024；`macos-dp` 占 1,001 字节，最长启动项占 1,012 字节，余 11 字节）。追加 `x1e-camera=3`、`x1e-apfs-grow=1` 等参数前先运行 `python3 tools/check-bootargs-len.py` |
 | **关闭系统自动更新** | 避免 macOS 自动升级破坏已配套的 `26C60` 信任缓存与驱动基线：将 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中 `AutomaticDownload`、`AutomaticallyInstallMacOSUpdates`、`ConfigDataInstall`、`CriticalUpdateInstall` 设为 `0` |
 | **新盘必查配置（自制盘防踩坑）** | 若按第 4.2 步自制全新系统盘，核对：① launchd 已禁用 `com.apple.watchdogd`（漏配会在开机 ~90 秒触发 `watchdogd exited` panic）；② `/Library/Preferences/com.apple.windowserver.plist` 与 `.GlobalPreferences.plist` 已设 `CAEnableFramebufferCompression=0`、`CAEnableIOSurfaceCompression=0`、`CAEnableDeepFramebuffer=0`（防黑屏仅见鼠标）；③ 已安装并签名 `x1e-absentd` |
 | **GPU 加速** | 在 Mac（Apple Silicon 或 Intel `x86_64`）上先运行一次 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh`（拉取 NativeMetal `f884d7e` 与 Mesa `85fda3b`，打上 `v59` 补丁并编译 Mesa），再运行 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` 生成 `NativeAdrenoMetalV2.bundle`，再运行 `TARGET=user@<Yoga 的 IP> tools/macos/install-native-metal.sh` 安装 |
@@ -416,7 +416,9 @@ X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
 python3 tools/check-bootargs-len.py
 ```
 
-采用默认的 `WIFI_ADDON=1`，让构建脚本打包 USB4 微控制器固件。脚本会运行 `verify_26c60.py --usb4-u1`。按第 7 节一起部署配套的 KC、ADT、信任缓存及 GPU 附件。按上表安装 ADSP 所需的音频和传感器固件以及显示辅助程序。启动时选择 `macos-usb4`，其中已包含 `x1e-usb4=7` 和 DP 参数，占用 1023 字节中的 1002 字节。
+采用默认的 `WIFI_ADDON=1`，让构建脚本打包 USB4 微控制器固件。脚本会运行 `verify_26c60.py --usb4-u1`。按第 7 节一起部署配套的 KC、ADT、信任缓存及 GPU 附件。按上表安装 ADSP 所需的音频和传感器固件以及显示辅助程序。启动时选择 `macos-usb4`，其中已包含 `x1e-usb4=7` 和 DP 参数，占用 1023 字节中的 1012 字节。
+
+**4K 级显示器 120 Hz**　`macos-dp` 和 `macos-usb4` 已包含 `x1e-dpr=2`。显示器和线缆支持 HBR3 四通道，且有 HBR2 带不动的模式时，外屏会直接以该刷新率启动，60 Hz 仍可在系统设置里选。带宽放不下 24 位色时，改用每通道 6 位加抖动。显示器声明的时序超出显示引擎的能力时，驱动保持分辨率和刷新率不变，缩短消隐区，这个时序不是显示器声明的。启动失败会退回 HBR2，直到下次插拔。画面不稳定时，可改选 60 Hz，或把参数改为 `x1e-dpr=1`，让链路保持 HBR2。[实测](benchmarks.md#release-26c60)
 
 **在 macOS 核对连接**　左上为 Port 0，左下为 Port 1，右侧为 Port 2。显示器通过 USB-C 直连。换盘时拔下显示器线，接入硬盘盒。换回显示器前先弹出整块外置硬盘，等所有卷消失再拔线。
 

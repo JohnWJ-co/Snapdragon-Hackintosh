@@ -391,7 +391,7 @@ The restored hash should match the `original/Assets.car` line in `SHA256SUMS`. A
 
 ## 7. Deploy and boot
 
-Deployment checks each entry before writing to the ESP. [DarwinBoot](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c) accepts up to 1,023 ASCII bytes including spaces. Run `python3 tools/check-bootargs-len.py` to check ahead of time. The `macos-dp` entry has 32 bytes left. For APFS growth, append `x1e-apfs-grow=1` to `macos` for one boot and remove it afterward.
+Deployment checks each entry before writing to the ESP. [DarwinBoot](https://github.com/UniXNU/DarwinBoot/blob/5243c68/DarwinBootPkg/Driver/DarwinBoot.c) accepts up to 1,023 ASCII bytes including spaces. Run `python3 tools/check-bootargs-len.py` to check ahead of time. The `macos-dp` entry has 22 bytes left. For APFS growth, append `x1e-apfs-grow=1` to `macos` for one boot and remove it afterward.
 
 ```bash
 sudo tools/deploy-esp.sh
@@ -415,7 +415,7 @@ The first boot prints a lot of verbose logging; that's expected. To boot macOS a
 | Item | How |
 | --- | --- |
 | **Grow APFS** | Add `x1e-apfs-grow=1` to the boot args for one boot; the container grows to fill the partition. **Remove `x1e-apfs-grow=1` from `unixnu.toml` immediately afterward** |
-| **Boot-args length limit** | ASCII only, **≤ 1,023 usable bytes** (XNU `BOOT_LINE_LENGTH` = 1,024; `macos-dp` uses 991 bytes and the longest entry 1,002 bytes, leaving 21 bytes). Run `python3 tools/check-bootargs-len.py` before appending flags such as `x1e-camera=3` or `x1e-apfs-grow=1` |
+| **Boot-args length limit** | ASCII only, **≤ 1,023 usable bytes** (XNU `BOOT_LINE_LENGTH` = 1,024; `macos-dp` uses 1,001 bytes and the longest entry 1,012 bytes, leaving 11 bytes). Run `python3 tools/check-bootargs-len.py` before appending flags such as `x1e-camera=3` or `x1e-apfs-grow=1` |
 | **Disable macOS auto-updates** | To prevent an OS update from breaking your matched `26C60` trustcache and drivers, set `AutomaticDownload`, `AutomaticallyInstallMacOSUpdates`, `ConfigDataInstall`, and `CriticalUpdateInstall` to `0` in `/Library/Preferences/com.apple.SoftwareUpdate.plist` |
 | **Fresh Data-volume checks** | When building a fresh disk via step 4.2, verify: (1) `com.apple.watchdogd` is disabled in launchd (missing this causes a `watchdogd exited` panic ~90 s after boot); (2) `CAEnableFramebufferCompression=0`, `CAEnableIOSurfaceCompression=0`, and `CAEnableDeepFramebuffer=0` are set in `/Library/Preferences/com.apple.windowserver.plist` and `.GlobalPreferences.plist` (avoids black screen with cursor only); (3) `x1e-absentd` is installed and signed |
 | **GPU acceleration** | On a Mac (Apple Silicon or Intel `x86_64`), run `MAC_HOST=<your Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh` once (fetches NativeMetal `f884d7e` and Mesa `85fda3b`, applies the `v59` patches and builds Mesa), then `MAC_HOST=<your Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` to build `NativeAdrenoMetalV2.bundle`, then install it with `TARGET=user@<Yoga IP> tools/macos/install-native-metal.sh` |
@@ -439,7 +439,9 @@ X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
 python3 tools/check-bootargs-len.py
 ```
 
-Keep the default `WIFI_ADDON=1` to package the USB4 microcontroller firmware. The build runs `verify_26c60.py --usb4-u1`. Deploy the matching KC, ADT, trust cache and GPU addon together as described in section 7. Install the audio and sensor firmware for ADSP and the display helpers above. Choose `macos-usb4` in the boot menu. It includes `x1e-usb4=7` and the DP settings, using 1002 of the 1023 available bytes.
+Keep the default `WIFI_ADDON=1` to package the USB4 microcontroller firmware. The build runs `verify_26c60.py --usb4-u1`. Deploy the matching KC, ADT, trust cache and GPU addon together as described in section 7. Install the audio and sensor firmware for ADSP and the display helpers above. Choose `macos-usb4` in the boot menu. It includes `x1e-usb4=7` and the DP settings, using 1012 of the 1023 available bytes.
+
+**120 Hz on 4K-class displays.** `macos-dp` and `macos-usb4` include `x1e-dpr=2`. When a display and cable support HBR3 on four lanes and offer a mode that HBR2 cannot carry, the display starts at that rate. The 60 Hz mode stays available in System Settings. A mode that does not fit 24 bpp runs at 6 bits per channel with dithering. If the advertised timing needs more than the display engine can supply, the driver keeps the resolution and rate and shortens the blanking interval, which the display did not advertise. A failed start falls back to HBR2 until the next plug-in. If the picture is unstable, select 60 Hz or change the argument to `x1e-dpr=1`, which keeps the link at HBR2. [Measurements](benchmarks.md#release-26c60)
 
 **Check the connection on macOS.** Port 0 is upper left, Port 1 lower left and Port 2 on the right. Plug the monitor directly into USB-C. To switch to storage, unplug the monitor and connect the enclosure. Eject the entire external drive and wait for all volumes to disappear before switching back.
 

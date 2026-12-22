@@ -31,7 +31,7 @@ path = "Payloads/kc-x1e.macho"
 args = "-v vc-text=1 cpus=12 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=90 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=25 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/ospredictiond x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-irq=1 x1e-gpu-dcvs=1 x1e-dpu-irq=1 x1e-dpu-flip=2 x1e-scale=1 x1e-gpu-va-gib=7 x1e-wifi-aj=0 x1e-wifi-irq=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-dpu-90hz=2 x1e-relbuf-info=1 x1e-surface-fence=1 x1e-gpu-preempt=3 x1e-hid-irq=2 x1e-cpufreq=3 x1e-memlat=1 x1e-batt=1 x1e-qrtr-probe=1 x1e-backlight=1 x1e-dpu-pcc=1 x1e-dpu-10bit=1 x1e-ssbs=1 x1e-touch-native=2 x1e-gpu-cboost=11 x1e-input-boost=1 x1e-gpu-2m-pages=1 x1e-ddr-bw-floor=1 x1e-gpu-slumber=0 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-bw-fix=1 x1e-gpu-llcc=1 x1e-gpu-pt-wb=1 x1e-gpu-actlr=0x303 x1e-iomfb-hwscale=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-gpu-anim-opp=10"
 enabled = true
 
-# Native GPU + USB-C DP Alt Mode on any port. Tested at 3840x2400 60 Hz and 2560x1600 up to 144 Hz.
+# Native GPU + USB-C DP Alt Mode on any port. Tested at 3840x2400 up to 120 Hz and 2560x1600 up to 144 Hz.
 # Install x1e-dp0d and x1e-display-ready first (tools/stage1-kc/native-display/, see docs/<lang>/install.md section 8).
 # x1e-boot-wdog=300 reboots if the desktop is not healthy within 5 minutes; x1e-display-ready disarms it.
 [[entry]]
