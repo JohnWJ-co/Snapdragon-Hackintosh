@@ -452,6 +452,18 @@ static int voteRails(uint32_t cxLvl, uint32_t mxLvl, uint32_t nspLvl)
     return rc;
 }
 
+static void releaseCdspProxyRails()
+{
+    // MXC is an APPS-wide vote, shared with VPU33 and scanout.
+    // The original CDSP proxy request and VPU both request the same MXC level.
+    const uint32_t addrs[2] = { gCx.address, gNsp.address };
+    const uint32_t vals[2] = { 0u, 0u };
+    bool done = false;
+    const int rc = rpmhSendLocked(addrs, vals, 2u, &done);
+    gPas.voteDone = done ? 1u : 0u;
+    IOLog("[x1e-cdsp] CDSP proxy release retained shared MXC rc=%d done=%u\n", rc, gPas.voteDone);
+}
+
 static void voteBusAndXo(bool enable)
 {
     if (!gRscW.va || !lookupRails()) return;
@@ -728,7 +740,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     rc = authenticateHeader(gDtbImg, kPasCdspDtb, kDtbBase, &scmR);
     if (rc != 0) {
         setFail(StDtbLoad, rc, (scmR.x0 == -2) ? "PAS_NOT_SUPPORTED" : "PAS_AUTH_FAILED", "CDSP DTB PAS 37 init failed");
-        if (haveRails) (void)voteRails(0, 0, 0);
+        if (haveRails) releaseCdspProxyRails();
         voteBusAndXo(false);
         (void)sendQmpLoadState(false);
         releaseImage(gDtbImg); releaseImage(gMainImg);
@@ -737,7 +749,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     if ((rc = loadSegments(gDtbImg, kDtbBase, kDtbSize)) != 0) {
         setFail(StDtbLoad, rc, "SEG_LOAD_FAILED", "CDSP DTB segs");
         (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdspDtb, 0, 0);
-        if (haveRails) (void)voteRails(0, 0, 0);
+        if (haveRails) releaseCdspProxyRails();
         voteBusAndXo(false);
         (void)sendQmpLoadState(false);
         releaseImage(gDtbImg); releaseImage(gMainImg);
@@ -749,7 +761,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     if (!scmOk(rDtb)) {
         setFail(StDtbAuth, -3, "PAS_AUTH_FAILED", "CDSP DTB PAS 37 auth_and_reset failed");
         (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdspDtb, 0, 0);
-        if (haveRails) (void)voteRails(0, 0, 0);
+        if (haveRails) releaseCdspProxyRails();
         voteBusAndXo(false);
         (void)sendQmpLoadState(false);
         releaseImage(gDtbImg); releaseImage(gMainImg);
@@ -762,7 +774,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     if (rc != 0) {
         setFail(StMainLoad, rc, (scmR.x0 == -2) ? "PAS_NOT_SUPPORTED" : "PAS_AUTH_FAILED", "CDSP Main PAS 18 init failed");
         (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdspDtb, 0, 0);
-        if (haveRails) (void)voteRails(0, 0, 0);
+        if (haveRails) releaseCdspProxyRails();
         voteBusAndXo(false);
         (void)sendQmpLoadState(false);
         releaseImage(gDtbImg); releaseImage(gMainImg);
@@ -772,7 +784,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
         setFail(StMainLoad, rc, "SEG_LOAD_FAILED", "CDSP Main segs");
         (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdspMain, 0, 0);
         (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdspDtb, 0, 0);
-        if (haveRails) (void)voteRails(0, 0, 0);
+        if (haveRails) releaseCdspProxyRails();
         voteBusAndXo(false);
         (void)sendQmpLoadState(false);
         releaseImage(gDtbImg); releaseImage(gMainImg);
@@ -786,7 +798,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     if (!scmOk(rMain)) {
         setFail(StMainAuth, -3, "PAS_AUTH_FAILED", "CDSP Main PAS 18 auth_and_reset failed");
         (void)scmCall(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasCdspDtb, 0, 0);
-        if (haveRails) (void)voteRails(0, 0, 0);
+        if (haveRails) releaseCdspProxyRails();
         voteBusAndXo(false);
         (void)sendQmpLoadState(false);
         return EIO;
@@ -812,7 +824,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
             if (val & kBitFatal) { sawFatal = true; break; }
             if ((val & kBitHandover) && !gPas.handedOver) {
                 gPas.handedOver = 1u;
-                if (haveRails) (void)voteRails(0, 0, 0);
+                if (haveRails) releaseCdspProxyRails();
                 voteBusAndXo(false);
             }
             if (val & kBitReady) {
@@ -824,7 +836,7 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     }
     if (!gPas.handedOver) {
         gPas.handedOver = 1u;
-        if (haveRails) (void)voteRails(0, 0, 0);
+        if (haveRails) releaseCdspProxyRails();
         voteBusAndXo(false);
     }
 

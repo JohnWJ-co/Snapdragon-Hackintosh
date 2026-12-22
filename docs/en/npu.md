@@ -171,6 +171,8 @@ Check that `com.apple.ane.iokit-user-access` is true and the library path is `/u
 
 ## 3. Start CDSP under macOS on the Yoga
 
+CDSP releases its temporary CX and NSP requests after handover. The APPS request for `mxc.lvl` stays in place because VPU33 and the display share it. To verify video acceleration, encode and decode the same clip before and after CDSP starts. Check that the hardware counters in `sysctl -n debug.x1e_vpu_status` advance in both runs. The VPU can still report ready when a new session fails to open.
+
 **First installation.** Follow the foreground procedure below and keep a working recovery kernel. For a Yoga with existing startup jobs see [the upgrade procedure](#boot-guard) first. Avoid starting two sets of services.
 
 Use matching firmware from your own 83ED driver package. Copy `qccdsp8380.mbn`, `cdsp_dtbs.elf` and the entire `dsp/` directory including `fastrpc_shell_unsigned_3` and dependencies to the path below. Do not mix in generic firmware or upload any of these files. Back up the system and service configuration. Roll back any previous installation with its original tools first. Check that no custom npud or aned starts automatically and that both stock Apple services are enabled.
