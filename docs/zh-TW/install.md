@@ -90,7 +90,7 @@ lsblk -o NAME,SIZE,PARTTYPENAME,PARTLABEL /dev/nvme0n1
 ```
 
 > [!NOTE]
-> 核心中的 NVMe 驅動程式只允許寫入**這兩個 Apple 分割區**，而且寫入範圍必須落在第 5 步算出的安全區間內。其他所有寫入（Windows、Linux、ESP、GPT）都會在驅動程式中被拒絕。
+> 內建磁碟的 NVMe 驅動程式只允許寫入**這兩個 Apple 分割區**，而且寫入範圍必須落在第 5 步算出的安全區間內。其他所有寫入（Windows、Linux、ESP、GPT）都會在驅動程式中被拒絕。
 
 ## 4. 準備工具鏈、核心快取與系統碟
 
@@ -391,11 +391,39 @@ sudo tools/deploy-esp.sh
 | **守護替身與 Apple 帳號（`x1e-absentd`）** | `config/unixnu.toml` 的 `k27-deny-exec` 會將 `mobileactivationd`、`ospredictiond`、`dasd`、`watchdogd` 重新導向至 `/usr/local/libexec/x1e-absentd`（立即關閉其 Mach 服務連線）。在 Mac 或 Yoga 上執行 `tools/stage4-absentd/build.sh`，安裝已簽署的 `sudo install -o root -g wheel -m 755 build/stage4-absentd/x1e-absentd /usr/local/libexec/x1e-absentd`；若沿用的舊系統碟曾在 `launchd` 停用過 `com.apple.mobileactivationd`、`com.apple.apsd` 或 `com.apple.fairplayd`，需執行 `sudo launchctl enable` 重新啟用（否則登入 Apple 帳號時 `akd` 會在同步 XPC 等待 `mobileactivationd` 上每次卡滿 60s × 3 逾時轉圈） |
 | **共享 Metal 著色器 / PCM 快取** | 選用：在 macOS 上執行 `sudo tools/stage4-native-metal/prewarm-ro-pcm-cache.sh` 預熱 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`（供 Chromium/WebKit 等沙盒程序唯讀復用），並用 `tools/stage4-native-metal/sync-shared-air-cache.sh` 同步共享 IR3 快取 |
 
+<a id="usb4"></a>
+
+### USB4、Thunderbolt 與外接螢幕
+
+只接螢幕時，先依上表安裝兩個顯示輔助程式，再選 `macos-dp`。使用 USB4 外接盒或 ThunderboltIP 網路橋接時，先依 6.1 節準備 26C60 核心與信任快取。在 Linux 下將 `/mnt/windows-ro` 換成自己的 Windows **唯讀**掛載點，將 6.1 節的 KC 建置指令換成下方指令。擷取的韌體存放在本機 `build/` 目錄。
+
+```bash
+tools/usb4/extract-uc-fw.sh "/mnt/windows-ro/Windows/System32/drivers/QcUsb4Filter8380.sys"
+X1E_KC_PROFILE=26C60 X1E_USB4=1 tools/stage1-kc/build-kc-x1e.sh
+python3 tools/check-bootargs-len.py
+```
+
+採用預設的 `WIFI_ADDON=1`，讓建置指令碼封裝 USB4 微控制器韌體。指令碼會執行 `verify_26c60.py --usb4-u1`。依第 7 節一併部署配套的 KC、ADT、信任快取與 GPU 附加檔。依上表安裝 ADSP 所需的音訊與感測器韌體以及顯示輔助程式。開機時選擇 `macos-usb4`，其中已包含 `x1e-usb4=7` 和 DP 參數，占用 1023 位元組中的 1020 位元組。
+
+**在 macOS 確認連線**　左上為 Port 0，左下為 Port 1，右側為 Port 2。螢幕透過 USB-C 直連。換接硬碟時拔下螢幕線，接上外接盒。換回螢幕前先退出整顆外接硬碟，等所有卷宗消失再拔線。
+
+```bash
+sysctl debug.x1e_typec_status debug.x1e_dp0_status
+sysctl -n debug.x1e_usb4_status
+diskutil list external
+system_profiler SPDisplaysDataType
+```
+
+使用實測的 ASM246x 外接盒與 WD Blue SN570 時，確認目標埠 `m=4`、`ds=1`、`spd=40G` 及 `link=G3x4`，再從 Finder 確認預期的卷宗都已掛載。斷線後可能仍顯示上一次的速度。接螢幕時確認 `m=2`、`hpd=1` 和目前的解析度與更新率。[實測資料](benchmarks.md#dec23)
+
+在裝有 Python 3 的 Yoga 上執行 `python3 tools/usb4/check_panel.py`，可比對 IORegistry 與系統資訊中的 Thunderbolt 裝置樹，輸出僅含狀態與數量。檢查外接盒時加上 `--require-device`，檢查 ThunderboltIP 直連時加上 `--require-peer`。
+
+若 USB4 啟動失敗，請讓該埠保持空置，將螢幕接至運作正常的連接埠。下次開機可選 `macos-dp` 回到單獨使用 DP 的設定。預設建置為 `X1E_USB4=0`。手動寫入暫存器、強制斷線等硬體實驗需要在 `X1E_USB4=1` 的基礎上另加 `X1E_USB4_LAB=1` 編譯。
+
 ## 9. 還原與疑難排解
 
 - **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
 - **Metal AIR-to-IR3 平行著色器編譯調校**：`NativeAdrenoMetalV2` 預設啟用 4 槽平行 AIR-to-IR3 編譯池（`NATIVE_METAL_AIR_COMPILER_WORKERS=1..8`）並重疊冷啟動 VS/FS 管線階段編譯。除錯時可設 `NATIVE_METAL_AIR_COMPILER_WORKERS=1` 退回單槽序列編譯，或以 `NATIVE_METAL_AIR_COMPILER_IDLE_MS=<ms>` 調整閒置釋放逾時。
-- **選用三埠 USB4 / Thunderbolt 4（`X1E_USB4=1`）**：於 Linux 下從**唯讀掛載**的 Windows 分割區擷取並校驗本機 uC 韌體（絕不提交至 git）：`tools/usb4/extract-uc-fw.sh <唯讀掛載路徑>/Windows/System32/drivers/QcUsb4Filter8380.sys`；接著以 `X1E_KC_PROFILE=26C60 X1E_USB4=1 bash tools/stage1-kc/build-kc-x1e.sh` 建置，並選擇 `config/unixnu.toml` 中附帶 `x1e-usb4=7` 的 `macos-usb4` 開機項目（依位元遮罩啟用 Port 0/1/2；`verify_26c60.py --usb4-u1` 會核驗 `com.x1e.driver.Usb4`）。
 - **「照片」啟動退出或圖庫縮圖空白（[社群實測 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主線已合入 Photos/Color XR 像素與色域修復（PR #10，`b7acd86`），選用 `X1E_PHOTOS_XR=1` 建置現已同時修復 Color LCD 下「所有照片 / 月 / 年」圖庫縮圖空白與 NEON 554 寫回（詳見 [Photos XR 說明](../../tools/stage4-native-metal/photos/README.zh-TW.md)；預設仍為 `X1E_PHOTOS_XR=0`）。若仍在使用舊版或紀錄出現 `unsupported extended range format`，可將內建螢幕色彩描述檔從 Color LCD 暫時切為 sRGB IEC61966-2.1，再開啟「照片」，遇到回復提示選擇不重新開啟視窗。
 - **16 GiB 記憶體版 83ED 配置（[社群實測 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)）**。社群實測顯示 16 GiB 版 Yoga Slim 7x（83ED）的 `dram-base` 同為 `0x880000000`，僅實體 DRAM 區間為 `0x800000000 .. 0xC00000000`（32 GiB 為 `0x800000000 .. 0x1000000000`）；移植時需依實際容量調整視窗終點並在實機驗證。
 - **其他機型（[移植討論 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下執行 `python3 tools/board-info.py` 讀取板型、CPU 拓撲、NVMe 控制器和內建螢幕模式。目前 ADT 固定為 83ED 的 12 核三叢集和 32 GiB DRAM 配置，X1P-42-100 與 16 GiB 機型適配歡迎於 #7 彙整。

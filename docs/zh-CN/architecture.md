@@ -49,14 +49,22 @@
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 与平台替身 |
-| `native-usb4/` | X1EUsb4 | 三口 USB4 / 雷电 4 Host Router、40 Gb/s CL0、双向 XDomain、非阻塞雷电面板与 ThunderboltIP 网桥（`X1E_USB4=1` + `x1e-usb4=7`） |
+| `native-usb4/` | X1EUsb4 | 三口 USB4 主机路由器、外置 NVMe 的 PCIe 隧道、XDomain 发现、ThunderboltIP 网桥与系统信息面板 |
 
 GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/NativeMetal（MIT）和 Mesa 编译器，补丁见 `tools/stage4-native-metal/`（可选的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 兼容模块见 `tools/stage4-native-metal/photos/`）。
 
-三口 USB4 / 雷电 4 驱动源码（`tools/stage1-kc/native-usb4/`）与固件只读提取脚本（`tools/usb4/extract-uc-fw.sh`）已合入仓库，默认构建仍保持关闭（`X1E_USB4=0`），显式设置 `X1E_USB4=1` 并搭配 `x1e-usb4=7` 可启用三口 Host Router 冷启、40 Gb/s CL0、双向 XDomain、非阻塞雷电面板及 ThunderboltIP 网桥；PCIe/USB3/DP 隧道及动态并发多口压测仍在推进中。
+### USB4、雷电网桥和 DisplayPort 共用端口
+
+**驱动设计**　USB4 默认关闭（`X1E_USB4=0`）。Type-C 控制器分别报告各端口协商出的模式。`X1EUsb4` 只接管正在使用 USB4 的端口，并保存 PHY 和侧带引脚配置。换接 DP Alt Mode 显示器时，驱动关闭 USB4、还原配置、释放端口。关闭 PHY 前先按住 MISC 复位，使控制器能再次启动。
+
+- **外接显示器**　`X1ETypecDp.h` 读取显示器 EDID，在链路带宽范围内选择时序，逐段训练 DisplayPort 链路。左下口用过显示器后，如果首次 USB4 Gen3 协商停在 `CLd`，驱动会确认端口空闲、线缆和时钟有效，再复位一次 PS8830 信号重定时器。左上和右侧沿用常规协商。
+- **存储**　对实测的 ASM246x 硬盘盒，`X1EUsb4UsbHold` 在 Type-C 协商期间暂时占用 USB 存储接口。USB4 驱动枚举下游路由器，建立 PCIe 隧道，通过 `X1EUsb4NvmeBlock` 注册外置 SSD。若断链引发 Wi-Fi 固件恢复，独立的 Wi-Fi 组件会保护 DMA 分配元数据并延后 AWDL 操作。
+- **网络**　XDomain 发现对端及其网络服务。ThunderboltIP 协商端到端流控，发送分片的默认有效载荷为 2032 字节。
+
+**实测范围**　Yoga Slim 7x 可以在不同端口同时使用直连 BOE 显示器和 USB4 硬盘盒。USB4 显示隧道、USB3 隧道、USB3 与双通道 DP 共用的扩展坞、3840×2400 120 Hz 所需的 DSC 压缩均暂未支持。[安装](install.md#usb4) · [实测](benchmarks.md#dec23)
 
 ## 安全设计
 
-- NVMe 驱动只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 区间内、并且位于 Apple APFS 或 iSC 分区之内的写入。区间外的写入一律拒绝，找不到符合条件的分区时整块盘保持只读。
+- 内置 NVMe 驱动只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 区间内、并且位于 Apple APFS 或 iSC 分区之内的写入。区间外的写入一律拒绝，找不到符合条件的分区时整块盘保持只读。
 - 实验启动只用 `BootNext`，原有的 BootOrder 和回退启动项保持不变。
 - 每台机器的身份信息由 `tools/gen-identity.py` 随机生成，仓库里不保存任何真实序列号。

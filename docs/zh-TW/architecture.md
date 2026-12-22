@@ -49,14 +49,22 @@
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
 | `native-aes/` | X1ESoftwareAES、X1EEAN | AES 與平台替身 |
-| `native-usb4/` | X1EUsb4 | 三埠 USB4 / Thunderbolt 4 Host Router、40 Gb/s CL0、雙向 XDomain、非阻塞面板與 ThunderboltIP 網路橋接（`X1E_USB4=1` + `x1e-usb4=7`） |
+| `native-usb4/` | X1EUsb4 | 三埠 USB4 主機路由器、外接 NVMe 的 PCIe 通道、XDomain 探索、ThunderboltIP 網路橋接與系統資訊面板 |
 
 GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU/NativeMetal（MIT）與 Mesa 編譯器，修補見 `tools/stage4-native-metal/`（選用的 `X1E_PHOTOS_XR=1` 照片 / Color LCD XR 相容模組見 `tools/stage4-native-metal/photos/`）。
 
-三埠 USB4 / Thunderbolt 4 驅動原始碼（`tools/stage1-kc/native-usb4/`）與韌體唯讀擷取腳本（`tools/usb4/extract-uc-fw.sh`）已合入儲存庫，預設建置仍維持關閉（`X1E_USB4=0`），顯式設定 `X1E_USB4=1` 並搭配 `x1e-usb4=7` 可啟用三埠 Host Router 冷啟動、40 Gb/s CL0、雙向 XDomain、非阻塞面板與 ThunderboltIP 網路橋接；PCIe/USB3/DP 通道及多埠並發壓測仍在推進中。
+### USB4、ThunderboltIP 與 DisplayPort 共用連接埠
+
+**驅動設計**　USB4 預設關閉（`X1E_USB4=0`）。Type-C 控制器分別回報各埠協商出的模式。`X1EUsb4` 只接管正在使用 USB4 的連接埠，並儲存 PHY 與側帶接腳設定。換接 DP Alt Mode 螢幕時，驅動程式關閉 USB4、還原設定並釋放連接埠。關閉 PHY 前先保持 MISC 重設訊號，使控制器能再次啟動。
+
+- **外接螢幕**　`X1ETypecDp.h` 讀取螢幕 EDID，在連線頻寬範圍內選擇時序，逐段訓練 DisplayPort 連線。左下埠用過螢幕後，如果首次 USB4 Gen3 協商停在 `CLd`，驅動程式會確認連接埠閒置、線材和時脈有效，再重設一次 PS8830 訊號重定時器。左上和右側沿用一般協商流程。
+- **儲存**　對實測的 ASM246x 外接盒，`X1EUsb4UsbHold` 在 Type-C 協商期間暫時占用 USB 儲存介面。USB4 驅動程式列舉下游路由器，建立 PCIe 通道，透過 `X1EUsb4NvmeBlock` 註冊外接 SSD。若斷線觸發 Wi-Fi 韌體復原，獨立的 Wi-Fi 元件會保護 DMA 配置中繼資料，並延後 AWDL 操作。
+- **網路**　XDomain 探索對端及其網路服務。ThunderboltIP 協商端對端流量控制，傳送分段的預設有效負載為 2032 位元組。
+
+**實測範圍**　Yoga Slim 7x 可以在不同連接埠同時使用直連 BOE 螢幕和 USB4 外接盒。USB4 顯示通道、USB3 通道、USB3 與雙通道 DP 共用的擴充底座、3840×2400 120 Hz 所需的 DSC 壓縮均尚未支援。[安裝](install.md#usb4) · [實測](benchmarks.md#dec23)
 
 ## 安全設計
 
-- NVMe 驅動程式只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 區間內、且位於 Apple APFS 或 iSC 分割區之內的寫入。區間外的寫入一律拒絕，找不到符合條件的分割區時整顆磁碟維持唯讀。
+- 內建 NVMe 驅動程式只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 區間內、且位於 Apple APFS 或 iSC 分割區之內的寫入。區間外的寫入一律拒絕，找不到符合條件的分割區時整顆磁碟維持唯讀。
 - 實驗開機只用 `BootNext`，原有的 BootOrder 與備援開機項目維持不變。
 - 每台機器的身分資訊由 `tools/gen-identity.py` 隨機產生，儲存庫中不保存任何真實序號。
