@@ -4,9 +4,25 @@
 See CONTRIBUTING.md / CONTRIBUTING.zh-TW.md / CONTRIBUTING.en.md
 -->
 
+关联 issue / Related issue: <!-- 本 PR 解决的 issue，写 Fixes #编号；没有则删除本行 / The issue this fixes, as "Fixes #N"; delete if none -->
+
 ## 改动说明 · 改動說明 · Summary
 
-<!-- 做了什么、为什么 · 做了什麼、為什麼 · What and why -->
+<!-- 做了什么、为什么 · 做了什麼、為什麼 · What and why
+     同类排查：同一根因的其他位置及处理；因根因修复而删除的旧规避 · Same-cause sites and workarounds removed -->
+
+## 验证 · 驗證 · Validation
+
+<!-- 按 CONTRIBUTING「回归、同因与证据规则」填写：
+     • 宿主测试：实际运行的测试命令与结果；新增测试在修复前失败/修复后通过；
+     • 真机回归：受影响场景修改前后结果与基本检查；未执行的物理检查标 PENDING_USER；
+     • 性能/功耗（如适用）：方法、样本数、中位数/范围及相关指标；
+     • 未测试范围与阻塞项。
+     Per CONTRIBUTING "Regression, same-cause and evidence rules":
+     • Host tests actually run, with commands/results; new tests fail before / pass after;
+     • On-device regression before/after and basic checks; unexecuted physical checks marked PENDING_USER;
+     • Performance/power where applicable (method, sample count, median/range, related metrics);
+     • Untested scope and blockers. -->
 
 ## 测试环境 · 測試環境 · Test environment
 
@@ -44,3 +60,5 @@ See CONTRIBUTING.md / CONTRIBUTING.zh-TW.md / CONTRIBUTING.en.md
 - [ ] 新启动参数的默认值保持原有行为 · New boot-args default to existing behavior
 - [ ] 文档已同步三种语言（或请求协助）· Docs updated in all three languages (or help requested)
 - [ ] 成绩下降 > 2% 时已说明原因 · Regressions > 2% explained
+- [ ] 已列出同一根因的其他位置与删除的旧规避 · 已列出同一根因的其他位置與刪除的舊規避 · Same-cause sites and removed workarounds listed
+- [ ] 已写明未验证/`PENDING_USER` 范围 · 已寫明未驗證/`PENDING_USER` 範圍 · Untested / `PENDING_USER` scope stated
