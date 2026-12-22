@@ -18,6 +18,7 @@
   <a href="docs/zh-TW/install.md">安裝教學</a> ·
   <a href="docs/zh-TW/benchmarks.md">跑分與最佳化</a> ·
   <a href="docs/zh-TW/architecture.md">運作原理</a> ·
+  <a href="docs/zh-TW/bringup-pitfalls.md">踩坑記錄</a> ·
   <a href="CONTRIBUTING.zh-TW.md">參與貢獻</a>
 </p>
 

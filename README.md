@@ -18,6 +18,7 @@
   <a href="docs/en/install.md">Install guide</a> ·
   <a href="docs/en/benchmarks.md">Benchmarks</a> ·
   <a href="docs/en/architecture.md">How it works</a> ·
+  <a href="docs/en/bringup-pitfalls.md">Bring-up pitfalls</a> ·
   <a href="CONTRIBUTING.en.md">Contributing</a>
 </p>
 
