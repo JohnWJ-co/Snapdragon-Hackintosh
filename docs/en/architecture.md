@@ -9,7 +9,7 @@ Power on
   └─ Stock Insyde UEFI (the Gunyah hypervisor holds EL2)
        └─ UniXNU.efi           boot menu, reads EFI/UniXNU/unixnu.toml
             └─ DarwinBoot.efi  plays the role of iBoot: loads the KC, ADT, trust cache and firmware addon, then ExitBootServices
-                 └─ XNU (EL1)  xnu-12377 + patches/xnu-x1e, 3-cluster SMP (12 cores by default; 10-core X1P-64-100 supported)
+                 └─ XNU (EL1)  xnu-12377 + patches/xnu-x1e, 3-cluster SMP (12 cores by default; optional 10-core X1P-64-100 profile)
                       └─ native kexts + macOS 27.2 / 27.3 kexts → launchd → WindowServer → desktop
 ```
 

@@ -72,7 +72,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 睡眠与唤醒 | ⏳ | 待验证 |
 | iPhone 镜像 / 随航 / 接力 | ⏳ | 待验证 |
 
-✅ 已在实机验证 · 🔧 调试中 · ⏳ 待验证。目前只在 Yoga Slim 7x（83ED）上验证过：32 GB / X1E-78-100 使用默认构建，16 GB / X1P-64-100（10 核 4+3+3）用 `X1E_SOC=x1p-64-100-16g` 构建（见[安装教程](docs/zh-CN/install.md)）。其他骁龙 X 机型尚未确认兼容。
+✅ 已在实机验证 · 🔧 调试中 · ⏳ 待验证。表中结果来自 Yoga Slim 7x（83ED，X1E-78-100，32 GB）。可选配置 `X1E_SOC=x1p-64-100-16g` 面向 10 核 X1P-64-100，社区实测使用了另含本地修复的构建。[安装教程](docs/zh-CN/install.md) · [社区实测 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
 ## 快速开始
 

@@ -72,7 +72,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 
-✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. Only the Yoga Slim 7x (83ED) has been tested: the 32 GB X1E-78-100 uses the default build, and the 16 GB X1P-64-100 (10-core 4+3+3) builds with `X1E_SOC=x1p-64-100-16g` (see the [install guide](docs/en/install.md)). Other Snapdragon X laptops are unconfirmed.
+✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. The table covers the Yoga Slim 7x (83ED, X1E-78-100, 32 GB). The optional `X1E_SOC=x1p-64-100-16g` profile targets the 10-core X1P-64-100. A contributor tested it with additional local fixes. [Install guide](docs/en/install.md) · [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
 ## Quick start
 

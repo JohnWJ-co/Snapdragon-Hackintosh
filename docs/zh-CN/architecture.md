@@ -9,7 +9,7 @@
   └─ 原厂 Insyde UEFI（Gunyah 虚拟机监控器占据 EL2）
        └─ UniXNU.efi           引导菜单，读取 EFI/UniXNU/unixnu.toml
             └─ DarwinBoot.efi  相当于 iBoot：加载 KC、ADT、信任缓存和固件 addon，ExitBootServices
-                 └─ XNU（EL1） xnu-12377 + patches/xnu-x1e，三簇 SMP（默认 12 核；支持 10 核 X1P-64-100）
+                 └─ XNU（EL1） xnu-12377 + patches/xnu-x1e，三簇 SMP（默认 12 核；可选 10 核 X1P-64-100 配置）
                       └─ 原生 kext + macOS 27.2 / 27.3 自带 kext → launchd → WindowServer → 桌面
 ```
 
