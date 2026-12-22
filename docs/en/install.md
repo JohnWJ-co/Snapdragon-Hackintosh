@@ -317,7 +317,9 @@ Start Screen Sharing and check for the activity. Disconnect, wait at least 15 se
 
 ### 6.3 Optional: lower the menu bar and keep the Dynamic Island (26C60, 26C62)
 
-**Measured** on the Yoga Slim 7x (macOS 27.3 26C60/26C62, default model `Mac17,11`, 1472×920 HiDPI): the menu bar drops from 45 pt to 35 pt. The active card is about 57×28 pt, with about 4 pt of space above it. The 26C62 SVG is identical (same pinned SHA-256), and a 26C62 reboot confirmed the 35 pt `visibleFrame` top inset with the step 6.2 MenuBarAgent patch active and no new WindowServer/MenuBarAgent errors; the activity-card visual check remains pending. This step replaces one resource file. It changes no executables and needs no new trust cache. Using it together with step 6.2 has only been smoke-tested.
+**Measured on 26C60** (Yoga Slim 7x, macOS 27.3, `Mac17,11`, 1472×920 HiDPI). The menu bar dropped from 45 to 35 pt. The active card measured about 57×28 pt with 4 pt above it. This step replaces one resource file and uses the existing trust cache.
+
+**Community measurement on 26C62**. The original SVG matched the same SHA-256. With the MenuBarAgent patch already installed, the contributor measured a 35 pt top inset in `NSScreen.visibleFrame` after reboot. WindowServer and MenuBarAgent logged zero new errors in the first five minutes. The activity card still needs a visual check. [Community report #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 
 **How it works.** WindowServer reads the screen shape from the vector image `Eraserhead_1986` in `SystemAppearance.bundle/Contents/Resources/Assets.car`:
 - With only an island, the menu bar is fixed at about 92 physical pixels (45 pt).
@@ -350,10 +352,15 @@ With this project's boot setup, `mount -uw /` makes the system volume writable u
 python3 tools/macos/compact_menubar.py --system /
 ```
 
+Continue only after the tool succeeds. It stages a copy for the current build. The commands below stop if the backup directory for that build already exists. In that case, check the saved original against `original/Assets.car` in `SHA256SUMS` before proceeding.
+
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
-sudo mkdir -p /var/root/SystemAppearance-26C62-orig &&
-sudo cp -p "$car" /var/root/SystemAppearance-26C62-orig/ &&
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/SystemAppearance-$os_build-orig" &&
+sudo mkdir -m 700 "$backup" &&
+sudo cp -p "$car" "$backup/Assets.car" &&
+sudo cmp "$car" "$backup/Assets.car" &&
 sudo mount -uw / &&
 sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
@@ -370,12 +377,15 @@ To restore the original, copy the backup back and reboot:
 
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/SystemAppearance-$os_build-orig" &&
+sudo test -f "$backup/Assets.car" &&
 sudo mount -uw / &&
-sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C62-orig/Assets.car "$car" &&
+sudo install -o root -g wheel -m 644 "$backup/Assets.car" "$car" &&
 sudo reboot
 ```
 
-The restored hash should match the `original/Assets.car` line in `SHA256SUMS`. After a system upgrade the script refuses the new build, so do not reuse old output. Options such as `--island-scale` and `--depth` adjust the shape, but only the defaults have been tested.
+The restored hash should match the `original/Assets.car` line in `SHA256SUMS`. After a system upgrade, generate fresh output from the new system volume. Options such as `--island-scale` and `--depth` adjust the shape, but only the defaults have been tested.
 
 ## 7. Deploy and boot
 

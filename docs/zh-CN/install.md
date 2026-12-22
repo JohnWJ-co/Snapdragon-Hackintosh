@@ -305,7 +305,9 @@ pgrep -x MenuBarAgent
 
 ### 6.3 可选：压低菜单栏并保留灵动岛（26C60、26C62）
 
-**实测**（Yoga Slim 7x，macOS 27.3 26C60/26C62，默认机型 `Mac17,11`，1472×920 HiDPI）：菜单栏从 45 pt 降到 35 pt。26C62 的 `Eraserhead.svg` 与 26C60 相同（同一固定 SHA-256）；在已应用第 6.2 节 `MenuBarAgent` 补丁的 26C62 机器上重启实测 `NSScreen.visibleFrame` 顶部内缩 35 pt，WindowServer/MenuBarAgent 启动初期无 error/fault，灵动岛活动卡片目视检查仍待用户确认。活动卡片约 57×28 pt，上方留约 4 pt 空隙。这一节只替换一个资源文件，不改可执行文件，也不用重新生成信任缓存。与第 6.2 节一起使用仅做过冒烟验证。
+**26C60 实测**（Yoga Slim 7x，macOS 27.3，`Mac17,11`，1472×920 HiDPI）。菜单栏从 45 pt 降至 35 pt，活动卡片约 57×28 pt，上方留约 4 pt 空隙。这一步只替换一个资源文件，沿用原信任缓存。
+
+**26C62 社区实测**。原始 SVG 的 SHA-256 与 26C60 相同。贡献者在已安装 MenuBarAgent 补丁的机器上重启后，测得 `NSScreen.visibleFrame` 顶部内缩 35 pt。开机后 5 分钟内 WindowServer 和 MenuBarAgent 的新增错误数为 0。该版本的活动卡片仍待目视确认。 [社区实测 #65](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/65)
 
 **原理**。WindowServer 从 `SystemAppearance.bundle/Contents/Resources/Assets.car` 里的矢量图 `Eraserhead_1986` 读取屏幕形状：
 - 只有灵动岛时，菜单栏固定约 92 个物理像素（45 pt）；
@@ -334,10 +336,15 @@ sudo umount "$SYS" && hdiutil detach /dev/diskN
 python3 tools/macos/compact_menubar.py --system /
 ```
 
+脚本成功后再执行下一步。以下命令按系统构建号创建备份目录。如果目录已存在，命令会停止。此时先核对原备份与 `SHA256SUMS` 中 `original/Assets.car` 的校验值。
+
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
-sudo mkdir -p /var/root/SystemAppearance-26C62-orig &&
-sudo cp -p "$car" /var/root/SystemAppearance-26C62-orig/ &&
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/SystemAppearance-$os_build-orig" &&
+sudo mkdir -m 700 "$backup" &&
+sudo cp -p "$car" "$backup/Assets.car" &&
+sudo cmp "$car" "$backup/Assets.car" &&
 sudo mount -uw / &&
 sudo install -o root -g wheel -m 644 build/compact-menubar/Assets.car "$car" &&
 sudo reboot
@@ -347,12 +354,15 @@ sudo reboot
 
 ```bash
 car=/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Assets.car
+os_build=$(sw_vers -buildVersion) &&
+backup="/var/root/SystemAppearance-$os_build-orig" &&
+sudo test -f "$backup/Assets.car" &&
 sudo mount -uw / &&
-sudo install -o root -g wheel -m 644 /var/root/SystemAppearance-26C62-orig/Assets.car "$car" &&
+sudo install -o root -g wheel -m 644 "$backup/Assets.car" "$car" &&
 sudo reboot
 ```
 
-恢复后的哈希应与 `SHA256SUMS` 中 `original/Assets.car` 一行一致。升级系统后脚本会拒绝新版本，不要复用旧产物。`--island-scale`、`--depth` 等参数可以微调形状，但只有默认值经过实测。
+恢复后的哈希应与 `SHA256SUMS` 中 `original/Assets.car` 一行一致。升级系统后请根据新系统卷重新生成产物。`--island-scale`、`--depth` 等参数可以微调形状，但只有默认值经过实测。
 
 ## 7. 部署并启动
 
