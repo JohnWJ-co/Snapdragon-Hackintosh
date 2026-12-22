@@ -2,7 +2,7 @@
 
 [简体中文](../zh-CN/bringup-pitfalls.md) · [繁體中文](../zh-TW/bringup-pitfalls.md) · **English**
 
-This page collects the pitfalls hit on a Yoga Slim 7 14Q8X9 (83ED) between the evening of 2026-12-18 and the afternoon of 2026-12-19, while moving macOS 27 from "the kernel builds and deploys" to "the desktop runs at 90 Hz with correct colors". It only covers the first bring-up and a working display; later work on external display scaling, battery, sleep, Wi-Fi and the camera is out of scope. Numbers come from on-device logs measured at the time; items marked "inferred" are conclusions from code inspection or early guesses later corrected by new evidence.
+A contributor tested a Yoga Slim 7 14Q8X9 (83ED, X1P-64-100, 16 GiB) running macOS 27.3 (26C62) from December 18 to 19, 2026. This log follows their local builds from the first kernel deployment to a 90 Hz desktop with correct colors. The figures come from device logs. The sections below label conclusions drawn from code inspection as inferred. [Community report #62](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/62)
 
 ## Timeline (measured)
 
