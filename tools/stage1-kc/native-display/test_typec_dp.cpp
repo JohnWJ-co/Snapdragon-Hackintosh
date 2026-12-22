@@ -962,7 +962,7 @@ void testGenericModes()
             fast = true;
             assert(m.pclkKhz == 1176010u && m.hdisplay == 3840 && m.vdisplay == 2400 && m.htotal == 4000 && m.vtotal == 2450);
             assert(!externalModeFits(m, 5400, 4) && !externalModeFits(m, 8100, 2) && externalModeFits(m, 8100, 4));
-            assert(externalBpp(m.pclkKhz, 8100, 4) == 18u && externalMixerKhz(m) == 564485u);
+            assert(externalBpp(m.pclkKhz, 8100, 4) == 18u && externalModeFits(m, 8100, 4));
         }
     });
     assert(seen == 2 && fast);
@@ -1108,7 +1108,7 @@ void testFastModes()
     boeEdid(edid);
     VideoMode fast{}, slow{};
     assert(externalWantsHbr3(edid, 256, 4) && !externalWantsHbr3(edid, 256, 2) && !externalWantsHbr3(edid, 128, 4));
-    assert(bestExternalMode(edid, 256, 8100, 4, 240, fast) && fast.pclkKhz == 1176010u && externalIsFast(fast));
+    assert(bestExternalMode(edid, 256, 8100, 4, 240, fast) && fast.pclkKhz == 1138377u && externalIsFast(fast));
     assert(externalSlowTiming(fast, edid, 256, slow) && slow.pclkKhz == 588000u && !externalSlowTiming(slow, edid, 256, fast));
     ExternalTimings menu{};
     menu.build(fast, edid, 256, 8100, 4);
@@ -1128,19 +1128,28 @@ void testFastModes()
     assert(msa.misc == 0x01u && dpMsaRegs(fast).misc == 0x21u);
     TuParams a{}, b{};
     assert(dpComputeTu(fast.pclkKhz, 18u, 4, 8100, a) && dpComputeTu(588000u, 24u, 4, 5400, b));
-    assert(a.validUpper == b.validUpper && a.validLower == b.validLower && a.tuSize == b.tuSize);
+    assert(a.ratioPpm < b.ratioPpm && a.tuSize == b.tuSize);
     assert(externalBpp(slow.pclkKhz, 8100, 4) == 24u && externalBpp(slow.pclkKhz, 5400, 4) == 24u);
 
-    VideoMode relaxed = fast;
-    assert(relaxFastMode(relaxed) && relaxed.vtotal == 2420 && relaxed.htotal == fast.htotal);
-    assert((modeMilliHz(relaxed) + 500u) / 1000u == 120u && externalModeFits(relaxed, 8100, 4));
-    assert(externalMixerKhz(relaxed) < 558000u && !relaxFastMode(relaxed));
-    relaxed = slow;
-    assert(!relaxFastMode(relaxed) && relaxed.vtotal == slow.vtotal);
+    /* The advertised 1176 MHz is more than the mixers can feed, so the same picture and rate get a smaller blank. */
+    assert(fast.htotal == 3920u && fast.vtotal == 2420u && fast.hsyncStart == 3848u && fast.hsyncEnd == 3880u);
+    assert((modeMilliHz(fast) + 500u) / 1000u == 120u && fast.pclkKhz / 2u <= 570000u && fast.pclkKhz / 2u < kMdpMaxKhz);
+    assert(slow.htotal == 4000u && slow.vtotal == 2450u && externalModeFits(slow, 8100, 4));
+    VideoMode same = fast;
+    assert(fitFastMode(same) && same.htotal == fast.htotal && same.pclkKhz == fast.pclkKhz);
+    same = slow;
+    assert(fitFastMode(same) && same.htotal == slow.htotal && same.vtotal == slow.vtotal);
+    VideoMode uhd{};                                                        /* CTA 3840x2160@120, 4400 x 2250 */
+    uhd.pclkKhz = 1188000u;
+    uhd.hdisplay = 3840; uhd.hsyncStart = 4016; uhd.hsyncEnd = 4104; uhd.htotal = 4400;
+    uhd.vdisplay = 2160; uhd.vsyncStart = 2168; uhd.vsyncEnd = 2178; uhd.vtotal = 2250;
+    assert(externalModeFits(uhd, 8100, 4) && !externalModeFits(uhd, 5400, 4) && !externalModeFits(uhd, 8100, 2));
+    assert(fitFastMode(uhd) && uhd.htotal == 3920u && uhd.vtotal == 2180u && uhd.vsyncEnd < uhd.vtotal);
+    assert(externalBpp(uhd.pclkKhz, 8100, 4) == 24u);
 
-    VideoMode heavy = fast;                                                 /* two mixers cannot pass this */
+    VideoMode heavy = fast;                                                 /* the mixers cannot feed this at any blank */
     heavy.pclkKhz = 1200000u;
-    assert(!externalModeFits(heavy, 8100, 4));
+    assert(!externalModeFits(heavy, 8100, 4) && !fitFastMode(heavy) && heavy.pclkKhz == 1200000u);
     assert(dpuExternalSourceFits(5120, 3200, 3840, 2400) && !dpuFastSourceFits(5120, 3200, 3840, 2400));
     assert(dpuFastSourceFits(3840, 2400, 3840, 2400));
 
@@ -1451,9 +1460,12 @@ void testDpuMirror()
             VideoMode updated = m;
             updated.vtotal = total;
             updated.vNeg = total == 1641;
+            if (total == 1641u) updated.htotal = static_cast<uint16_t>(updated.htotal - 16u);
             dpuMirrorDisable(mdp, hardware);
             dpuRetiming(mdp, updated, hardware);
             assert(mdp[(hardware.intfBase() + kIntfVPeriodF0) / 4] == updated.htotal / 2u * total);
+            assert(mdp[(hardware.intfBase() + kIntfHsync) / 4] >> 16 == updated.htotal / 2u);
+            assert(mdp[(hardware.intfBase() + kIntfDispHctl) / 4] == dpuIntfRegsFor(updated, true).dispHctl);
             assert(mdp[(hardware.intfBase() + kIntfTimingEn) / 4] == 1u);
             assert(mdp[(kMdpCtl1 + kCtlIntfFlush) / 4] == hardware.intfMask());
             assert(mdp[(kMdpCtl1 + kCtlPeriphFlush) / 4] == hardware.intfMask());

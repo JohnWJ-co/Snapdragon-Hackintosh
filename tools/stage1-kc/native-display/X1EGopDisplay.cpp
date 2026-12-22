@@ -372,8 +372,8 @@ bool AppleParavirtGPU::start(IOService *provider)
     gX1EExternalIrq = gX1ESecondPort && irqs == 2u;
     uint32_t rates = 0;
     PE_parse_boot_argn("x1e-dpr", &rates, sizeof(rates));
-    gX1EExternalRates = gX1ESecondPort && rates >= 1u && rates <= 3u;
-    x1e_typec_dp::gDpFastMode = gX1ESecondPort && rates >= 2u && rates <= 3u ? static_cast<int>(rates - 1u) : 0;   // 2: HBR3, 3: HBR3 with a shorter blank
+    gX1EExternalRates = gX1ESecondPort && rates >= 1u && rates <= 2u;
+    x1e_typec_dp::gDpFastMode = gX1ESecondPort && rates == 2u ? 1 : 0;   // HBR3 where the sink has a mode HBR2 cannot carry
     gX1EExtend = gX1ESecondPort ? 1 : 0;
     setProperty("DisplayPortCount", gX1ESecondPort ? 2ULL : 1ULL, 32);
     registerService();
@@ -4459,7 +4459,7 @@ static int x1eDpFastSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_r
     int value = __atomic_load_n(&x1e_typec_dp::gDpFastMode, __ATOMIC_ACQUIRE);
     int error = sysctl_handle_int(oidp, &value, 0, req);
     if (!error && req->newptr != USER_ADDR_NULL) {
-        if (value < 0 || value > 2 || (value && !gX1ESecondPort)) return EINVAL;
+        if (value < 0 || value > 1 || (value && !gX1ESecondPort)) return EINVAL;
         if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE)) return EBUSY;
         __atomic_store_n(&x1e_typec_dp::gDpFastMode, value, __ATOMIC_RELEASE);
         if (auto *state = x1e_typec_dp::dp0State()) {

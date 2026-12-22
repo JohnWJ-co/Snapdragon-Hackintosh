@@ -1523,16 +1523,10 @@ static constexpr uint32_t kExternalMaxSrcWidth  = 5120u;
 static constexpr uint32_t kExternalMaxSrcHeight = 3200u;
 static constexpr uint32_t kTrainPclkKhz         = 148500u;
 
-/* HBR3 only: each of the two mixers has to pass half a line within one line time, and the MDP clock tops out at
- * 575 MHz. 3840x2400@120 with reduced blanking needs 564.5 MHz of it. */
+/* HBR3 only. Two mixers feed a wide bus that takes two pixels per clock, so within a line the MDP clock has to keep up
+ * with half the pixel clock. It tops out at 575 MHz: on this machine 1127 MHz ran clean and 1161 MHz underran. */
 static constexpr uint32_t kMdpMaxKhz            = 575000u;
-static constexpr uint32_t kExternalMaxMixerKhz  = 570000u;
-static constexpr uint32_t kExternalFastPclkKhz  = 1350000u;     /* half of it on the wide bus: 675 MHz */
-
-static inline uint32_t externalMixerKhz(const VideoMode &m)
-{
-    return m.htotal ? static_cast<uint32_t>((uint64_t(m.pclkKhz) * (m.hdisplay / 2u) + m.htotal - 1u) / m.htotal) : ~0u;
-}
+static constexpr uint32_t kExternalFastPclkKhz  = 1140000u;
 
 static inline bool externalIsFast(const VideoMode &m) { return m.pclkKhz > kExternalMaxPclkKhz; }
 
@@ -1545,14 +1539,24 @@ static inline uint32_t externalBpp(uint32_t pclkKhz, uint32_t mbps, uint32_t lan
     return dpComputeTu(pclkKhz, 18u, lanes, mbps, tu) && tu.ratioPpm <= 985000u ? 18u : 0u;
 }
 
-/* Same picture and rate with a 20 line vertical blank: about 1% less for the mixers. Not a timing the sink advertised. */
-static inline bool relaxFastMode(VideoMode &m)
+/* A fast mode above that limit keeps its picture and rate and gets a smaller blank: 80 pixels, as in CVT reduced
+ * blanking v2, and 20 lines. The sink did not advertise that timing. False when it still does not fit. */
+static inline bool fitFastMode(VideoMode &m)
 {
-    const uint32_t milliHz = modeMilliHz(m), lines = m.vdisplay + 20u;
-    const uint32_t front = m.vsyncStart - m.vdisplay, sync = m.vsyncEnd - m.vsyncStart;
-    if (!externalIsFast(m) || lines >= m.vtotal || front + sync >= 20u) return false;
-    m.vtotal = static_cast<uint16_t>(lines);
-    m.pclkKhz = static_cast<uint32_t>((uint64_t(milliHz) * m.htotal * lines + 500000u) / 1000000u);
+    if (m.pclkKhz <= kExternalFastPclkKhz) return true;
+    if (m.htotal < m.hdisplay + 80u || m.vtotal < m.vdisplay + 20u) return false;
+    VideoMode fit = m;
+    fit.hsyncStart = static_cast<uint16_t>(m.hdisplay + 8u);
+    fit.hsyncEnd   = static_cast<uint16_t>(m.hdisplay + 40u);
+    fit.htotal     = static_cast<uint16_t>(m.hdisplay + 80u);
+    fit.vtotal     = static_cast<uint16_t>(m.vdisplay + 20u);
+    if (m.vsyncEnd >= fit.vtotal) {
+        fit.vsyncStart = static_cast<uint16_t>(m.vdisplay + 3u);
+        fit.vsyncEnd   = static_cast<uint16_t>(m.vdisplay + 9u);
+    }
+    fit.pclkKhz = static_cast<uint32_t>((uint64_t(modeMilliHz(m)) * fit.htotal * fit.vtotal + 500000u) / 1000000u);
+    if (fit.pclkKhz > kExternalFastPclkKhz) return false;
+    m = fit;
     return true;
 }
 
@@ -1560,15 +1564,15 @@ static inline bool isCysPanel(const EdidSummary &e) { return e.product == 0xbc5a
 
 static inline bool externalModeFits(const VideoMode &m, uint32_t mbps, uint32_t lanes)
 {
-    if (!m.pclkKhz || m.pclkKhz > (mbps == 8100u ? kExternalFastPclkKhz : kExternalMaxPclkKhz) || m.hdisplay < 640u || m.hdisplay > kExternalMaxWidth ||
+    if (!m.pclkKhz || m.pclkKhz > (mbps == 8100u ? 1350000u : kExternalMaxPclkKhz) || m.hdisplay < 640u || m.hdisplay > kExternalMaxWidth ||
         m.vdisplay < 480u || m.vdisplay > kExternalMaxHeight) return false;
     if (m.hsyncStart < m.hdisplay || m.hsyncEnd <= m.hsyncStart || m.htotal < m.hsyncEnd || m.htotal <= m.hdisplay ||
         m.vsyncStart < m.vdisplay || m.vsyncEnd <= m.vsyncStart || m.vtotal < m.vsyncEnd || m.vtotal <= m.vdisplay)
         return false;
     /* The wide bus carries two pixels per clock, and the image is split between two mixers. */
     if ((m.hdisplay & 3u) || ((m.hsyncStart | m.hsyncEnd | m.htotal) & 1u)) return false;
-    if (externalIsFast(m) && externalMixerKhz(m) > kExternalMaxMixerKhz) return false;
-    return externalBpp(m.pclkKhz, mbps, lanes) != 0u;
+    VideoMode fit = m;
+    return fitFastMode(fit) && externalBpp(fit.pclkKhz, mbps, lanes) != 0u;
 }
 
 static inline bool edidBlockSumOk(const uint8_t *block)
@@ -1676,7 +1680,7 @@ static inline bool bestExternalMode(const uint8_t *edid, uint32_t length, uint32
         const uint64_t score = (uint64_t(native) << 60) | (uint64_t(m.hdisplay) * m.vdisplay << 24) | rate;
         if (score > best) { best = score; out = m; }
     });
-    return best != 0;
+    return best && fitFastMode(out);
 }
 
 /* True when HBR3 opens a mode that HBR2 on the same lanes cannot carry. */
@@ -1690,13 +1694,11 @@ static inline bool externalWantsHbr3(const uint8_t *edid, uint32_t length, uint3
             uint64_t(fast.hdisplay) * fast.vdisplay >= uint64_t(now.hdisplay) * now.vdisplay);
 }
 
-/* The second refresh rate to publish next to a fast mode: same picture, at most 60 Hz. dpuRetiming only changes
- * vertical timings, polarity and the pixel clock, so the horizontal ones have to match. */
+/* The second refresh rate to publish next to a fast mode: same picture, at most 60 Hz. */
 static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow)
 {
     return externalIsFast(fast) && bestExternalMode(edid, length, 8100u, 4u, 60u, slow) && !externalIsFast(slow) &&
-           slow.hdisplay == fast.hdisplay && slow.vdisplay == fast.vdisplay && slow.htotal == fast.htotal &&
-           slow.hsyncStart == fast.hsyncStart && slow.hsyncEnd == fast.hsyncEnd;
+           slow.hdisplay == fast.hdisplay && slow.vdisplay == fast.vdisplay;
 }
 
 struct ExternalIdentity {
@@ -2297,6 +2299,10 @@ static inline void dpuRetiming(volatile uint32_t *mdp, const VideoMode &mode, co
 {
     const DpuIntfRegs timing = dpuIntfRegsFor(mode, true);
     volatile uint32_t *intf = mdp + hw.intfBase() / 4u;
+    intf[kIntfHsync / 4u] = timing.hsync;
+    intf[kIntfDispHctl / 4u] = timing.dispHctl;
+    intf[kIntfActHctl / 4u] = timing.actHctl;
+    intf[kIntfDispDataHctl / 4u] = timing.dataHctl;
     intf[kIntfVPeriodF0 / 4u] = timing.vPeriod;
     intf[kIntfVPwF0 / 4u] = timing.vPw;
     intf[kIntfDispVStartF0 / 4u] = timing.dispVStart;
@@ -3371,7 +3377,6 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
         /* 144 = fastest mode, 120 = capped, 0 = the safe 60 Hz class */
         const uint32_t cap = hz >= 144u ? 240u : hz ? hz : 60u;
         const bool found = bestExternalMode(st->edid, st->edidLen, st->linkMbps, st->linkLanes, cap, vm);
-        if (found && __atomic_load_n(&gDpFastMode, __ATOMIC_ACQUIRE) == 2) (void)relaxFastMode(vm);
         if (!found || !dpRateFor(st->linkMbps, rate) ||
             !rcgComputeMn(rate.vcoDivKhz, vm.pclkKhz, pixelNumerator, pixelDenominator)) {
             snprintf(st->status, sizeof(st->status), "desktop err=no_mode_for_link %ux%u cap=%uHz preferred=%ux%u pclk=%u",
