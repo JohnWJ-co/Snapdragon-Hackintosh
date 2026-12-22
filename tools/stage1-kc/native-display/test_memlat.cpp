@@ -160,6 +160,10 @@ int main()
     assert(gMock.log[7].payload[12] == ((4224u << 16) | 3860u));
     assert(gMock.log[7].payload[13] == 0u);
 
+    // Verify DDR mon_1 (cluster 1) and mon_2 (cluster 2) default 12-core cpumasks
+    assert(gMock.log[10].payload[3] == 17u && gMock.log[10].payload[4] == 0x0f0u);
+    assert(gMock.log[16].payload[3] == 17u && gMock.log[16].payload[4] == 0xf00u);
+
     // Verify DDR mon_3 (passive, ipmCeil=0 -> monType=1) at msg[4 + 3*6 = 22]
     assert(gMock.log[22].payload[3] == 17u);
     assert(gMock.log[22].payload[4] == 0xfffu);
@@ -202,6 +206,34 @@ int main()
     assert(stErr.failedParam == x1e_memlat::kParamSetFreqMap);
     assert(!stErr.running);
 
-    printf("test_memlat: PASS (71 wire msgs verified, query/stop/error paths OK)\n");
+    // 5. Verify 10-core X1P-64-100 (4+3+3) topology mask: cpu7/cpu11 bits (0x080/0x800) stay clear
+    gMock.reset();
+    x1e_memlat::State st10 = {};
+    int rc10 = x1e_memlat::startHamoa(gMock.txRegs, gMock.shmem, tok, mockDelayUs, st10,
+                                      x1e_memlat::kSampleMsDefault, 0x77fu);
+    assert(rc10 == 0);
+    assert(gMock.log[2].payload[4] == 0x77fu);  // DDR group mask
+    assert(gMock.log[4].payload[4] == 0x00fu);  // cluster 0: cpu0-3
+    assert(gMock.log[10].payload[4] == 0x070u); // cluster 1: cpu4-6
+    assert(gMock.log[16].payload[4] == 0x700u); // cluster 2: cpu8-10
+    assert(gMock.log[22].payload[4] == 0x77fu); // DDR passive all-core monitor
+    uint32_t groups = 0u, mons = 0u;
+    for (const auto &cm : gMock.log) {
+        if (cm.msgId != x1e_memlat::kMsgSetParam || cm.payload.size() < 5u)
+            continue;
+        const uint32_t pid = cm.payload[3];
+        if (pid == x1e_memlat::kParamSetMemGroup) {
+            assert(cm.payload[4] == 0x77fu);
+            groups++;
+        } else if (pid == x1e_memlat::kParamSetMonitor) {
+            assert((cm.payload[4] & 0x880u) == 0u);
+            assert(cm.payload[4] == 0x00fu || cm.payload[4] == 0x070u ||
+                   cm.payload[4] == 0x700u || cm.payload[4] == 0x77fu);
+            mons++;
+        }
+    }
+    assert(groups == 3u && mons == 10u);
+
+    printf("test_memlat: PASS (71 wire msgs, 12-core defaults + 0x77f 10-core masks, query/stop/error paths OK)\n");
     return 0;
 }

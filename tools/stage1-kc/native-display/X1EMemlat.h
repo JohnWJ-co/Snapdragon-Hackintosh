@@ -55,7 +55,7 @@ static constexpr uint32_t kHwLlcc                   = 1u;
 static constexpr uint32_t kHwDdrQosCompute          = 2u;
 static constexpr uint32_t kHwInvalid                = 0xffu;
 
-static constexpr uint32_t kAllCpuMask               = 0xfffu; // 12 Oryon cores
+static constexpr uint32_t kAllCpuMask               = 0xfffu; // 12-core default (3 clusters x 4); X1P-64-100 passes 0x77fu
 static constexpr uint32_t kMaxMapRows               = 10u;
 static constexpr uint32_t kSampleMsDefault          = 4u;
 static constexpr uint32_t kLegacyFreqMethodHamoa    = 1u;
@@ -67,7 +67,6 @@ struct FreqMapRow {
 
 struct MonitorSpec {
     const char *name;
-    uint32_t cpuMask;
     uint32_t ipmCeil;
     uint32_t beStallFloor;
     uint32_t mapLen;
@@ -87,22 +86,22 @@ struct GroupSpec {
 static constexpr uint32_t kHamoaCommonEv[5] = { 0x2u, 0x0u, 0x1u, 0xffu, 0x3u };
 
 static constexpr MonitorSpec kHamoaDdrMonitors[4] = {
-    { "mon_0", 0x00fu, 20000000u, 1u, 6u, { {999, 547}, {1440, 768}, {1671, 1555}, {2189, 2092}, {2516, 3187}, {3860, 4224} } },
-    { "mon_1", 0x0f0u, 20000000u, 1u, 6u, { {999, 547}, {1440, 768}, {1671, 1555}, {2189, 2092}, {2516, 3187}, {3860, 4224} } },
-    { "mon_2", 0xf00u, 20000000u, 1u, 6u, { {999, 547}, {1440, 768}, {1671, 1555}, {2189, 2092}, {2516, 3187}, {3860, 4224} } },
-    { "mon_3", 0xfffu, 0u,        0u, 4u, { {1440, 547}, {2189, 768}, {2516, 1555}, {3860, 2092} } },
+    { "mon_0", 20000000u, 1u, 6u, { {999, 547}, {1440, 768}, {1671, 1555}, {2189, 2092}, {2516, 3187}, {3860, 4224} } },
+    { "mon_1", 20000000u, 1u, 6u, { {999, 547}, {1440, 768}, {1671, 1555}, {2189, 2092}, {2516, 3187}, {3860, 4224} } },
+    { "mon_2", 20000000u, 1u, 6u, { {999, 547}, {1440, 768}, {1671, 1555}, {2189, 2092}, {2516, 3187}, {3860, 4224} } },
+    { "mon_3", 0u,        0u, 4u, { {1440, 547}, {2189, 768}, {2516, 1555}, {3860, 2092} } },
 };
 
 static constexpr MonitorSpec kHamoaLlccMonitors[3] = {
-    { "mon_0", 0x00fu, 20000000u, 1u, 6u, { {999, 300}, {1440, 466}, {1671, 600}, {2189, 806}, {2516, 933}, {3860, 1066} } },
-    { "mon_1", 0x0f0u, 20000000u, 1u, 6u, { {999, 300}, {1440, 466}, {1671, 600}, {2189, 806}, {2516, 933}, {3860, 1066} } },
-    { "mon_2", 0xf00u, 20000000u, 1u, 6u, { {999, 300}, {1440, 466}, {1671, 600}, {2189, 806}, {2516, 933}, {3860, 1066} } },
+    { "mon_0", 20000000u, 1u, 6u, { {999, 300}, {1440, 466}, {1671, 600}, {2189, 806}, {2516, 933}, {3860, 1066} } },
+    { "mon_1", 20000000u, 1u, 6u, { {999, 300}, {1440, 466}, {1671, 600}, {2189, 806}, {2516, 933}, {3860, 1066} } },
+    { "mon_2", 20000000u, 1u, 6u, { {999, 300}, {1440, 466}, {1671, 600}, {2189, 806}, {2516, 933}, {3860, 1066} } },
 };
 
 static constexpr MonitorSpec kHamoaDdrQosMonitors[3] = {
-    { "mon_0", 0x00fu, 20000000u, 1u, 2u, { {2189, 0}, {3860, 1} } },
-    { "mon_1", 0x0f0u, 20000000u, 1u, 2u, { {2189, 0}, {3860, 1} } },
-    { "mon_2", 0xf00u, 20000000u, 1u, 2u, { {2189, 0}, {3860, 1} } },
+    { "mon_0", 20000000u, 1u, 2u, { {2189, 0}, {3860, 1} } },
+    { "mon_1", 20000000u, 1u, 2u, { {2189, 0}, {3860, 1} } },
+    { "mon_2", 20000000u, 1u, 2u, { {2189, 0}, {3860, 1} } },
 };
 
 static constexpr GroupSpec kHamoaGroups[3] = {
@@ -250,13 +249,24 @@ static inline int queryAllCurFreqs(
     return firstErr;
 }
 
+// CPUCP MEMLAT masks follow the 12-core physical layout: cluster d is bits [4d .. 4d+3],
+// and fused-off cores simply stay 0 in the topology mask (X1P-64-100 4+3+3 -> 0x77fu).
+// DDR mon_0..2, LLCC mon_0..2 and DDR_QOS mon_0..2 are per-cluster; DDR mon_3 is the passive all-core monitor.
+static inline uint32_t monitorCpuMask(uint32_t hwType, uint32_t monIdx, uint32_t cpuMask)
+{
+    if (hwType == kHwDdr && monIdx == 3u)
+        return cpuMask;
+    return cpuMask & (0xfu << (4u * monIdx));
+}
+
 static inline int startHamoa(
     volatile uint8_t *txBase,
     volatile uint8_t *shmemBase,
     uint16_t &token,
     void (*delayUs)(uint32_t),
     State &st,
-    uint32_t sampleMs = kSampleMsDefault)
+    uint32_t sampleMs = kSampleMsDefault,
+    uint32_t cpuMask = kAllCpuMask)
 {
     st.failedStep = 0u;
     st.failedParam = 0u;
@@ -314,7 +324,7 @@ static inline int startHamoa(
 
         // 2a. Register memory group (param 16, 36 bytes = 9 words)
         uint32_t grpNode[9];
-        packNodeMsg(grpNode, kAllCpuMask, grp.hwType, 0u, 0u, nullptr);
+        packNodeMsg(grpNode, cpuMask, grp.hwType, 0u, 0u, nullptr);
         if (!check(stepBase + 1u, kParamSetMemGroup,
                    vendorXfer(txBase, shmemBase, kMsgSetParam, kParamSetMemGroup, grpNode, 9u, token, delayUs)))
             return st.lastRc;
@@ -331,7 +341,7 @@ static inline int startHamoa(
             uint32_t monType = (mon.ipmCeil == 0u) ? 1u : 0u;
 
             uint32_t monNode[9];
-            packNodeMsg(monNode, mon.cpuMask, grp.hwType, monType, m, mon.name);
+            packNodeMsg(monNode, monitorCpuMask(grp.hwType, m, cpuMask), grp.hwType, monType, m, mon.name);
             if (!check(stepBase + 3u + m, kParamSetMonitor,
                        vendorXfer(txBase, shmemBase, kMsgSetParam, kParamSetMonitor, monNode, 9u, token, delayUs)))
                 return st.lastRc;

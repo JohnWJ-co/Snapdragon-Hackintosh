@@ -42,6 +42,7 @@
 #include "X1EDpuPcc.h"
 #include "X1EDpu10Bit.h"
 #include "X1ECpuFreq.h"
+#include "X1ECpuTopology.h"
 #include "X1EMemlat.h"
 #include "X1ETsens.h"
 #include "X1EYogaEC.h"
@@ -64,6 +65,7 @@ extern "C" void x1e_boot_wdog_disarm(void);
 extern "C" bool x1e_sleep_enabled(void);
 extern "C" void (* volatile x1e_klog_flush_fn)(void);
 extern "C" int x1e_get_cpu_busy_idle(unsigned int cpu_id, uint64_t *busy_mach, uint64_t *idle_mach);
+extern "C" int ml_get_cpu_number(uint32_t phys_id);
 extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 #include "X1EDisplayPacing.h"
 #include "X1EDpuSlotMap.h"
@@ -2047,6 +2049,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_io_boost, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eIoBoostSysctl, "I",
             "X1E gov=3 storage I/O floor level for active clusters within 30ms of I/O (0=off, 1..12)");
 
+static x1e_cputopo::Topology x1eDetectedTopology()
+{
+    x1e_cputopo::Topology detected;
+    if (x1e_cputopo::detect(ml_get_cpu_number, detected))
+        return detected;
+    return x1e_cputopo::defaultTopology();
+}
+
 static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 {
     if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) != 0)
@@ -2103,29 +2113,12 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
     const bool animBoost = (gX1ECpuAnimStreak >= 3u);
 
     if (gov == 3) {
-        uint32_t maxU[3] = { 0u, 0u, 0u };
-        uint32_t sumU[3] = { 0u, 0u, 0u };
-        bool okSample = true;
-        for (uint32_t c = 0; c < 12u; ++c) {
-            uint64_t b = 0, idl = 0;
-            if (x1e_get_cpu_busy_idle(c, &b, &idl) != 0) {
-                okSample = false;
-                break;
-            }
-            if (gX1EPerCpuInit) {
-                uint64_t db = (b >= gX1EPrevCpuBusy[c]) ? (b - gX1EPrevCpuBusy[c]) : 0ULL;
-                uint64_t di = (idl >= gX1EPrevCpuIdle[c]) ? (idl - gX1EPrevCpuIdle[c]) : 0ULL;
-                uint64_t tot = db + di;
-                uint32_t u = (tot > 0ULL) ? static_cast<uint32_t>((db * 100ULL) / tot) : 0u;
-                if (u > 100u) u = 100u;
-                uint32_t d = c >> 2;
-                if (u > maxU[d]) maxU[d] = u;
-                sumU[d] += u;
-            }
-            gX1EPrevCpuBusy[c] = b;
-            gX1EPrevCpuIdle[c] = idl;
-        }
-        if (okSample && gX1EPerCpuInit) {
+        const x1e_cputopo::Topology topo = x1eDetectedTopology();
+        x1e_cputopo::SampleResult sample = x1e_cputopo::sampleClusters(
+            topo.map, x1e_get_cpu_busy_idle, gX1EPrevCpuBusy, gX1EPrevCpuIdle, gX1EPerCpuInit);
+        const uint32_t *maxU = sample.maxU;
+        const uint32_t *sumU = sample.sumU;
+        if (sample.ok && gX1EPerCpuInit) {
             uint32_t rIdx = gX1EUtilRingIdx;
             gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
             if (gX1EUtilRingCount < kX1EUtilWinTicks)
@@ -2133,7 +2126,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             uint32_t peakMaxU = 0u;
             for (uint32_t d = 0; d < 3u; ++d) {
                 if (maxU[d] > peakMaxU) peakMaxU = maxU[d];
-                gX1EUtilRing[d][rIdx] = sumU[d] / 4u;
+                gX1EUtilRing[d][rIdx] = sample.avgU[d];
                 uint32_t acc = 0u;
                 for (uint32_t k = 0; k < gX1EUtilRingCount; ++k)
                     acc += gX1EUtilRing[d][k];
@@ -2193,7 +2186,7 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
             if (anyChange && gX1ECpuFreqReady) {
                 (void)x1eCpuFreqSetClusterLevels(nextL, false);
             }
-        } else if (okSample) {
+        } else if (sample.ok) {
             gX1EPerCpuInit = true;
         }
     } else {
@@ -2348,7 +2341,8 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
                                            gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
     } else if (val == 1) {
         int mrc = x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                         gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+                                         gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
+                                         x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
         if (mrc == 0) {
             gX1EMemlatDdrMinKhz = 200000u;
             (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
@@ -4894,7 +4888,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         if (x1eCpuFreqEnsureMappedLocked()) {
             if (mlMode >= 1u) {
                 mlrc = x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                              gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
+                                              gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
+                                              x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
                 if (mlrc == 0) {
                     (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                        gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);

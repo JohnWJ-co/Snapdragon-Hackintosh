@@ -31,7 +31,7 @@
 
 | 項目 | 需求 |
 | --- | --- |
-| 筆電 | Lenovo Yoga Slim 7x Gen 9（型號 **83ED**，中國大陸名稱 YOGA Air 14s 驍龍版），X1E-78-100。目前只驗證過 32 GB 記憶體版本 |
+| 筆電 | Lenovo Yoga Slim 7x Gen 9（型號 **83ED**，中國大陸名稱 YOGA Air 14s 驍龍版），X1E-78-100（12 核 / 32 GB，預設配置）。同型號 83ED 的 **X1P-64-100（10 核 4+3+3 / 16 GB）** 可用 `X1E_SOC=x1p-64-100-16g` 建置，見第 6 節；其他記憶體 / 核心組合未驗證 |
 | 儲存 | NVMe 上至少 **100 GB** 未配置空間給 macOS（僅夠最小驗證，日常安裝軟體建議 **≥ 200 GB**），Linux 端另需約 **60 GB** 存放建置產物 |
 | Mac | 一台 Apple 晶片 Mac：製作系統碟（第 4.2 步）必須用到，之後還用來編譯 GPU Metal 外掛、音訊 HAL 外掛與影片常駐程式 |
 | 選用 | 一個 USB-C 有線網路卡（方便除錯） |
@@ -206,6 +206,7 @@ tools/stage1-kc/build-kc-x1e.sh
 - `prepare-ath12k.sh` 複製 UniXNU/Ath12kWifi 的固定提交 `61c3fac`，套用 [Ath12kWifi-x1e-overlay.patch](../../patches/drivers/Ath12kWifi-x1e-overlay.patch)（AWDL / AirDrop 引擎與 WCN7850 資料路徑修正），再下載鎖定版本的 Linux、wpa_supplicant 原始碼，產生 `build/ath12k/src`。Wi-Fi 驅動 X1EWifi 與 wpa_supplicant 都由此編譯。
 - `build-kc-x1e.sh` 編譯核心與所有原生 kext，再與 Apple kext 連結成 `build/efi/kc-x1e.macho`，同時產生 `.adt`（裝置樹，含你的序號）與 `.gpuaddon`（Wi-Fi / 藍牙韌體包）。
 - `build-kc-x1e.sh` 會自動把 Apple 開源的 [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) 標頭檔克隆到 `build/`（APSL；已有副本可用 `IONETWORKING_DIR` 指定）。
+- **X1P-64-100 / 16 GB 機型（選配配置）**：預設 ADT 按 12 核 X1E-78-100（4+4+4）與 32 GiB DRAM 產生。若是 10 核 4+3+3 的 X1P-64-100 + 16 GB（如 Yoga Slim 7 14Q8X9 83ED），在建置指令前設定 `X1E_SOC=x1p-64-100-16g`（等價於 `build_x1e_adt.py --soc x1p-64-100-16g`：10 個 MPIDR、14 GiB 高 DRAM、7P+3E）。CPU 調頻的利用率分叢集取樣（`x1e-cpufreq`）與記憶體調頻（`x1e-memlat`）的 SCMI 遮罩會在執行時透過 `ml_get_cpu_number()` 探測 CPU 拓撲，探測失敗時回到 12 核預設。對應開機項目還需把 `cpus=12` 改為 `cpus=10`，並把 `x1e-gpu-va-gib=7` 改為 `x1e-gpu-va-gib=4`（16 GB 記憶體）；不設定 `X1E_SOC` 時行為不變。
 - `X1E_MACOS_BUILD=custom` 跳過只對維護者那份 26C60 信任快取的雜湊校驗。信任快取要和系統碟是同一個 macOS 版本，用 4.2 裡那個 IPSW 生成（只在本機 `build/` 裡用，不要提交或分享）：
 
 ```bash
@@ -425,8 +426,8 @@ system_profiler SPDisplaysDataType
 - **Metal 著色器 / Clang PCM 快取排錯**：沙盒瀏覽器會將編譯後的 MSL/IR3 著色器持久化至 `<應用程式快取>/com.apple.metal/x1e-nmv2-v1/`，並唯讀復用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查快取問題，可設定 `NATIVE_METAL_DISABLE_RO_PCM=1` 關閉唯讀共享 PCM，或設定 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 停用磁碟著色器快取。
 - **Metal AIR-to-IR3 平行著色器編譯調校**：`NativeAdrenoMetalV2` 預設啟用 4 槽平行 AIR-to-IR3 編譯池（`NATIVE_METAL_AIR_COMPILER_WORKERS=1..8`）並重疊冷啟動 VS/FS 管線階段編譯。除錯時可設 `NATIVE_METAL_AIR_COMPILER_WORKERS=1` 退回單槽序列編譯，或以 `NATIVE_METAL_AIR_COMPILER_IDLE_MS=<ms>` 調整閒置釋放逾時。
 - **「照片」啟動退出或圖庫縮圖空白（[社群實測 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主線已合入 Photos/Color XR 像素與色域修復（PR #10，`b7acd86`），選用 `X1E_PHOTOS_XR=1` 建置現已同時修復 Color LCD 下「所有照片 / 月 / 年」圖庫縮圖空白與 NEON 554 寫回（詳見 [Photos XR 說明](../../tools/stage4-native-metal/photos/README.zh-TW.md)；預設仍為 `X1E_PHOTOS_XR=0`）。若仍在使用舊版或紀錄出現 `unsupported extended range format`，可將內建螢幕色彩描述檔從 Color LCD 暫時切為 sRGB IEC61966-2.1，再開啟「照片」，遇到回復提示選擇不重新開啟視窗。
-- **16 GiB 記憶體版 83ED 配置（[社群實測 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)）**。社群實測顯示 16 GiB 版 Yoga Slim 7x（83ED）的 `dram-base` 同為 `0x880000000`，僅實體 DRAM 區間為 `0x800000000 .. 0xC00000000`（32 GiB 為 `0x800000000 .. 0x1000000000`）；移植時需依實際容量調整視窗終點並在實機驗證。
-- **其他機型（[移植討論 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下執行 `python3 tools/board-info.py` 讀取板型、CPU 拓撲、NVMe 控制器和內建螢幕模式。目前 ADT 固定為 83ED 的 12 核三叢集和 32 GiB DRAM 配置，X1P-42-100 與 16 GiB 機型適配歡迎於 #7 彙整。
+- **16 GiB / X1P-64-100 的 83ED（實測）**。Yoga Slim 7 14Q8X9（83ED，X1P-64-100，10 核 4+3+3，16 GB）使用 `X1E_SOC=x1p-64-100-16g` 建置 ADT（`dram-base=0x880000000`、`dram-size=0x380000000`、10 個 MPIDR、7P+3E），開機項目設 `cpus=10` 與 `x1e-gpu-va-gib=4`；補丁 0035 在 12–16 GiB 區間將 `hw.memsize` / `mem_actual` 歸整為 16 GiB。僅 16 GiB 記憶體的 Slim 7x 實體 DRAM 區間見[社群實測 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)（`0x800000000 .. 0xC00000000`，32 GiB 為 `0x800000000 .. 0x1000000000`）。
+- **其他機型（[移植討論 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下執行 `python3 tools/board-info.py` 讀取板型、CPU 拓撲、NVMe 控制器和內建螢幕模式。ADT 預設仍為 83ED 的 12 核 X1E-78-100 與 32 GiB 配置，可用 `build_x1e_adt.py --soc` 選擇內建設定，或用 `--mpidrs`、`--dram-base`、`--dram-size`、`--ecore-count` 覆寫；X1P-42-100 等其他機型適配歡迎於 #7 彙整。
 
 - **冷開機後時鐘停在 `2026-12-02` 無法同步（實測）**。`ArmDTPlatform` 在無硬體 RTC 讀回時以 `2026-12-02` 作為開機底值，連網後由 `timed` 透過 NTP 校回。若本機代理工具開啟了 **TUN + Fake-IP** 模式，需對 UDP 123 設定直連（`DST-PORT,123,DIRECT`）並在 `fake-ip-filter` 中排除 `time.apple.com`、`time.asia.apple.com`、`time.euro.apple.com` 與 `time*.g.aaplimg.com`，否則 `timed` 會因 Fake-IP 逾時無法校時。
 - **「系統設定 → 使用者與群組」變更登入密碼報 `5103`（實測）**。由於缺少 Apple SEP，`SecureToken` 無法使用，屬於目前架構限制而非裝機損壞。

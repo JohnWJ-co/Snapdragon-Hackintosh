@@ -9,13 +9,13 @@
   └─ 原厂 Insyde UEFI（Gunyah 虚拟机监控器占据 EL2）
        └─ UniXNU.efi           引导菜单，读取 EFI/UniXNU/unixnu.toml
             └─ DarwinBoot.efi  相当于 iBoot：加载 KC、ADT、信任缓存和固件 addon，ExitBootServices
-                 └─ XNU（EL1） xnu-12377 + patches/xnu-x1e，12 核三簇 SMP
+                 └─ XNU（EL1） xnu-12377 + patches/xnu-x1e，三簇 SMP（默认 12 核；支持 10 核 X1P-64-100）
                       └─ 原生 kext + macOS 27.2 / 27.3 自带 kext → launchd → WindowServer → 桌面
 ```
 
 - **不替换 Gunyah**：XNU 和 Windows、Linux 一样运行在 EL1。看门狗、DSP 启动、部分 SMMU 由 Gunyah 或 TrustZone 处理，驱动通过 SCM / PAS 调用使用这些服务。
 - **DarwinBoot 内存窗口**（[问题 #4](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/4)）：ADT 请求 8 GiB。连续空闲区至少有 8.5 GiB 时，优先在高端按内核偏移对齐，顶部留 256 MiB 给 DXE。分配失败回退到原低地址。0035 仅接管窗口下方的合格页。83ED 32 GB 历史实测接管 5,701,120 页，拒绝 0 页，`hw.memsize_usable` 为 31,941,722,112 字节。
-- **ADT**：由 `tools/stage1-kernel/build_x1e_adt.py` 生成，包含 CPU 拓扑、GIC、PSCI、机型身份（Mac17,11），以及从 `config/machine.env` 读取的序列号和卷 UUID。
+- **ADT**：由 `tools/stage1-kernel/build_x1e_adt.py` 生成，包含 CPU 拓扑、GIC、PSCI、机型身份（Mac17,11），以及从 `config/machine.env` 读取的序列号和卷 UUID。默认 `--soc x1e80100-83ed` 为 12 核 / 32 GiB；`--soc x1p-64-100-16g` 为 10 核 4+3+3 / 16 GiB 的可选配置。CPU 调频的利用率分簇取样和 `x1e-memlat` 的 SCMI 掩码在运行时通过 `ml_get_cpu_number()` 探测拓扑，失败时回退 12 核默认。
 - 默认 `legacy` 使用 27.2（26B123）vma2 驱动搭配 27.3 系统盘。实验配置 `26C60` 使用同版 27.3 驱动，`26C60-control` 用 27.2 驱动做对照。
 
 ## 内核补丁（`patches/xnu-x1e/`）

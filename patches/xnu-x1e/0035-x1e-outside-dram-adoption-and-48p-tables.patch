@@ -484,7 +484,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index 1445093..46407ac 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -2166,6 +2166,101 @@ ml_release_deferred_pages(void)
+@@ -2166,6 +2166,106 @@ ml_release_deferred_pages(void)
  	ml_static_mfree_queue_up = false;
  }
  
@@ -569,13 +569,18 @@ index 1445093..46407ac 100644
 +		mem_actual += bytes;
 +		sane_size += bytes;
 +		machine_info.max_mem += bytes;
-+		/* On macOS, hw.memsize (max_mem_actual) reports installed physical DRAM
-+		 * including firmware/TZ/GOP carveouts, while hw.memsize_usable (max_mem)
-+		 * reports the exact usable kernel-managed memory (see bsd/kern/kern_mib.c). */
-+		if (max_mem > (28ULL << 30) && max_mem <= (32ULL << 30)) {
-+			max_mem_actual = (32ULL << 30);
-+			mem_actual = (32ULL << 30);
-+		}
++	}
++	/* On macOS, hw.memsize (max_mem_actual) reports installed physical DRAM
++	 * including firmware/TZ/GOP carveouts, while hw.memsize_usable (max_mem)
++	 * reports the exact usable kernel-managed memory (see bsd/kern/kern_mib.c).
++	 * Round outside `if (adopted != 0)` so 16 GiB systems still report exact
++	 * 16 GiB even when all usable high DRAM fits inside the initial window. */
++	if (max_mem > (28ULL << 30) && max_mem <= (32ULL << 30)) {
++		max_mem_actual = (32ULL << 30);
++		mem_actual = (32ULL << 30);
++	} else if (max_mem > (12ULL << 30) && max_mem <= (16ULL << 30)) {
++		max_mem_actual = (16ULL << 30);
++		mem_actual = (16ULL << 30);
 +	}
 +	ml_outside_memory_pages = adopted;
 +	ml_outside_memory_refused = refused;
