@@ -325,6 +325,30 @@ static uint32_t gSmmuPages = 0;
 // and without Apple Type-C PM resources the port remains stuck in PLS=3.
 //   - USB3 (port[2], index 1): write LWS=1, PLS=0 (U0) directly
 //   - USB2 (port[1], index 0): write LWS=1, PLS=15 (Resume), wait 20 ms, then LWS=1, PLS=0 (U0)
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+// Only the guardian advances the epoch. A busy root or a gap longer than
+// three guardian intervals ends the current uninterrupted idle interval.
+namespace p0Root
+{
+static uint64_t lastSample = 0;
+static uint32_t epoch = 1, published = 0;
+static void p0Idle(bool idle)
+{
+    const auto now = mach_absolute_time();
+    uint64_t gap = 0;
+    absolutetime_to_nanoseconds(now - __atomic_load_n(&lastSample, __ATOMIC_RELAXED), &gap);
+    if ((!idle || gap > 15000000ULL) && __atomic_load_n(&published, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&published, 0u, __ATOMIC_RELEASE);
+        if (epoch != UINT32_MAX)
+            ++epoch;
+    }
+    __atomic_store_n(&lastSample, now, __ATOMIC_RELEASE);
+    if (idle && epoch != UINT32_MAX)
+        __atomic_store_n(&published, epoch, __ATOMIC_RELEASE);
+}
+} // namespace p0Root
+#endif
+
 static void usbU3GuardianThread(void *, wait_result_t)
 {
     IOMemoryMap *maps[3] = { nullptr, nullptr, nullptr };
@@ -332,6 +356,9 @@ static void usbU3GuardianThread(void *, wait_result_t)
     uint32_t capLens[3] = { 0, 0, 0 };
     uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
     uint32_t wakeLogs = 0;
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+    bool hasP0Pair = false;
+#endif
 
     for (uint32_t i = 0; i < 3u; i++) {
 #if X1E_USB4_HANDOFF
@@ -347,6 +374,10 @@ static void usbU3GuardianThread(void *, wait_result_t)
         maps[i] = m;
         bases[i] = reinterpret_cast<volatile uint32_t *>(m->getVirtualAddress());
         capLens[i] = mmioRead32(bases[i], 0x00u) & 0xffu;
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        if (kControllers[i].busNum == 2u && kControllers[i].phys == 0x0a600000ULL)
+            hasP0Pair = capLens[i] == 0x20u && (mmioRead32(bases[i], 0x04u) >> 24) == 2u;
+#endif
     }
 
     for (;;) {
@@ -355,6 +386,9 @@ static void usbU3GuardianThread(void *, wait_result_t)
             if (!base || capLens[i] < 0x20u) continue;
             uint32_t cmd = mmioRead32(base, capLens[i] + 0x00u);
             if (!(cmd & 1u)) {
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+                if (hasP0Pair && kControllers[i].busNum == 2u) p0Root::p0Idle(false);
+#endif
                 usb2ResumeCountdown[i] = 0;
                 continue; // controller halted / resetting
             }
@@ -388,6 +422,10 @@ static void usbU3GuardianThread(void *, wait_result_t)
             // Port 2 (USB3): direct LWS=1, PLS=0 (U0)
             uint32_t p2Off = capLens[i] + 0x410u;
             uint32_t p2 = mmioRead32(base, p2Off);
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+            if (hasP0Pair && kControllers[i].busNum == 2u)
+                p0Root::p0Idle(p1 == 0x0e0002a0u && p2 == 0x0e0002a0u);
+#endif
             if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
                 uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
                 mmioWrite32(base, p2Off, wr0);
@@ -1293,6 +1331,17 @@ public:
             return kIOReturnSuccess;
         }
 #else
+        if (name && name->isEqualTo("X1EIdleEpochV1")) {
+            if (a || !b || isInactive()) return kIOReturnBadArgument;
+            auto n = __atomic_load_n(&p0Root::published, __ATOMIC_ACQUIRE);
+            auto t = __atomic_load_n(&p0Root::lastSample, __ATOMIC_ACQUIRE);
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
+            if (!n || ns > 15000000ULL || n != __atomic_load_n(&p0Root::published, __ATOMIC_ACQUIRE))
+                return kIOReturnNotReady;
+            *static_cast<uint32_t *>(b) = n;
+            return kIOReturnSuccess;
+        }
         if (name && name->isEqualTo(x1e_usb4::kHaltedFunction))
             return gBootIdle ? kIOReturnSuccess : kIOReturnNotReady;
         if (name && name->isEqualTo(x1e_usb4::kUsbLease)) {
