@@ -109,7 +109,9 @@ static inline uint32_t nitsQ16ToSlider(uint64_t nitsQ16, uint64_t minQ16, uint64
 
 static inline uint64_t sliderToNitsQ16(uint64_t slider, uint64_t minQ16, uint64_t maxQ16)
 {
-    if (slider == 0) return 0ULL;
+    // Clamp slider minimum to minQ16 (OLED hardware floor) so dragging to 0 never sends raw=0.
+    // Callers needing true screen-off still pass 0 via kSourceNits / setDisplayPower(false).
+    if (slider == 0) return minQ16;
     if (slider >= kSliderMax) return maxQ16;
     uint64_t span = maxQ16 - minQ16;
     return minQ16 + (slider * span + (kSliderMax / 2u)) / kSliderMax;
