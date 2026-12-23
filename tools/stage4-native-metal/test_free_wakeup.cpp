@@ -36,6 +36,9 @@ int main()
     CHECK(near(next(5.01, 5.0, 4.98, f), 5.0));
     CHECK(4.991 < next(5.01, 5.0, 4.991, f) + updaterDelay - 1.25 * f);   // SkyLight updates at once
     CHECK(near(startOf(5.0, 4.999), 4.999) && near(startOf(5.0, 4.99), 5.0) && near(startOf(5.0, 0.0), 5.0));
+    CHECK(near(refreshOf(200000, 24e6), f) && near(refreshOf(8333333, 24e6), 0.008333333));   // ticks, nanoseconds
+    CHECK(near(refreshOf(266667, 24e6), 266667 / 24e6) && refreshOf(0, 24e6) == 0.0 && refreshOf(~0ull, 24e6) == 0.0);
+    CHECK(refreshOf(1, 24e6) == 0.0 && near(refreshOf(8333333, 1e9), 0.008333333) && refreshOf(200000, 0.0) == 0.0);
     CHECK(validHz(119.73) && validHz(90) && !validHz(0) && !validHz(1000) && !validHz(NAN));
 
     CHECK(rate(f, 0.009) > 110.0);                           // a late update is followed at once

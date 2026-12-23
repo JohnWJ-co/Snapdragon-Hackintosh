@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <initializer_list>
 
 namespace x1e_wake {
 
@@ -15,6 +16,14 @@ constexpr double idle = 1.0;              // no update for this long: keep Quart
 constexpr double sameUpdate = 0.003;      // SkyLight's last question belongs to the update that follows it
 
 inline bool validHz(double hz) { return hz >= 30.0 && hz <= 240.0; }
+
+// -minimumFrameTime is the display's own shortest frame. Host ticks (24 MHz) and nanoseconds cannot be confused in this range.
+inline double refreshOf(uint64_t frame, double ticksPerSecond)
+{
+    for (double unit : {ticksPerSecond, 1e9})
+        if (frame && unit > 0.0 && validHz(unit / (double)frame)) return (double)frame / unit;
+    return 0.0;
+}
 
 // QuartzCore answers "the last VBL plus a frame", so an update a little longer than a refresh is followed by one two
 // refreshes later. SkyLight updates at once only when the last start is over 1.25 frames before the answer.
@@ -35,6 +44,7 @@ inline double startOf(double now, double asked)
 struct Display {
     std::atomic<uintptr_t> owner{0};
     std::atomic<double> asked{0.0}, began{0.0}, sampled{0.0}, refresh{0.0};
+    std::atomic<uint64_t> frame{~0ull};   // last raw answer, logged when it changes
 };
 
 // CAWindowServerDisplay objects live as long as their display; a full table only means the grid is kept.
@@ -62,6 +72,7 @@ struct Table {
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <mach/mach_time.h>
 #include <os/log.h>
 #include <time.h>
 #include <unistd.h>
@@ -72,13 +83,19 @@ static std::atomic<double> gX1EWakeOffSampled{0.0};
 
 static double x1e_wake_now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
+static double x1e_wake_ticks(void)
+{
+    mach_timebase_info_data_t base = {};
+    return mach_timebase_info(&base) == KERN_SUCCESS && base.numer ? 1e9 * base.denom / base.numer : 0.0;
+}
+
 __attribute__((constructor)) static void x1e_free_wakeup_init(void)
 {
     const char *prog = getprogname();
     if (!prog || strcmp(prog, "WindowServer") != 0 || !nm_x1e_boot_arg_set("ca-free-wakeup=1")) return;
     Class display = objc_getClass("CAWindowServerDisplay");
     static SEL wakeSel = sel_registerName("nextWakeupTime");
-    static SEL rateSel = sel_registerName("maximumRefreshRate");
+    static SEL rateSel = sel_registerName("minimumFrameTime");   // maximumRefreshRate is a stub in macOS 27
     static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
     Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
     Method rate = display ? class_getInstanceMethod(display, rateSel) : nullptr;
@@ -86,7 +103,7 @@ __attribute__((constructor)) static void x1e_free_wakeup_init(void)
     const char *wakeType = wake ? method_getTypeEncoding(wake) : nullptr;
     const char *rateType = rate ? method_getTypeEncoding(rate) : nullptr;
     const char *beginType = begin ? method_getTypeEncoding(begin) : nullptr;
-    if (!wakeType || wakeType[0] != 'd' || !rateType || rateType[0] != 'f' || !beginType || beginType[0] != 'v' ||
+    if (!wakeType || wakeType[0] != 'd' || !rateType || rateType[0] != 'Q' || !beginType || beginType[0] != 'v' ||
         method_getNumberOfArguments(begin) != 4) {
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup skipped, CAWindowServerDisplay changed");
         return;
@@ -112,11 +129,13 @@ __attribute__((constructor)) static void x1e_free_wakeup_init(void)
         }
         if (now - slot->sampled.load(std::memory_order_relaxed) > 0.5) {
             slot->sampled.store(now, std::memory_order_relaxed);
-            const double hz = reinterpret_cast<float (*)(id, SEL)>(objc_msgSend)(self, rateSel);
-            const double refresh = x1e_wake::validHz(hz) ? 1.0 / hz : 0.0;
-            if (slot->refresh.exchange(refresh, std::memory_order_relaxed) != refresh)
-                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup display %u at %.3f Hz",
-                       reinterpret_cast<unsigned (*)(id, SEL)>(objc_msgSend)(self, sel_registerName("displayId")), hz);
+            const uint64_t frame = reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(self, rateSel);
+            const double refresh = x1e_wake::refreshOf(frame, x1e_wake_ticks());
+            if (slot->frame.exchange(frame, std::memory_order_relaxed) != frame)
+                os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup display %u frame %llu, refresh %.3f ms",
+                       reinterpret_cast<unsigned (*)(id, SEL)>(objc_msgSend)(self, sel_registerName("displayId")),
+                       (unsigned long long)frame, refresh * 1e3);
+            slot->refresh.store(refresh, std::memory_order_relaxed);
         }
         if (gX1EWakeOff.load(std::memory_order_relaxed)) return grid;
         return x1e_wake::next(grid, now, slot->began.load(std::memory_order_relaxed),
