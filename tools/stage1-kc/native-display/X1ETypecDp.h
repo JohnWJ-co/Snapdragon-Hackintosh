@@ -900,6 +900,19 @@ static inline bool rcgComputeMn(uint32_t parentKhz, uint32_t targetKhz, uint32_t
     return true;
 }
 
+/* The PHY always spreads the link clock down (kQmpV6N4DpSerdes* SSC), by 0.223 % on average: a 120.000 Hz mode was
+ * measured at 119.732 Hz on HBR3. macOS paces frames by the advertised rate, so the pixel M/N makes up for it. */
+static constexpr uint32_t kDpSpreadPpm = 2235u;
+static constexpr uint32_t dpSpreadKhz(uint32_t khz)
+{
+    return khz + static_cast<uint32_t>((uint64_t(khz) * kDpSpreadPpm + 500000u) / 1000000u);
+}
+
+static inline bool dpPixelMn(uint32_t parentKhz, uint32_t pclkKhz, uint32_t &m, uint32_t &n)
+{
+    return rcgComputeMn(parentKhz, dpSpreadKhz(pclkKhz), m, n);
+}
+
 /* ---- MDP clock: DISP_CC PLL0 (Lucid OLE) through the mdss_mdp RCG ---- */
 static constexpr uint32_t kMdpRcg = 0x80DCu;            /* CMD, CFG at +4 */
 static constexpr uint32_t kMdpDivThree = 5u;            /* half-integer divider: rate = PLL * 2 / (field + 1) */
@@ -3303,7 +3316,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
      * so a fast sink must not pull this RCG above what the path ever uses. */
     const uint32_t wantPclk = st->edidSum.valid ? st->edidSum.pixelClkKhz : 0u;
     const uint32_t pclk = wantPclk > 300000u ? kTrainPclkKhz : wantPclk;
-    if (pclk && rcgComputeMn(r.vcoDivKhz, pclk, m, n)) {
+    if (pclk && dpPixelMn(r.vcoDivKhz, pclk, m, n)) {
         const uint32_t mask = 0xFFFFu;
         const uint32_t nMinusM = n - m;
         uint32_t d = n;
@@ -3378,7 +3391,7 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
         const uint32_t cap = hz >= 144u ? 240u : hz ? hz : 60u;
         const bool found = bestExternalMode(st->edid, st->edidLen, st->linkMbps, st->linkLanes, cap, vm);
         if (!found || !dpRateFor(st->linkMbps, rate) ||
-            !rcgComputeMn(rate.vcoDivKhz, vm.pclkKhz, pixelNumerator, pixelDenominator)) {
+            !dpPixelMn(rate.vcoDivKhz, vm.pclkKhz, pixelNumerator, pixelDenominator)) {
             snprintf(st->status, sizeof(st->status), "desktop err=no_mode_for_link %ux%u cap=%uHz preferred=%ux%u pclk=%u",
                      st->linkMbps, st->linkLanes, cap, st->edidSum.hActive, st->edidSum.vActive, st->edidSum.pixelClkKhz);
             return EINVAL;
@@ -3388,7 +3401,7 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
         if (!desktop || st->linkMbps != 5400u || st->linkLanes != 4u || st->edidLen < 128u ||
             !(hz == 144u ? cta144Mode(st->edid, st->edidLen, vm, high) : fastMirrorMode(st->edid, vm, high)) ||
             !dpRateFor(st->linkMbps, rate) ||
-            !rcgComputeMn(rate.vcoDivKhz, high.pclkKhz, pixelNumerator, pixelDenominator)) {
+            !dpPixelMn(rate.vcoDivKhz, high.pclkKhz, pixelNumerator, pixelDenominator)) {
             snprintf(st->status, sizeof(st->status), "desktop err=no_%uhz_link_or_timing", hz);
             return EINVAL;
         }
@@ -3450,7 +3463,7 @@ static inline int ctrlDp0TpgLocked(Dp0State *st, bool enable, bool desktop, unsi
     uint32_t mvid = 0, nvid = 0;
     dpMvidNvid(st->linkMbps, pixelNumerator, pixelDenominator, mvid, nvid);
     TuParams tu{};
-    const bool tuOk = dpComputeTu(vm.pclkKhz, bpp, st->linkLanes, st->linkMbps, tu);
+    const bool tuOk = dpComputeTu(dpSpreadKhz(vm.pclkKhz), bpp, st->linkLanes, st->linkMbps, tu);
     const TpgRegs tp = dpTpgRegs(vm);
     if (!tuOk) {
         mDp0->release();
@@ -3584,7 +3597,7 @@ static inline int dp0PrepDpuSourceLocked(Dp0State *st, char *err, size_t cap, ui
         const uint32_t pclk = wide ? st->mode.pclkKhz / 2u : st->mode.pclkKhz;
         uint32_t m = 0u, n = 0u;
         IOMemoryMap *mD = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
-        if (mD && rcgComputeMn(r.vcoDivKhz, pclk, m, n)) {
+        if (mD && dpPixelMn(r.vcoDivKhz, pclk, m, n)) {
             const uint32_t nMinusM = n - m;
             uint32_t d = n;
             if (d < m) d = m;

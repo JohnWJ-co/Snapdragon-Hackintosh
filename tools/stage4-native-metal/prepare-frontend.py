@@ -933,6 +933,8 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = air_compiler_pool(text)
     text = dynamic_threadgroup_source(text)
     text = compute_mip_writes(text)
+    # Last, so that nm_x1e_boot_arg_set is defined.
+    text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
 
 def sandbox_cache_and_ro_pcm(text):

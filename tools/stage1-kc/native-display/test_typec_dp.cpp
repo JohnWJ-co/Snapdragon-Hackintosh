@@ -1124,6 +1124,14 @@ void testFastModes()
     const uint64_t back = uint64_t(810000u) * mvid / nvid;                  /* link symbol clock x M/N */
     assert(mvid < (1u << 24) && nvid < (1u << 24) && back + 20u > fast.pclkKhz && back < fast.pclkKhz + 20u);
     assert(rcgComputeMn(1350000u, fast.pclkKhz / 2u, m, n));
+    /* The programmed clock is 0.2235 % up, the spread takes 0.223 % off again: 120.000 Hz on average, below the mixer clock. */
+    const uint32_t clocks[] = {fast.pclkKhz, fast.pclkKhz / 2u, 588000u, 267800u, 148500u};
+    for (uint32_t pclk : clocks) {
+        assert(dpPixelMn(1350000u, pclk, m, n) && n <= 0xFFFFu);
+        const double real = 1350000.0 * m / n * (1.0 - 0.00223);
+        assert(real > pclk * 0.99999 && real < pclk * 1.00001);
+    }
+    assert(dpSpreadKhz(kExternalFastPclkKhz) / 2u < kMdpMaxKhz && !dpPixelMn(1350000u, 0u, m, n));
     const MsaRegs msa = dpMsaRegs(fast, 18u);
     assert(msa.misc == 0x01u && dpMsaRegs(fast).misc == 0x21u);
     TuParams a{}, b{};
