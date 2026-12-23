@@ -238,6 +238,72 @@ def streamline_submissions(text):
     return text
 
 
+def wait_for_cg_surface_writes(text):
+    """Finish CoreGraphics' accelerated IOSurface writes before the CPU can map them.
+
+    QuartzCore's CG contexts only commit and call -waitUntilScheduled; ImageIO
+    then calls IOSurfaceLock and reads the pixels. On Apple GPUs that lock waits
+    for the GPU, through the accelerator's IOSurfaceDeviceCache. This driver
+    does not register one, so the lock returns early and exports lose whatever
+    the GPU has not drawn yet. Wait here instead, for that one caller only:
+    WindowServer, on-screen drawables and an app's own command buffers keep the
+    normal meaning of -waitUntilScheduled. X1E_CG_SURFACE_WAIT=0 turns it off.
+    """
+    marker = "    BOOL _writesDirectSurface;\n"
+    text = replace_once(text, marker, marker + "    BOOL _x1eWritesSurface; // set before _commitRegState becomes 2\n")
+    marker = "    if (explicitWrites.count > 0 || !writeRanges.empty()) {\n"
+    text = replace_once(text, marker, """    BOOL x1eWritesSurface = explicitWrites.count > 0;
+    for (const NMV2PhysRange &r : writeRanges)
+        if (r.iosurfaceId || r.fallbackSurfPtr) x1eWritesSurface = YES;
+""" + marker)
+    text = replace_once(text, """    [_waitCond lock];
+    _commitRegState = 2u;
+""", """    [_waitCond lock];
+    _x1eWritesSurface = x1eWritesSurface;
+    _commitRegState = 2u;
+""")
+    text = replace_once(text, "- (void)waitUntilScheduled {\n", """static bool x1e_cg_surface_wait_caller(const void *pc) {
+    static const char *opt = getenv("X1E_CG_SURFACE_WAIT");
+    if ((opt && *opt == '0') || nm_v2_is_window_server_proc()) return false;
+    Dl_info info;
+    return dladdr(pc, &info) && info.dli_fname &&
+           strstr(info.dli_fname, "/QuartzCore.framework/") != nullptr;
+}
+- (void)waitUntilScheduled {
+    const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+""")
+    return replace_once(text, """        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            break;
+        }
+        [_waitCond wait];
+    }
+    [_waitCond unlock];
+}
+- (void)waitUntilCompleted {
+""", """        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            x1eFinish = _x1eWritesSurface && !reentrant && !onPresentQ;
+            break;
+        }
+        [_waitCond wait];
+    }
+    [_waitCond unlock];
+    if (x1eFinish && x1e_cg_surface_wait_caller(x1eCaller)) [self waitUntilCompleted];
+}
+- (void)waitUntilCompleted {
+""").replace("""(__bridge void *)st);
+    [_waitCond lock];
+    for (;;) {
+        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            x1eFinish""", """(__bridge void *)st);
+    BOOL x1eFinish = NO;
+    [_waitCond lock];
+    for (;;) {
+        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+            x1eFinish""")
+
+
 def replace_once(source, marker, replacement):
     if source.count(marker) != 1:
         raise ValueError(f"Metal 源码版本不匹配，未找到唯一位置 {marker[:70]!r}")
@@ -393,6 +459,7 @@ def prepare(source, output):
         raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
     text = order_surface_callbacks(text)
     text = streamline_submissions(text)
+    text = wait_for_cg_surface_writes(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
