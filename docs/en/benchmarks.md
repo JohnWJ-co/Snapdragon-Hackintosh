@@ -41,7 +41,7 @@ Measured on the upper-left port of a Yoga Slim 7x (26C60). The right and lower-l
 
 - External display interrupts work out to **120.0** per second while the internal panel stays at 90 Hz. Switching between 60 and 120 Hz in System Settings succeeded five times out of five.
 - The 120 Hz timing this display advertises needs a 588 MHz display engine clock. The chip tops out at 575 MHz, so that timing underruns. Shorter blanking removes the underruns.
-- **Known limit:** app animation callbacks on the external display currently top out at about 90 per second, with roughly 55–72 composited frames per second. The screen refreshes at 120 Hz, but web and app animations do not reach 120 fps yet.
+- **Getting 120 fps in apps:** macOS limits app animation on other displays to the refresh rate of the main display. With the 90 Hz internal panel as main, animation on the external display runs at **90.2** fps. With the external display set as main in System Settings → Displays, it runs at **120.2** fps with no late frames over 7.3 seconds. An M1 Max does the same: with a 120 Hz main display, a 165 Hz virtual display gets about 118 fps.
 
 <a id="dec23"></a>
 
