@@ -416,6 +416,8 @@ sudo tools/deploy-esp.sh
    python3 tools/update.py rollback macos --target user@<Yoga 的 IP> --execute
    ```
 
+   从备份目录回退时（`--from-backup`），只恢复 UniXNU 自己的文件，并补回 ESP 上缺失的其他引导文件。备份之后被其他系统更新过的引导文件保持不变。
+
 ## 8. 进入桌面后的设置
 
 | 项目 | 做法 |

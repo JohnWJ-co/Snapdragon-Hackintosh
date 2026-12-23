@@ -537,6 +537,47 @@ def test_interrupted_kc_adt_update_and_retry():
         assert MOD._verify_snapshot_dir(ux / "Payloads.prev", v2_snap), "Payloads.prev must remain pure v2!"
 
 
+def test_rollback_from_backup_keeps_other_systems():
+    """A UniXNU rollback restores missing boot files but never undoes later updates by other systems."""
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        esp = base / "esp"
+        others = {
+            "EFI/Microsoft/Boot/bootmgfw.efi": b"windows 1",
+            "EFI/limine/limine.conf": b"menu 1",
+            "vmlinuz-linux": b"kernel 1",
+        }
+        for rel, data in others.items():
+            (esp / rel).parent.mkdir(parents=True, exist_ok=True)
+            (esp / rel).write_bytes(data)
+        efi_dir, cfg_path = populate_build_tree(base, tag=b"v1", with_addon=True)
+        env_path = base / "config" / "machine.env"
+        env_path.write_text(
+            "X1E_ROOT_UUID=11111111-2222-3333-4444-555555555555\n"
+            "X1E_BOOT_UUID=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\n",
+            encoding="utf-8",
+        )
+        update = ["esp", "--esp", str(esp), "--efi-dir", str(efi_dir), "--config", str(cfg_path),
+                  "--machine-env", str(env_path), "--backup-dir", str(base / "bk"), "--no-bootnext", "--execute"]
+        assert MOD.main(update) == 0
+        ux = esp / "EFI" / "UniXNU"
+        v1_kc = MOD.sha256_file(ux / "Payloads" / "kc-x1e.macho")
+        (efi_dir / "kc-x1e.macho").write_bytes(make_kc_fileset(b"kc-v2-new"))
+        assert MOD.main(update) == 0
+        backup = sorted((base / "bk").iterdir())[-1]
+
+        (esp / "EFI/limine/limine.conf").write_bytes(b"menu 2")
+        (esp / "vmlinuz-linux").write_bytes(b"kernel 2")
+        (esp / "EFI/Microsoft/Boot/bootmgfw.efi").unlink()
+        rollback = ["rollback", "esp", "--esp", str(esp), "--from-backup", str(backup), "--config", str(cfg_path),
+                    "--no-bootnext", "--execute"]
+        assert MOD.main(rollback) == 0
+        assert MOD.sha256_file(ux / "Payloads" / "kc-x1e.macho") == v1_kc
+        assert (esp / "EFI/limine/limine.conf").read_bytes() == b"menu 2"
+        assert (esp / "vmlinuz-linux").read_bytes() == b"kernel 2"
+        assert (esp / "EFI/Microsoft/Boot/bootmgfw.efi").read_bytes() == b"windows 1"
+
+
 def test_unixnu_toml_preserves_unknown_entries_custom_default_and_cpus10():
     """Verify unknown custom `[[entry]]` blocks, custom `default`, and `cpus=10` survive ESP updates."""
     with tempfile.TemporaryDirectory() as td:
@@ -994,6 +1035,7 @@ if __name__ == "__main__":
     test_preflight_validators()
     test_esp_readonly_delta_rotation_and_rollback()
     test_interrupted_kc_adt_update_and_retry()
+    test_rollback_from_backup_keeps_other_systems()
     test_unixnu_toml_preserves_unknown_entries_custom_default_and_cpus10()
     test_dual_esp_bootnext_partition_and_loader_matching()
     test_cross_platform_gpt_backup_parser()

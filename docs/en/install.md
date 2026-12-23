@@ -439,6 +439,8 @@ For day-to-day updates of the bootloader, kernel collection (`kc-x1e.macho*`), o
    python3 tools/update.py rollback macos --target user@<Yoga IP> --execute
    ```
 
+   Rolling back from a backup directory (`--from-backup`) restores UniXNU's own files and any other boot files missing from the ESP. Boot files that another system has updated since the backup are left alone.
+
 ## 8. After you reach the desktop
 
 | Item | How |

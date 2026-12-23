@@ -1566,10 +1566,14 @@ def _backup_directory_verified(
         gpt_hashes = capture_gpt_from_device_or_image(target_whole_disk, backup_dir)
         if gpt_hashes:
             extra_artifacts.update(gpt_hashes)
+        else:
+            print(f"Note: no GPT backup, {target_whole_disk} is not readable or has no valid GPT.")
     if blk_info and blk_info.part_dev:
         raw_sha = _capture_raw_esp_partition(blk_info.part_dev, backup_dir / "esp-partition.img")
         if raw_sha:
             extra_artifacts["esp-partition.img"] = raw_sha
+        else:
+            print("Note: no raw ESP image in this backup (partition unreadable, over 512 MiB, or too little free space).")
 
     restore_doc = (
         "# ESP & GPT Pre-Write Backup\n\n"
@@ -1937,6 +1941,7 @@ def rollback_esp(
 
     restores: List[Tuple[Path, str, bytes]] = []  # (base_dir, display_rel, data)
     removals: List[Tuple[Path, str]] = []
+    kept: List[str] = []
 
     if from_backup is not None:
         manifest_path = from_backup / "MANIFEST.json"
@@ -1968,7 +1973,11 @@ def rollback_esp(
                     if rel_esp.lower().startswith("efi/unixnu/"):
                         continue
                     target_f = esp_root / rel_esp
-                    if target_f.is_file() and sha256_file(target_f) == want_sha:
+                    if target_f.is_file():
+                        # Another system may have updated its own loader or kernel since this backup.
+                        # Rolling back UniXNU must not undo that, so only missing files are recovered.
+                        if sha256_file(target_f) != want_sha:
+                            kept.append(rel_esp)
                         continue
                     try:
                         fobj = tf.extractfile(rel_esp)
@@ -2062,6 +2071,8 @@ def rollback_esp(
     for _, disp_rel in removals:
         diffs += 1
         print(f"  [{'remove':<9}] {disp_rel}")
+    for rel_esp in kept:
+        print(f"  [{'kept':<9}] ../{rel_esp} (changed by another system since the backup)")
 
     if not execute:
         print("\nRead-only rollback plan. Add --execute to apply rollback.")

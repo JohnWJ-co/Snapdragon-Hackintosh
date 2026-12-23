@@ -416,6 +416,8 @@ sudo tools/deploy-esp.sh
    python3 tools/update.py rollback macos --target user@<Yoga 的 IP> --execute
    ```
 
+   從備份目錄回退時（`--from-backup`），只恢復 UniXNU 自己的檔案，並補回 ESP 上缺少的其他開機檔案。備份之後被其他系統更新過的開機檔案保持不變。
+
 ## 8. 進入桌面後的設定
 
 | 項目 | 做法 |
