@@ -67,7 +67,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | OV02C10 front camera | ✅ | Optional driver and CMIO extension. Photo Booth and FaceTime received frames. The shutter controls sensor power |
 | [Hexagon NPU](docs/en/npu.md) | 🔧 | Live Text K1B `630 ms`, Super Resolution whole-graph offload `2.4x` faster, Face Tracking VTCM tiling `21.6 ms`, opt-in Metal offload `22,418` (`NM_V2_NPU_OFFLOAD=1`) |
 | 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
-| External display (USB-C DP) | ✅ | Extended desktop tested on all three ports with the internal OLED at 90 Hz, up to **3840×2400 120 Hz**. The 2560×1600 panel supports mirroring, extension, 60 / 120 / 144 Hz and 10 HiDPI scales. |
+| External display (USB-C DP) | ✅ | Extended desktop tested on all three ports at 3840×2400 60 Hz with the internal OLED at 90 Hz. **3840×2400 120 Hz** tested on the upper-left port. The 2560×1600 panel supports mirroring, extension, 60 / 120 / 144 Hz and 10 HiDPI scales. |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
 | Thunderbolt / USB4 | 🔧 | Optional 26C60 build. Tested all three ports with a **40 Gb/s** NVMe enclosure (PCIe Gen3 x4), hot-plug and DP handoff. ThunderboltIP to a MacBook Pro reached **17.1 Gb/s** in a single-stream test. [Setup](docs/en/install.md#usb4) · [Measurements](docs/en/benchmarks.md#dec23) |
 | Sleep and wake | ⏳ | Not yet verified |

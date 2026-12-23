@@ -26,6 +26,23 @@ The [branch retest](npu.md#retest) used three alternating pairs on one bundle. M
 
 In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
 
+<a id="release-26c60"></a>
+
+### December 23: external display at 3840×2400 120 Hz
+
+Measured on the upper-left port of a Yoga Slim 7x (26C60). The right and lower-left ports have only been tested at 60 Hz so far.
+
+| Item | 60 Hz | 120 Hz |
+| --- | --- | --- |
+| Timing | As advertised by the display | Same resolution and refresh rate, totals shortened to 3920×2420 (1138.4 MHz) |
+| Color | 8 bits per channel | 6 bits per channel with dithering |
+| Link | Four DisplayPort lanes | Four HBR3 lanes, uncompressed |
+| External underruns | 0 | 0 |
+
+- External display interrupts work out to **120.0** per second while the internal panel stays at 90 Hz. Switching between 60 and 120 Hz in System Settings succeeded five times out of five.
+- The 120 Hz timing this display advertises needs a 588 MHz display engine clock. The chip tops out at 575 MHz, so that timing underruns. Shorter blanking removes the underruns.
+- **Known limit:** app animation callbacks on the external display currently top out at about 90 per second, with roughly 55–72 composited frames per second. The screen refreshes at 120 Hz, but web and app animations do not reach 120 fps yet.
+
 <a id="dec23"></a>
 
 ### USB4 / Thunderbolt and external display tests on December 23
