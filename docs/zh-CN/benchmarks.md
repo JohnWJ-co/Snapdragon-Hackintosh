@@ -50,6 +50,7 @@ CPU 成绩实测于 12 月 12 日；纯 GPU 最高成绩为 12 月 14 日不同�
   | 外屏 120 Hz | `CADisplayLink` | 120.1 | 118.7 |
 
   只有 `CADisplayLink` 受主显示器影响。把外屏设为主显示器后，两种接口都约为每秒 120 次画面交换。M1 Max 上也观察到同样的差别：主屏 120 Hz 时，165 Hz 虚拟屏上 `CADisplayLink` 为 120.2 次/秒，`CVDisplayLink` 为 165.8 次/秒。推测与 macOS 的多显示器同步机制有关，具体原因待验证，尚未用实体外屏在 Mac 上对照。
+- **网页动画**　Safari 使用的 WebKit 默认把网页动画限制在约 60 帧。内屏作主显示器时，外屏上的 Safari 实测 60.0 帧/秒。同一引擎关闭 `PreferPageRenderingUpdatesNear60FPSEnabled` 后为 119.1 帧/秒，testufo 显示 118–123 帧，并经现场目视确认。testufo 仍会提示同步失败，原因待查。
 
 <a id="dec23"></a>
 

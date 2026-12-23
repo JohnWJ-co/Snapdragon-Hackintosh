@@ -50,6 +50,7 @@ Measured on the upper-left port of a Yoga Slim 7x (26C60). The right and lower-l
   | External, 120 Hz | `CADisplayLink` | 120.1 | 118.7 |
 
   Only `CADisplayLink` follows the main display. With the external display as main, both APIs reach about 120 swaps per second. An M1 Max shows the same split: with a 120 Hz main display, a 165 Hz virtual display gets 120.2 callbacks per second from `CADisplayLink` and 165.8 from `CVDisplayLink`. We suspect macOS multi-display synchronization, but the cause is unconfirmed and we have not repeated the comparison on a Mac with a physical external display.
+- **Web animation:** WebKit, the engine Safari uses, holds web animation near 60 fps by default. Safari on the external display measured 60.0 fps with the internal panel as main. The same engine with `PreferPageRenderingUpdatesNear60FPSEnabled` off measured 119.1 fps, and testufo reported 118–123 fps, confirmed by eye on site. testufo still reports a sync failure, cause not yet known.
 
 <a id="dec23"></a>
 
