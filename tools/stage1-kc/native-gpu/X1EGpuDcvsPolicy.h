@@ -172,9 +172,10 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
 
     if (swapActive) {
         const uint32_t swapFloor = clampOpp(rawParams.swapFloorOpp, minOpp, maxOpp);
-        if (want < swapFloor)
+        if (want < swapFloor) {
             want = swapFloor;
-        st.downCount = 0u;
+            st.downCount = 0u;
+        }
         out.swapFloorActive = true;
     }
 

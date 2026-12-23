@@ -111,11 +111,65 @@ static void testDcvsPolicyBounds()
     assert(d12.wantOpp == 12u && d12.locked);
 }
 
+static void testDcvsSwapFloorAllowsDownscaleFromHighOpp()
+{
+    static constexpr uint32_t kMhz[x1e_dcvs::kNumOpps] = {
+        0u, 300u, 390u, 550u, 687u, 744u, 800u, 925u, 1000u, 1100u, 1175u, 1250u, 1375u, 1500u
+    };
+
+    const uint64_t dtNs = 10000000ULL; // 10 ms
+    const x1e_dcvs::X1EDcvsParams params{
+        2u, 11u, 6u, 20u, 6u, 0u,
+        120000000ULL, // 120 ms swap hold
+        80000000ULL,  // 80 ms idle floor
+        50000000ULL   // 50 ms wake boost
+    };
+    x1e_dcvs::X1EDcvsState st{};
+    st.curOpp = 11u; // 1250 MHz
+
+    uint64_t nowNs = 1000000000ULL;
+    // Continuous low-load swaps (5% busy, swap every 10 ms) must scale down to swapFloorOpp (6 = 800 MHz)
+    for (int i = 0; i < 60; ++i) {
+        nowNs += dtNs;
+        const x1e_dcvs::X1EDcvsSample s{nowNs, dtNs, dtNs / 20ULL, 1ULL, true};
+        auto dec = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, params, st, s);
+        assert(dec.swapFloorActive);
+        assert(dec.wantOpp >= params.swapFloorOpp);
+        if (dec.wantOpp != st.curOpp) {
+            st.curOpp = dec.wantOpp;
+            st.downCount = 0u;
+        }
+    }
+    assert(st.curOpp == 6u);
+
+    // Continued low-load swaps must hold at swapFloorOpp (6) without dropping below
+    for (int i = 0; i < 20; ++i) {
+        nowNs += dtNs;
+        const x1e_dcvs::X1EDcvsSample s{nowNs, dtNs, dtNs / 20ULL, 1ULL, true};
+        auto dec = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, params, st, s);
+        assert(dec.swapFloorActive && dec.wantOpp == 6u);
+        st.curOpp = dec.wantOpp;
+    }
+
+    // After swaps stop and GPU stays idle past swapHoldNs + idleFloorNs (250 ms), must drop to minOpp (2)
+    for (int i = 0; i < 25; ++i) {
+        nowNs += dtNs;
+        const x1e_dcvs::X1EDcvsSample s{nowNs, dtNs, 0ULL, 0ULL, false};
+        auto dec = x1e_dcvs::x1eDcvsStep(kMhz, x1e_dcvs::kNumOpps, params, st, s);
+        if (dec.wantOpp != st.curOpp) {
+            st.curOpp = dec.wantOpp;
+            st.downCount = 0u;
+        }
+    }
+    assert(st.curOpp == params.minOpp);
+}
+
 int main()
 {
     testSpeedBinDecode();
     testTlbBatchQueue();
     testDcvsPolicyBounds();
+    testDcvsSwapFloorAllowsDownscaleFromHighOpp();
     std::printf("test_gpu_route2: ALL_PASSED\n");
     return 0;
 }
