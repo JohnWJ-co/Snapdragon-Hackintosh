@@ -41,7 +41,15 @@ Measured on the upper-left port of a Yoga Slim 7x (26C60). The right and lower-l
 
 - External display interrupts work out to **120.0** per second while the internal panel stays at 90 Hz. Switching between 60 and 120 Hz in System Settings succeeded five times out of five.
 - The 120 Hz timing this display advertises needs a 588 MHz display engine clock. The chip tops out at 575 MHz, so that timing underruns. Shorter blanking removes the underruns.
-- **Getting 120 fps in apps:** macOS limits app animation on other displays to the refresh rate of the main display. With the 90 Hz internal panel as main, animation on the external display runs at **90.2** fps. With the external display set as main in System Settings → Displays, it runs at **120.2** fps with no late frames over 7.3 seconds. An M1 Max does the same: with a 120 Hz main display, a 165 Hz virtual display gets about 118 fps.
+- **App animation rate:** with the 90 Hz internal panel as the main display, animation on the external display depends on which sync API the app uses:
+
+  | Main display | Sync API | Callbacks per second | Swaps per second |
+  | --- | --- | ---: | ---: |
+  | Internal, 90 Hz | `CADisplayLink` | 90.2 | 89.5 |
+  | Internal, 90 Hz | `CVDisplayLink` | 121.7 | 118.7 |
+  | External, 120 Hz | `CADisplayLink` | 120.1 | 118.7 |
+
+  Only `CADisplayLink` follows the main display. With the external display as main, both APIs reach about 120 swaps per second. An M1 Max shows the same split: with a 120 Hz main display, a 165 Hz virtual display gets 120.2 callbacks per second from `CADisplayLink` and 165.8 from `CVDisplayLink`. We suspect macOS multi-display synchronization, but the cause is unconfirmed and we have not repeated the comparison on a Mac with a physical external display.
 
 <a id="dec23"></a>
 
