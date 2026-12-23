@@ -445,6 +445,10 @@ For day-to-day updates of the bootloader, kernel collection (`kc-x1e.macho*`), o
 
 ## 8. After you reach the desktop
 
+### Automatic brightness
+
+The X1E ambient-light sensor uses the ADSP FastRPC `sensor_pd` listener. When battery/QRTR boot initialization is enabled, the display driver schedules listener startup after a short delay and retries the listener and sensor probe every five seconds. Check `sysctl debug.x1e_fastrpc_status` and `sysctl debug.x1e_als_status` if brightness does not respond.
+
 | Item | How |
 | --- | --- |
 | **Grow APFS** | Add `x1e-apfs-grow=1` to the boot args for one boot; the container grows to fill the partition. **Remove `x1e-apfs-grow=1` from `unixnu.toml` immediately afterward** |

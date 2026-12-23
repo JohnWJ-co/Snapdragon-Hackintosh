@@ -95,6 +95,7 @@ struct State {
     volatile bool chOpen = false;
     volatile bool running = false;
     volatile bool threadStarted = false;
+    volatile bool autoStartEnabled = false;
 
     // SMMU + DMA
     bool smmuReady = false;
@@ -506,6 +507,15 @@ static int createOrResetRamFile(const char *normPath, bool truncate)
     return -1;
 }
 
+static void discardRamFile(int ridx)
+{
+    if (!gFrpc.ramFiles || ridx < 0 || ridx >= static_cast<int>(kMaxRamFiles)) return;
+    RamFile &rf = gFrpc.ramFiles[ridx];
+    if (rf.data) IOFree(rf.data, rf.cap);
+    bzero(&rf, sizeof(rf));
+    if (gFrpc.ramFileCount) gFrpc.ramFileCount--;
+}
+
 static bool loadHostFileIntoRam(const char *hostPath, int ridx)
 {
     if (!hostPath || !gFrpc.ramFiles || ridx < 0 || ridx >= static_cast<int>(kMaxRamFiles))
@@ -586,8 +596,13 @@ static int opsOpenFile(void *, const char *path, const char *mode)
                 ridx = createOrResetRamFile(norm, trunc);
                 if (ridx >= 0 && !trunc) {
                     char hostPath[256];
-                    if (mapPersistRoPath(norm, hostPath, sizeof(hostPath)))
-                        (void)loadHostFileIntoRam(hostPath, ridx);
+                    if (mapPersistRoPath(norm, hostPath, sizeof(hostPath)) &&
+                        !loadHostFileIntoRam(hostPath, ridx)) {
+                        discardRamFile(ridx);
+                        gFrpc.opensMiss++;
+                        if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
+                        return -1;
+                    }
                 }
             } else if (trunc) {
                 gFrpc.ramFiles[ridx].size = 0u;
@@ -1097,6 +1112,22 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
     return -4;
 }
 
+static void closeSessionFiles()
+{
+    if (gFrpc.fds) {
+        for (uint32_t i = 1; i < kMaxFds; ++i) {
+            OpenFd &fd = gFrpc.fds[i];
+            if (fd.used && fd.kind == 1u && fd.vfsHandle)
+                x1e_adsp_fw_close(fd.vfsHandle);
+            bzero(&fd, sizeof(fd));
+        }
+    }
+    if (gFrpc.dirs) {
+        for (uint32_t i = 1; i < kMaxDirs; ++i)
+            gFrpc.dirs[i].used = false;
+    }
+}
+
 static void listenerThreadEntry(void *, wait_result_t)
 {
     IOLog("[x1e-fastrpc] listener thread started\n");
@@ -1121,6 +1152,7 @@ static void listenerThreadEntry(void *, wait_result_t)
     if (!gFrpc.chOpen) {
         gFrpc.lastErr = -110;
         IOLog("[x1e-fastrpc] fastrpcglink-apps-dsp not open after 30s\n");
+        closeSessionFiles();
         gFrpc.running = false;
         gFrpc.threadStarted = false;
         return;
@@ -1259,6 +1291,7 @@ static void listenerThreadEntry(void *, wait_result_t)
         retOutLen = outLen;
     }
 
+    closeSessionFiles();
     gFrpc.running = false;
     gFrpc.threadStarted = false;
     IOLog("[x1e-fastrpc] listener thread exited (calls=%u ok=%u miss=%u wr=%u)\n",

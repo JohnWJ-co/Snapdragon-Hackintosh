@@ -422,6 +422,10 @@ sudo tools/deploy-esp.sh
 
 ## 8. 进入桌面后的设置
 
+### 自动亮度
+
+X1E 环境光传感器通过 ADSP FastRPC `sensor_pd` listener 工作。启用电池/QRTR 开机初始化后，显示驱动会延迟启动 listener，并每 5 秒重试 listener 和传感器探测。自动亮度无响应时，可检查 `sysctl debug.x1e_fastrpc_status` 和 `sysctl debug.x1e_als_status`。
+
 | 项目 | 做法 |
 | --- | --- |
 | **APFS 扩容** | 在启动参数里临时加上 `x1e-apfs-grow=1`，启动一次，容器就会扩满整个分区；**扩容完成后务必从 `unixnu.toml` 移除该参数** |

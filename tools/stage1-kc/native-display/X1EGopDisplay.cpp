@@ -5603,6 +5603,31 @@ static void x1eFrpcPumpGlinkCb(void *)
     x1eBattPollStepLocked();
 }
 
+static thread_call_t gX1EAlsFastRpcCall = nullptr;
+
+static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
+{
+    if (!gX1EBattRunning || !gX1EBattLock || !x1e_frpc::gFrpc.autoStartEnabled) return;
+    if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
+        IOLog("[x1e-als] FastRPC listener is still exiting; retrying\n");
+    } else {
+        const int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+        if (rc != 0 || !x1e_frpc::gFrpc.running) {
+            IOLog("[x1e-als] FastRPC start rc=%d; retrying\n", rc);
+        } else if (x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active) {
+            if (IOLockTryLock(gX1EBattLock)) {
+                (void)x1e_sns::runProbe(&gX1EQrtrState, &gX1ESnsState);
+                IOLockUnlock(gX1EBattLock);
+            }
+        }
+    }
+    if (gX1EAlsFastRpcCall) {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
+        thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+    }
+}
+
 static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -5611,12 +5636,20 @@ static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
     if (val == 0) {
+        x1e_frpc::gFrpc.autoStartEnabled = false;
+        if (gX1EAlsFastRpcCall) thread_call_cancel(gX1EAlsFastRpcCall);
         x1e_frpc::stopListener();
         return 0;
     }
     if (val != 1) return EINVAL;
+    x1e_frpc::gFrpc.autoStartEnabled = true;
     if (!gX1EBattRunning) return ENODEV;
     int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+    if (rc == 0 && gX1EAlsFastRpcCall) {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
+        thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+    }
     return rc == 0 ? 0 : EIO;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_fastrpc_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
@@ -7479,6 +7512,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
             int brc = x1eBattStartLocked();
             if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
             IOLog("X1EBattery: boot-init rc=%d (qrtrProbe=%u servloc=%u)\n", brc, qrtrProbe, qrtrServloc);
+            if (brc == 0) x1e_frpc::gFrpc.autoStartEnabled = true;
+            if (brc == 0 && !gX1EAlsFastRpcCall)
+                gX1EAlsFastRpcCall = thread_call_allocate(x1eAlsFastRpcStart, nullptr);
+            if (brc == 0 && gX1EAlsFastRpcCall) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(3000, kMillisecondScale, &dl);
+                thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+            }
         }
         if (adspPas == 1u || adspPas == 2u) {
             int prc = x1e_adsp_pas::triggerMode(static_cast<int>(adspPas));
