@@ -72,6 +72,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**�
 | Thunderbolt / USB4 | 🔧 | 26C60 選用建置。三埠均實測 **40 Gb/s** NVMe 外接盒（PCIe Gen3 x4），支援熱插拔與同埠換接螢幕。ThunderboltIP 直連 MacBook Pro，單一串流實測 **17.1 Gb/s**。 [安裝](docs/zh-TW/install.md#usb4) · [實測](docs/zh-TW/benchmarks.md#dec23) |
 | 睡眠與喚醒 | ⏳ | 待驗證 |
 | iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
+| App Store iOS / iPadOS 應用 | ⏳ | 社群實測可下載安裝，啟動階段因 FairPlay `-42004` 失敗（尚未驗證可用，追蹤於 [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)） |
 
 ✅ 已在實機驗證 · 🔧 除錯中 · ⏳ 待驗證。表中結果來自 Yoga Slim 7x（83ED，X1E-78-100，32 GB）。選配設定 `X1E_SOC=x1p-64-100-16g` 適用於 10 核 X1P-64-100，社群實測使用了另含本機修正的建置版本。[安裝教學](docs/zh-TW/install.md) · [社群實測 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 

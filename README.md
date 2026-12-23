@@ -72,6 +72,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | Thunderbolt / USB4 | 🔧 | Optional 26C60 build. Tested all three ports with a **40 Gb/s** NVMe enclosure (PCIe Gen3 x4), hot-plug and DP handoff. ThunderboltIP to a MacBook Pro reached **17.1 Gb/s** in a single-stream test. [Setup](docs/en/install.md#usb4) · [Measurements](docs/en/benchmarks.md#dec23) |
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
+| App Store iOS / iPadOS apps | ⏳ | Community reports download/install succeed, but launch fails with FairPlay `-42004` (not yet working, tracked in [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)) |
 
 ✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. The table covers the Yoga Slim 7x (83ED, X1E-78-100, 32 GB). The optional `X1E_SOC=x1p-64-100-16g` profile targets the 10-core X1P-64-100. A contributor tested it with additional local fixes. [Install guide](docs/en/install.md) · [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
