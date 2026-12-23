@@ -18,6 +18,10 @@
  */
 #pragma once
 
+#ifdef X1E_BACKLIGHT_HOST_TEST
+#include <stddef.h>
+#include <stdint.h>
+#else
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
@@ -29,6 +33,7 @@
 
 extern int x1eEdpSetRaw(uint16_t raw, bool saveForWake);
 extern void x1eEdpEnsureInited(uint16_t *outRaw, uint16_t *outMaxRaw);
+#endif
 
 namespace x1e_bl {
 
@@ -107,16 +112,34 @@ static inline uint32_t nitsQ16ToSlider(uint64_t nitsQ16, uint64_t minQ16, uint64
     return (uint32_t)((pos * kSliderMax + (span / 2u)) / span);
 }
 
+static inline uint64_t clampActiveNitsQ16(uint64_t nitsQ16, uint64_t minQ16, bool displayOff)
+{
+    // While the display is powered on, clamp all backlight requests below minQ16
+    // (including 0 nits from CoreAnimation swap_submit, IOMFB, or Control Center)
+    // to minQ16 so minimum brightness never blacks out the OLED panel. True screen-off
+    // goes through do_power_state_change_gated() -> setDisplayPower(false) + x1eEdpSetRaw(0, false).
+    if (displayOff && nitsQ16 == 0) return 0ULL;
+    return (nitsQ16 < minQ16) ? minQ16 : nitsQ16;
+}
+
+static inline uint32_t resolveRequestLevel(uint64_t nitsQ16, uint64_t minQ16,
+                                           uint32_t maxNits, uint32_t floorRaw,
+                                           uint32_t maxRaw, bool displayOff)
+{
+    return nitsQ16ToLevel(clampActiveNitsQ16(nitsQ16, minQ16, displayOff), maxNits, floorRaw, maxRaw);
+}
+
 static inline uint64_t sliderToNitsQ16(uint64_t slider, uint64_t minQ16, uint64_t maxQ16)
 {
-    // Clamp slider minimum to minQ16 (OLED hardware floor) so dragging to 0 never sends raw=0.
-    // Callers needing true screen-off still pass 0 via kSourceNits / setDisplayPower(false).
+    // Clamp slider minimum to minQ16 (OLED hardware floor) so dragging to 0 never requests 0 nits.
+    // True screen-off goes through do_power_state_change_gated() -> setDisplayPower(false) + x1eEdpSetRaw(0, false).
     if (slider == 0) return minQ16;
     if (slider >= kSliderMax) return maxQ16;
     uint64_t span = maxQ16 - minQ16;
     return minQ16 + (slider * span + (kSliderMax / 2u)) / kSliderMax;
 }
 
+#ifndef X1E_BACKLIGHT_HOST_TEST
 static inline bool putNum(OSDictionary *d, const char *k, uint64_t v, unsigned bits = 32)
 {
     OSNumber *n = OSNumber::withNumber(v, bits);
@@ -133,8 +156,11 @@ static inline bool putDict(OSDictionary *d, const char *k, OSDictionary *sub)
     sub->release();
     return ok;
 }
+#endif
 
 } // namespace x1e_bl
+
+#ifndef X1E_BACKLIGHT_HOST_TEST
 
 class X1EBacklight : public IOService {
     OSDeclareDefaultStructors(X1EBacklight)
@@ -245,19 +271,18 @@ public:
 
     IOReturn requestNits(uint64_t nitsQ16, Source source)
     {
-        uint32_t level = (nitsQ16 == 0)
-            ? 0u
-            : x1e_bl::nitsQ16ToLevel(nitsQ16 < fMinQ16 ? fMinQ16 : nitsQ16, fMaxNits, fFloor, fMaxRaw);
         IOLockLock(fLock);
         if (fStopped) {
             IOLockUnlock(fLock);
             return kIOReturnNotReady;
         }
         fRequests[source]++;
+        uint64_t effectiveNits = x1e_bl::clampActiveNitsQ16(nitsQ16, fMinQ16, fDisplayOff);
+        uint32_t level = x1e_bl::nitsQ16ToLevel(effectiveNits, fMaxNits, fFloor, fMaxRaw);
         if (fDisplayOff) {
             if (level > 0u) {
                 fLevel = level;
-                fLastNitsQ16 = nitsQ16;
+                fLastNitsQ16 = effectiveNits;
             }
             IOLockUnlock(fLock);
             return kIOReturnSuccess;
@@ -270,7 +295,7 @@ public:
         if (fPending) fCoalesced++;
         fPending = true;
         fPendingLevel = level;
-        fPendingNits = nitsQ16;
+        fPendingNits = effectiveNits;
         fPendingSource = source;
         bool arm = !fArmed;
         fArmed = true;
@@ -439,3 +464,4 @@ private:
 };
 
 OSDefineMetaClassAndStructors(X1EBacklight, IOService)
+#endif // !X1E_BACKLIGHT_HOST_TEST
