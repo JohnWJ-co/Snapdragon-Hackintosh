@@ -40,6 +40,7 @@ extern "C" {
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
+#include "WifiScanCacheNotify.h"
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
 
@@ -74,7 +75,7 @@ enum {
 };
 enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
-       kEvDriverAvailable = 55 };
+       kEvScanCacheUpdated = X1E_A80211_EV_SCAN_CACHE_UPDATED, kEvDriverAvailable = 55 };
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
 // The association-done event: ten 52-byte AP records, then the result at 0x214 and its validity at 0x218.
@@ -151,6 +152,9 @@ unsigned gScanCursor, gScanning, gResultsShown;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 thread_call_t gCachedScan;
+thread_call_t gScanCacheEv;
+IOSimpleLock *gScanCacheLock;
+x1e_wifi_scan_cache_notify_state gScanCacheNotify;
 uint32_t gLogged[256 / 32];
 unsigned gRequests;
 
@@ -237,7 +241,7 @@ int post_event(uint32_t code, const void *payload, size_t length)
     msg.dv[1].data_length = static_cast<uint32_t>(length);
     msg.dv[1].data_ptr = const_cast<void *>(payload);
     const int error = x1e_kev_post(&msg);
-    if (code != kEvScanDone || error)
+    if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error)
         log("a80211: event %u (%u bytes) -> %d\n", code, static_cast<unsigned>(length), error);
     return error;
 }
@@ -331,11 +335,64 @@ void visible_status(nw_wifi_status &st)
     }
 }
 
+void scan_cache_updated_cb(thread_call_param_t, thread_call_param_t)
+{
+    bool emit = false;
+    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+    if (gScanCacheLock) {
+        IOSimpleLockLock(gScanCacheLock);
+        emit = x1e_wifi_scan_cache_notify_on_fire(&gScanCacheNotify, power_on);
+        IOSimpleLockUnlock(gScanCacheLock);
+    } else {
+        emit = power_on;
+    }
+    if (emit)
+        post_event(kEvScanCacheUpdated, nullptr, 0);
+}
+
+void schedule_scan_cache_updated()
+{
+    if (!gScanCacheEv)
+        return;
+    uint32_t delay_ms = 0;
+    bool arm = false;
+    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+    const uint64_t now = continuous_ms();
+    if (gScanCacheLock) {
+        IOSimpleLockLock(gScanCacheLock);
+        arm = x1e_wifi_scan_cache_notify_on_scan_done(&gScanCacheNotify, power_on, false, now, &delay_ms);
+        IOSimpleLockUnlock(gScanCacheLock);
+    } else if (power_on) {
+        arm = true;
+        delay_ms = X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
+    }
+    if (arm) {
+        uint64_t at;
+        clock_interval_to_deadline(delay_ms, kMillisecondScale, &at);
+        thread_call_enter_delayed(gScanCacheEv, at);
+    }
+}
+
+void cancel_scan_cache_updated()
+{
+    bool cancel = false;
+    if (gScanCacheLock) {
+        IOSimpleLockLock(gScanCacheLock);
+        cancel = x1e_wifi_scan_cache_notify_on_power_off(&gScanCacheNotify);
+        IOSimpleLockUnlock(gScanCacheLock);
+    } else {
+        cancel = true;
+    }
+    if (cancel && gScanCacheEv)
+        thread_call_cancel(gScanCacheEv);
+}
+
 void cached_scan_done(thread_call_param_t, thread_call_param_t)
 {
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
     gScanCursor = 0;
     post_event(kEvScanDone, nullptr, 0);
+    schedule_scan_cache_updated();
 }
 
 // ---- Apple80211 structures
@@ -930,6 +987,7 @@ int apple80211(bool set, apple80211req &rq)
                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
                 nw_wifi_disconnect();
                 post_link_down(false, 0);
+                cancel_scan_cache_updated();
                 log("a80211: radio off (%s)\n", board ? "the board's join pauses until power on" : "no board join");
             } else {
                 gLinkSuppressed = false;
@@ -1157,6 +1215,9 @@ extern "C" void x1e_a80211_init(void)
 {
     gRing = static_cast<char *>(IOMallocData(kRingBytes));
     gRingLock = IOSimpleLockAlloc();
+    x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
+    gScanCacheLock = IOSimpleLockAlloc();
+    gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
     log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u\n", gMode);
@@ -1209,6 +1270,7 @@ extern "C" void x1e_a80211_scan_done(void)
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
     gScanCursor = 0;
     post_event(kEvScanDone, nullptr, 0);
+    schedule_scan_cache_updated();
 }
 
 extern "C" void x1e_a80211_connect_done(int result)
