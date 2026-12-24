@@ -16,6 +16,7 @@ extern "C" {
 #define X1E_BT_H4_FRAME_MAX       2048u
 #define X1E_BT_H4_VSC_RULES_MAX   16u
 #define X1E_BT_H4_VSC_PAYLOAD_MAX 32u
+#define X1E_BT_H4_LE_LINKS_MAX    16u
 
 enum x1e_bt_h4_vsc_action {
     X1E_BT_VSC_ACT_SYNTH = 0,
@@ -58,6 +59,7 @@ struct x1e_bt_h4_stats {
     uint64_t edl_blocked;
     uint64_t vsc_shimmed;
     uint64_t lemask_patched;
+    uint64_t le_dlc_injected;
     uint64_t tx_resyncs;
     uint64_t rx_resyncs;
     uint64_t rand_addr_injected;
@@ -110,6 +112,9 @@ struct x1e_bt_h4 {
     uint8_t rx_buf[X1E_BT_H4_FRAME_MAX];
     size_t rx_pos;
     size_t rx_expected;
+
+    // LE links whose controller has already reported a Data Length Change (handle + 1; 0 = free slot)
+    uint16_t le_dlc_seen[X1E_BT_H4_LE_LINKS_MAX];
 
     uint8_t vsc_default_action;
     uint8_t vsc_default_status;

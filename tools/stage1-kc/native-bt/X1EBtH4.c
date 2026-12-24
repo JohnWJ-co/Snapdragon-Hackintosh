@@ -153,6 +153,82 @@ static void emit_synthetic_cc(struct x1e_bt_h4 *h4, uint16_t opcode, uint8_t sta
     emit_synthetic_cc_payload(h4, opcode, status, NULL, 0u);
 }
 
+// LE Data Length Change tracking. bluetoothd holds back "link ready", and with it GATT and pairing, until it gets
+// this event for every peer whose features include Data Packet Length Extension. The controller only sends the event
+// when a value changes (Bluetooth Core Spec v5.4 Vol 4 Part E 7.7.65.7), so a peer that stays at the defaults is
+// dropped after 30 s without a pairing attempt.
+#define HCI_EVT_DISCONNECTION_COMPLETE   0x05u
+#define HCI_EVT_LE_META                  0x3Eu
+#define LE_SUB_CONNECTION_COMPLETE       0x01u
+#define LE_SUB_READ_REMOTE_FEATURES      0x04u
+#define LE_SUB_DATA_LENGTH_CHANGE        0x07u
+#define LE_SUB_ENH_CONNECTION_COMPLETE   0x0Au
+#define LE_SUB_ENH_CONNECTION_COMPLETE2  0x29u
+#define LE_FEATURE0_DATA_LENGTH_EXT      0x20u
+
+static uint16_t *le_dlc_slot(struct x1e_bt_h4 *h4, uint16_t key)
+{
+    for (size_t i = 0; i < X1E_BT_H4_LE_LINKS_MAX; i++) {
+        if (h4->le_dlc_seen[i] == key)
+            return &h4->le_dlc_seen[i];
+    }
+    return NULL;
+}
+
+static void le_dlc_forget(struct x1e_bt_h4 *h4, uint16_t handle)
+{
+    uint16_t *slot = le_dlc_slot(h4, (uint16_t)(handle + 1u));
+    if (slot)
+        *slot = 0u;
+}
+
+// Returns true when the event just forwarded must be followed by a Data Length Change with the current (default) values.
+static bool le_dlc_track_event(struct x1e_bt_h4 *h4, const uint8_t *frame, uint16_t *handle)
+{
+    const uint8_t evt = frame[1];
+    const uint8_t plen = frame[2];
+    if (evt == HCI_EVT_DISCONNECTION_COMPLETE && plen >= 4u) {
+        if (frame[3] == 0u)
+            le_dlc_forget(h4, get_le16(frame + 4) & 0x0FFFu);
+        return false;
+    }
+    if (evt != HCI_EVT_LE_META || plen < 4u)
+        return false;
+    const uint8_t sub = frame[3];
+    if (sub == LE_SUB_CONNECTION_COMPLETE || sub == LE_SUB_ENH_CONNECTION_COMPLETE ||
+        sub == LE_SUB_ENH_CONNECTION_COMPLETE2) {
+        if (frame[4] == 0u)
+            le_dlc_forget(h4, get_le16(frame + 5) & 0x0FFFu);
+    } else if (sub == LE_SUB_DATA_LENGTH_CHANGE && plen >= 11u) {
+        const uint16_t key = (uint16_t)((get_le16(frame + 4) & 0x0FFFu) + 1u);
+        if (!le_dlc_slot(h4, key)) {
+            uint16_t *slot = le_dlc_slot(h4, 0u);
+            if (slot)
+                *slot = key;
+        }
+    } else if (sub == LE_SUB_READ_REMOTE_FEATURES && plen >= 12u && frame[4] == 0u &&
+               (frame[7] & LE_FEATURE0_DATA_LENGTH_EXT) != 0u) {
+        *handle = get_le16(frame + 5) & 0x0FFFu;
+        // With no free slot an earlier report may have gone unrecorded; stay silent rather than contradict it.
+        return !le_dlc_slot(h4, (uint16_t)(*handle + 1u)) && le_dlc_slot(h4, 0u);
+    }
+    return false;
+}
+
+static void emit_default_data_length(struct x1e_bt_h4 *h4, uint16_t handle)
+{
+    // 27 octets / 328 us both ways: the values every LE link starts with, still in force on this one.
+    const uint8_t ev[14] = {
+        H4_PKT_EVT, HCI_EVT_LE_META, 11u, LE_SUB_DATA_LENGTH_CHANGE,
+        (uint8_t)(handle & 0xFFu), (uint8_t)(handle >> 8),
+        0x1Bu, 0x00u, 0x48u, 0x01u, 0x1Bu, 0x00u, 0x48u, 0x01u
+    };
+    h4->stats.le_dlc_injected++;
+    h4_trace(h4, "RX EVT 0x3e sub=0x07 INJECT handle=0x%04x 27/328 (controller kept the defaults)\n", handle);
+    if (h4->ops.emit_to_host)
+        (void)h4->ops.emit_to_host(h4->ops.ctx, ev, sizeof(ev));
+}
+
 static inline void h4_lock_rules(struct x1e_bt_h4 *h4)
 {
     if (h4 && h4->ops.lock_rules)
@@ -701,8 +777,12 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4_trace(h4, "RX ISO handle=0x%04x len=%u\n", get_le16(frame + 1) & 0x0FFFu, get_le16(frame + 3) & 0x3FFFu);
     }
 
+    uint16_t dlc_handle = 0u;
+    const bool inject_dlc = h4->patch_le_mask && pkt_type == H4_PKT_EVT && le_dlc_track_event(h4, frame, &dlc_handle);
     if (h4->ops.emit_to_host)
         (void)h4->ops.emit_to_host(h4->ops.ctx, frame, len);
+    if (inject_dlc)
+        emit_default_data_length(h4, dlc_handle);
     if (h4->coex_reconfig_pending)
         coex_try_start_reconfig(h4);
 }
@@ -778,6 +858,7 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->coex_fsm = COEX_FSM_IDLE;
     h4->coex_wait_opcode = 0u;
     h4->coex_hold_tx_len = 0u;
+    memset(h4->le_dlc_seen, 0, sizeof(h4->le_dlc_seen));
 }
 
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)
