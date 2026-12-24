@@ -182,7 +182,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/include/nw_awdl_bridge.h ath-new/include/nw_awdl_bridge.h
 --- a/include/nw_awdl_bridge.h	1969-12-31 20:00:00.000000000 -0400
 +++ b/include/nw_awdl_bridge.h	2026-12-10 06:31:18.382034931 -0400
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,193 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Internal bridge between Ath12kWifi mainline worker, cfg80211/mac80211 P2P_DEVICE
 + * Remain-On-Channel (ROC), WMI/DP hooks, and the software AWDL protocol engine. */
@@ -213,6 +213,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +void nw_awdl_bridge_register_rx_filter(nw_awdl_hw_rx_filter_fn fn, void *hw_ctx);
 +
 +/* 硬件高速数据面回调（由 ath12k/mac.c 在注册期挂接；test-mainline-runtime 等不链接 ath12k 的场景可置 NULL）。 */
++#define NW_AWDL_RX_ERR_N 20u
 +struct nw_awdl_hw_dp_ops {
 +  int (*sync_vdev)(void *hw_ctx, const uint8_t self_mac[6], uint32_t freq_mhz, uint8_t bw_mhz);
 +  int (*ensure_peer)(void *hw_ctx, const uint8_t peer_mac[6], int is_vht80, uint8_t max_nss);
@@ -221,6 +222,8 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  int (*tx_data)(void *hw_ctx, const uint8_t *dot11_qos_frame, size_t frame_len, uint8_t tid, int raw_encap);
 +  int (*tx_mgmt)(void *hw_ctx, const uint8_t *dot11_mgmt_frame, size_t frame_len, int no_ack);
 +  void (*teardown)(void *hw_ctx);
++  /* Optional: frames the receive hardware dropped, per REO and RXDMA error code. */
++  void (*rx_errors)(void *hw_ctx, uint32_t reo[NW_AWDL_RX_ERR_N], uint32_t rxdma[NW_AWDL_RX_ERR_N]);
 +};
 +void nw_awdl_bridge_register_hw_dp(const struct nw_awdl_hw_dp_ops *ops, void *hw_ctx);
 +int nw_awdl_ba_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz);
@@ -292,6 +295,16 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +int nw_awdl_set_dp_follow(uint32_t mode);
 +/* Channel changes of the running hardware data path and the time they took. */
 +uint32_t nw_awdl_get_dp_follow(uint32_t *switches, uint32_t *switch_ms);
++/* With a bulk threshold: large frames were sent on the hardware data path and nothing at all came back from that peer
++ * for this long. Its hardware state is rebuilt first; when the silence goes on, the data path is released, so that the
++ * retransmissions of a stuck transfer cannot keep it up. A channel sequence lasts 1049 ms, but the peer answers in the
++ * same window it was sent to. 0 = off. */
++#define NW_AWDL_DP_STALL_DEFAULT_MS 800u
++#define NW_AWDL_DP_STALL_MIN_MS 200u
++#define NW_AWDL_DP_STALL_MAX_MS 10000u
++int nw_awdl_set_dp_stall(uint32_t ms);
++uint32_t nw_awdl_get_dp_stall(uint32_t *resets, uint32_t *releases);
++int nw_awdl_get_dp_rx_errors(uint32_t reo[NW_AWDL_RX_ERR_N], uint32_t rxdma[NW_AWDL_RX_ERR_N]);
 +/* Diagnostics: frames queued now, and passes of the hardware data path that sent / found no peer slot for them. */
 +struct nw_awdl_txq_stats {
 +  uint32_t queued;
@@ -1198,7 +1211,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/src/nw_awdl_bridge.c ath-new/src/nw_awdl_bridge.c
 --- a/src/nw_awdl_bridge.c	1969-12-31 20:00:00.000000000 -0400
 +++ b/src/nw_awdl_bridge.c	2026-12-12 07:20:26.901546210 -0400
-@@ -0,0 +1,3509 @@
+@@ -0,0 +1,3571 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Live WCN7850 WMI / cfg80211 / mac80211 bridge for software AWDL (awdl0).
 + *
@@ -1308,6 +1321,9 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +static uint32_t g_awdl_dp_follow;
 +static uint32_t g_awdl_dp_switches;
 +static uint32_t g_awdl_dp_switch_us;
++static uint32_t g_awdl_dp_stall_ms = NW_AWDL_DP_STALL_DEFAULT_MS;
++static uint32_t g_awdl_dp_stall_resets;
++static uint32_t g_awdl_dp_stall_releases;
 +static uint32_t g_awdl_txq_sent;
 +static uint32_t g_awdl_txq_waiting;
 +
@@ -1501,6 +1517,9 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  uint64_t hwdp_coex_hold_until_ms;
 +  uint64_t hwdp_xfer_start_ms;
 +  uint64_t hwdp_xfer_pause_until_ms;
++  uint64_t hwdp_await_ms; /* first large frame hwdp_await_mac has not reacted to; 0 = none */
++  uint8_t hwdp_await_mac[6];
++  bool hwdp_stall_reset; /* its peer was already rebuilt in this silence */
 +  uint64_t last_mgmt_rx_ms;
 +  struct nw_awdl_hwdp_peer hwdp_peers[NW_AWDL_HWDP_MAX_PEERS];
 +  uint32_t ba_rx_head, ba_rx_tail, ba_rx_count;
@@ -2279,6 +2298,27 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  return __atomic_load_n(&g_awdl_dp_follow, __ATOMIC_RELAXED);
 +}
 +
++int nw_awdl_set_dp_stall(uint32_t ms) {
++  if (ms != 0u && (ms < NW_AWDL_DP_STALL_MIN_MS || ms > NW_AWDL_DP_STALL_MAX_MS)) return -EINVAL;
++  __atomic_store_n(&g_awdl_dp_stall_ms, ms, __ATOMIC_RELAXED);
++  return 0;
++}
++
++uint32_t nw_awdl_get_dp_stall(uint32_t *resets, uint32_t *releases) {
++  if (resets) *resets = __atomic_load_n(&g_awdl_dp_stall_resets, __ATOMIC_RELAXED);
++  if (releases) *releases = __atomic_load_n(&g_awdl_dp_stall_releases, __ATOMIC_RELAXED);
++  return __atomic_load_n(&g_awdl_dp_stall_ms, __ATOMIC_RELAXED);
++}
++
++int nw_awdl_get_dp_rx_errors(uint32_t reo[NW_AWDL_RX_ERR_N], uint32_t rxdma[NW_AWDL_RX_ERR_N]) {
++  const struct nw_awdl_hw_dp_ops *ops = READ_ONCE(g_awdl_dp_ops);
++  memset(reo, 0, NW_AWDL_RX_ERR_N * sizeof(*reo));
++  memset(rxdma, 0, NW_AWDL_RX_ERR_N * sizeof(*rxdma));
++  if (!ops || !ops->rx_errors) return -EOPNOTSUPP;
++  ops->rx_errors(READ_ONCE(g_awdl_dp_ctx), reo, rxdma);
++  return 0;
++}
++
 +void nw_awdl_get_txq_stats(struct nw_awdl_txq_stats *out) {
 +  if (!out) return;
 +  memset(out, 0, sizeof(*out));
@@ -2311,6 +2351,28 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  } else if (busy) {
 +    rt->hwdp_coex_hold_until_ms = now_ms + NW_AWDL_DP_BULK_HOLD_MS;
 +  }
++}
++
++static void awdl_hwdp_check_stall(struct nw_awdl_runtime *rt, uint64_t now_ms) {
++  const uint32_t limit = nw_awdl_get_dp_stall(NULL, NULL);
++  lx_shared_spin_lock(&g_awdl_lock);
++  if (limit != 0u && rt->hwdp_await_ms != 0u && now_ms >= rt->hwdp_await_ms + limit) {
++    if (!rt->hwdp_stall_reset) {
++      for (uint32_t i = 0u; i < NW_AWDL_HWDP_MAX_PEERS; i++) {
++        if (rt->hwdp_peers[i].used && memcmp(rt->hwdp_peers[i].mac, rt->hwdp_await_mac, 6u) == 0) {
++          rt->hwdp_peers[i].kickout_pending = 1u;
++        }
++      }
++      rt->hwdp_stall_reset = true;
++      rt->hwdp_await_ms = now_ms;
++      __atomic_fetch_add(&g_awdl_dp_stall_resets, 1u, __ATOMIC_RELAXED);
++    } else {
++      rt->hwdp_coex_hold_until_ms = 0u;
++      rt->proto.xfer_lock_until_ms = 0u;
++      __atomic_fetch_add(&g_awdl_dp_stall_releases, 1u, __ATOMIC_RELAXED);
++    }
++  }
++  lx_shared_spin_unlock(&g_awdl_lock);
 +}
 +
 +static uint8_t awdl_tx_inflight_cap_locked(const struct nw_awdl_runtime *rt, uint64_t now_us) {
@@ -2589,6 +2651,10 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +      uint8_t tid = ((frame[0] & 0x80u) != 0u && len >= 26u) ? (uint8_t)(frame[24] & 0x0fu) : 0x10u;
 +      bool retry = (frame[1] & 0x08u) != 0u;
 +      rt->ua.rxd_self++;
++      if (memcmp(frame + 10u, rt->hwdp_await_mac, 6u) == 0) {
++        rt->hwdp_await_ms = 0u;
++        rt->hwdp_stall_reset = false;
++      }
 +      if (retry) rt->ua.rxd_self_retry++;
 +      int slot_idx = -1;
 +      for (unsigned i = 0; i < NW_AWDL_DATA_RX_DEDUP_SLOTS; i++) {
@@ -3583,6 +3649,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  uint32_t dp_mode = __atomic_load_n(&g_awdl_dp_mode, __ATOMIC_RELAXED);
 +  bool hwdp_coex_active = false;
 +  const bool dp_bulk = dp_mode == 4u && nw_awdl_get_dp_bulk(NULL) != 0u;
++  if (dp_bulk && rt->hwdp_active) awdl_hwdp_check_stall(rt, now_ms);
 +  if (dp_mode == 4u && (coex.connected || dp_bulk)) {
 +    lx_shared_spin_lock(&g_awdl_lock);
 +    if (rt->proto.xfer_lock_until_ms > now_ms) {
@@ -3919,6 +3986,10 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +              __atomic_add_fetch(&g_awdl_dp_stats.tcl_tx_ok, 1ULL, __ATOMIC_RELAXED);
 +              lx_shared_spin_lock(&g_awdl_lock);
 +              rt->ua.txd_uc++;
++              if (dlen > 512u && rt->hwdp_await_ms == 0u) {
++                rt->hwdp_await_ms = lx_now_ms();
++                memcpy(rt->hwdp_await_mac, da, 6u);
++              }
 +              lx_shared_spin_unlock(&g_awdl_lock);
 +            } else {
 +              __atomic_add_fetch(&g_awdl_dp_stats.tcl_tx_err, 1ULL, __ATOMIC_RELAXED);
@@ -3976,6 +4047,10 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  }
 +  if (rt->hwdp_active) {
 +    if (dp_ops && dp_ops->teardown) dp_ops->teardown(dp_ctx);
++    lx_shared_spin_lock(&g_awdl_lock);
++    rt->hwdp_await_ms = 0u;
++    rt->hwdp_stall_reset = false;
++    lx_shared_spin_unlock(&g_awdl_lock);
 +    rt->hwdp_active = false;
 +    rt->hwdp_freq_mhz = 0u;
 +    rt->hwdp_bw_mhz = 0u;
@@ -11351,7 +11426,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    ticks += 12001; nw_mainline_run();
    u32 many[NW_WIFI_SCAN_FREQUENCIES_MAX + 1]; for (unsigned i = 0; i < ARRAY_SIZE(many); i++) many[i] = 2412 + 5 * (i % 13);
    assert(nw_wifi_scan_frequencies(NULL, 0, many, ARRAY_SIZE(many)) == -EINVAL);
-@@ -325,6 +437,1824 @@
+@@ -325,6 +437,1889 @@
    assert(nw_wifi_bss_count() == UI_BSS_MAX && held(late, NULL));
    lx_shared_spin_lock(&boundary_lock); clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
  }
@@ -12298,6 +12373,9 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +static bool dpb_may_use_home;
 +static uint32_t dpb_freq;
 +static unsigned dpb_tx_home;
++static uint8_t dpb_self[6];
++static unsigned dpb_reset;
++static int dpb_reset_peer(void *c, const uint8_t m[6]) { (void)c; (void)m; dpb_reset++; return 0; }
 +static int dpb_sync_vdev(void *c, const uint8_t m[6], uint32_t f, uint8_t bw) {
 +  (void)c; (void)m; (void)bw;
 +  assert(f == 5745u || (dpb_may_use_home && f == 5220u));
@@ -12306,7 +12384,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +}
 +static int dpb_ensure_peer(void *c, const uint8_t m[6], int v, uint8_t n) { (void)c; (void)m; (void)v; (void)n; return 0; }
 +static int dpb_tx_data(void *c, const uint8_t *f, size_t l, uint8_t t, int r) {
-+  (void)c; (void)f; (void)l; (void)t; (void)r; dpb_tx++; dpb_tx_home += dpb_freq == 5220u; return 0;
++  (void)c; (void)f; (void)l; (void)t; (void)r; memcpy(dpb_self, f + 10u, 6u); dpb_tx++; dpb_tx_home += dpb_freq == 5220u; return 0;
 +}
 +static struct nw_awdl_proto dpb_listener; /* what a peer learns from our own PSF / MIF */
 +static uint64_t dpb_heard;
@@ -12334,6 +12412,17 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +    assert(nw_wifi_awdl_tx(e, len) == 0);
 +  }
 +}
++static void dpb_answer(struct nw_awdl_proto *from, const u8 *mac) {
++  u8 e[74] = {0}, f[256];
++  size_t n = 0u;
++  memcpy(e, dpb_self, 6u);
++  memcpy(e + 6u, mac, 6u);
++  e[12] = 0x86u; e[13] = 0xddu; e[14] = 0x60u; e[19] = 20u; e[20] = 6u; e[21] = 64u;
++  e[22] = 0xfeu; e[23] = 0x80u; e[38] = 0xfeu; e[39] = 0x80u;
++  e[54] = 0x22u; e[55] = 0x42u; e[56] = 0xc0u; e[66] = 0x50u; e[67] = 0x10u;
++  assert(nw_awdl_data_encap(from, e, sizeof(e), f, sizeof(f), &n) == 0);
++  assert(nw_awdl_data_rx_hook(f, n, 5745u, -40) == 1);
++}
 +static void dpb_step(unsigned ms) {
 +  if (hw_roc_running) simulate_hw_roc_expire();
 +  ticks += ms;
@@ -12346,7 +12435,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  (void)dev;
 +  static const struct nw_awdl_hw_dp_ops ops = {
 +    .sync_vdev = dpb_sync_vdev, .ensure_peer = dpb_ensure_peer, .tx_data = dpb_tx_data,
-+    .tx_mgmt = dpb_tx_mgmt, .teardown = dpb_teardown,
++    .tx_mgmt = dpb_tx_mgmt, .teardown = dpb_teardown, .reset_peer = dpb_reset_peer,
 +  };
 +  unsigned interfaces_before = interfaces;
 +  uint32_t mode_before = nw_awdl_get_dp_mode(), e0 = 0u, e1 = 0u;
@@ -12362,6 +12451,10 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +
 +  assert(nw_awdl_set_dp_bulk(NW_AWDL_DP_BULK_MAX + 1u) == -EINVAL);
 +  assert(nw_awdl_set_dp_bulk(24u) == 0 && nw_awdl_get_dp_bulk(&e0) == 24u);
++  assert(nw_awdl_get_dp_stall(NULL, NULL) == NW_AWDL_DP_STALL_DEFAULT_MS);
++  assert(nw_awdl_set_dp_stall(NW_AWDL_DP_STALL_MIN_MS - 1u) == -EINVAL);
++  assert(nw_awdl_set_dp_stall(NW_AWDL_DP_STALL_MAX_MS + 1u) == -EINVAL);
++  assert(nw_awdl_set_dp_stall(0u) == 0); /* the peer below never answers */
 +  nw_awdl_set_dp_mode(4u);
 +  dpb_sync = dpb_tx = dpb_down = 0u;
 +  nw_awdl_bridge_register_hw_dp(&ops, NULL);
@@ -12472,10 +12565,56 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  assert(dpb_tx >= tx_before + 150u && dpb_tx_home >= 50u && dpb_tx - tx_before - dpb_tx_home >= 20u);
 +  assert(nw_awdl_set_dp_follow(NW_AWDL_DP_FOLLOW_OFF) == 0);
 +  dpb_step(20u);
-+  dpb_may_use_home = false;
 +  for (unsigned i = 0; i < 16u; i++) seq[i] = 5745u;
 +  assert(nw_awdl_proto_set_chanseq_mhz(&peer, seq, 16u) == 0);
 +  DPB_PSF();
++
++  /* Silence: the peer is rebuilt once, then the data path goes although the transfer keeps retransmitting. */
++  for (unsigned i = 0; i < 40u; i++) {
++    DPB_PSF();
++    dpb_step(250u);
++  }
++  dpb_may_use_home = false; /* the channel is kept for up to 500 ms after following ends */
++  uint32_t r0 = 0u, l0 = 0u, r1 = 0u, l1 = 0u;
++  assert(nw_awdl_set_dp_stall(NW_AWDL_DP_STALL_DEFAULT_MS) == 0);
++  (void)nw_awdl_get_dp_stall(&r0, &l0);
++  dpb_reset = dpb_down = 0u;
++  tx_before = dpb_tx;
++  dpb_send(mac, 40u, 1466u);
++  nw_mainline_run();
++  assert(dpb_tx > tx_before);
++  for (unsigned i = 0; i < 40u; i++) { /* 4 s, answered: 1 answer per 600 ms is enough */
++    if (i % 6u == 0u) dpb_answer(&peer, mac);
++    DPB_PSF();
++    dpb_send(mac, 8u, 1466u);
++    dpb_step(100u);
++  }
++  assert(dpb_reset == 0u && dpb_down == 0u);
++  dpb_answer(&peer, mac);
++  dpb_send(mac, 8u, 1466u);
++  unsigned at_reset = 0u, at_down = 0u;
++  for (unsigned i = 1u; i <= 40u && dpb_down == 0u; i++) { /* PSF still arrive, data does not */
++    dpb_step(100u);
++    DPB_PSF();
++    dpb_send(mac, 4u, 1466u);
++    if (dpb_reset != 0u && at_reset == 0u) at_reset = i;
++    if (dpb_down != 0u) at_down = i;
++  }
++  assert(dpb_reset == 1u && at_reset >= 8u && at_reset <= 10u);
++  assert(dpb_down == 1u && at_down >= at_reset + 8u && at_down <= at_reset + 10u);
++  (void)nw_awdl_get_dp_stall(&r1, &l1);
++  assert(r1 == r0 + 1u && l1 == l0 + 1u);
++  /* A new backlog brings it back, with a full silence period of its own. */
++  tx_before = dpb_tx;
++  dpb_send(mac, 40u, 1466u);
++  nw_mainline_run();
++  assert(dpb_tx > tx_before);
++  for (unsigned i = 0; i < 7u; i++) dpb_step(100u);
++  assert(dpb_reset == 1u && dpb_down == 1u);
++  assert(nw_awdl_set_dp_stall(0u) == 0);
++  uint32_t reo[NW_AWDL_RX_ERR_N], rxdma[NW_AWDL_RX_ERR_N];
++  reo[0] = rxdma[0] = 7u;
++  assert(nw_awdl_get_dp_rx_errors(reo, rxdma) == -EOPNOTSUPP && reo[0] == 0u && rxdma[0] == 0u);
 +
 +  /* Not associated: the same rule, otherwise nobody is discovered without Wi-Fi either. */
 +  assert(nw_awdl_set_dp_bulk(24u) == 0);
@@ -12495,6 +12634,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  assert(dpb_sync > sync_after);
 +#undef DPB_PSF
 +
++  assert(nw_awdl_set_dp_stall(NW_AWDL_DP_STALL_DEFAULT_MS) == 0);
 +  nw_awdl_set_dp_mode(mode_before);
 +  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
 +  nw_mainline_run();
@@ -13176,7 +13316,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
  int main(void) {
    lx_plat = &platform; lx_root_init();
    fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
-@@ -334,17 +2264,46 @@
+@@ -334,17 +2329,46 @@
    assert(!lx_init_cfg80211_init()); assert(!lx_init_ieee80211_init());
    expected_hw = ieee80211_alloc_hw(16, &ops); assert(expected_hw);
    expected_hw->queues = 4; ieee80211_hw_set(expected_hw, HAS_RATE_CONTROL);
@@ -13226,7 +13366,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
    assert(starts == 1 && interfaces == 1);
    assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
-@@ -352,6 +2311,15 @@
+@@ -352,6 +2376,15 @@
    data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
    scan_frequencies_reach_the_supplicant();
    held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
@@ -13242,7 +13382,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
    lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
    for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
-@@ -360,7 +2328,7 @@
+@@ -360,7 +2393,7 @@
      fprintf(stderr, "live allocation: %zu bytes\n", live[i].length); backtrace_symbols_fd(live[i].stack, live[i].depth, 2);
    }
    fprintf(stderr, "lifecycle: interfaces=%u stops=%u allocations=%u frees=%u\n", interfaces, stops, allocations, frees);
@@ -14271,7 +14411,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/tools/patches/ath12k-awdl-hw-datapath.patch ath-new/tools/patches/ath12k-awdl-hw-datapath.patch
 --- a/tools/patches/ath12k-awdl-hw-datapath.patch	1969-12-31 20:00:00.000000000 -0400
 +++ b/tools/patches/ath12k-awdl-hw-datapath.patch	2026-12-10 07:14:06.675644799 -0400
-@@ -0,0 +1,1098 @@
+@@ -0,0 +1,1114 @@
 +--- a/core.h
 ++++ b/core.h
 +@@ -120,6 +120,8 @@
@@ -14556,7 +14696,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 + 
 + 	num_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
 + 
-+@@ -15182,6 +15185,787 @@
++@@ -15182,6 +15185,803 @@
 + 	return ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(ab, mode);
 + }
 + 
@@ -14570,6 +14710,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 ++	int (*tx_data)(void *hw_ctx, const u8 *dot11_qos_frame, size_t frame_len, u8 tid, int raw_encap);
 ++	int (*tx_mgmt)(void *hw_ctx, const u8 *dot11_mgmt_frame, size_t frame_len, int no_ack);
 ++	void (*teardown)(void *hw_ctx);
+++	void (*rx_errors)(void *hw_ctx, u32 reo[20], u32 rxdma[20]);
 ++};
 ++
 ++struct ath12k_awdl_dp_peer_entry {
@@ -15331,6 +15472,20 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 ++	wiphy_unlock(hw->wiphy);
 ++}
 ++
+++static void ath12k_awdl_dp_rx_errors(void *hw_ctx, u32 reo[20], u32 rxdma[20])
+++{
+++	struct ath12k_base *ab = hw_ctx;
+++	struct ath12k_dp *dp = ab ? ath12k_ab_to_dp(ab) : NULL;
+++	int i;
+++
+++	if (!dp)
+++		return;
+++	for (i = 0; i < 20 && i < ARRAY_SIZE(dp->device_stats.reo_error); i++)
+++		reo[i] = READ_ONCE(dp->device_stats.reo_error[i]);
+++	for (i = 0; i < 20 && i < ARRAY_SIZE(dp->device_stats.rxdma_error); i++)
+++		rxdma[i] = READ_ONCE(dp->device_stats.rxdma_error[i]);
+++}
+++
 ++static const struct nw_awdl_hw_dp_ops ath12k_awdl_hw_dp_ops = {
 ++	.sync_vdev = ath12k_awdl_dp_sync_vdev,
 ++	.ensure_peer = ath12k_awdl_dp_ensure_peer,
@@ -15339,12 +15494,13 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 ++	.tx_data = ath12k_awdl_dp_tx_data,
 ++	.tx_mgmt = ath12k_awdl_dp_tx_mgmt,
 ++	.teardown = ath12k_awdl_dp_teardown,
+++	.rx_errors = ath12k_awdl_dp_rx_errors,
 ++};
 ++
 + int ath12k_mac_register(struct ath12k_hw_group *ag)
 + {
 + 	struct ath12k_hw *ah;
-+@@ -15203,8 +15920,12 @@
++@@ -15203,8 +16003,12 @@
 + 		    !ah->radio[0].ab->hw_params->rxdma1_enable) {
 + 			extern void nw_awdl_bridge_register_rx_filter(
 + 				int (*fn)(void *, int), void *hw_ctx);
@@ -15357,7 +15513,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 + 		}
 + 	}
 + 
-+@@ -15228,6 +15949,12 @@
++@@ -15228,6 +16032,12 @@
 + 	int i;
 + 	extern void nw_awdl_bridge_register_rx_filter(int (*fn)(void *, int),
 + 						      void *hw_ctx);
