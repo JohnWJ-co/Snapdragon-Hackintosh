@@ -896,7 +896,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "le_scan: reports=%u unique=%u hw_err=%u ibs_skip=%u\n"
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
-        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n",
+        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n",
         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
         gBt.gpll0Vote, gBt.vote2Before, gBt.vote2After,
         gBt.qupHwVer, gBt.seFwRev, (gBt.seFwRev >> 8) & 0xFFu, gBt.geniIos,
@@ -922,7 +922,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.stats.rx_evts, gBt.h4.stats.rx_acls, gBt.h4.stats.rx_scos, gBt.h4.stats.rx_isos,
         gBt.h4.stats.ibs_stripped, gBt.h4.stats.ibs_wake_ack_tx, gBt.h4.stats.ibs_wake_ind_tx,
         gBt.h4.stats.edl_blocked, gBt.h4.stats.vsc_shimmed,
-        gBt.h4.stats.last_vsc_opcode, gBt.h4.stats.lemask_patched,
+        gBt.h4.stats.last_vsc_opcode, gBt.h4.stats.lemask_patched, gBt.h4.stats.le_dlc_injected,
         gBt.h4.stats.rand_addr_injected, gBt.h4.peer_asleep ? 1u : 0u,
         __atomic_load_n(&x1e_bt_h4_pacfix_count, __ATOMIC_RELAXED),
         gBt.h4.trace_data ? 1u : 0u,
