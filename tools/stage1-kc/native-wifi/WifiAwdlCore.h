@@ -485,6 +485,7 @@ struct sheng_awdl_ioctl_state {
   uint8_t mac[6];
   char country_code[3];
   uint8_t country_explicit;
+  uint8_t country_locked;           /* x1e-awdl-cc: neither beacons nor macOS change the social channels */
   uint8_t power_on;
   uint8_t power_before_sleep;
   uint8_t sleeping;
@@ -1174,6 +1175,30 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct shen
   st->active_service_count = sheng_awdl_count_tlvs(st->service_tlvs, st->service_tlvs_len);
 }
 
+/* Pin the AWDL country. APs with automatic channel selection may announce a foreign or changing Country IE, which moves
+ * the schedule to a social channel that nearby Apple devices do not visit (US: ch 44; CN peers: ch 149 only). */
+static inline SHENG_AWDL_NOINLINE int sheng_awdl_lock_country(struct sheng_awdl_ioctl_state *st,
+                                          const struct sheng_awdl_ops *ops, const char cc[3]) {
+  if (!st || !cc || !sheng_awdl_cc_is_alpha2(cc) || (cc[0] == 'X' && cc[1] == 'X') || cc[2] != '\0') return -1;
+  uint16_t freqs[16];
+  st->country_code[0] = cc[0];
+  st->country_code[1] = cc[1];
+  st->country_code[2] = '\0';
+  st->country_explicit = 1u;
+  st->country_locked = 1u;
+  sheng_awdl_country_defaults(st->country_code, &st->master_chan, &st->sec_master_chan, st->chanseq, freqs);
+  if (ops && ops->set_chanseq) return ops->set_chanseq(ops->ctx, freqs, 16u);
+  return 0;
+}
+
+/* Under a pinned country, a 5 GHz social channel that country does not use becomes its master channel. */
+static inline uint32_t sheng_awdl_locked_chan(const struct sheng_awdl_ioctl_state *st, uint32_t ch) {
+  if (!st->country_locked || (ch != 44u && ch != 149u)) return ch;
+  uint32_t m = 0u, s = 0u;
+  sheng_awdl_country_defaults(st->country_code, &m, &s, NULL, NULL);
+  return (ch == m || ch == s) ? ch : m;
+}
+
 /* Refresh non-explicit country code from live beacons/firmware and update default social channels. */
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_awdl_ioctl_state *st,
                                               const struct sheng_awdl_ops *ops,
@@ -1452,6 +1477,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       if (c1 >= 'a' && c1 <= 'z') c1 = (char)(c1 - ('a' - 'A'));
       char cc[3] = { c0, c1, '\0' };
       if (!sheng_awdl_cc_is_alpha2(cc)) return err->err_inval;
+      if (st->country_locked) return 0;
       st->country_code[0] = cc[0];
       st->country_code[1] = cc[1];
       st->country_code[2] = '\0';
@@ -1558,6 +1584,13 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         if (freqs[i] != 0u) { has_any = 1; break; }
       }
       if (count > 0u && has_any) {
+        for (size_t i = 0; i < count; i++) {
+          const uint32_t ch = sheng_awdl_locked_chan(st, chans[i]);
+          if (ch != chans[i]) {
+            chans[i] = (uint8_t)ch;
+            freqs[i] = sheng_awdl_chan_to_freq_mhz((uint8_t)ch);
+          }
+        }
         memcpy(st->chanseq, chans, sizeof(st->chanseq));
         st->custom_chanseq = 1u;
         if (ops->set_chanseq) {
@@ -1746,16 +1779,19 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       if (buf && len >= 8u) memcpy(&st->strategy, buf + 4, 4);
       return 0;
     case SHENG_A80211_AWDL_MASTER_CHAN:
+      if (st->country_locked) return 0;
       st->master_chan = (uint32_t)(*req_val);
       if (buf && len >= 8u) memcpy(&st->master_chan, buf + 4, 4);
       st->custom_master_chan = 1u;
       return 0;
     case SHENG_A80211_AWDL_SEC_MASTER_CHAN:
+      if (st->country_locked) return 0;
       st->sec_master_chan = (uint32_t)(*req_val);
       if (buf && len >= 8u) memcpy(&st->sec_master_chan, buf + 4, 4);
       st->custom_master_chan = 1u;
       return 0;
     case SHENG_A80211_AWDL_PREF_CHANNELS:
+      if (st->country_locked) return 0;
       if (buf && len >= 12u) {
         memcpy(&st->master_chan, buf + 4, 4);
         memcpy(&st->sec_master_chan, buf + 8, 4);

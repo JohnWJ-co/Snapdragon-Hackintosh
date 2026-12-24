@@ -479,6 +479,7 @@ system_profiler SPDisplaysDataType
 - **冷開機後時鐘停在 `2026-12-02` 無法同步（實測）**。`ArmDTPlatform` 在無硬體 RTC 讀回時以 `2026-12-02` 作為開機底值，連網後由 `timed` 透過 NTP 校回。若本機代理工具開啟了 **TUN + Fake-IP** 模式，需對 UDP 123 設定直連（`DST-PORT,123,DIRECT`）並在 `fake-ip-filter` 中排除 `time.apple.com`、`time.asia.apple.com`、`time.euro.apple.com` 與 `time*.g.aaplimg.com`，否則 `timed` 會因 Fake-IP 逾時無法校時。
 - **「系統設定 → 使用者與群組」變更登入密碼報 `5103`（實測）**。由於缺少 Apple SEP，`SecureToken` 無法使用，屬於目前架構限制而非裝機損壞。
 - **Apple 帳號登入卡住並逾時（`akd` 回傳 `-7029`）或 iCloud 照片不同步（[社群實測 #69](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/69)）**。Wi-Fi 驅動必須回報 en0 鏈路品質；可用 `echo 'show State:/Network/Interface/en0/LinkQuality' | scutil` 檢查（應回傳 20、50 或 100，而不是缺失或 -2）。iCloud 照片同步還需要 DuetActivityScheduler：不要把 `/usr/libexec/dasd` 放進 `k27-deny-exec`（預設 `config/unixnu.toml` 已不包含它）。
+- **隔空投送互相搜尋不到，或要等很久**。先看 `sysctl -b debug.x1e_wifi_awdl_stats` 裡的 `cc=`。驅動依訊號最強的 AP 廣播的國家碼選社交頻道：`US` 以 44 為主，`CN` 只用 149 和 6。AP 廣播的國家碼與所在地不符或經常變動時，Yoga 會和周圍的 Apple 裝置錯開。在啟動項裡加上 `x1e-awdl-cc=CN`（或所在地的國家碼，也可寫成 `awdl-cc=CN`）即可固定；狀態會顯示 `cc=CN(locked)`。預設不加，維持原行為。
 - **已知預期現象（勿誤判為故障）**。冷開機 Wi-Fi 自動連線約需 90–100 秒；開機偶發一次 `locationd` 報告（系統自動重啟）與日誌中的 `MTLAssetUpgraderD` / `akd BAA failed` 皆屬已知背景雜訊，不影響日常使用。
 - **macOS 卡住或黑畫面**：長按電源鍵關機，再開機就會依原本的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次開機的核心日誌**：macOS 的驅動程式會把日誌寫到 iSC 分割區尾端的 512 KiB 環狀緩衝區。回到 Linux 後執行：
