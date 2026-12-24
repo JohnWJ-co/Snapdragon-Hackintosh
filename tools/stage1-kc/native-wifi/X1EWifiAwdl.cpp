@@ -639,6 +639,8 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     nw_awdl_get_dp_stats(&dps);
     uint32_t capMs = 0u, capGap = 0u, capN = 0u;
     nw_awdl_get_capture(&capMs, &capGap, &capN);
+    uint32_t dpSwitches = 0u, dpSwitchMs = 0u;
+    const uint32_t dpFollow = nw_awdl_get_dp_follow(&dpSwitches, &dpSwitchMs);
     nw_awdl_txq_stats txq = {};
     nw_awdl_get_txq_stats(&txq);
     uint32_t dpEntries = 0u;
@@ -661,7 +663,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
         "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
         "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u uchold=%u ucdrop=%u infl=%u/%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
-        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u\n"
+        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u follow=%u sw=%u/%ums\n"
         "peers: count=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
         __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, ccLocked ? "(locked)" : "", masterCh, secCh,
@@ -680,7 +682,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         static_cast<unsigned long long>(dps.tcl_compl_ok), static_cast<unsigned long long>(dps.tcl_compl_fail),
         dps.last_pkt_type, dps.last_mcs, dps.last_sgi,
         dps.ba_req_rx, dps.ba_resp_tx, dps.ba_req_tx, dps.ba_resp_rx,
-        txq.queued, txq.passes_sent, txq.passes_waiting,
+        txq.queued, txq.passes_sent, txq.passes_waiting, dpFollow, dpSwitches, dpSwitchMs,
         drv.peer_count);
     if (pos < 0)
         pos = 0;
@@ -803,6 +805,19 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpbulk, CTLTYPE_INT | CTLFLAG_
                   nullptr, 0, awdlDpBulkSysctl, "I",
                   "X1E AWDL: dp_mode 4 brings the HW data path up only with this many frames queued (0 = on any 8770 frame)");
 
+int awdlDpFollowSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_dp_follow(nullptr, nullptr));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    return (val < 0 || nw_awdl_set_dp_follow(static_cast<uint32_t>(val)) != 0) ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpfollow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlDpFollowSysctl, "I",
+                  "X1E AWDL: with dpbulk, transfers stay on the AWDL channel (0), follow the peer per slot (1), use its most used channel (2)");
+
 // NW_AWDL_RXCFG_* bits, kept across awdl0 sleep: 8192 starts a monitor vdev while the radio is on an AWDL channel other
 // than en0's (without one WCN7850 does not hand frames of other BSSIDs to the host), 262144 puts it on that channel,
 // 4 keeps it up on en0's channel.
@@ -902,6 +917,7 @@ extern "C" void x1e_wifi_awdl_register_sysctl(void)
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp1);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dp_mode);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpbulk);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpfollow);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_rxcfg);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_hold);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_capture);
@@ -1026,6 +1042,9 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
     uint32_t dpBulkArg = 0u;
     if (PE_parse_boot_argn("x1e-awdl-dpbulk", &dpBulkArg, sizeof(dpBulkArg)) && nw_awdl_set_dp_bulk(dpBulkArg) != 0)
         awdlLog("wifi-awdl: x1e-awdl-dpbulk=%u out of range\n", dpBulkArg);
+    uint32_t dpFollowArg = 0u;
+    if (PE_parse_boot_argn("x1e-awdl-dpfollow", &dpFollowArg, sizeof(dpFollowArg)) && nw_awdl_set_dp_follow(dpFollowArg) != 0)
+        awdlLog("wifi-awdl: x1e-awdl-dpfollow=%u out of range\n", dpFollowArg);
     __atomic_store_n(&gAwdlTargetMtu, awdlMtuForDp(dpMode), __ATOMIC_RELAXED);
 
     if (ifnet_t ifp = awdlIfnet()) {

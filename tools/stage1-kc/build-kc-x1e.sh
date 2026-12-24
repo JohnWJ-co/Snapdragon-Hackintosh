@@ -174,7 +174,9 @@ if [[ -n "${X1E_CAMERA_LINUX:-}" ]]; then
   python3 "$CAMERA_DIR/gen-csiphy-x1e-lanes.py" "$phy" "$CAMERA_OUT/X1ECameraCsiphyLanes.h"
 fi
 # Stage 5 W4: Ath12kWifi (GPL-2.0, independent component) objects; prepared once in build/ath12k/src
-python3 -I "$ROOT/tools/stage5-wifi/build-ath12k-objs.py" --incremental-awdl
+# Always a full build (seconds): --incremental-awdl only checks nw_awdl_bridge.c and mac.c, so edits to
+# nw_awdl_proto.c or any shared header would silently leave stale objects in the KC.
+python3 -I "$ROOT/tools/stage5-wifi/build-ath12k-objs.py"
 SDK_KERN_INC="$DVM/toolchains/sdks/MacOSX26.1.sdk/System/Library/Frameworks/Kernel.framework/Headers"
 NET_INC="$WORK/inc-net"
 mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$NET_INC/IOKit"
