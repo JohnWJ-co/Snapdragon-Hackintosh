@@ -603,7 +603,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    char buf[2304];
+    char buf[2816];
     int pos = 0;
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) {
         pos = snprintf(buf, sizeof(buf), "started=0 attached=%u\n", gAwdlEthAttached ? 1u : 0u);
@@ -639,6 +639,8 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     nw_awdl_get_dp_stats(&dps);
     uint32_t capMs = 0u, capGap = 0u, capN = 0u;
     nw_awdl_get_capture(&capMs, &capGap, &capN);
+    nw_awdl_txq_stats txq = {};
+    nw_awdl_get_txq_stats(&txq);
     uint32_t dpEntries = 0u;
     const uint32_t dpBulk = nw_awdl_get_dp_bulk(&dpEntries);
     uint32_t ucDrop = 0u, inflCap = 0u, inflBurst = 0u;
@@ -659,7 +661,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
         "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
         "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u uchold=%u ucdrop=%u infl=%u/%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
-        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u\n"
+        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u\n"
         "peers: count=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
         __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, ccLocked ? "(locked)" : "", masterCh, secCh,
@@ -678,18 +680,24 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         static_cast<unsigned long long>(dps.tcl_compl_ok), static_cast<unsigned long long>(dps.tcl_compl_fail),
         dps.last_pkt_type, dps.last_mcs, dps.last_sgi,
         dps.ba_req_rx, dps.ba_resp_tx, dps.ba_req_tx, dps.ba_resp_rx,
+        txq.queued, txq.passes_sent, txq.passes_waiting,
         drv.peer_count);
     if (pos < 0)
         pos = 0;
     const unsigned pcnt = drv.peer_count < NW_WIFI_AWDL_MAX_PEERS ? drv.peer_count : NW_WIFI_AWDL_MAX_PEERS;
-    for (unsigned i = 0; i < pcnt && static_cast<size_t>(pos) + 96u < sizeof(buf); i++) {
+    for (unsigned i = 0; i < pcnt && static_cast<size_t>(pos) + 176u < sizeof(buf); i++) {
         const auto &p = drv.peers[i];
         int w = snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
-                         "  peer[%u]: %02x:%02x:%02x:%02x:%02x:%02x rssi=%d freq=%u age_ms=%u metric=%u\n",
+                         "  peer[%u]: %02x:%02x:%02x:%02x:%02x:%02x rssi=%d freq=%u age_ms=%u metric=%u seq=",
                          i, p.mac[0], p.mac[1], p.mac[2], p.mac[3], p.mac[4], p.mac[5],
                          static_cast<int>(p.rssi_dbm), p.last_freq_mhz, p.age_ms, p.metric);
         if (w > 0)
             pos += w;
+        uint8_t seq[16] = {};
+        const unsigned seqN = nw_awdl_get_peer_chanseq(p.mac, seq) == 0 ? 16u : 0u;
+        for (unsigned k = 0; k < seqN; k++)
+            pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "%s%u", k ? "," : "", seq[k]);
+        pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "\n");
     }
     if (static_cast<size_t>(pos) >= sizeof(buf))
         pos = static_cast<int>(sizeof(buf) - 1u);

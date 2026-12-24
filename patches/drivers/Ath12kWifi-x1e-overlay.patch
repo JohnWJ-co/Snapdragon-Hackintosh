@@ -182,7 +182,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/include/nw_awdl_bridge.h ath-new/include/nw_awdl_bridge.h
 --- a/include/nw_awdl_bridge.h	1969-12-31 20:00:00.000000000 -0400
 +++ b/include/nw_awdl_bridge.h	2026-12-10 06:31:18.382034931 -0400
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,172 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Internal bridge between Ath12kWifi mainline worker, cfg80211/mac80211 P2P_DEVICE
 + * Remain-On-Channel (ROC), WMI/DP hooks, and the software AWDL protocol engine. */
@@ -284,6 +284,15 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +#define NW_AWDL_DP_BULK_HOLD_MS 2000u
 +int nw_awdl_set_dp_bulk(uint32_t frames);
 +uint32_t nw_awdl_get_dp_bulk(uint32_t *entries);
++/* Diagnostics: frames queued now, and passes of the hardware data path that sent / found no peer slot for them. */
++struct nw_awdl_txq_stats {
++  uint32_t queued;
++  uint32_t passes_sent;
++  uint32_t passes_waiting;
++};
++void nw_awdl_get_txq_stats(struct nw_awdl_txq_stats *out);
++/* Channel sequence a peer last announced (16 channel numbers, 0 = away). -ENOENT when it is not known. */
++int nw_awdl_get_peer_chanseq(const uint8_t mac[6], uint8_t out[16]);
 +/* Monitor-path counters: PPDUs / MPDUs seen by the monitor rings and nw_awdl_mon_dbg()'s values. -ENOENT without a
 + * runtime. */
 +#define NW_AWDL_MON_DBG_N 40u
@@ -349,7 +358,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/include/nw_awdl_proto.h ath-new/include/nw_awdl_proto.h
 --- a/include/nw_awdl_proto.h	1969-12-31 20:00:00.000000000 -0400
 +++ b/include/nw_awdl_proto.h	2026-12-12 05:11:48.486396150 -0400
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,358 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Clean-room Apple Wireless Direct Link (AWDL) software protocol core:
 + *   - Master election tree with 1536 us phase resync hysteresis & -65 dBm RSSI gate
@@ -591,6 +600,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  bool vht80_enabled;          /* true 时在 PSF/MIF 通告 Opclass 128 + 2SS HT + VHT80 TLV 0x11 */
 +  bool suppress_ch6_in_xfer;   /* true 时在活跃单播锁频窗口内抑制 3/4 的 slot 8 ch6 切换 */
 +  bool hwdp_5g_lock;           /* bridge 置位：HWDP vdev 物理锁驻 5 GHz，空闲态也如实通告全 16 槽主社交信道（2026-12-10 5.07b） */
++  uint8_t xfer_avoid_ch;       /* set by the bridge: channel a bulk transfer never follows a peer to (en0's own), 0 = none */
 +  uint32_t xfer_lock_freq_mhz;
 +  uint64_t xfer_lock_until_ms;
 +
@@ -1175,7 +1185,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/src/nw_awdl_bridge.c ath-new/src/nw_awdl_bridge.c
 --- a/src/nw_awdl_bridge.c	1969-12-31 20:00:00.000000000 -0400
 +++ b/src/nw_awdl_bridge.c	2026-12-12 07:20:26.901546210 -0400
-@@ -0,0 +1,3440 @@
+@@ -0,0 +1,3483 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Live WCN7850 WMI / cfg80211 / mac80211 bridge for software AWDL (awdl0).
 + *
@@ -1282,6 +1292,8 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +
 +static uint32_t g_awdl_dp_bulk;
 +static uint32_t g_awdl_dp_entries;
++static uint32_t g_awdl_txq_sent;
++static uint32_t g_awdl_txq_waiting;
 +
 +int nw_awdl_set_dp_bulk(uint32_t frames) {
 +  if (frames > NW_AWDL_DP_BULK_MAX) return -EINVAL;
@@ -2237,6 +2249,31 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +void nw_awdl_get_tx_inflight(uint32_t *cap, uint32_t *burst) {
 +  if (cap) *cap = __atomic_load_n(&g_awdl_inflight_cap, __ATOMIC_RELAXED);
 +  if (burst) *burst = __atomic_load_n(&g_awdl_inflight_burst, __ATOMIC_RELAXED);
++}
++
++void nw_awdl_get_txq_stats(struct nw_awdl_txq_stats *out) {
++  if (!out) return;
++  memset(out, 0, sizeof(*out));
++  out->passes_sent = __atomic_load_n(&g_awdl_txq_sent, __ATOMIC_RELAXED);
++  out->passes_waiting = __atomic_load_n(&g_awdl_txq_waiting, __ATOMIC_RELAXED);
++  lx_shared_spin_lock(&g_awdl_lock);
++  if (g_awdl_rt) out->queued = g_awdl_rt->tx_count;
++  lx_shared_spin_unlock(&g_awdl_lock);
++}
++
++int nw_awdl_get_peer_chanseq(const uint8_t mac[6], uint8_t out[16]) {
++  int rc = -ENOENT;
++  if (!mac || !out) return -EINVAL;
++  lx_shared_spin_lock(&g_awdl_lock);
++  for (size_t i = 0u; g_awdl_rt && i < NW_AWDL_MAX_PEERS; i++) {
++    const struct nw_awdl_peer *p = &g_awdl_rt->proto.peers[i];
++    if (!p->in_use || !p->has_chanseq || memcmp(p->mac, mac, 6u) != 0) continue;
++    memcpy(out, p->chanseq, 16u);
++    rc = 0;
++    break;
++  }
++  lx_shared_spin_unlock(&g_awdl_lock);
++  return rc;
 +}
 +
 +/* Keep the hardware data path; busy = there is bulk data right now. */
@@ -3308,6 +3345,9 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +    rt->idle_sweep_count = 0u;
 +    country_updated = true;
 +  }
++  /* With dp_bulk a transfer stays off en0's own channel: the hardware data path does not work there. */
++  rt->proto.xfer_avoid_ch = (nw_awdl_get_dp_bulk(NULL) != 0u && active_home_freq != 0u)
++      ? nw_awdl_freq_to_chan(active_home_freq) : 0u;
 +  if (rt->last_home_freq_mhz != active_home_freq) {
 +    rt->last_home_freq_mhz = active_home_freq;
 +    rt->idle_sweep_count = 0u;
@@ -3563,6 +3603,14 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +        uint32_t mfreq = mch ? nw_awdl_chan_to_freq(mch) : 0u;
 +        dp_freq = (mfreq >= 5180u) ? mfreq : ((rt->hwdp_freq_mhz >= 5180u) ? rt->hwdp_freq_mhz : 5745u);
 +      }
++    }
++    /* The slot schedule may still follow the peer to en0's channel here (first pass, before the VHT80 schedule). */
++    if (dp_bulk && coex.connected && dp_freq == coex.home_freq_mhz) {
++      lx_shared_spin_lock(&g_awdl_lock);
++      uint8_t sch = nw_awdl_proto_master_channel(&rt->proto);
++      lx_shared_spin_unlock(&g_awdl_lock);
++      uint32_t sfreq = sch ? nw_awdl_chan_to_freq(sch) : 0u;
++      if (sfreq >= 5180u) dp_freq = sfreq;
 +    }
 +    uint8_t dp_bw = (dp_freq >= 5180u) ? 80u : 20u;
 +    /* 仅在活跃批量传输锁定期内对切频施加防抖，握手期允许即时切回 5745 社交槽响应 SYN/SYN-ACK。 */
@@ -3868,6 +3916,11 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +          }
 +        }
 +        if (tx_more) rt->tx_kick = true;
++        if (hwdp_uc_tx_n > 0u) {
++          __atomic_fetch_add(&g_awdl_txq_sent, 1u, __ATOMIC_RELAXED);
++        } else if (rt->tx_count > 0u) {
++          __atomic_fetch_add(&g_awdl_txq_waiting, 1u, __ATOMIC_RELAXED);
++        }
 +        lx_shared_spin_unlock(&g_awdl_lock);
 +      }
 +      return;
@@ -5124,7 +5177,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +      for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) {
 +        uint8_t ch = best_xfer->chanseq[i];
 +        uint32_t f = ch ? nw_awdl_chan_to_freq(ch) : 0u;
-+        if (f < 5180u || !nw_awdl_is_supported_channel(f)) continue;
++        if (f < 5180u || !nw_awdl_is_supported_channel(f) || ch == proto->xfer_avoid_ch) continue;
 +        uint8_t cnt = 0u;
 +        for (size_t j = 0u; j < NW_AWDL_CHANSEQ_LEN; ++j) {
 +          if (best_xfer->chanseq[j] == ch) cnt++;
@@ -8900,7 +8953,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/tests/awdl_proto_test.c ath-new/tests/awdl_proto_test.c
 --- a/tests/awdl_proto_test.c	1969-12-31 20:00:00.000000000 -0400
 +++ b/tests/awdl_proto_test.c	2026-12-10 08:52:53.123772862 -0400
-@@ -0,0 +1,1955 @@
+@@ -0,0 +1,1966 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Host ASan/UBSan test suite for clean-room software AWDL protocol engine (M-C2). */
 +#include "nw_awdl_proto.h"
@@ -10812,6 +10865,17 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  p.escalate_until_ms = 20000u;
 +  p.xfer_lock_until_ms = 20000u;
 +  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == 5745u);
++  /* A peer that is mostly on our own Wi-Fi channel (44) pulls the transfer there unless that one is to be avoided. */
++  struct nw_awdl_peer saved_peer = p.peers[0];
++  p.peers[0].in_use = p.peers[0].has_chanseq = true;
++  p.peers[0].last_seen_ms = 1000u;
++  p.peers[0].escalate_until_ms = 20000u;
++  for (size_t i = 0u; i < NW_AWDL_CHANSEQ_LEN; ++i) p.peers[0].chanseq[i] = (i % 4u) == 0u ? 149u : 44u;
++  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 3u, 1000u) == 5220u);
++  p.xfer_avoid_ch = 44u;
++  for (uint8_t s8 = 0u; s8 < NW_AWDL_CHANSEQ_LEN; ++s8) CHECK(nw_awdl_proto_slot_freq_mhz(&p, s8, 1000u) == 5745u);
++  p.xfer_avoid_ch = 0u;
++  p.peers[0] = saved_peer;
 +  /* 关闭 suppress_ch6_in_xfer 后恢复 ch6 社交槽。 */
 +  nw_awdl_proto_set_vht80(&p, false, false);
 +  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 1000u) == 2437u);
@@ -11209,7 +11273,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    ticks += 12001; nw_mainline_run();
    u32 many[NW_WIFI_SCAN_FREQUENCIES_MAX + 1]; for (unsigned i = 0; i < ARRAY_SIZE(many); i++) many[i] = 2412 + 5 * (i % 13);
    assert(nw_wifi_scan_frequencies(NULL, 0, many, ARRAY_SIZE(many)) == -EINVAL);
-@@ -325,6 +437,1754 @@
+@@ -325,6 +437,1798 @@
    assert(nw_wifi_bss_count() == UI_BSS_MAX && held(late, NULL));
    lx_shared_spin_lock(&boundary_lock); clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
  }
@@ -12160,7 +12224,15 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +static int dpb_tx_data(void *c, const uint8_t *f, size_t l, uint8_t t, int r) {
 +  (void)c; (void)f; (void)l; (void)t; (void)r; dpb_tx++; return 0;
 +}
-+static int dpb_tx_mgmt(void *c, const uint8_t *f, size_t l, int n) { (void)c; (void)f; (void)l; (void)n; return 0; }
++static struct nw_awdl_proto dpb_listener; /* what a peer learns from our own PSF / MIF */
++static uint64_t dpb_heard;
++static int dpb_tx_mgmt(void *c, const uint8_t *f, size_t l, int n) {
++  struct nw_awdl_rx_meta meta;
++  (void)c; (void)n;
++  if (dpb_listener.enabled && nw_awdl_classify_rx_frame(f, l, 5745u, -40, ticks * 1000ULL, &meta) != 0 &&
++      nw_awdl_proto_ingest_rx(&dpb_listener, &meta, f, l, ticks) == 0) dpb_heard++;
++  return 0;
++}
 +static void dpb_teardown(void *c) { (void)c; dpb_down++; }
 +static uint32_t dpb_seq;
 +static void dpb_send(const u8 *mac, unsigned n, size_t len) {
@@ -12264,6 +12336,42 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  dpb_send(mac, 1u, 74u);
 +  dpb_step(1u);
 +  assert(dpb_sync > sync_after);
++
++  /* The peer spends 12 of its 16 slots on en0's channel (it uses the same router). The transfer has to stay on the
++   * AWDL channel (dpb_sync_vdev checks that) and reach the peer in its other slots. */
++  assert(nw_awdl_set_dp_bulk(24u) == 0);
++  for (unsigned i = 0; i < 40u; i++) {
++    DPB_PSF();
++    dpb_step(250u);
++  }
++  for (unsigned i = 0; i < 16u; i++) seq[i] = (i % 4u) == 0u ? 5745u : 5220u;
++  assert(nw_awdl_proto_set_chanseq_mhz(&peer, seq, 16u) == 0);
++  DPB_PSF();
++  sync_after = dpb_sync;
++  unsigned tx_before = dpb_tx;
++  struct nw_awdl_txq_stats q0, q1;
++  uint8_t got[16];
++  const u8 lmac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x22};
++  assert(nw_awdl_proto_init(&dpb_listener, lmac, ticks) == 0);
++  nw_awdl_proto_set_enabled(&dpb_listener, true, NW_AWDL_OPER_MODE_AUTO, ticks);
++  nw_awdl_get_txq_stats(&q0);
++  dpb_send(mac, 40u, 1466u);
++  for (unsigned i = 0; i < 100u; i++) { /* 2 s */
++    if (i % 5u == 0u) DPB_PSF();
++    if (i % 5u == 0u) dpb_send(mac, 8u, 1466u);
++    dpb_step(20u);
++  }
++  nw_awdl_get_txq_stats(&q1);
++  assert(dpb_heard > 0u && dpb_listener.peer_count == 1u && dpb_listener.peers[0].has_chanseq);
++  for (unsigned i = 0; i < 16u; i++) assert(dpb_listener.peers[0].chanseq[i] != 44u);
++  dpb_listener.enabled = false;
++  assert(dpb_sync > sync_after && dpb_tx >= tx_before + 150u);
++  assert(q1.passes_sent > q0.passes_sent && q1.passes_waiting > q0.passes_waiting);
++  assert(nw_awdl_get_peer_chanseq(mac, got) == 0 && got[0] == 149u && got[1] == 44u);
++  assert(nw_awdl_get_peer_chanseq((const uint8_t[6]){0x02, 1, 2, 3, 4, 5}, got) == -ENOENT);
++  for (unsigned i = 0; i < 16u; i++) seq[i] = 5745u;
++  assert(nw_awdl_proto_set_chanseq_mhz(&peer, seq, 16u) == 0);
++  DPB_PSF();
 +
 +  /* Not associated: the same rule, otherwise nobody is discovered without Wi-Fi either. */
 +  assert(nw_awdl_set_dp_bulk(24u) == 0);
@@ -12964,7 +13072,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
  int main(void) {
    lx_plat = &platform; lx_root_init();
    fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
-@@ -334,17 +2194,46 @@
+@@ -334,17 +2238,46 @@
    assert(!lx_init_cfg80211_init()); assert(!lx_init_ieee80211_init());
    expected_hw = ieee80211_alloc_hw(16, &ops); assert(expected_hw);
    expected_hw->queues = 4; ieee80211_hw_set(expected_hw, HAS_RATE_CONTROL);
@@ -13014,7 +13122,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
    assert(starts == 1 && interfaces == 1);
    assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
-@@ -352,6 +2241,15 @@
+@@ -352,6 +2285,15 @@
    data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
    scan_frequencies_reach_the_supplicant();
    held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
@@ -13030,7 +13138,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
    lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
    for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
-@@ -360,7 +2258,7 @@
+@@ -360,7 +2302,7 @@
      fprintf(stderr, "live allocation: %zu bytes\n", live[i].length); backtrace_symbols_fd(live[i].stack, live[i].depth, 2);
    }
    fprintf(stderr, "lifecycle: interfaces=%u stops=%u allocations=%u frees=%u\n", interfaces, stops, allocations, frees);
