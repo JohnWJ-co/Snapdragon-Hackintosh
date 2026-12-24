@@ -639,6 +639,9 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     nw_awdl_get_dp_stats(&dps);
     uint32_t capMs = 0u, capGap = 0u, capN = 0u;
     nw_awdl_get_capture(&capMs, &capGap, &capN);
+    uint32_t ucDrop = 0u, inflCap = 0u, inflBurst = 0u;
+    const uint32_t ucHold = nw_awdl_get_uc_hold(&ucDrop);
+    nw_awdl_get_tx_inflight(&inflCap, &inflBurst);
     uint32_t monPpdu = 0u, monMpdu = 0u;
     uint32_t mon[NW_AWDL_MON_DBG_N] = {};
     (void)nw_awdl_mon_stats_get(&monPpdu, &monMpdu, mon);
@@ -653,7 +656,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "proto: psf_tx=%u psf_rx=%u mif_tx=%u mif_rx=%u drv_tx=%u drv_rx=%u drv_drop=%u\n"
         "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
         "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
-        "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
+        "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u uchold=%u ucdrop=%u infl=%u/%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
         "hwdp: mode=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u\n"
         "peers: count=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
@@ -666,7 +669,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         ua.txl_n, avgTxUs, ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_OK], ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_DISCARD],
         ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_NOACK], ua.rxd_self_retry, avgRocMs,
         __atomic_load_n(&gAwdlTxp0, __ATOMIC_RELAXED), __atomic_load_n(&gAwdlTxp1, __ATOMIC_RELAXED),
-        nw_awdl_diag_rxcfg(0, 0), nw_awdl_get_rxcfg_default(), nw_awdl_get_discovery_hold(), capMs, capGap, capN, monPpdu, monMpdu,
+        nw_awdl_diag_rxcfg(0, 0), nw_awdl_get_rxcfg_default(), nw_awdl_get_discovery_hold(), capMs, capGap, capN, ucHold, ucDrop, inflCap, inflBurst, monPpdu, monMpdu,
         mon[17], mon[18], mon[29], mon[19], mon[12], mon[13], mon[14], mon[15], mon[33], mon[32],
         dps.dp_mode, dps.vdev_active, dps.vdev_freq_mhz, dps.vdev_bw_mhz, dps.peers,
         static_cast<unsigned long long>(dps.tcl_tx_ok), static_cast<unsigned long long>(dps.tcl_tx_err),
@@ -799,6 +802,38 @@ int awdlHoldSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, awdlHoldSysctl, "I", "X1E AWDL: light en0 traffic does not stretch the listening gap");
 
+int awdlUcHoldSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_uc_hold(nullptr));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    return (val < 0 || nw_awdl_set_uc_hold(static_cast<uint32_t>(val)) != 0) ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_uchold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlUcHoldSysctl, "I", "X1E AWDL: ms a unicast frame waits for its peer to be on channel");
+
+// arg1 null: raw TX frames in flight inside a normal ROC, otherwise inside a long one.
+int awdlInflightSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
+{
+    uint32_t cap = 0u, burst = 0u;
+    nw_awdl_get_tx_inflight(&cap, &burst);
+    int val = static_cast<int>(arg1 ? burst : cap);
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (val < 0)
+        return EINVAL;
+    (arg1 ? burst : cap) = static_cast<uint32_t>(val);
+    return nw_awdl_set_tx_inflight(cap, burst) != 0 ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_inflight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlInflightSysctl, "I", "X1E AWDL: raw TX frames in flight");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_inflburst, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  reinterpret_cast<void *>(1), 0, awdlInflightSysctl, "I", "X1E AWDL: raw TX frames in flight, long ROC");
+
 // arg1 null: length of the acquisition listen in ms (0 = off); otherwise the pause between two.
 int awdlCaptureSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
 {
@@ -835,6 +870,9 @@ extern "C" void x1e_wifi_awdl_register_sysctl(void)
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_hold);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_capture);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_capgap);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_uchold);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_inflight);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_inflburst);
 }
 
 extern "C" void x1e_wifi_awdl_sleep_quiesce(void)

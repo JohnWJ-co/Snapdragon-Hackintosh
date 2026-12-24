@@ -182,7 +182,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/include/nw_awdl_bridge.h ath-new/include/nw_awdl_bridge.h
 --- a/include/nw_awdl_bridge.h	1969-12-31 20:00:00.000000000 -0400
 +++ b/include/nw_awdl_bridge.h	2026-12-10 06:31:18.382034931 -0400
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,156 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Internal bridge between Ath12kWifi mainline worker, cfg80211/mac80211 P2P_DEVICE
 + * Remain-On-Channel (ROC), WMI/DP hooks, and the software AWDL protocol engine. */
@@ -266,6 +266,17 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +#define NW_AWDL_CAPTURE_GAP_MAX_MS 60000u
 +int nw_awdl_set_capture(uint32_t dwell_ms, uint32_t gap_ms);
 +void nw_awdl_get_capture(uint32_t *dwell_ms, uint32_t *gap_ms, uint32_t *count);
++/* How long a unicast frame may wait for its peer to come back to our channel. One channel sequence lasts 16 * 64 TU
++ * (1049 ms), so anything shorter throws frames away before the peer had a chance to be there. */
++#define NW_AWDL_UC_HOLD_DEFAULT_MS 1300u
++#define NW_AWDL_UC_HOLD_LOW_MS 100u
++#define NW_AWDL_UC_HOLD_HIGH_MS 5000u
++int nw_awdl_set_uc_hold(uint32_t ms);
++uint32_t nw_awdl_get_uc_hold(uint32_t *dropped);
++/* Raw frames handed to the firmware and not completed yet, inside a normal and inside a long ROC. */
++#define NW_AWDL_TX_INFLIGHT_LIMIT 16u
++int nw_awdl_set_tx_inflight(uint32_t cap, uint32_t burst);
++void nw_awdl_get_tx_inflight(uint32_t *cap, uint32_t *burst);
 +/* Monitor-path counters: PPDUs / MPDUs seen by the monitor rings and nw_awdl_mon_dbg()'s values. -ENOENT without a
 + * runtime. */
 +#define NW_AWDL_MON_DBG_N 40u
@@ -1157,7 +1168,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/src/nw_awdl_bridge.c ath-new/src/nw_awdl_bridge.c
 --- a/src/nw_awdl_bridge.c	1969-12-31 20:00:00.000000000 -0400
 +++ b/src/nw_awdl_bridge.c	2026-12-12 07:20:26.901546210 -0400
-@@ -0,0 +1,3384 @@
+@@ -0,0 +1,3413 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Live WCN7850 WMI / cfg80211 / mac80211 bridge for software AWDL (awdl0).
 + *
@@ -1218,7 +1229,6 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +#define NW_AWDL_STA_CH6_THROTTLE_MS   4000u
 +#define NW_AWDL_DISCOVERY_BOOST_MS    3000u
 +#define NW_AWDL_DIAG_INTERVAL_MS      30000u
-+#define NW_AWDL_UC_HOLD_MAX_MS        700u
 +#define NW_AWDL_DATA_RX_DEDUP_SLOTS   16u
 +#define NW_AWDL_TX_INFLIGHT_CAP       3u
 +#define NW_AWDL_TX_INFLIGHT_BURST_CAP 12u
@@ -2180,16 +2190,44 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  lx_shared_spin_unlock(&g_awdl_lock);
 +}
 +
++static uint32_t g_awdl_uc_hold_ms = NW_AWDL_UC_HOLD_DEFAULT_MS;
++static uint32_t g_awdl_uc_dropped;
++static uint32_t g_awdl_inflight_cap = NW_AWDL_TX_INFLIGHT_CAP;
++static uint32_t g_awdl_inflight_burst = NW_AWDL_TX_INFLIGHT_BURST_CAP;
++
++int nw_awdl_set_uc_hold(uint32_t ms) {
++  if (ms < NW_AWDL_UC_HOLD_LOW_MS || ms > NW_AWDL_UC_HOLD_HIGH_MS) return -EINVAL;
++  __atomic_store_n(&g_awdl_uc_hold_ms, ms, __ATOMIC_RELAXED);
++  return 0;
++}
++
++uint32_t nw_awdl_get_uc_hold(uint32_t *dropped) {
++  if (dropped) *dropped = __atomic_load_n(&g_awdl_uc_dropped, __ATOMIC_RELAXED);
++  return __atomic_load_n(&g_awdl_uc_hold_ms, __ATOMIC_RELAXED);
++}
++
++int nw_awdl_set_tx_inflight(uint32_t cap, uint32_t burst) {
++  if (cap == 0u || cap > burst || burst > NW_AWDL_TX_INFLIGHT_LIMIT) return -EINVAL;
++  __atomic_store_n(&g_awdl_inflight_cap, cap, __ATOMIC_RELAXED);
++  __atomic_store_n(&g_awdl_inflight_burst, burst, __ATOMIC_RELAXED);
++  return 0;
++}
++
++void nw_awdl_get_tx_inflight(uint32_t *cap, uint32_t *burst) {
++  if (cap) *cap = __atomic_load_n(&g_awdl_inflight_cap, __ATOMIC_RELAXED);
++  if (burst) *burst = __atomic_load_n(&g_awdl_inflight_burst, __ATOMIC_RELAXED);
++}
++
 +static uint8_t awdl_tx_inflight_cap_locked(const struct nw_awdl_runtime *rt, uint64_t now_us) {
 +  if (rt && rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_start_ms != 0u &&
 +      rt->hw_roc_dwell_ms > 0u) {
 +    uint64_t now_ms = now_us / 1000ULL;
 +    uint64_t hw_end = rt->hw_roc_start_ms + (uint64_t)rt->hw_roc_dwell_ms;
 +    if (hw_end > now_ms && (hw_end - now_ms) >= 68ULL) {
-+      return NW_AWDL_TX_INFLIGHT_BURST_CAP;
++      return (uint8_t)__atomic_load_n(&g_awdl_inflight_burst, __ATOMIC_RELAXED);
 +    }
 +  }
-+  return NW_AWDL_TX_INFLIGHT_CAP;
++  return (uint8_t)__atomic_load_n(&g_awdl_inflight_cap, __ATOMIC_RELAXED);
 +}
 +
 +void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t len) {
@@ -2920,16 +2958,18 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +
 +static void awdl_drop_stale_tx_locked(struct nw_awdl_runtime *rt, uint32_t target_freq,
 +                                      uint64_t now_ms, uint64_t now_us) {
++  const uint32_t hold_ms = nw_awdl_get_uc_hold(NULL);
 +  uint32_t i = 0u;
 +  while (i < rt->tx_count) {
 +    uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
 +    const struct nw_awdl_eth_slot *slot = &rt->tx_slots[idx];
 +    bool is_uc = slot->len >= 14u && (slot->frame[0] & 0x01u) == 0u;
 +    bool stale = is_uc && now_ms >= slot->queued_ms &&
-+                 (now_ms - slot->queued_ms) >= NW_AWDL_UC_HOLD_MAX_MS;
++                 (now_ms - slot->queued_ms) >= hold_ms;
 +    if (stale && (target_freq == 0u ||
 +                  !nw_awdl_proto_peer_ready_on_chan(&rt->proto, slot->frame, target_freq, now_us))) {
 +      awdl_tx_remove_at_locked(rt, i);
++      __atomic_fetch_add(&g_awdl_uc_dropped, 1u, __ATOMIC_RELAXED);
 +      continue;
 +    }
 +    i++;
@@ -11135,7 +11175,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    ticks += 12001; nw_mainline_run();
    u32 many[NW_WIFI_SCAN_FREQUENCIES_MAX + 1]; for (unsigned i = 0; i < ARRAY_SIZE(many); i++) many[i] = 2412 + 5 * (i % 13);
    assert(nw_wifi_scan_frequencies(NULL, 0, many, ARRAY_SIZE(many)) == -EINVAL);
-@@ -325,6 +437,1597 @@
+@@ -325,6 +437,1612 @@
    assert(nw_wifi_bss_count() == UI_BSS_MAX && held(late, NULL));
    lx_shared_spin_lock(&boundary_lock); clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
  }
@@ -12201,7 +12241,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  assert(u2.txd_uc_peer_on == u0.txd_uc_peer_on + 1u);
 +  assert(nw_awdl_bridge_next_wait_ms(100u) > 0u);
 +
-+  /* Advance to slot 6 (t0 + 400 ms, age 390 ms < 700 ms hold cap): lp_far MUST STAY HELD
++  /* Advance to slot 6 (t0 + 400 ms, age 390 ms < 1300 ms hold cap): lp_far MUST STAY HELD
 +   * (zero blind off-channel TX across Apple's 524 ms idle gap)! */
 +  if (hw_roc_running) simulate_hw_roc_expire();
 +  ticks = t0 + 400u;
@@ -12210,12 +12250,27 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  assert(nw_awdl_bridge_ua_stats_get(&u3) == 0);
 +  assert(u3.txd_uc == u0.txd_uc + 1u);
 +
-+  /* Advance past 700 ms hold cap (t0 + 720 ms, slot 10, lp_far still NOT on ch 149):
-+   * stale lp_far frame MUST be DROPPED instead of force-transmitted off-channel! */
++  /* t0 + 720 ms, slot 10, lp_far still NOT on ch 149: less than one channel sequence, so the frame MUST STAY HELD.
++   * With the hold cap at 700 ms it is stale and MUST be DROPPED instead of force-transmitted off-channel! */
++  uint32_t uc_drop0 = 0u, uc_drop1 = 0u;
++  assert(nw_awdl_get_uc_hold(&uc_drop0) == NW_AWDL_UC_HOLD_DEFAULT_MS);
++  assert(nw_awdl_set_uc_hold(NW_AWDL_UC_HOLD_LOW_MS - 1u) == -EINVAL);
++  assert(nw_awdl_set_uc_hold(NW_AWDL_UC_HOLD_HIGH_MS + 1u) == -EINVAL);
++  assert(nw_awdl_set_tx_inflight(0u, 4u) == -EINVAL);
++  assert(nw_awdl_set_tx_inflight(5u, 4u) == -EINVAL);
++  assert(nw_awdl_set_tx_inflight(4u, NW_AWDL_TX_INFLIGHT_LIMIT + 1u) == -EINVAL);
 +  if (hw_roc_running) simulate_hw_roc_expire();
 +  ticks = t0 + 720u;
 +  nw_mainline_run();
 +  nw_mainline_run();
++  (void)nw_awdl_get_uc_hold(&uc_drop1);
++  assert(uc_drop1 == uc_drop0);
++  assert(nw_awdl_set_uc_hold(700u) == 0);
++  nw_mainline_run();
++  nw_mainline_run();
++  (void)nw_awdl_get_uc_hold(&uc_drop1);
++  assert(uc_drop1 == uc_drop0 + 1u);
++  assert(nw_awdl_set_uc_hold(NW_AWDL_UC_HOLD_DEFAULT_MS) == 0);
 +  assert(nw_awdl_bridge_ua_stats_get(&u3) == 0);
 +  assert(u3.txd_uc == u0.txd_uc + 1u);
 +
@@ -12733,7 +12788,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
  int main(void) {
    lx_plat = &platform; lx_root_init();
    fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
-@@ -334,17 +2037,46 @@
+@@ -334,17 +2052,46 @@
    assert(!lx_init_cfg80211_init()); assert(!lx_init_ieee80211_init());
    expected_hw = ieee80211_alloc_hw(16, &ops); assert(expected_hw);
    expected_hw->queues = 4; ieee80211_hw_set(expected_hw, HAS_RATE_CONTROL);
@@ -12783,7 +12838,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
    assert(starts == 1 && interfaces == 1);
    assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
-@@ -352,6 +2084,14 @@
+@@ -352,6 +2099,14 @@
    data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
    scan_frequencies_reach_the_supplicant();
    held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
@@ -12798,7 +12853,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
    lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
    for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
-@@ -360,7 +2100,7 @@
+@@ -360,7 +2115,7 @@
      fprintf(stderr, "live allocation: %zu bytes\n", live[i].length); backtrace_symbols_fd(live[i].stack, live[i].depth, 2);
    }
    fprintf(stderr, "lifecycle: interfaces=%u stops=%u allocations=%u frees=%u\n", interfaces, stops, allocations, frees);
