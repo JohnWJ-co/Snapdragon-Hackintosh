@@ -620,7 +620,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    char buf[3200];
+    char buf[3456];
     int pos = 0;
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) {
         pos = snprintf(buf, sizeof(buf), "started=0 attached=%u\n", gAwdlEthAttached ? 1u : 0u);
@@ -661,7 +661,10 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     uint32_t dpStallResets = 0u, dpStallReleases = 0u;
     const uint32_t dpStall = nw_awdl_get_dp_stall(&dpStallResets, &dpStallReleases);
     uint32_t reoErr[NW_AWDL_RX_ERR_N], rxdmaErr[NW_AWDL_RX_ERR_N];
-    char reoText[96], rxdmaText[96];
+    uint32_t txDrops[NW_AWDL_RX_ERR_N];
+    char reoText[96], rxdmaText[96], dropText[96];
+    const uint32_t dpDeclined = nw_awdl_get_dp_tx_drops(txDrops);
+    awdlFormatErrors(dropText, sizeof(dropText), txDrops);
     (void)nw_awdl_get_dp_rx_errors(reoErr, rxdmaErr);
     awdlFormatErrors(reoText, sizeof(reoText), reoErr);
     awdlFormatErrors(rxdmaText, sizeof(rxdmaText), rxdmaErr);
@@ -687,7 +690,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
         "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
         "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u uchold=%u ucdrop=%u infl=%u/%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
-        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u follow=%u sw=%u/%ums stall=%u:%u/%u reo=%s rxdma=%s\n"
+        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u follow=%u sw=%u/%ums stall=%u:%u/%u reo=%s rxdma=%s bacfg=%u/%u/%u/%u decl=%u drop=%s\n"
         "peers: count=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
         __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, ccLocked ? "(locked)" : "", masterCh, secCh,
@@ -708,6 +711,8 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         dps.ba_req_rx, dps.ba_resp_tx, dps.ba_req_tx, dps.ba_resp_rx,
         txq.queued, txq.passes_sent, txq.passes_waiting, dpFollow, dpSwitches, dpSwitchMs,
         dpStall, dpStallResets, dpStallReleases, reoText, rxdmaText,
+        nw_awdl_get_dp_ba(NW_AWDL_DP_BA_REQUEST), nw_awdl_get_dp_ba(NW_AWDL_DP_BA_AMPDU),
+        nw_awdl_get_dp_ba(NW_AWDL_DP_BA_RETRIES), nw_awdl_get_dp_ba(NW_AWDL_DP_BA_DECLINE), dpDeclined, dropText,
         drv.peer_count);
     if (pos < 0)
         pos = 0;
@@ -856,6 +861,29 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpstall, CTLTYPE_INT | CTLFLAG
                   nullptr, 0, awdlDpStallSysctl, "I",
                   "X1E AWDL: with dpbulk, ms without any answer before the peer is rebuilt, then the data path released (0 = off)");
 
+// arg2 = NW_AWDL_DP_BA_*
+int awdlDpBaSysctl(struct sysctl_oid *oidp, void *, int what, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_dp_ba(static_cast<uint32_t>(what)));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    return (val < 0 || nw_awdl_set_dp_ba(static_cast<uint32_t>(what), static_cast<uint32_t>(val)) != 0) ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpba, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_REQUEST, awdlDpBaSysctl, "I",
+                  "X1E AWDL: ADDBA requests (0 = none, 1 = once per hardware peer, 2 = repeat until answered)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpampdu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_AMPDU, awdlDpBaSysctl, "I",
+                  "X1E AWDL: 0 asks the firmware not to aggregate, from the next transfer");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpretry, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_RETRIES, awdlDpBaSysctl, "I",
+                  "X1E AWDL: firmware retry threshold from the next transfer (0 = its own)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpbadecl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_DECLINE, awdlDpBaSysctl, "I",
+                  "X1E AWDL: decline ADDBA requests that arrive while the data path is down (0 = ignore them)");
+
 // NW_AWDL_RXCFG_* bits, kept across awdl0 sleep: 8192 starts a monitor vdev while the radio is on an AWDL channel other
 // than en0's (without one WCN7850 does not hand frames of other BSSIDs to the host), 262144 puts it on that channel,
 // 4 keeps it up on en0's channel.
@@ -957,6 +985,10 @@ extern "C" void x1e_wifi_awdl_register_sysctl(void)
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpbulk);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpfollow);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpstall);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpba);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpampdu);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpretry);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpbadecl);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_rxcfg);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_hold);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_capture);
