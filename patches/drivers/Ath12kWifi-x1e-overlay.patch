@@ -182,7 +182,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/include/nw_awdl_bridge.h ath-new/include/nw_awdl_bridge.h
 --- a/include/nw_awdl_bridge.h	1969-12-31 20:00:00.000000000 -0400
 +++ b/include/nw_awdl_bridge.h	2026-12-10 06:31:18.382034931 -0400
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,145 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Internal bridge between Ath12kWifi mainline worker, cfg80211/mac80211 P2P_DEVICE
 + * Remain-On-Channel (ROC), WMI/DP hooks, and the software AWDL protocol engine. */
@@ -258,6 +258,14 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 + * their dwell to 36 ms. en0 high / bulk throughput keeps its protection. */
 +void nw_awdl_set_discovery_hold(int on);
 +int nw_awdl_get_discovery_hold(void);
++/* Acquisition listen while en0 is associated and no peer is known: one uninterrupted ROC of dwell_ms on the master
++ * social channel, then at least gap_ms without another. The short slot ROCs follow our own clock until a first frame
++ * has been received, so out of phase with the peers they can miss every one of their windows. dwell_ms 0 = off. */
++#define NW_AWDL_CAPTURE_MAX_MS 1200u
++#define NW_AWDL_CAPTURE_GAP_MIN_MS 200u
++#define NW_AWDL_CAPTURE_GAP_MAX_MS 60000u
++int nw_awdl_set_capture(uint32_t dwell_ms, uint32_t gap_ms);
++void nw_awdl_get_capture(uint32_t *dwell_ms, uint32_t *gap_ms, uint32_t *count);
 +/* Monitor-path counters: PPDUs / MPDUs seen by the monitor rings and nw_awdl_mon_dbg()'s values. -ENOENT without a
 + * runtime. */
 +#define NW_AWDL_MON_DBG_N 40u
@@ -1149,7 +1157,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/src/nw_awdl_bridge.c ath-new/src/nw_awdl_bridge.c
 --- a/src/nw_awdl_bridge.c	1969-12-31 20:00:00.000000000 -0400
 +++ b/src/nw_awdl_bridge.c	2026-12-12 07:20:26.901546210 -0400
-@@ -0,0 +1,3338 @@
+@@ -0,0 +1,3384 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Live WCN7850 WMI / cfg80211 / mac80211 bridge for software AWDL (awdl0).
 + *
@@ -1360,6 +1368,8 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  uint32_t hw_roc_req_dwell_ms;
 +  uint32_t hw_roc_dwell_ms;
 +  uint64_t hw_roc_slot_end_ms;
++  uint64_t capture_until_ms;   /* an acquisition listen holds the radio until then */
++  uint64_t capture_next_ms;    /* no new one before */
 +
 +  /* Deferred scan event latches set from ath12k WMI interrupt/BH context */
 +  bool scan_ev_foreign;
@@ -2245,6 +2255,24 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +/* What a runtime starts with when nothing is kept, and what an expired diagnostic value falls back to. */
 +static int g_awdl_rxcfg_default;
 +static uint32_t g_awdl_discovery_hold;
++static uint32_t g_awdl_capture_ms;
++static uint32_t g_awdl_capture_gap_ms = 2000u;
++static uint32_t g_awdl_capture_n;
++
++int nw_awdl_set_capture(uint32_t dwell_ms, uint32_t gap_ms) {
++  if ((dwell_ms != 0u && dwell_ms < NW_AWDL_IDLE_DISCOVERY_DWELL) || dwell_ms > NW_AWDL_CAPTURE_MAX_MS ||
++      gap_ms < NW_AWDL_CAPTURE_GAP_MIN_MS || gap_ms > NW_AWDL_CAPTURE_GAP_MAX_MS)
++    return -EINVAL;
++  __atomic_store_n(&g_awdl_capture_gap_ms, gap_ms, __ATOMIC_RELAXED);
++  __atomic_store_n(&g_awdl_capture_ms, dwell_ms, __ATOMIC_RELAXED);
++  return 0;
++}
++
++void nw_awdl_get_capture(uint32_t *dwell_ms, uint32_t *gap_ms, uint32_t *count) {
++  if (dwell_ms) *dwell_ms = __atomic_load_n(&g_awdl_capture_ms, __ATOMIC_RELAXED);
++  if (gap_ms) *gap_ms = __atomic_load_n(&g_awdl_capture_gap_ms, __ATOMIC_RELAXED);
++  if (count) *count = __atomic_load_n(&g_awdl_capture_n, __ATOMIC_RELAXED);
++}
 +
 +/* Under g_awdl_lock. */
 +static void awdl_rxcfg_apply_default_locked(struct nw_awdl_runtime *rt) {
@@ -3920,6 +3948,21 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +    target_dwell = NW_AWDL_MIN_ROC_DWELL;
 +  }
 +
++  uint32_t capture_ms = 0u, capture_gap_ms = 0u;
++  nw_awdl_get_capture(&capture_ms, &capture_gap_ms, NULL);
++  bool capture_start = false;
++  if (now_ms < rt->capture_until_ms && roc && roc->state != NW_ROC_IDLE) {
++    target_freq = roc->target_freq_mhz; /* neither a silent slot nor the ch 6 slot ends it */
++  } else if (capture_ms != 0u && coex.connected && coex.home_freq_mhz != 0u && peer_count == 0u && !escalated &&
++             af_head_freq == 0u && !has_tx_data && !coex.high_throughput && !coex.bulk_throughput &&
++             now_ms >= rt->capture_next_ms) {
++    uint32_t freq = nw_awdl_chan_to_freq(nw_awdl_proto_master_channel(&rt->proto));
++    if (freq != 0u && freq != coex.home_freq_mhz) {
++      capture_start = true;
++      target_freq = freq;
++    }
++  }
++
 +  if (target_freq != 0u) {
 +    if (!rt->p2p_started) {
 +      (void)awdl_hw_ensure_p2p_device(rt);
@@ -3966,7 +4009,18 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +                           (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
 +        bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
 +        bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
-+        if (gap_blocked) {
++        if (capture_start) {
++          uint64_t cookie = 0;
++          rt->hw_roc_slot_end_ms = 0u;
++          rt->offchan_gap_until_ms = 0u;
++          rt->capture_next_ms = req_now_ms + capture_ms + capture_gap_ms;
++          if (nw_roc_request(roc, nw_mainline_p2p_vdevs(), &coex, rt->p2p_vdev_id, target_freq, capture_ms,
++                             req_now_ms, &cookie) == 0) {
++            rt->capture_until_ms = req_now_ms + capture_ms;
++            __atomic_fetch_add(&g_awdl_capture_n, 1u, __ATOMIC_RELAXED);
++            nw_awdl_bridge_drain_scan_events();
++          }
++        } else if (gap_blocked) {
 +          rt->offchan_gap_until_ms = rt->last_offchan_roc_end_ms + (uint64_t)min_gap;
 +        } else if (!sweep_skip && !skip_redundant_slot0 && !skip_ch6_throttle && !skip_late_slot) {
 +          uint32_t req_dwell = target_dwell;
@@ -11081,7 +11135,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    ticks += 12001; nw_mainline_run();
    u32 many[NW_WIFI_SCAN_FREQUENCIES_MAX + 1]; for (unsigned i = 0; i < ARRAY_SIZE(many); i++) many[i] = 2412 + 5 * (i % 13);
    assert(nw_wifi_scan_frequencies(NULL, 0, many, ARRAY_SIZE(many)) == -EINVAL);
-@@ -325,6 +437,1550 @@
+@@ -325,6 +437,1597 @@
    assert(nw_wifi_bss_count() == UI_BSS_MAX && held(late, NULL));
    lx_shared_spin_lock(&boundary_lock); clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
  }
@@ -11668,6 +11722,53 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  nw_mainline_run();
 +  assert(p2p_roc.state == NW_ROC_IDLE);
 +  nw_awdl_set_discovery_hold(0);
++  /* Acquisition listen: without peers one long ROC on the master social channel, not cut short by the silent and ch 6
++   * slots, and no second one before the gap has passed. */
++  assert(nw_awdl_set_capture(20u, 1000u) == -EINVAL && nw_awdl_set_capture(NW_AWDL_CAPTURE_MAX_MS + 1u, 1000u) == -EINVAL);
++  assert(nw_awdl_set_capture(NW_AWDL_CAPTURE_MAX_MS, 1000u) == 0);
++  {
++    u16 cap_seq[16];
++    for (unsigned i = 0u; i < 16u; i++) cap_seq[i] = 0u;
++    cap_seq[0] = cap_seq[2] = cap_seq[10] = 5745u;
++    cap_seq[4] = cap_seq[8] = cap_seq[14] = 2437u;
++    assert(nw_wifi_awdl_set_chanseq(cap_seq, 16) == 0);
++    uint32_t cap_n0 = 0u, cap_n = 0u;
++    nw_awdl_get_capture(NULL, NULL, &cap_n0);
++    nw_wifi_stats.frames += 4u;
++    starts_after_end = hw_roc_starts;
++    nw_mainline_run();
++    unsigned cap_cancels = hw_roc_cancels;
++    assert(hw_roc_starts == starts_after_end + 1u && hw_roc_last_duration == NW_AWDL_CAPTURE_MAX_MS);
++    assert(hw_roc_freq != 2437u && hw_roc_freq != 5180u);
++    for (unsigned t = 0u; t < 1152u; t += 16u) {
++      ticks += 16u;
++      nw_mainline_run();
++      assert(p2p_roc.state == NW_ROC_ON_CHANNEL && hw_roc_starts == starts_after_end + 1u);
++    }
++    assert(hw_roc_cancels == cap_cancels);
++    simulate_hw_roc_expire();
++    for (unsigned t = 0u; t < 900u; t += 20u) {
++      ticks += 20u;
++      nw_mainline_run();
++      if (hw_roc_running) simulate_hw_roc_expire();
++    }
++    nw_awdl_get_capture(NULL, NULL, &cap_n);
++    assert(cap_n == cap_n0 + 1u);
++    for (unsigned t = 0u; t < 400u; t += 20u) {
++      ticks += 20u;
++      nw_mainline_run();
++      if (hw_roc_running) simulate_hw_roc_expire();
++    }
++    nw_awdl_get_capture(NULL, NULL, &cap_n);
++    assert(cap_n == cap_n0 + 2u);
++    for (unsigned i = 0u; i < 16u; i++) cap_seq[i] = 5220u;
++    assert(nw_wifi_awdl_set_chanseq(cap_seq, 16) == 0);
++  }
++  assert(nw_awdl_set_capture(0u, 2000u) == 0);
++  nw_mainline_run();
++  if (hw_roc_running) simulate_hw_roc_expire();
++  nw_mainline_run();
++  assert(p2p_roc.state == NW_ROC_IDLE);
 +  /* Changed non-empty service_tlvs re-arms 3000 ms discovery boost even while sta_active. */
 +  u8 svc_tlvs_v2[6] = { 0x02u, 0x03u, 0x00u, 0x09u, 0x0au, 0x0bu };
 +  assert(nw_wifi_awdl_set_service_tlvs(svc_tlvs_v2, sizeof(svc_tlvs_v2)) == 0);
@@ -12632,7 +12733,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
  int main(void) {
    lx_plat = &platform; lx_root_init();
    fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
-@@ -334,17 +1990,46 @@
+@@ -334,17 +2037,46 @@
    assert(!lx_init_cfg80211_init()); assert(!lx_init_ieee80211_init());
    expected_hw = ieee80211_alloc_hw(16, &ops); assert(expected_hw);
    expected_hw->queues = 4; ieee80211_hw_set(expected_hw, HAS_RATE_CONTROL);
@@ -12682,7 +12783,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
    assert(starts == 1 && interfaces == 1);
    assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
-@@ -352,6 +2037,14 @@
+@@ -352,6 +2084,14 @@
    data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
    scan_frequencies_reach_the_supplicant();
    held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
@@ -12697,7 +12798,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
    lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
    for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
-@@ -360,7 +2053,7 @@
+@@ -360,7 +2100,7 @@
      fprintf(stderr, "live allocation: %zu bytes\n", live[i].length); backtrace_symbols_fd(live[i].stack, live[i].depth, 2);
    }
    fprintf(stderr, "lifecycle: interfaces=%u stops=%u allocations=%u frees=%u\n", interfaces, stops, allocations, frees);
