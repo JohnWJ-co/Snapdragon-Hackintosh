@@ -637,6 +637,9 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const int hasUa = nw_awdl_bridge_ua_stats_get(&ua);
     nw_awdl_dp_stats dps = {};
     nw_awdl_get_dp_stats(&dps);
+    uint32_t monPpdu = 0u, monMpdu = 0u;
+    uint32_t mon[NW_AWDL_MON_DBG_N] = {};
+    (void)nw_awdl_mon_stats_get(&monPpdu, &monMpdu, mon);
     const uint32_t avgTxUs = (hasUa == 0 && ua.txl_n > 0u) ? (ua.txl_sum_us / ua.txl_n) : 0u;
     const uint32_t avgRocMs = (hasUa == 0 && ua.roc_lat_n > 0u) ? (ua.roc_lat_sum_ms / ua.roc_lat_n) : 0u;
 
@@ -648,6 +651,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "proto: psf_tx=%u psf_rx=%u mif_tx=%u mif_rx=%u drv_tx=%u drv_rx=%u drv_drop=%u\n"
         "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
         "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
+        "mon: rxcfg=%d/%d hold=%d ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
         "hwdp: mode=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u\n"
         "peers: count=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
@@ -660,6 +664,8 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         ua.txl_n, avgTxUs, ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_OK], ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_DISCARD],
         ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_NOACK], ua.rxd_self_retry, avgRocMs,
         __atomic_load_n(&gAwdlTxp0, __ATOMIC_RELAXED), __atomic_load_n(&gAwdlTxp1, __ATOMIC_RELAXED),
+        nw_awdl_diag_rxcfg(0, 0), nw_awdl_get_rxcfg_default(), nw_awdl_get_discovery_hold(), monPpdu, monMpdu,
+        mon[17], mon[18], mon[29], mon[19], mon[12], mon[13], mon[14], mon[15], mon[33], mon[32],
         dps.dp_mode, dps.vdev_active, dps.vdev_freq_mhz, dps.vdev_bw_mhz, dps.peers,
         static_cast<unsigned long long>(dps.tcl_tx_ok), static_cast<unsigned long long>(dps.tcl_tx_err),
         static_cast<unsigned long long>(dps.tcl_compl_ok), static_cast<unsigned long long>(dps.tcl_compl_fail),
@@ -757,6 +763,40 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dp_mode, CTLTYPE_INT | CTLFLAG
                   nullptr, 0, awdlDpModeSysctl, "I",
                   "X1E AWDL HW DP mode (0=offchan, 1=TCL-nwifi, 2=TCL-raw, 3=REO-only, 4=STA-coex-REO)");
 
+// NW_AWDL_RXCFG_* bits, kept across awdl0 sleep: 8192 starts a monitor vdev while the radio is on an AWDL channel other
+// than en0's (without one WCN7850 does not hand frames of other BSSIDs to the host), 262144 puts it on that channel,
+// 4 keeps it up on en0's channel.
+int awdlRxcfgSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = nw_awdl_get_rxcfg_default();
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (nw_awdl_set_rxcfg_default(val) != 0)
+        return EINVAL;
+    awdlLog("wifi-awdl: rxcfg=%d\n", val);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlRxcfgSysctl, "I", "X1E AWDL RX path while en0 is associated (NW_AWDL_RXCFG_* bits)");
+
+int awdlHoldSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = nw_awdl_get_discovery_hold();
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (val < 0 || val > 1)
+        return EINVAL;
+    nw_awdl_set_discovery_hold(val);
+    awdlLog("wifi-awdl: discovery hold=%d\n", val);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlHoldSysctl, "I", "X1E AWDL: light en0 traffic does not stretch the listening gap");
+
 } // namespace
 
 extern "C" void x1e_wifi_awdl_register_sysctl(void)
@@ -766,6 +806,8 @@ extern "C" void x1e_wifi_awdl_register_sysctl(void)
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp0);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp1);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dp_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_rxcfg);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_hold);
 }
 
 extern "C" void x1e_wifi_awdl_sleep_quiesce(void)
@@ -897,6 +939,12 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
         awdlLog("wifi-awdl: country lock rc=%d cc=%s master_ch=%u\n", lockRc, gAwdlState->country_code,
                 gAwdlState->master_chan);
     }
+    uint32_t rxcfg = 0u, hold = 0u;
+    if (PE_parse_boot_argn("x1e-awdl-rxcfg", &rxcfg, sizeof(rxcfg)) &&
+        nw_awdl_set_rxcfg_default(static_cast<int>(rxcfg)) != 0)
+        awdlLog("wifi-awdl: x1e-awdl-rxcfg=%u ignored\n", rxcfg);
+    if (PE_parse_boot_argn("x1e-awdl-hold", &hold, sizeof(hold)))
+        nw_awdl_set_discovery_hold(hold == 1u);
     uint32_t txp0 = 0u, txp1 = 0u;
     if (PE_parse_boot_argn("x1e-awdl-txp0", &txp0, sizeof(txp0)))
         __atomic_store_n(&gAwdlTxp0, txp0, __ATOMIC_RELAXED);

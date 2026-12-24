@@ -182,7 +182,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/include/nw_awdl_bridge.h ath-new/include/nw_awdl_bridge.h
 --- a/include/nw_awdl_bridge.h	1969-12-31 20:00:00.000000000 -0400
 +++ b/include/nw_awdl_bridge.h	2026-12-10 06:31:18.382034931 -0400
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,137 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Internal bridge between Ath12kWifi mainline worker, cfg80211/mac80211 P2P_DEVICE
 + * Remain-On-Channel (ROC), WMI/DP hooks, and the software AWDL protocol engine. */
@@ -250,6 +250,18 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +/* Diagnostic RXDMA ring selection variant: set=0 reads, set=1 writes value (0..NW_AWDL_RXCFG_MAX);
 + * a non-zero variant reverts to 0 after NW_AWDL_RXCFG_HOLD_MS. Returns the variant or -errno. */
 +int nw_awdl_diag_rxcfg(int set, int value);
++/* Value every runtime starts with and falls back to (it survives awdl0 sleep, unlike nw_awdl_diag_rxcfg); applied to
++ * the running one at once. The AWDL-only bit is refused. */
++int nw_awdl_set_rxcfg_default(int value);
++int nw_awdl_get_rxcfg_default(void);
++/* Discovery hold: while on, light en0 traffic (sta_active) does not stretch the gap between AWDL ROCs to 960 ms or cut
++ * their dwell to 36 ms. en0 high / bulk throughput keeps its protection. */
++void nw_awdl_set_discovery_hold(int on);
++int nw_awdl_get_discovery_hold(void);
++/* Monitor-path counters: PPDUs / MPDUs seen by the monitor rings and nw_awdl_mon_dbg()'s values. -ENOENT without a
++ * runtime. */
++#define NW_AWDL_MON_DBG_N 40u
++int nw_awdl_mon_stats_get(uint32_t *ppdu, uint32_t *mpdu, uint32_t dbg[NW_AWDL_MON_DBG_N]);
 +/* bits [1:0] RXDMA ring variant, bit 2 standalone monitor vdev, bit 3 no 60 s revert, bit 4 MD data in mode 2,
 + * bit 5 no ARPA TLV in MIFs, bits 6..12 TLV omissions */
 +#define NW_AWDL_RXCFG_RING_MASK 3
@@ -269,9 +281,13 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 + * frames to the awdl0 MAC under each variant) */
 +#define NW_AWDL_RXCFG_ROC_NO_PROMISC 65536
 +#define NW_AWDL_RXCFG_ROC_ACTIVE 131072
-+#define NW_AWDL_RXCFG_MAX 262143
++/* bit 18: with bit 13, start the monitor vdev on the ROC's frequency instead of en0's channel context */
++#define NW_AWDL_RXCFG_MON_ROC_FREQ 262144
++#define NW_AWDL_RXCFG_MAX 524287
 +/* monitor vdev callback mode: continuous up, on (mode & 0xffff) MHz when no channel context exists */
 +#define NW_AWDL_MON_VDEV_SOLO 0x10000u
++/* monitor vdev callback mode: as 19, but always on (mode & 0xffff) MHz */
++#define NW_AWDL_MON_VDEV_FORCE 0x20000u
 +#define NW_AWDL_ONLY_MON_FREQ_MHZ 5745u
 +#define NW_AWDL_MON_VDEV_RECHECK_MS 5000u
 +#define NW_AWDL_RXCFG_HOLD_MS 60000u
@@ -1133,7 +1149,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/src/nw_awdl_bridge.c ath-new/src/nw_awdl_bridge.c
 --- a/src/nw_awdl_bridge.c	1969-12-31 20:00:00.000000000 -0400
 +++ b/src/nw_awdl_bridge.c	2026-12-12 07:20:26.901546210 -0400
-@@ -0,0 +1,3286 @@
+@@ -0,0 +1,3338 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Live WCN7850 WMI / cfg80211 / mac80211 bridge for software AWDL (awdl0).
 + *
@@ -2226,6 +2242,55 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +/* A kern.unixnu_awdl_rxcfg value with the AWDL-only bit outlives the runtime (awdl0 sleeps and wakes) until it is
 + * written again or the radio is switched off; each new runtime starts with it. Under g_awdl_lock. */
 +static int g_awdl_rxcfg_keep;
++/* What a runtime starts with when nothing is kept, and what an expired diagnostic value falls back to. */
++static int g_awdl_rxcfg_default;
++static uint32_t g_awdl_discovery_hold;
++
++/* Under g_awdl_lock. */
++static void awdl_rxcfg_apply_default_locked(struct nw_awdl_runtime *rt) {
++  rt->rxcfg = g_awdl_rxcfg_default;
++  rt->rxcfg_expire_ms = UINT64_MAX;
++  rt->rxcfg_dirty = true;
++}
++
++int nw_awdl_set_rxcfg_default(int value) {
++  if (value < 0 || value > NW_AWDL_RXCFG_MAX || (value & NW_AWDL_RXCFG_AWDL_ONLY)) return -EINVAL;
++  awdl_lock_ensure();
++  lx_shared_spin_lock(&g_awdl_lock);
++  g_awdl_rxcfg_default = value;
++  g_awdl_rxcfg_keep = 0;
++  if (g_awdl_rt) awdl_rxcfg_apply_default_locked(g_awdl_rt);
++  lx_shared_spin_unlock(&g_awdl_lock);
++  return 0;
++}
++
++int nw_awdl_get_rxcfg_default(void) {
++  return READ_ONCE(g_awdl_rxcfg_default);
++}
++
++void nw_awdl_set_discovery_hold(int on) {
++  __atomic_store_n(&g_awdl_discovery_hold, on ? 1u : 0u, __ATOMIC_RELAXED);
++}
++
++int nw_awdl_get_discovery_hold(void) {
++  return (int)__atomic_load_n(&g_awdl_discovery_hold, __ATOMIC_RELAXED);
++}
++
++int nw_awdl_mon_stats_get(uint32_t *ppdu, uint32_t *mpdu, uint32_t dbg[NW_AWDL_MON_DBG_N]) {
++  if (!ppdu || !mpdu || !dbg) return -EINVAL;
++  if (!g_awdl_lock_init) return -ENOENT;
++  int rc = -ENOENT;
++  lx_shared_spin_lock(&g_awdl_lock);
++  struct nw_awdl_runtime *rt = g_awdl_rt;
++  if (rt) {
++    *ppdu = __atomic_load_n(&rt->mon_ppdu, __ATOMIC_RELAXED);
++    *mpdu = __atomic_load_n(&rt->mon_mpdu, __ATOMIC_RELAXED);
++    for (unsigned i = 0u; i < NW_AWDL_MON_DBG_N; i++) dbg[i] = __atomic_load_n(&rt->mon_dbg[i], __ATOMIC_RELAXED);
++    rc = 0;
++  }
++  lx_shared_spin_unlock(&g_awdl_lock);
++  return rc;
++}
 +
 +void nw_awdl_bridge_radio_off(void) {
 +  if (!g_awdl_lock_init) return;
@@ -2234,8 +2299,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  g_awdl_rxcfg_keep = 0;
 +  struct nw_awdl_runtime *rt = g_awdl_rt;
 +  if (rt && (rt->rxcfg & NW_AWDL_RXCFG_AWDL_ONLY)) {
-+    rt->rxcfg = 0;
-+    rt->rxcfg_dirty = true;
++    awdl_rxcfg_apply_default_locked(rt);
 +    had = 1;
 +  }
 +  lx_shared_spin_unlock(&g_awdl_lock);
@@ -2588,6 +2652,8 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +      rt->rxcfg = g_awdl_rxcfg_keep;
 +      rt->rxcfg_expire_ms = UINT64_MAX;
 +      rt->rxcfg_dirty = true;
++    } else if (g_awdl_rxcfg_default) {
++      awdl_rxcfg_apply_default_locked(rt);
 +    }
 +    WRITE_ONCE(g_awdl_rt, rt);
 +    lx_shared_spin_unlock(&g_awdl_lock);
@@ -3200,14 +3266,10 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +    }
 +  }
 +  bool rxcfg_reapply = false;
++  if (rt->rxcfg != g_awdl_rxcfg_default && now_ms >= rt->rxcfg_expire_ms) awdl_rxcfg_apply_default_locked(rt);
 +  int rxcfg_now = rt->rxcfg;
 +  rt->proto.omit_arpa = (rt->rxcfg & NW_AWDL_RXCFG_NO_ARPA) != 0;
 +  rt->proto.omit_mask = (uint16_t)((rt->rxcfg >> NW_AWDL_RXCFG_OMIT_SHIFT) & 0x7fu);
-+  if (rt->rxcfg != 0 && now_ms >= rt->rxcfg_expire_ms) {
-+    rt->rxcfg = 0;
-+    rt->rxcfg_dirty = true;
-+    rxcfg_now = 0;
-+  }
 +  if (rt->rxcfg_dirty) {
 +    rt->rxcfg_dirty = false;
 +    rxcfg_reapply = true;
@@ -3776,7 +3838,9 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +        if (rc == 0) rt->rx_filter_mode = -1;
 +      }
 +      if (rt->mon_vdev_created && on_awdl_channel && !rt->mon_vdev_up) {
-+        rc = fn ? fn(ctx, 19) : -EOPNOTSUPP;
++        int mon_mode = (rxcfg_now & NW_AWDL_RXCFG_MON_ROC_FREQ)
++                     ? (int)(NW_AWDL_MON_VDEV_FORCE | rt->hw_roc_freq_mhz) : 19;
++        rc = fn ? fn(ctx, mon_mode) : -EOPNOTSUPP;
 +        rt->mon_vdev_up = rc == 0;
 +        nw_awdl_mon_dbg(rc == 0 ? 17u : 18u, 1u);
 +        if (rc != 0) nw_awdl_mon_dbg(29u, (uint32_t)-rc);
@@ -3831,13 +3895,17 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +    lx_log(6, awdl_only ? "awdl: roc resumed, awdl-only mode" : "awdl: roc resumed, en0 associated");
 +  }
 +
++  /* en0's load as the AWDL scheduler sees it: a discovery hold ignores the light-traffic class only. */
++  struct nw_sta_coex_state sched = coex;
++  if (nw_awdl_get_discovery_hold() && !sched.high_throughput && !sched.bulk_throughput) sched.sta_active = false;
++
 +  uint32_t target_freq = slot_freq;
 +  uint8_t max_coalesce_slots = 1u;
 +  if (slot_freq != 0u) {
 +    if (!coex.connected || (coex.home_freq_mhz != 0u && slot_freq == coex.home_freq_mhz)) {
 +      max_coalesce_slots = 8u;
 +    } else if ((escalated || has_tx_data) &&
-+               !coex.sta_active && !coex.high_throughput && !coex.bulk_throughput) {
++               !sched.sta_active && !sched.high_throughput && !sched.bulk_throughput) {
 +      max_coalesce_slots = 2u;
 +    }
 +  }
@@ -3869,19 +3937,19 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +        bool has_pending_tx = (af_head_freq != 0u || has_tx_data);
 +        bool discovery_boost = (rt->discovery_boost_until_ms > req_now_ms) ||
 +                               (rt->active_peer_boost_until_ms > req_now_ms);
-+        uint32_t min_gap = awdl_offchan_roc_gap_ms(&coex, target_freq, escalated,
++        uint32_t min_gap = awdl_offchan_roc_gap_ms(&sched, target_freq, escalated,
 +                                                   peer_count, has_pending_tx,
 +                                                   discovery_boost);
 +        bool idle_discovery = (peer_count == 0u && !escalated && !has_pending_tx &&
 +                               coex.connected && coex.home_freq_mhz != 0u &&
 +                               target_freq != coex.home_freq_mhz);
 +        bool offchan_sta = coex.connected && coex.home_freq_mhz != 0u && target_freq != coex.home_freq_mhz;
-+        bool sta_protect = offchan_sta && (coex.sta_active || coex.high_throughput) &&
++        bool sta_protect = offchan_sta && (sched.sta_active || sched.high_throughput) &&
 +                           !escalated && !has_pending_tx && peer_count > 0u;
 +        bool skip_redundant_slot0 = sta_protect && slot_freq == target_freq && cur_slot == 0u &&
 +                                    idle_ch2 == nw_awdl_freq_to_chan(target_freq);
 +        bool ch6_throttled_now = offchan_sta && !escalated && !has_pending_tx && !discovery_boost &&
-+                                 (coex.sta_active || coex.high_throughput) &&
++                                 (sched.sta_active || sched.high_throughput) &&
 +                                 (peer_count > 0u || coex.home_freq_mhz >= 4900u) &&
 +                                 rt->last_ch6_roc_ms != 0u && req_now_ms >= rt->last_ch6_roc_ms &&
 +                                 (req_now_ms - rt->last_ch6_roc_ms) < NW_AWDL_STA_CH6_THROTTLE_MS;
@@ -3905,12 +3973,12 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +          bool coalesced_multi = (max_coalesce_slots > 1u && multi_dwell_ms > slot_rem_ms &&
 +                                  slot_freq != 0u && target_freq == slot_freq && !idle_discovery &&
 +                                  !(offchan_sta && !escalated && !has_pending_tx &&
-+                                    (coex.sta_active || coex.high_throughput)));
-+          if (idle_discovery && !coex.sta_active && !coex.high_throughput &&
++                                    (sched.sta_active || sched.high_throughput)));
++          if (idle_discovery && !sched.sta_active && !sched.high_throughput &&
 +              req_dwell < NW_AWDL_IDLE_DISCOVERY_DWELL) {
 +            req_dwell = NW_AWDL_IDLE_DISCOVERY_DWELL;
 +          } else if (offchan_sta && !escalated && !has_pending_tx &&
-+                     (coex.sta_active || coex.high_throughput)) {
++                     (sched.sta_active || sched.high_throughput)) {
 +            if (isolated_slot && slot_rem_ms < req_dwell) req_dwell = slot_rem_ms;
 +            if (req_dwell > NW_AWDL_MIN_ROC_DWELL) req_dwell = NW_AWDL_MIN_ROC_DWELL;
 +          } else if (coalesced_multi) {
@@ -11013,7 +11081,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    ticks += 12001; nw_mainline_run();
    u32 many[NW_WIFI_SCAN_FREQUENCIES_MAX + 1]; for (unsigned i = 0; i < ARRAY_SIZE(many); i++) many[i] = 2412 + 5 * (i % 13);
    assert(nw_wifi_scan_frequencies(NULL, 0, many, ARRAY_SIZE(many)) == -EINVAL);
-@@ -325,6 +437,1512 @@
+@@ -325,6 +437,1550 @@
    assert(nw_wifi_bss_count() == UI_BSS_MAX && held(late, NULL));
    lx_shared_spin_lock(&boundary_lock); clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
  }
@@ -11118,6 +11186,18 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  assert(nw_awdl_rxcfg_roc_flags() == 0);
 +  nw_mainline_run();
 +  assert(awdl_mon_vdev_mode_n >= 1u && awdl_mon_vdev_modes[awdl_mon_vdev_mode_n - 1u] == 16);
++  awdl_mon_vdev_mode_n = 0;
++  /* The same through the default; bit 18 starts the monitor vdev on the ROC's frequency. */
++  assert(nw_awdl_set_rxcfg_default(NW_AWDL_RXCFG_AWDL_ONLY) == -EINVAL);
++  assert(nw_awdl_set_rxcfg_default(NW_AWDL_RXCFG_MAX + 1) == -EINVAL);
++  assert(nw_awdl_set_rxcfg_default(NW_AWDL_RXCFG_MON_DUTY | NW_AWDL_RXCFG_MON_ROC_FREQ) == 0);
++  nw_mainline_run();
++  assert(awdl_mon_vdev_mode_n >= 2u && awdl_mon_vdev_modes[0] == 18 &&
++         awdl_mon_vdev_modes[1] == (int)(NW_AWDL_MON_VDEV_FORCE | hw_roc_freq));
++  assert(nw_awdl_diag_rxcfg(0, 0) == nw_awdl_get_rxcfg_default());
++  assert(nw_awdl_set_rxcfg_default(0) == 0);
++  nw_mainline_run();
++  assert(awdl_mon_vdev_modes[awdl_mon_vdev_mode_n - 1u] == 16 && nw_awdl_diag_rxcfg(0, 0) == 0);
 +  awdl_mon_vdev_mode_n = 0;
 +
 +  /* Peer discovery (peer_count 0 -> 1) promotes RXDMA filter from mode 1 to mode 2 (+ MD/MO data). */
@@ -11247,6 +11327,17 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  nw_mainline_run();
 +  nw_mainline_run();
 +  assert(interfaces == 2 && p2p_roc.state != NW_ROC_IDLE && warn_count == 0);
++
++  /* The default is what the next runtime starts with, and what a kept value leaves behind on radio power-off. */
++  assert(nw_awdl_set_rxcfg_default(NW_AWDL_RXCFG_NO_ARPA) == 0);
++  assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
++  nw_mainline_run();
++  assert(!nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL));
++  nw_mainline_run();
++  assert(nw_awdl_diag_rxcfg(0, 0) == NW_AWDL_RXCFG_NO_ARPA);
++  assert(nw_awdl_set_rxcfg_default(0) == 0);
++  nw_mainline_run();
++  nw_mainline_run();
 +
 +  /* Explicit rxcfg bit 15 still outlives awdl0 sleep and clears on radio power-off. */
 +  awdl_mon_vdev_mode_n = 0;
@@ -11562,6 +11653,21 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 +  simulate_hw_roc_expire();
 +  nw_mainline_run();
 +  assert(p2p_roc.state == NW_ROC_IDLE);
++  /* Discovery hold: with the same light en0 traffic the gap is 192 ms again, with a full dwell. */
++  nw_awdl_set_discovery_hold(1);
++  nw_wifi_stats.frames += 4u;
++  starts_after_end = hw_roc_starts;
++  ticks += 128u;
++  nw_mainline_run();
++  assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
++  ticks += 64u;
++  nw_mainline_run();
++  assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
++  assert(hw_roc_last_duration >= 56u);
++  simulate_hw_roc_expire();
++  nw_mainline_run();
++  assert(p2p_roc.state == NW_ROC_IDLE);
++  nw_awdl_set_discovery_hold(0);
 +  /* Changed non-empty service_tlvs re-arms 3000 ms discovery boost even while sta_active. */
 +  u8 svc_tlvs_v2[6] = { 0x02u, 0x03u, 0x00u, 0x09u, 0x0au, 0x0bu };
 +  assert(nw_wifi_awdl_set_service_tlvs(svc_tlvs_v2, sizeof(svc_tlvs_v2)) == 0);
@@ -12526,7 +12632,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
  int main(void) {
    lx_plat = &platform; lx_root_init();
    fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
-@@ -334,17 +1952,46 @@
+@@ -334,17 +1990,46 @@
    assert(!lx_init_cfg80211_init()); assert(!lx_init_ieee80211_init());
    expected_hw = ieee80211_alloc_hw(16, &ops); assert(expected_hw);
    expected_hw->queues = 4; ieee80211_hw_set(expected_hw, HAS_RATE_CONTROL);
@@ -12576,7 +12682,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
    assert(starts == 1 && interfaces == 1);
    assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
-@@ -352,6 +1999,14 @@
+@@ -352,6 +2037,14 @@
    data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
    scan_frequencies_reach_the_supplicant();
    held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
@@ -12591,7 +12697,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
    nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
    lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
    for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
-@@ -360,7 +2015,7 @@
+@@ -360,7 +2053,7 @@
      fprintf(stderr, "live allocation: %zu bytes\n", live[i].length); backtrace_symbols_fd(live[i].stack, live[i].depth, 2);
    }
    fprintf(stderr, "lifecycle: interfaces=%u stops=%u allocations=%u frees=%u\n", interfaces, stops, allocations, frees);
@@ -15842,10 +15948,10 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude '*.bak*' --exclude __pycache__ ath-base/tools/patches/ath12k-awdl-monitor-vdev.patch ath-new/tools/patches/ath12k-awdl-monitor-vdev.patch
 --- a/tools/patches/ath12k-awdl-monitor-vdev.patch	1969-12-31 20:00:00.000000000 -0400
 +++ b/tools/patches/ath12k-awdl-monitor-vdev.patch	2026-12-09 07:04:25.518410343 -0400
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,182 @@
 +--- a/mac.c
 ++++ b/mac.c
-+@@ -14986,8 +14986,162 @@
++@@ -14986,8 +14986,169 @@
 + 			}
 + 		}
 + 	}
@@ -15859,7 +15965,8 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 ++ * traffic, so the AWDL worker can keep it created and start it only while a ROC holds the radio off en0.
 ++ * Modes: 16 stop + delete, 17 created and started on the current channel, 18 created, 19 started
 ++ * (created first if needed), 20 stopped (stays created), 0x10000 | freq: as 17, on freq (MHz, 20 MHz wide)
-++ * when there is no channel context (the AWDL-only mode, with en0 not associated). */
+++ * when there is no channel context (the AWDL-only mode, with en0 not associated), 0x20000 | freq: as 19, always
+++ * on freq. */
 ++static int ath12k_awdl_mon_vdev = -1;
 ++static u32 ath12k_awdl_mon_freq;
 ++
@@ -15939,9 +16046,14 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 ++	struct cfg80211_chan_def solo_def = {};
 ++	struct ieee80211_hw *hw;
 ++	u32 solo_freq = 0;
+++	bool force_freq = false;
 ++	int ret = 0;
 ++
-++	if (mode >= 0x10000) {
+++	if (mode >= 0x20000) {
+++		solo_freq = mode & 0xffff;
+++		force_freq = true;
+++		mode = 19;
+++	} else if (mode >= 0x10000) {
 ++		solo_freq = mode & 0xffff;
 ++		mode = 17;
 ++	}
@@ -15963,7 +16075,8 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 ++	case 17:
 ++	case 19:
 ++		arg.ar = ar;
-++		ieee80211_iter_chan_contexts_atomic(hw, ath12k_mac_get_any_chanctx_conf_iter, &arg);
+++		if (!force_freq)
+++			ieee80211_iter_chan_contexts_atomic(hw, ath12k_mac_get_any_chanctx_conf_iter, &arg);
 ++		if (arg.chanctx_conf) {
 ++			use = &arg.chanctx_conf->def;
 ++		} else if (solo_freq) {
@@ -16008,7 +16121,7 @@ diff --color -ruN --exclude out --exclude deps --exclude .ref-revision --exclude
 + static int ath12k_awdl_rx_filter_cb(void *hw_ctx, int mode)
 + {
 + 	struct ath12k_base *ab = hw_ctx;
-+@@ -14995,6 +15149,9 @@
++@@ -14995,6 +15156,9 @@
 + 								int mode);
 + 	if (!ab || ab->hw_params->rxdma1_enable || !ab->hw_params->rx_mac_buf_ring)
 + 		return 0;
