@@ -9,6 +9,7 @@
 //   x1e-bt=4: B0 + B1 + B2 (bluetooth ADT/IOService + /dev/cu.BLTH + GIC RX IRQ + H4 adapter)
 //   x1e-bt-baud=<N> (default 3200000), x1e-bt-scan=0|1 (default 1 for mode=3, 0 for mode>=4)
 //   x1e-bt-irq=0|1 (default 1), x1e-bt-vsc-shim=0|1 (default 1), x1e-bt-lemask=0|1 (default 1)
+//   x1e-bt-madv=0|1 (default 1): LE multi-advertising for bluetoothd on the single legacy advertiser
 
 #ifndef X1E_LAA_PREFIX
 #error "X1E_LAA_PREFIX (locally administered MAC prefix, config/machine.env X1E_MAC_PREFIX) must be set"
@@ -108,6 +109,7 @@ struct BtState {
     uint32_t wantVscShim = 1u;
     uint32_t wantLeMask = 1u;
     uint32_t wantCoex = 1u;
+    uint32_t wantMadv = 1u;
     int status = 0;          // 0=idle, 1=running, 2=ready, -1=error
     int lastError = 0;
     int loopbackErr = -999;
@@ -601,6 +603,7 @@ void runB2Loop()
     };
     x1e_bt_h4_init(&gBt.h4, &h4ops, gBt.wantLeMask != 0, gBt.wantVscShim != 0, true);
     x1e_bt_h4_set_coex_enabled(&gBt.h4, gBt.wantCoex != 0);
+    x1e_bt_h4_set_madv_enabled(&gBt.h4, gBt.wantMadv != 0);
     gBt.lastOpenGen = x1e_bt_tty_open_gen();
 
     x1e_bt_tty_set_ready(0, gBt.uart.baud);
@@ -656,6 +659,7 @@ void runB2Loop()
             x1e_bt_h4_feed_tx(&gBt.h4, txChunk, n);
         }
 
+        const uint32_t pollMs = x1e_bt_tty_is_open() ? x1e_bt_h4_poll(&gBt.h4) : 0u;
         flushPendingHostRx();
 
         if (didWork)
@@ -669,7 +673,8 @@ void runB2Loop()
                 x1e_geni_uart_set_rx_irq(&gBt.uart, false);
                 continue;
             }
-            assert_wait_timeout(reinterpret_cast<event_t>(&gBt.workerPending), THREAD_UNINT, 200u, NSEC_PER_MSEC);
+            assert_wait_timeout(reinterpret_cast<event_t>(&gBt.workerPending), THREAD_UNINT,
+                                pollMs ? pollMs : 200u, NSEC_PER_MSEC);
             // 严禁在 assert_wait_timeout 与 thread_block 之间调用任何可能拿互斥锁的函数；x1e_bt_tty_tx_pending() 必须无锁。
             if (x1e_geni_uart_hw_rx_pending(&gBt.uart) > 0u ||
                 x1e_bt_tty_tx_pending() > 0u ||
@@ -883,7 +888,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     struct x1e_bt_tty_stats ts{};
     x1e_bt_tty_get_stats(&ts);
 
-    char buf[1536];
+    char buf[1792];
     int n = snprintf(
         buf, sizeof(buf),
         "mode=%u status=%d err=%d loopback=%d baud=%u radio=%u\n"
@@ -896,7 +901,8 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "le_scan: reports=%u unique=%u hw_err=%u ibs_skip=%u\n"
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
-        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n",
+        "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n"
+        "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n",
         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
         gBt.gpll0Vote, gBt.vote2Before, gBt.vote2After,
         gBt.qupHwVer, gBt.seFwRev, (gBt.seFwRev >> 8) & 0xFFu, gBt.geniIos,
@@ -930,7 +936,10 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.coex_enabled ? 1u : 0u, gBt.h4.coex_2g_active ? 1u : 0u,
         gBt.h4.stats.coex_scan_clamped, gBt.h4.stats.coex_reconfigs,
         gBt.h4.stats.last_scan_int_eff, gBt.h4.stats.last_scan_win_eff,
-        gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw);
+        gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw,
+        gBt.h4.madv_enabled ? 1u : 0u, gBt.h4.madv_on_air ? 1u : 0u, gBt.h4.madv_cur + 1u,
+        gBt.h4.madv_host_adv ? 1u : 0u, gBt.h4.stats.madv_cmds, gBt.h4.stats.madv_starts,
+        gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u);
     if (n < 0)
         n = 0;
     if (static_cast<size_t>(n) > sizeof(buf))
@@ -976,6 +985,7 @@ public:
         PE_parse_boot_argn("x1e-bt-vsc-shim", &gBt.wantVscShim, sizeof(gBt.wantVscShim));
         PE_parse_boot_argn("x1e-bt-lemask", &gBt.wantLeMask, sizeof(gBt.wantLeMask));
         PE_parse_boot_argn("x1e-bt-coex", &gBt.wantCoex, sizeof(gBt.wantCoex));
+        PE_parse_boot_argn("x1e-bt-madv", &gBt.wantMadv, sizeof(gBt.wantMadv));
 
         gBt.runScan = (gBt.mode >= 4) ? 0u : 1u;
         PE_parse_boot_argn("x1e-bt-scan", &gBt.runScan, sizeof(gBt.runScan));
