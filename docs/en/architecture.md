@@ -59,9 +59,10 @@ The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniX
 
 - **External display.** `X1ETypecDp.h` reads the monitor’s EDID, selects a timing within the link bandwidth and trains each segment of the DisplayPort link. On Port 1, if the first USB4 Gen3 attempt after display use stalls in `CLd`, the driver checks that the port is idle and the cable and clocks are valid before resetting the PS8830 retimer once. Ports 0 and 2 use normal negotiation.
 - **Storage.** For the tested ASM246x enclosure, `X1EUsb4UsbHold` temporarily reserves the USB storage interface while Type-C negotiates. The USB4 driver discovers the downstream router, establishes a PCIe tunnel and publishes the SSD through `X1EUsb4NvmeBlock`. The separate Wi-Fi component protects DMA allocation metadata and defers AWDL operations during firmware recovery after a disconnect.
+- **Thunderbolt 3.** PHY and retimer need different values than for USB4, so a port in standby restarts when the other kind is plugged in. A Thunderbolt 3 router has no USB4 registers and does not know its upstream port, which the driver takes from the reply instead. If the device does not answer at 20 Gb/s per lane, the driver stays at 10 Gb/s until the cable is unplugged.
 - **Networking.** XDomain discovers the peer and its network service. ThunderboltIP negotiates end-to-end flow control and uses a default transmit payload of 2032 bytes per fragment.
 
-**Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. USB4 display tunnels, USB3 tunnels, the display outputs of docks (USB3 with two-lane DP), and DSC remain unsupported. 3840×2400 at 120 Hz runs uncompressed over four HBR3 lanes at 6 bits per channel. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
+**Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. A Thunderbolt 3 NVMe enclosure (JHL7440) was tested on the right port. USB4 display tunnels, USB3 tunnels, the display outputs of docks (USB3 with two-lane DP), and DSC remain unsupported. 3840×2400 at 120 Hz runs uncompressed over four HBR3 lanes at 6 bits per channel. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
 
 ## Safety design
 

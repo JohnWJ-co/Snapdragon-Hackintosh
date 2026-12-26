@@ -995,6 +995,26 @@ private:
               lastId, bridgeLink);
     }
 
+    // The SSD behind a Thunderbolt 3 controller leaves reset only when the tunnel is up. Wait for the link of a downstream port,
+    // unless its slot is empty.
+    void waitPortLink(uint8_t bus, uint8_t dev, uint8_t fn)
+    {
+        const uint8_t cap = findPcieCapCfg(bus, dev, fn);
+        if (!cap) return;
+        const uint32_t flags = cfgRd32(bus, dev, fn, cap) >> 16;
+        if (((flags >> 4) & 15u) != 6u || !(cfgRd32(bus, dev, fn, uint16_t(cap + 0x0Cu)) & (1u << 20))) return;
+        if ((flags & 0x100u) && !(cfgRd32(bus, dev, fn, uint16_t(cap + 0x18u)) & (1u << 22))) return;
+        unsigned ms = 0u;
+        uint32_t link = 0u;
+        for (; ms < 1000u; ms += 10u) {
+            link = cfgRd32(bus, dev, fn, uint16_t(cap + 0x10u));
+            if (link & (1u << 29)) break;
+            IOSleep(10u);
+        }
+        if (link & (1u << 29)) IOSleep(100u);
+        IOLog("[x1e-usb4-pcie] port %02x:%02x.%u link=%#x after %u ms\n", bus, dev, fn, link >> 16, ms);
+    }
+
     void scanBus(uint8_t bus)
     {
         if (bus > 4u) return;
@@ -1029,6 +1049,7 @@ private:
                     cfgWr32(bus, dev, fn, 0x20u, computeRootMemWindowReg(bridgeMemStart, memEnd_ - bridgeMemStart));
                     cfgWr32(bus, dev, fn, 0x24u, 0x0000FFF0u);
                     cfgWr16(bus, dev, fn, 0x04u, 0x0006u);
+                    if (id != 0x24631b21u) waitPortLink(bus, dev, fn);
                     scanBus(sec);
                     const uint8_t sub = uint8_t(nextBus_ - 1u);
                     cfgWr32(bus, dev, fn, 0x18u, uint32_t(bus) | (uint32_t(sec) << 8) | (uint32_t(sub) << 16));

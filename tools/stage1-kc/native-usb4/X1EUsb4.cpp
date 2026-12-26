@@ -181,10 +181,10 @@ volatile uint32_t gPortBusy[kPortCount] = {};
 uint32_t gPortAutoAttempts[kPortCount] = {};
 // Why a port in standby has to be shut down, and how many samples (250 ms each) have to agree. Every USB4 device reports USB3 for a
 // moment before it enters its tunnel mode, so that takes longer than DP. An empty port waits longest, for a quick re-plug.
-enum class Handback : uint8_t { None, Dp, Usb3, Empty };
+enum class Handback : uint8_t { None, Dp, Usb3, Empty, OtherTunnel };
 constexpr uint32_t handbackSamples(Handback why)
 {
-    return why == Handback::Dp ? 4u : why == Handback::Usb3 ? 8u : 12u;
+    return why == Handback::Dp ? 4u : why == Handback::Usb3 ? 8u : why == Handback::Empty ? 12u : 2u;
 }
 uint32_t gPortHandbackSamples[kPortCount] = {};
 Handback gPortHandback[kPortCount] = {};
@@ -265,11 +265,12 @@ void autoPlugWorker(void *, wait_result_t)
             const auto info = x1e_typec_dp::unpackPort(panWord);
             // After a USB4 cable is pulled the controller stays in standby for a moment, for a quick re-plug. When something else comes
             // into the port, or nothing, shut it down and hand the PHY and the retimer back to USB3 and DP. Without that the USB2 side of
-            // the next dock comes up first, and a network adapter behind it stays there.
+            // the next dock comes up first, and a network adapter behind it stays there. Last case: Thunderbolt 3 after USB4 or back.
             const Handback why = !panOk || !ctx->portClaimed ? Handback::None :
                 info.mux == 2u && info.svid == 0xff01u ? Handback::Dp :
                 (info.mux == 1u || info.mux == 3u) && !ctx->dockTraffic() ? Handback::Usb3 :
-                panWord == 0u && !ctx->dockTraffic() ? Handback::Empty : Handback::None;
+                panWord == 0u && !ctx->dockTraffic() ? Handback::Empty :
+                ctx->needsOtherPhyMode(panWord) ? Handback::OtherTunnel : Handback::None;
             gPortHandbackSamples[p] = why != Handback::None && why == gPortHandback[p] ? gPortHandbackSamples[p] + 1u : why != Handback::None;
             gPortHandback[p] = why;
             if (why != Handback::None && gPortHandbackSamples[p] >= handbackSamples(why)) {
@@ -284,7 +285,8 @@ void autoPlugWorker(void *, wait_result_t)
                 gPortHandbackSamples[p] = 0u;
                 gPortAutoAttempts[p] = 0u;
                 IOLog("[x1e-usb4-auto] p%u now carries %s (pan=%#x), releasing the port\n", p,
-                      why == Handback::Dp ? "DP Alt Mode" : why == Handback::Usb3 ? "USB3" : "nothing", panWord);
+                      why == Handback::Dp ? "DP Alt Mode" : why == Handback::Usb3 ? "USB3" :
+                      why == Handback::Empty ? "nothing" : "the other tunnel mode", panWord);
                 ctx->shutdown();
                 if (const uint32_t serial = ctx->readSocSerial()) ctx->publishIdlePanel(gService, serial);
                 updateStatusCacheFromPort(int(p));

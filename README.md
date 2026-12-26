@@ -69,7 +69,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | 4K video hardware acceleration | ✅ | H.264 / HEVC encode and decode, VP9 / AV1 decode |
 | External display (USB-C DP) | ✅ | Extended desktop tested on all three ports at 3840×2400 60 Hz with the internal OLED at 90 Hz. **3840×2400 120 Hz** tested on the upper-left port. The 2560×1600 panel supports mirroring, extension, 60 / 120 / 144 Hz and 10 HiDPI scales. |
 | Single-cable touch monitor | ✅ | One USB-C cable carries picture, touch and USB; touch mapped to the external display, up to 10 fingers (tested with a CYS 2560×1600 touch monitor) |
-| Thunderbolt / USB4 | 🔧 | Optional 26C60 build. Tested all three ports with a **40 Gb/s** NVMe enclosure (PCIe Gen3 x4), hot-plug and DP handoff. ThunderboltIP to a MacBook Pro reached **17.1 Gb/s** in a single-stream test. [Setup](docs/en/install.md#usb4) · [Measurements](docs/en/benchmarks.md#dec23) |
+| Thunderbolt / USB4 | 🔧 | Optional 26C60 build. Tested all three ports with a **40 Gb/s** NVMe enclosure (PCIe Gen3 x4), hot-plug and DP handoff. A Thunderbolt 3 enclosure works on the right port. ThunderboltIP to a MacBook Pro reached **17.1 Gb/s** in a single-stream test. [Setup](docs/en/install.md#usb4) · [Measurements](docs/en/benchmarks.md#dec23) |
 | Sleep and wake | ⏳ | Not yet verified |
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 | App Store iOS / iPadOS apps | ⏳ | Community reports download/install succeed, but launch fails with FairPlay `-42004` (not yet working, tracked in [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)) |

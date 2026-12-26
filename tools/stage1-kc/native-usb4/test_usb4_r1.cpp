@@ -542,6 +542,7 @@ int main()
         b2.auxMapped = false;
         R1BootState st2{};
         assert(r1ColdStartPort(b2, 2u, fw.data(), fw.size(), fakeHash, 0x12345678u, false, st2) == 0);
+        assert(!st2.phyTbt3 && (b2.phyRd(kQmpUsb4SerdesOff + 0x0ccu) & 0xFFu) == 0x62u);
         assert((b2.tcsrRd(kTcsrUsb4_2ClkrefEn) & 1u) == 1u);
         assert((b2.tcsrRd(kTcsrRouteOff) & (1u << 2)) != 0u);
         assert((b2.tlmmRd(181u * 0x1000u) & kTlmmFuncMask) == (1u << kTlmmFuncShift));
@@ -551,6 +552,12 @@ int main()
         assert(r1McuDisconnect(b2, st2) == 0 && !st2.connected);
         r1PowerOffPort(b2, 2u, st2);
         assert(b2.rtrRd(kRouterMcuShared) == 0u);
+
+        // The same port again for a Thunderbolt 3 device: only the PHY values differ.
+        assert(r1ColdStartPort(b2, 2u, fw.data(), fw.size(), fakeHash, 0x12345678u, true, st2, 0u, true) == 0);
+        assert(st2.phyTbt3 && (b2.phyRd(kQmpUsb4SerdesOff + 0x0ccu) & 0xFFu) == 0x15u &&
+               (b2.phyRd(kQmpUsb4SerdesOff + 0x140u) & 0xFFu) == 0x54u);
+        r1PowerOffPort(b2, 2u, st2);
 
         // Port 1 冷启动（QMP=0xFDA000, I2C=0xB9C000, TCSR_USB4_1_CLKREF_EN, ROUTE BIT(1), GPIO 172/173/174, RX EQ 0x6F, SID 0x1480, ldod2）
         assert(kPortCfg1.qmpPhys == 0x00FDA000ULL && kPortCfg1.i2cPhys == 0x00B9C000ULL &&
@@ -646,14 +653,14 @@ int main()
             uint32_t lastDelayUs = 0u;
         } i2c;
         uint8_t bef[3]{}, tgt[3]{}, aft[3]{};
-        assert(ps8830SwitchToUsb4(i2c, 1u, false, bef, tgt, aft) == 0);
+        assert(ps8830SwitchToUsb4(i2c, 1u, false, false, bef, tgt, aft) == 0);
         assert(bef[0] == 0x21u && tgt[0] == 0x03u && tgt[1] == 0x00u && tgt[2] == 0x80u);
         assert(aft[0] == tgt[0] && aft[1] == tgt[1] && aft[2] == tgt[2]);
         assert(i2c.lastDelayUs == 200000u);
         // 再次切换到相同模式应仅等待 30 ms，且不触发清零脉冲
         i2c.writes.clear();
         i2c.delays.clear();
-        assert(ps8830SwitchToUsb4(i2c, 1u, false, bef, tgt, aft) == 0);
+        assert(ps8830SwitchToUsb4(i2c, 1u, false, false, bef, tgt, aft) == 0);
         assert(i2c.lastDelayUs == 30000u);
         assert(i2c.writes.size() == 3u);
         assert(i2c.writes[0] == 0x0100u && i2c.writes[1] == 0x0280u && i2c.writes[2] == 0x0003u);
@@ -662,7 +669,7 @@ int main()
         i2c.regs[0] = 0x23u; i2c.regs[1] = 0x85u; i2c.regs[2] = 0x00u;
         i2c.writes.clear();
         i2c.delays.clear();
-        assert(ps8830SwitchToUsb4(i2c, 0u, false, bef, tgt, aft) == 0);
+        assert(ps8830SwitchToUsb4(i2c, 0u, false, false, bef, tgt, aft) == 0);
         assert(bef[0] == 0x23u && bef[1] == 0x85u && bef[2] == 0x00u);
         assert(aft[0] == 0x01u && aft[1] == 0x00u && aft[2] == 0x80u);
         assert(i2c.writes.size() == 6u);
@@ -673,11 +680,24 @@ int main()
         // 2. 同态但 forceReset=true 必须触发安全清零脉冲并等 200ms
         i2c.writes.clear();
         i2c.delays.clear();
-        assert(ps8830SwitchToUsb4(i2c, 0u, false, bef, tgt, aft, true) == 0);
+        assert(ps8830SwitchToUsb4(i2c, 0u, false, false, bef, tgt, aft, true) == 0);
         assert(i2c.writes.size() == 6u);
         assert(i2c.writes[0] == 0x0200u && i2c.writes[1] == 0x0100u && i2c.writes[2] == 0x0000u);
         assert(i2c.writes[3] == 0x0100u && i2c.writes[4] == 0x0280u && i2c.writes[5] == 0x0001u);
         assert(i2c.delays.size() == 2u && i2c.delays[0] == 50000u && i2c.delays[1] == 200000u);
+
+        // Thunderbolt 3 has its own bit in register 2. Changing between the two modes clears the retimer first, staying in one does not.
+        for (const bool tbt3 : {true, true, false, true}) {
+            const bool changes = i2c.regs[2] != (tbt3 ? 0x01u : 0x80u);
+            i2c.writes.clear();
+            i2c.delays.clear();
+            assert(ps8830SwitchToUsb4(i2c, 1u, true, tbt3, bef, tgt, aft) == 0);
+            assert(aft[0] == 0x07u && aft[1] == 0x00u && aft[2] == (tbt3 ? 0x01u : 0x80u));
+            assert(i2c.writes.size() == (changes ? 6u : 3u) && i2c.lastDelayUs == (changes ? 200000u : 30000u));
+        }
+        assert(x1e_usb4::panIsTbt3(x1e_typec_dp::packPort(1, 4, 0, 0x8087, false)));
+        assert(!x1e_usb4::panIsTbt3(x1e_typec_dp::packPort(1, 4, 0, 0xff00, false)));
+        assert(!x1e_usb4::panIsTbt3(x1e_typec_dp::packPort(1, 1, 0, 0x8087, false)) && !x1e_usb4::panIsTbt3(0u));
 
         // 3. 独立调用 ps8830SetSafe 必须按 2->1->0 清零并等待指定 settleUs
         i2c.writes.clear();
@@ -1344,6 +1364,10 @@ int main()
                    plan[3].mode == LinkProtoMode::Tbt3 && plan[3].gen3);
             assert(buildNegotiationPlan(0x8087u, true, plan) == 4u &&
                    plan[0].mode == LinkProtoMode::Tbt3 && plan[0].gen3);
+            // After a link at 20 Gb/s per lane that did not answer
+            assert(buildNegotiationPlan(0x8087u, true, plan, true) == 2u);
+            for (unsigned i = 0u; i < 2u; ++i) assert(plan[i].mode == LinkProtoMode::Tbt3 && !plan[i].gen3);
+            assert(buildNegotiationPlan(0xFF00u, true, plan, true) == 5u && plan[0].gen3);
 
             assert(calcNegotiatedSpeedGbps(0x4414001cu) == 0u);  // CLd
             assert(calcNegotiatedSpeedGbps(0x4818001cu) == 10u); // CL0 Gen2 x1

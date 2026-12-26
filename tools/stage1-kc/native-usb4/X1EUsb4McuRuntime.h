@@ -146,6 +146,7 @@ struct R1BootState {
     uint32_t sharedOff = 0;
     uint8_t  rxEqUsed = 0u;
     bool     phyReverse = false;
+    bool     phyTbt3 = false;   // the PHY runs with the Thunderbolt 3 values
     uint32_t presetCmd = 0;
     uint32_t presetMbox = 0;
     uint32_t connectCmd = 0;
@@ -166,7 +167,8 @@ struct R1BootState {
 //   phyRd/phyWr, auxRd/auxWr, hasAux(), votePhyRails(), udelay(us), regPicture(port, point, usb4PhyOn)
 template <class Bus, class Hash>
 inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, size_t fwSize, Hash sha256,
-                               uint32_t serial, bool reverse, R1BootState &st, uint8_t rxEqOverride = 0u)
+                               uint32_t serial, bool reverse, R1BootState &st, uint8_t rxEqOverride = 0u,
+                               bool tbt3 = false)
 {
     const QmpSnapshot phySaved = st.phySaved; // a restart without a power-off must not copy USB4's own state
     const SidebandSnapshot pinsSaved = st.pinsSaved;
@@ -533,7 +535,8 @@ inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, si
     const uint8_t rxEq = (rxEqOverride != 0u) ? rxEqOverride : cfg->boardRxEq;
     st.rxEqUsed = rxEq;
     st.phyReverse = reverse;
-    st.phyErr = qmpUsb4PowerOn(bus, rxEq, reverse, false, phyDiag);
+    st.phyTbt3 = tbt3;
+    st.phyErr = qmpUsb4PowerOn(bus, rxEq, reverse, tbt3, phyDiag);
     st.phyPcsStatus    = phyDiag.pcsStatus;
     st.phySerdesCmn    = phyDiag.cmnStatus;
     st.phySerdesCReady = phyDiag.cReadyStatus;
@@ -620,11 +623,17 @@ inline uint32_t encodeMcuConnectCmd(LinkProtoMode mode, uint8_t orientation, boo
            (1u << 10) | ((activeRetimer ? 1u : 0u) << 11) | ((gen3 ? 1u : 0u) << 13);
 }
 
-inline unsigned buildNegotiationPlan(uint16_t panSvid, bool preferGen3, LinkNegotiationStep out[5])
+// tbt3NoGen3: this Thunderbolt 3 device did not answer at 20 Gb/s per lane.
+inline unsigned buildNegotiationPlan(uint16_t panSvid, bool preferGen3, LinkNegotiationStep out[5], bool tbt3NoGen3 = false)
 {
     if (!out) return 0u;
     if (panSvid == 0x8087u) {
         // Thunderbolt 3 / 经转接器 Thunderbolt 2
+        if (tbt3NoGen3) {
+            out[0] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2" };
+            out[1] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2-r" };
+            return 2u;
+        }
         out[0] = { LinkProtoMode::Tbt3, true,  1800u, "tbt3-gen3" };
         out[1] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2" };
         out[2] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2-r" };

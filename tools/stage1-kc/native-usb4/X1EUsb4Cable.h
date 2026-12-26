@@ -12,6 +12,13 @@ struct Cable {
     bool valid() const { return eudo != 0; }
 };
 
+// A tunnel under the Intel SVID is Thunderbolt 3, any other one is USB4.
+inline bool panIsTbt3(uint32_t word)
+{
+    const auto p = x1e_typec_dp::unpackPort(word);
+    return p.valid && p.mux == 4u && p.svid == 0x8087u;
+}
+
 inline Cable usb4Cable(uint32_t word, uint32_t ext)
 {
     const auto p = x1e_typec_dp::unpackPort(word);

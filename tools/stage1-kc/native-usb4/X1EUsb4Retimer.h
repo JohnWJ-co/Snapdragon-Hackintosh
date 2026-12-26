@@ -147,15 +147,17 @@ inline int ps8830SetSafe(I2cBus &io, uint32_t settleUs = 50000u)
     return 0;
 }
 
+// Thunderbolt 3 and USB4 have their own mode bit in register 2 (Linux ps883x.c). With the USB4 bit a Thunderbolt 3 device is seen
+// over PD, but its lanes never leave CLd (measured with a Thunderbolt 3 NVMe enclosure).
 template <class I2cBus>
-inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetimer,
+inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetimer, bool tbt3,
                               uint8_t outBefore[3], uint8_t outTarget[3], uint8_t outAfter[3],
                               bool forceReset = false)
 {
     for (int i = 0; i < 3; ++i) { outBefore[i] = outTarget[i] = outAfter[i] = 0u; }
     outTarget[0] = uint8_t(1u | ((orientation & 1u) << 1) | ((activeRetimer ? 1u : 0u) << 2));
     outTarget[1] = 0x00u;
-    outTarget[2] = 0x80u;
+    outTarget[2] = tbt3 ? 0x01u : 0x80u;
 
     const uint8_t reg0 = 0x00u;
     int rc = geniI2cXfer(io, kPs8830Addr, &reg0, 1u, outBefore, 3u);
@@ -167,7 +169,7 @@ inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetime
     const bool wasConnected = (outBefore[0] & 0x01u) != 0u;
     const bool flipChanged  = wasConnected && ((outBefore[0] & 0x02u) != (outTarget[0] & 0x02u));
     const bool legacyActive = ((outBefore[0] & 0x20u) != 0u) || (outBefore[1] != 0u) ||
-                              (wasConnected && ((outBefore[2] & 0x80u) == 0u));
+                              (wasConnected && outBefore[2] != outTarget[2]);
     const bool needCleanReset = forceReset || flipChanged || legacyActive;
     if (needCleanReset) {
         rc = ps8830SetSafe(io, 50000u);

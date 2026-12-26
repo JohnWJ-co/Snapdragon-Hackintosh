@@ -70,6 +70,10 @@ We timed each connection from cable detection until the driver reported success.
 
 An earlier v1 test measured disk read throughput. Four parallel reads totaling 8 GiB took 3.28 s (about **2.62 GB/s**) both with and without an animation running on the external display.
 
+#### Thunderbolt 3 enclosure, December 26
+
+An NVMe enclosure with a JHL7440 controller did not connect before. It now appeared in 3 of 3 plugs on the right port, with the drive at PCIe Gen3 x2. It linked at 40 Gb/s in one orientation and at 20 Gb/s in the other, cause unknown. Reads at 20 Gb/s reached 716–1082 MB/s with one thread and 824 MB/s in total with four. Writes and the other two ports were not tested.
+
 #### Separate December 21 tests on earlier USB4 builds (before v8)
 
 - **ThunderboltIP** used the default 2032 B fragment payload and end-to-end flow control (E2E). Over a direct connection from the Yoga to an M1 Max MacBook Pro, iperf3 measured **17.1 Gb/s** with one TCP stream for 10 s and **16.6 Gb/s** total with four streams for 60 s.

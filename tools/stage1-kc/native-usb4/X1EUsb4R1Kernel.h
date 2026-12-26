@@ -29,6 +29,7 @@
 #include "X1EUsb4Lab.h"
 #include "X1EUsb4XDomain.h"
 #include "X1EUsb4Ip.h"
+#include "X1EUsb4Cable.h"
 #include "X1EUsb4Net.h"
 #define X1E_USB4_KERNEL 1
 #include "X1EUsb4Downstream.h"
@@ -960,6 +961,7 @@ struct R1Context {
     bool pathsEnabled = false;
     // 对端宣告 E2E 时按接收端的 credit 建立路径，分片上限由 X1EUsb4Ip.h 单独约束。
     bool tbipE2eAllowed = true; // 默认打开（与 kTbNetLocalPrtcstnsDefault 一致），ctrl=15 关闭 / ctrl=16 打开
+    bool tbt3NoGen3 = false;       // until this cable is unplugged
     bool hotplugPreferGen3 = true; // ctrl=17 改为优先 Gen2（20G 链路，排查 Gen3 信号完整性），ctrl=18 恢复
     bool tbipE2eActive = false;
     // 对端 Login 先于其 XDomain 属性读完到达时，暂缓建 Path（见 setupTbIpPathsLocked 注释）
@@ -1521,11 +1523,16 @@ struct R1Context {
         const auto p = x1e_typec_dp::unpackPort(curPan);
         const bool cablePresent = panOk && p.valid && (p.mux == 4u);
         if (!cablePresent) {
+            tbt3NoGen3 = false;
             reconnectFailStreak = 0u;
             reconnectCooldownUntilNs = monotonicNs() + 250000000ULL;
             return;
         }
         if (isSystemSleeping() || !routerReachable(bus, targetPort)) {
+            reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
+            return;
+        }
+        if (needsOtherPhyMode(curPan)) {   // the auto worker restarts the port
             reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
             return;
         }
@@ -1577,7 +1584,7 @@ struct R1Context {
         if (ringLock) IOLockUnlock(ringLock);
 
         LinkNegotiationStep plan[5] = {};
-        const unsigned nSteps = buildNegotiationPlan(panSvid, hotplugPreferGen3, plan);
+        const unsigned nSteps = buildNegotiationPlan(panSvid, hotplugPreferGen3, plan, tbt3NoGen3);
         const uint8_t off0 = resolveLaneCapOff(2u);
         bool up = false;
         bool confirmedCld = false;
@@ -1677,6 +1684,7 @@ struct R1Context {
                     const uint32_t shift = (reconnectFailStreak > 1u) ? ((reconnectFailStreak - 1u < 4u) ? (reconnectFailStreak - 1u) : 4u) : 0u;
                     uint64_t backoffMs = 1500ULL << shift;
                     if (backoffMs > 20000ULL) backoffMs = 20000ULL;
+                    if (panSvid == 0x8087u && dropTbt3Link()) backoffMs = 300ULL;
                     reconnectCooldownUntilNs = monotonicNs() + backoffMs * 1000000ULL;
                     IOLog("[x1e-usb4-hp] p%u re-attach downstream enum failed (streak=%u), retry in %llu ms\n",
                           targetPort, reconnectFailStreak, static_cast<unsigned long long>(backoffMs));
@@ -2597,9 +2605,8 @@ struct R1Context {
         if (ringLock) IOLockUnlock(ringLock);
         if (!enumOk) {
             const NhiRing0Stats &st = ctl->stats();
-            IOLog("[x1e-usb4-ds] p%u enumerate route=2 failed step=%s vid=%04x:%04x cs1..6=%08x %08x %08x %08x %08x %08x to=%u err=%u\n",
-                  targetPort, devRouter.step, devRouter.vendor, devRouter.device,
-                  devRouter.rawCs[1], devRouter.rawCs[2], devRouter.rawCs[3],
+            IOLog("[x1e-usb4-ds] p%u enumerate route=2 failed step=%s cs0..6=%08x %08x %08x %08x %08x %08x %08x to=%u err=%u\n",
+                  targetPort, devRouter.step, devRouter.rawCs[0], devRouter.rawCs[1], devRouter.rawCs[2], devRouter.rawCs[3],
                   devRouter.rawCs[4], devRouter.rawCs[5], devRouter.rawCs[6],
                   st.timeouts, st.errors);
             snprintf(devSummary, sizeof(devSummary), "enum-fail:%s", devRouter.step);
@@ -2615,7 +2622,7 @@ struct R1Context {
               devRouter.rawCs[5], devRouter.rawCs[6]);
 
         // USB4 Router 必须显式置位 ROUTER_CS_5.PTO | CV 并等待 CS_6.CR 就绪，防止硬盘盒看门狗 10s 后退回 USB3
-        if (devRouter.usb4Version != 0u) {
+        if (devRouter.usb4()) {
             bool ptoCvOk = false;
             if (ringLock) IOLockLock(ringLock);
             ptoCvOk = writeDownstreamUsb4PtoCv(*ctl, devRouter, 200000u);
@@ -3238,6 +3245,7 @@ struct R1Context {
         };
         uint32_t initPanW = 0u, initPanE = 0u;
         const bool initPanOk = queryPanPort(targetPort, initPanW, initPanE);
+        const bool initTbt3 = initPanOk && panIsTbt3(initPanW);
         const bool initRev = initPanOk && (x1e_typec_dp::unpackPort(initPanW).mux != 0u) &&
                              (x1e_typec_dp::unpackPort(initPanW).orientation != 0u);
 
@@ -3254,11 +3262,11 @@ struct R1Context {
             IOFree(fw, fwLen);
             boot.step = "dma-alloc-failed"; boot.err = -102; return -102;
         }
-        const int32_t rc = r1ColdStartPort(bus, targetPort, fw, fwLen, hashFn, serial, initRev, boot, desiredRxEq);
+        const int32_t rc = r1ColdStartPort(bus, targetPort, fw, fwLen, hashFn, serial, initRev, boot, desiredRxEq, initTbt3);
         if (hwInitLock) IOLockUnlock(hwInitLock);
         IOFree(fw, fwLen);
-        IOLog("[x1e-usb4-r1] coldStart rc=%d step=%s rev=%d rxEq=%#x rpmh=%#x gdscr=%#x cfg=%#x caps=%#x phyMode=%#x clamp=%#x pcs=%#x phyAux=%#x phyComAux=%#x serdesCmn=%#x cReady=%#x comAfter=%#x pipe=%#x/%#x/%#x/%#x bcr=%#x/%#x mcuSt=%#x mcuCtl=%#x shared=%#x preset=%#x/%#x\n",
-              rc, boot.step, boot.phyReverse ? 1 : 0, unsigned(boot.rxEqUsed), boot.rpmhVoteMask, boot.gdscr, boot.cfgGdscr, boot.hostCaps, boot.phyMode, boot.phyClamp,
+        IOLog("[x1e-usb4-r1] coldStart rc=%d step=%s rev=%d tbt3=%d rxEq=%#x rpmh=%#x gdscr=%#x cfg=%#x caps=%#x phyMode=%#x clamp=%#x pcs=%#x phyAux=%#x phyComAux=%#x serdesCmn=%#x cReady=%#x comAfter=%#x pipe=%#x/%#x/%#x/%#x bcr=%#x/%#x mcuSt=%#x mcuCtl=%#x shared=%#x preset=%#x/%#x\n",
+              rc, boot.step, boot.phyReverse ? 1 : 0, boot.phyTbt3 ? 1 : 0, unsigned(boot.rxEqUsed), boot.rpmhVoteMask, boot.gdscr, boot.cfgGdscr, boot.hostCaps, boot.phyMode, boot.phyClamp,
               boot.phyPcsStatus, boot.phyAuxCbcr, boot.phyComAuxCbcr, boot.phySerdesCmn,
               boot.phySerdesCReady, boot.phyComModeAfter,
               boot.phyPipeDiag[0], boot.phyPipeDiag[1], boot.phyPipeDiag[2], boot.phyPipeDiag[3],
@@ -3385,7 +3393,15 @@ struct R1Context {
 
     void switchRetimerToUsb4(uint8_t ori, bool activeRetimer)
     {
-        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
+        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, panIsTbt3(panWord), psBefore, psTarget, psAfter);
+    }
+
+    // The PHY takes its Thunderbolt 3 or USB4 values when it is powered up, so a port in standby has to start again for the other kind.
+    // The monitor runs on a thread that shutdown() waits for, so only the auto worker may do that.
+    bool needsOtherPhyMode(uint32_t word) const
+    {
+        const auto port = x1e_typec_dp::unpackPort(word);
+        return treeValid && port.valid && port.mux == 4u && panIsTbt3(word) != boot.phyTbt3 && !dockTraffic();
     }
 
     bool retimerIdle()
@@ -3435,7 +3451,7 @@ struct R1Context {
                 ++dpRetimerResets;
                 if (!sameUsb4Cable()) return false;
             }
-            ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter, true);
+            ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, panIsTbt3(panWord), psBefore, psTarget, psAfter, true);
             if (ps8830Rc != 0) return false;
         }
         IOSleep(300u);
@@ -4111,6 +4127,19 @@ struct R1Context {
         return false;
     }
 
+    // A Thunderbolt 3 link that is up but leads nowhere. True if the next try will use another speed: the enclosure trained at
+    // 20 Gb/s per lane and then did not answer (measured), at 10 Gb/s it does.
+    bool dropTbt3Link()
+    {
+        const bool stepDown = !tbt3NoGen3 && (boot.connectCmd & (1u << 13)) && strncmp(devRouter.step, "read-cs", 8) == 0;
+        if (stepDown) tbt3NoGen3 = true;
+        if (ringLock) IOLockLock(ringLock);
+        const int32_t rc = r1McuDisconnect(bus, boot);
+        if (ringLock) IOLockUnlock(ringLock);
+        IOLog("[x1e-usb4-hp] p%u Thunderbolt 3 link dropped after %s, rc=%d gen3=%u\n", targetPort, devRouter.step, rc, !tbt3NoGen3);
+        return stepDown;
+    }
+
     void monitorPendingConnection()
     {
         __atomic_store_n(&linkActive, false, __ATOMIC_RELEASE);
@@ -4121,7 +4150,7 @@ struct R1Context {
         hotplugMonitorEnabled = true;
         reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
         startKeepaliveThread();
-        IOLog("[x1e-usb4-hp] p%u initial connect did not reach CL0, hotplug monitor armed for retry\n", targetPort);
+        IOLog("[x1e-usb4-hp] p%u initial connect failed, hotplug monitor armed for retry\n", targetPort);
     }
 
     int32_t connectLink(IOService *parent, bool forceGen2 = false, bool preferGen3 = false)
@@ -4200,7 +4229,7 @@ struct R1Context {
         }
 
         // 2. PS8830 切到 USB4 模式（Port 2 = GENI I2C2 @ 0x00B84000, addr 0x08）
-        if (!sameUsb4Cable()) {
+        if (!sameUsb4Cable() || needsOtherPhyMode(panWord)) {
             monitorPendingConnection();
             return 0;
         }
@@ -4265,6 +4294,7 @@ struct R1Context {
         // 5. Run 24: 雷电 2 / 3 / 4 多协议多速率自动协商（按 PAN SVID 规划顺序，优先 Gen3 40G，自动降级 20G / TBT3 / TBT2）
         const uint16_t panSvid = x1e_typec_dp::unpackPort(panWord).svid;
         LinkNegotiationStep plan[5] = {};
+        tbt3NoGen3 = false;
         const unsigned nSteps = buildNegotiationPlan(panSvid, preferGen3, plan);
         const uint8_t off0 = resolveLaneCapOff(2u);
         const uint8_t off1 = resolveLaneCapOff(3u);
@@ -4375,7 +4405,13 @@ struct R1Context {
         if (up) {
             dpRetimerPending = false;
             if (!isXDomainPeer) {
-                (void)attachDownstreamDevice();
+                const bool attached = attachDownstreamDevice();
+                const bool silent = !xdom.rxUuidReq && !xdom.rxUuidResp && !xdom.peerUuidValid;
+                if (!attached && silent && panSvid == 0x8087u) {
+                    (void)dropTbt3Link();
+                    monitorPendingConnection();
+                    return 0;
+                }
             } else {
                 const uint32_t gbps = calcNegotiatedSpeedGbps(lane0Cs[1]);
                 if (gbps > 0u) lastBondSpeedGbps = gbps;

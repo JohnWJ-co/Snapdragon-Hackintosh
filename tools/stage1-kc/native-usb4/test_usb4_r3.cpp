@@ -31,6 +31,7 @@ struct MockCtl {
     bool opSupported = true;
     bool enforceRouteDepth = true;
     uint32_t crPolls = 0u;
+    uint8_t ingress = 1u;
 
     void set(uint64_t route, Space sp, uint8_t port, uint16_t off, uint32_t v)
     {
@@ -42,9 +43,10 @@ struct MockCtl {
         return (it == regs.end()) ? 0u : it->second;
     }
 
-    bool readConfig(const ConfigRead &r, uint32_t *out, uint32_t /*timeoutUs*/ = 100000u)
+    bool readConfig(const ConfigRead &r, uint32_t *out, uint32_t /*timeoutUs*/ = 100000u, uint8_t *from = nullptr)
     {
         if (!out) return false;
+        if (from) *from = ingress;
         // 模拟 USB4 路由门控，route=2 在 V=1 时要求 Depth=1。
         if (enforceRouteDepth && r.route == 2ULL) {
             const uint32_t cs1 = get(2ULL, Space::Router, 0u, 1u);
@@ -250,6 +252,69 @@ static void testDownstreamEnumBondDrom()
     printf("[PASS] testDownstreamEnumBondDrom\n");
 }
 
+// An enclosure with a two-port Thunderbolt 3 controller, plugged in at its second port (adapters 3 and 4).
+static void testThunderbolt3Router()
+{
+    for (const uint32_t version : {0u, 2u, 0x10u}) {
+        MockCtl ctl;
+        setupMockAsm2464(ctl);
+        ctl.ingress = 3u;
+        ctl.set(2ULL, Space::Router, 0u, 0u, (0x15D3u << 16) | 0x8086u);
+        // CS1 as after power up: no upstream adapter, or the one of an earlier cable
+        ctl.set(2ULL, Space::Router, 0u, 1u, (2u << 24) | (6u << 14) | ((version ? 1u : 0u) << 8) | 5u);
+        ctl.set(2ULL, Space::Router, 0u, 4u, (version << 24) | 0x5A00u);
+        ctl.set(2ULL, Space::Router, 0u, 5u, 0x12345678u);
+        for (uint8_t p = 1u; p <= 4u; ++p) {
+            ctl.set(2ULL, Space::Adapter, p, 1u, 0x13u);
+            ctl.set(2ULL, Space::Adapter, p, 2u, kAdpTypeLane);
+            ctl.set(2ULL, Space::Adapter, p, 4u, (120u << 20) | 4u);
+            ctl.set(2ULL, Space::Adapter, p, 0x13u, 0x003C0117u);
+            ctl.set(2ULL, Space::Adapter, p, 0x14u, p >= 3u ? 0x4818001Cu : 0x1C000000u);
+        }
+        ctl.set(2ULL, Space::Adapter, 6u, 1u, 0x20u);
+        ctl.set(2ULL, Space::Adapter, 6u, 2u, kAdpTypePcieUp);
+        ctl.set(2ULL, Space::Adapter, 6u, 4u, 12u << 20);
+        ctl.set(2ULL, Space::Adapter, 6u, 0x20u, kAdpCapPcie << 8);
+
+        DownstreamRouterInfo dev{};
+        assert(enumerateDownstreamRouter(ctl, 2ULL, dev));
+        assert(!dev.usb4() && dev.upstreamPort == 3u && dev.upLane0 == 3u && dev.upLane1 == 4u && dev.upLane1Cap == 0x13u);
+        assert(dev.pcieUpPort == 6u && dev.pcieUpCap == 0x20u && dev.linkSpeedGbps == 10u);
+        assert(ctl.get(2ULL, Space::Router, 0u, 1u) == ((2u << 24) | (1u << 20) | (6u << 14) | (3u << 8) | 5u));
+        assert(ctl.get(2ULL, Space::Router, 0u, 3u) == (1u << 31));
+        assert(ctl.get(2ULL, Space::Router, 0u, 4u) == ((version << 24) | 0x5AFFu));
+
+        // Nothing past CS4 is a USB4 register here.
+        const size_t before = ctl.writes.size();
+        assert(writeDownstreamUsb4PtoCv(ctl, dev) && pollDownstreamUsb4ConfigReady(ctl, dev) && dev.configReady);
+        assert(!readDownstreamDrom(ctl, dev, [](uint32_t) {}) && strcmp(dev.dromFailStep, "tbt3") == 0);
+        assert(ctl.writes.size() == before && ctl.get(2ULL, Space::Router, 0u, 5u) == 0x12345678u);
+        assert(strcmp(dev.vendorName, "Intel") == 0);
+
+        const uint16_t off = kTbPciHopId * 2u;
+        const auto credits = [&](uint8_t port) { return (ctl.get(2ULL, Space::Path, port, off) >> 17) & 0x7Fu; };
+        assert(enablePcieTunnelPaths(ctl, 4u, 0x10u, 2u, 16u, 0u, 86u, 4u, dev));
+        assert(credits(3u) == 16u && credits(6u) == 7u);
+        dev.bonded = true;
+        assert(enablePcieTunnelPaths(ctl, 4u, 0x10u, 2u, 16u, 0u, 86u, 4u, dev));
+        assert(credits(3u) == 32u && credits(6u) == 7u);
+    }
+    // Not even the answer names an adapter: still refused, but the words are kept for the log.
+    MockCtl ctl;
+    setupMockAsm2464(ctl);
+    ctl.ingress = 0u;
+    ctl.set(2ULL, Space::Router, 0u, 1u, 4u << 14);
+    DownstreamRouterInfo dev{};
+    assert(!enumerateDownstreamRouter(ctl, 2ULL, dev) && strcmp(dev.step, "bad-cs1") == 0);
+    assert(dev.rawCs[0] == ((0x2464u << 16) | 0x174Cu) && dev.rawCs[1] == (4u << 14) && dev.vendor == 0x174Cu);
+    // A USB4 router keeps the adapter it names.
+    MockCtl own;
+    setupMockAsm2464(own);
+    own.ingress = 2u;
+    assert(enumerateDownstreamRouter(own, 2ULL, dev) && dev.usb4() && dev.upLane0 == 1u && dev.upLane1 == 2u);
+    printf("[PASS] testThunderbolt3Router\n");
+}
+
 static void testPcieTunnelPaths()
 {
     MockCtl ctl;
@@ -384,6 +449,7 @@ static void testPcieTunnelHwTableAndNvmeMath()
 int main()
 {
     testDownstreamEnumBondDrom();
+    testThunderbolt3Router();
     testPcieTunnelPaths();
     testPcieTunnelHwTableAndNvmeMath();
     printf("ALL R3 HOST TESTS PASS\n");

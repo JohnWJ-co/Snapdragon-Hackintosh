@@ -103,6 +103,10 @@ struct DownstreamRouterInfo {
     char     deviceName[64] = {};
 
     const char *step = "idle";
+
+    // The upper three bits are the USB4 version. Thunderbolt 3 routers have values such as 0x02 and 0x10 here, and none of the
+    // registers from ROUTER_CS_5 on.
+    bool usb4() const { return (usb4Version >> 5) != 0u; }
 };
 
 inline void dsStrCopy(char *dst, size_t cap, const char *src)
@@ -186,8 +190,10 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
     if (route == 0ULL) return false;
 
     uint32_t cs[9] = {};
-    if (!ctl.readConfig(ConfigRead{route, 0u, 9u, 0u, 0u, Space::Router}, cs, timeoutUs))
+    uint8_t ingress = 0u;
+    if (!ctl.readConfig(ConfigRead{route, 0u, 9u, 0u, 0u, Space::Router}, cs, timeoutUs, &ingress))
         return false;
+    memcpy(out.rawCs, cs, sizeof(cs));
 
     const uint16_t vid = uint16_t(cs[0] & 0xFFFFu);
     const uint16_t did = uint16_t((cs[0] >> 16) & 0xFFFFu);
@@ -195,23 +201,23 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
         out.step = "bad-vid";
         return false;
     }
-    const uint8_t upAdp = uint8_t((cs[1] >> 8) & 0x3Fu);
+    out.vendor = vid;
+    out.device = did;
+    out.usb4Version = uint8_t((cs[4] >> 24) & 0xFFu);
+    // A Thunderbolt 3 router does not know its upstream adapter until somebody writes it there (tb_cfg_get_upstream_port).
+    const uint8_t ownUp = uint8_t((cs[1] >> 8) & 0x3Fu);
+    const uint8_t upAdp = (out.usb4() && ownUp != 0u) || ingress == 0u ? ownUp : ingress;
     const uint8_t maxAdp = uint8_t((cs[1] >> 14) & 0x3Fu);
     if (maxAdp == 0u || maxAdp >= 64u || upAdp == 0u || upAdp > maxAdp) {
         out.step = "bad-cs1";
         return false;
     }
 
-    // 先填充基础身份字段，保证即便后续 write-topo / read-topo 失败也能打印已读到的 CS0..8
-    memcpy(out.rawCs, cs, sizeof(cs));
-    out.vendor = vid;
-    out.device = did;
     out.revision = uint8_t((cs[1] >> 24) & 0xFFu);
     out.upstreamPort = upAdp;
     out.maxAdapter = maxAdp;
     out.depth = uint8_t((cs[1] >> 20) & 0x7u);
     out.cmUsb4Version = uint8_t((cs[4] >> 8) & 0xFFu);
-    out.usb4Version = uint8_t((cs[4] >> 24) & 0xFFu);
     // 与 discoverRoot() 及真 MacBook IOThunderboltSwitchUSB4 保持一致（cs[7] 为高 32 位，cs[8] 为低 32 位）
     out.uid = (uint64_t(cs[7]) << 32) | uint64_t(cs[8]);
 
@@ -222,10 +228,10 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
 
     out.step = "write-topo";
     uint32_t cfg[4] = {
-        (cs[1] & ~(0x7u << 20)) | (uint32_t(targetDepth & 7u) << 20),
+        (cs[1] & ~((0x7u << 20) | (0x3Fu << 8))) | (uint32_t(targetDepth & 7u) << 20) | (uint32_t(upAdp) << 8),
         uint32_t(route & 0xFFFFFFFFULL),
         uint32_t((route >> 32) & 0x00FFFFFFULL) | (1u << 31),
-        (out.usb4Version != 0u)
+        out.usb4()
             ? ((cs[4] & 0xFF000000u) | (0x10u << 8) | 0xFFu)
             : ((cs[4] & ~0xFFu) | 0xFFu)
     };
@@ -272,9 +278,6 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
             }
             if (p == out.upLane0) {
                 out.upLane0Cap = lcap;
-            } else if (out.upLane1 == 0u && (p == out.upLane0 + 1u || (out.upLane0 > 1u && p == out.upLane0 - 1u))) {
-                out.upLane1 = p;
-                out.upLane1Cap = lcap;
             }
         } else if (info.type == kAdpTypePcieUp && out.pcieUpPort == 0u) {
             out.pcieUpPort = p;
@@ -283,6 +286,15 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
         } else if (info.type == kAdpTypeUsb3Up && out.usb3UpPort == 0u) {
             out.usb3UpPort = p;
         }
+    }
+
+    // Lane 1 follows lane 0, a router with a second port has another pair before or after them.
+    const unsigned pair[] = {upAdp + 1u, upAdp - 1u};
+    for (unsigned p : pair) {
+        if (p == 0u || p > maxAdp || out.adapters[p].type != kAdpTypeLane) continue;
+        out.upLane1 = uint8_t(p);
+        out.upLane1Cap = out.adapters[p].laneCapOff;
+        break;
     }
 
     // 初始化当前速率/宽度（基于上游 Lane 0）
@@ -304,7 +316,7 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
 template <class Ctl>
 inline bool writeDownstreamUsb4PtoCv(Ctl &ctl, DownstreamRouterInfo &dev, uint32_t timeoutUs = 200000u)
 {
-    if (dev.usb4Version == 0u) { dev.configReady = true; return true; } // TBT3 无需 CS5 CV
+    if (!dev.usb4()) { dev.configReady = true; return true; } // TBT3 无需 CS5 CV
     uint32_t cs5 = dev.rawCs[5];
     (void)ctl.readConfig(ConfigRead{dev.route, 5u, 1u, 0u, 0u, Space::Router}, &cs5, timeoutUs);
     const uint32_t nextCs5 = (cs5 & ~(1u << 23)) | (1u << 24) | (1u << 31);
@@ -318,7 +330,7 @@ inline bool writeDownstreamUsb4PtoCv(Ctl &ctl, DownstreamRouterInfo &dev, uint32
 template <class Ctl>
 inline bool pollDownstreamUsb4ConfigReady(Ctl &ctl, DownstreamRouterInfo &dev, uint32_t timeoutUs = 100000u)
 {
-    if (dev.usb4Version == 0u) { dev.configReady = true; return true; }
+    if (!dev.usb4()) { dev.configReady = true; return true; }
     uint32_t cs6 = 0u;
     if (!ctl.readConfig(ConfigRead{dev.route, 6u, 1u, 0u, 0u, Space::Router}, &cs6, timeoutUs))
         return false;
@@ -469,6 +481,11 @@ inline bool readDownstreamDrom(Ctl &ctl, DownstreamRouterInfo &dev, DelayFn dela
     dev.dromFailStep = "none";
     dev.dromLastOp = 0u;
     dev.dromRawLen = 0u;
+    if (!dev.usb4()) { // no router operations, and other capabilities at their offsets
+        dev.dromFailStep = "tbt3";
+        fillFallbackRouterNames(dev);
+        return false;
+    }
     // 先读前 16 B（4 DW）获取声明长度
     if (!usb4RouterOpDromReadChunk(ctl, dev.route, 0u, 4u, buf, delayMs, timeoutUs, &dev.dromLastOp)) {
         dev.dromFailStep = "hdr-op";
@@ -544,8 +561,10 @@ inline bool enablePcieTunnelPaths(Ctl &ctl,
     const uint8_t hostLaneCr = computeSafePciePathCredits(hostLaneTotalBuf, hostLaneNfcBuf, laneDesired);
     const auto &devUpLane = dev.adapters[dev.upLane0];
     const auto &devPcie = dev.adapters[dev.pcieUpPort];
-    const uint8_t devLaneCr = computeSafePciePathCredits(devUpLane.totalBuffers, devUpLane.nfcBuffers, laneDesired);
-    const uint8_t devPcieCr = computeSafePciePathCredits(devPcie.totalBuffers, devPcie.nfcBuffers, 7u);
+    // Thunderbolt 3 routers have fixed credits (tb_pci_init_credits).
+    const uint8_t devLaneCr = dev.usb4() ? computeSafePciePathCredits(devUpLane.totalBuffers, devUpLane.nfcBuffers, laneDesired)
+                                         : uint8_t(laneDesired / 2u);
+    const uint8_t devPcieCr = dev.usb4() ? computeSafePciePathCredits(devPcie.totalBuffers, devPcie.nfcBuffers, 7u) : 7u;
 
     const uint16_t off = uint16_t(kTbPciHopId * 2u);
     uint32_t cs[2] = {};
