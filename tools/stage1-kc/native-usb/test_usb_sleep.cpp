@@ -438,37 +438,49 @@ int main()
     testWhichClocks();
     testStopAndStart();
 
+    // The guardian's pace: short only while a USB2 resume counts its 20 ms.
+    CHECK(guardianPassMs(false, true) == 5u && guardianPassMs(true, true) == 5u);
+    CHECK(guardianPassMs(true, false) == 50u);
+    CHECK(guardianPassMs(false, false) == 100u);
+
     // Boot: no sleep yet, the guardian acts as soon as the controller runs.
     Gate g;
-    CHECK(!g.allow(false, false));
-    CHECK(g.allow(false, true));
-    CHECK(g.allow(false, true));
+    CHECK(!g.allow(false, false, 5u));
+    CHECK(g.allow(false, true, 5u));
+    CHECK(g.allow(false, true, 100u));
 
-    // Going to sleep: quiet at once, while the controller still runs and after it has stopped.
-    CHECK(!g.allow(true, true));
-    for (unsigned i = 0; i < 5000; ++i) CHECK(!g.allow(true, false));
+    for (const uint32_t pass : { kResumePassMs, 20u, kConnectedPassMs, kEmptyPassMs }) {
+        // Going to sleep: quiet at once, while the controller still runs and after it has stopped.
+        CHECK(!g.allow(true, true, pass));
+        for (unsigned i = 0; i < 5000; ++i) CHECK(!g.allow(true, false, pass));
 
-    // Wake: the flag clears before the controller runs. The time it is still stopped does not use up the hold.
-    for (unsigned i = 0; i < 5000; ++i) CHECK(!g.allow(false, false));
-    unsigned held = 0;
-    while (!g.allow(false, true)) {
-        ++held;
-        CHECK(held <= kWakeHoldPasses);
+        // Wake: the flag clears before the controller runs. The time it is still stopped does not use up the hold.
+        for (unsigned i = 0; i < 5000; ++i) CHECK(!g.allow(false, false, pass));
+        unsigned held = 0;
+        while (!g.allow(false, true, pass)) {
+            held += pass;
+            CHECK(held <= kWakeHoldMs);
+        }
+        CHECK(held == kWakeHoldMs);
+        CHECK(g.allow(false, true, pass));
+
+        // Sleep again during the hold: it starts over.
+        CHECK(!g.allow(true, true, pass));
+        for (unsigned i = 0; i < kWakeHoldMs / pass / 2; ++i) CHECK(!g.allow(false, true, pass));
+        CHECK(!g.allow(true, false, pass));
+        for (unsigned i = 0; i < kWakeHoldMs / pass; ++i) CHECK(!g.allow(false, true, pass));
+        CHECK(g.allow(false, true, pass));
     }
-    CHECK(held == kWakeHoldPasses);
-    CHECK(held * kGuardianPassMs == 1000u);
-    CHECK(g.allow(false, true));
 
-    // Sleep again during the hold: it starts over.
-    CHECK(!g.allow(true, true));
-    for (unsigned i = 0; i < kWakeHoldPasses / 2; ++i) CHECK(!g.allow(false, true));
-    CHECK(!g.allow(true, false));
-    for (unsigned i = 0; i < kWakeHoldPasses; ++i) CHECK(!g.allow(false, true));
-    CHECK(g.allow(false, true));
+    // Passes of mixed length, one longer than what is left.
+    CHECK(!g.allow(true, true, 5u));
+    CHECK(!g.allow(false, true, 950u));
+    CHECK(!g.allow(false, true, 100u));
+    CHECK(g.allow(false, true, 100u));
 
     // A controller reset while awake adds no hold.
-    CHECK(!g.allow(false, false));
-    CHECK(g.allow(false, true));
+    CHECK(!g.allow(false, false, 5u));
+    CHECK(g.allow(false, true, 5u));
 
     CHECK(runEdge(0x05u, 0x04u) == -1);
     CHECK(runEdge(0x04u, 0x05u) == 1);

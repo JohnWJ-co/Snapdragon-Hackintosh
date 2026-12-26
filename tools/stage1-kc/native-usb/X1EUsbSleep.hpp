@@ -3,29 +3,36 @@
 //
 // Awake, the guardian returns a root port that reads U3 to U0 within one pass. Across system sleep that is wrong twice: xHCI
 // wants every enabled port in U3 before Run/Stop is cleared, and at wake AppleUSBHostPort resumes the ports itself. So it keeps
-// away from the start of system sleep until a controller has run again for kWakeHoldPasses, then takes over as a fallback.
+// away from the start of system sleep until a controller has run again for kWakeHoldMs, then takes over as a fallback.
 #pragma once
 
 #include <stdint.h>
 
 namespace X1EUsbSleep {
 
-static constexpr uint32_t kGuardianPassMs = 5u;
-static constexpr uint32_t kWakeHoldPasses = 1000u / kGuardianPassMs;
+static constexpr uint32_t kResumePassMs = 5u;      // a USB2 resume is under way: its 20 ms are counted in these
+static constexpr uint32_t kConnectedPassMs = 50u;
+static constexpr uint32_t kEmptyPassMs = 100u;
+static constexpr uint32_t kWakeHoldMs = 1000u;
+
+static constexpr uint32_t guardianPassMs(bool anyConnected, bool anyResuming)
+{
+    return anyResuming ? kResumePassMs : anyConnected ? kConnectedPassMs : kEmptyPassMs;
+}
 
 struct Gate {
     uint32_t hold = 0;
 
-    // Call once per guardian pass and controller. running is USBCMD.Run/Stop.
-    bool allow(bool systemSleeping, bool running)
+    // Call once per guardian pass and controller. running is USBCMD.Run/Stop, sinceLastMs the pause before this pass.
+    bool allow(bool systemSleeping, bool running, uint32_t sinceLastMs)
     {
         if (systemSleeping) {
-            hold = kWakeHoldPasses;
+            hold = kWakeHoldMs;
             return false;
         }
         if (!running) return false;   // the hold counts running time only
         if (hold) {
-            --hold;
+            hold -= hold < sinceLastMs ? hold : sinceLastMs;
             return false;
         }
         return true;
