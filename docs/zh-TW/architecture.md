@@ -75,6 +75,13 @@ GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU
 
 **已知限制**　傳輸前後 `en0` 可能中斷約一秒；AWDL 開啟期間，`en0` 的下載速度會下降。[設定](install.md#airdrop-slow) · [實測](benchmarks.md#dec25-airdrop)
 
+### 揚聲器
+
+四顆 WSA8845 功率放大器分布在兩條 SoundWire 匯流排上。放大器遇到時脈異常或電壓過低時會鎖存故障，此後音訊串流照常傳輸，但沒有聲音，要重設才能恢復。
+
+- **啟動**　DSP 確認收到首批音訊緩衝區後，驅動程式才開啟放大器，確保此時時脈已在運作。
+- **恢復**　播放期間，驅動程式每 2 秒檢查一次四顆放大器。連續兩次讀到故障，或者啟動失敗，就重設放大器並重新開始播放，最多三次。連續 30 秒沒有故障，或者開始下一次播放時，重新計數。`debug.x1e_audio_status` 中的 `paReset`、`paCheck`、`paLost` 分別是重設、檢查與中斷次數。
+
 ## 安全設計
 
 - 內建 NVMe 驅動程式只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 區間內、且位於 Apple APFS 或 iSC 分割區之內的寫入。區間外的寫入一律拒絕，找不到符合條件的分割區時整顆磁碟維持唯讀。

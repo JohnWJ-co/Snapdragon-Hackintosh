@@ -75,6 +75,13 @@ The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniX
 
 **Known limits.** `en0` may drop out for about a second around a transfer, and its download rate falls while AWDL is on. [Settings](install.md#airdrop-slow) · [Measurements](benchmarks.md#dec25-airdrop)
 
+### Speakers
+
+Four WSA8845 amplifiers on two SoundWire buses drive the speakers. An amplifier that has seen a bad clock or too low a voltage latches the fault and stays silent until it is reset, although the audio stream goes on.
+
+- **Starting.** The amplifiers are switched on only after the DSP has confirmed the first audio buffers, so that their clock is running.
+- **Recovery.** While playing, the driver checks all four every 2 s. Two bad readings in a row, or a failed start, make it reset the amplifiers and start playback again, up to three times. After 30 s without a fault, or with the next playback, the count starts over. `debug.x1e_audio_status` reports `paReset`, `paCheck` and `paLost`.
+
 ## Safety design
 
 - The internal NVMe driver accepts a write only if it falls inside `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` and inside an Apple APFS or iSC partition. Every other write is rejected, and if no qualifying partition is found the whole disk stays read-only.
