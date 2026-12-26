@@ -55,7 +55,7 @@ GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/Nativ
 
 ### USB4、雷电网桥和 DisplayPort 共用端口
 
-**驱动设计**　USB4 默认关闭（`X1E_USB4=0`）。Type-C 控制器分别报告各端口协商出的模式。`X1EUsb4` 只接管正在使用 USB4 的端口，并保存 PHY 和侧带引脚配置。换接 DP Alt Mode 显示器时，驱动关闭 USB4、还原配置、释放端口。关闭 PHY 前先按住 MISC 复位，使控制器能再次启动。
+**驱动设计**　USB4 默认关闭（`X1E_USB4=0`）。Type-C 控制器分别报告各端口协商出的模式。`X1EUsb4` 只接管正在使用 USB4 的端口，并保存 PHY 和侧带引脚配置。端口换接 DP Alt Mode 显示器或 USB3 设备，或者空置 3 秒后，驱动关闭 USB4、还原配置、释放端口。关闭 PHY 前先按住 MISC 复位，使控制器能再次启动。
 
 - **外接显示器**　`X1ETypecDp.h` 读取显示器 EDID，在链路带宽范围内选择时序，逐段训练 DisplayPort 链路。左下口用过显示器后，如果首次 USB4 Gen3 协商停在 `CLd`，驱动会确认端口空闲、线缆和时钟有效，再复位一次 PS8830 信号重定时器。左上和右侧沿用常规协商。
 - **存储**　对实测的 ASM246x 硬盘盒，`X1EUsb4UsbHold` 在 Type-C 协商期间暂时占用 USB 存储接口。USB4 驱动枚举下游路由器，建立 PCIe 隧道，通过 `X1EUsb4NvmeBlock` 注册外置 SSD。若断链引发 Wi-Fi 固件恢复，独立的 Wi-Fi 组件会保护 DMA 分配元数据并延后 AWDL 操作。
