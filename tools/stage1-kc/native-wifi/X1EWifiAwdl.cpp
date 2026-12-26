@@ -503,12 +503,20 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
     bool logCtrlSet = false;
 
     IOLockLock(gAwdlLock);
+    // awdl0 may have a new address (X1EEthernet::setHardwareAddress, which cannot take this lock: requests hold it around calls
+    // into the interface). wifip2pd changes it right before it turns AWDL off, so the next enable uses it.
+    uint8_t ethMac[6];
+    const bool newMac = gAwdlEthAttached && gAwdlEthOps.mac(ethMac) && memcmp(gAwdlState->mac, ethMac, 6) != 0;
+    if (newMac)
+        memcpy(gAwdlState->mac, ethMac, 6);
     rc = sheng_awdl_handle_ioctl(gAwdlState, &kAwdlOps, &kAwdlErrnos,
                                  isSet ? 1 : 0, rq->req_type, &reqVal, &outLen, buf, cap);
     if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
         gAwdlCtrlLogCount++;
         logCtrlSet = true;
     }
+    if (newMac && gAwdlState->sync_enabled)
+        (void)opsConfigure(nullptr, 1, 1u, gAwdlState->mac);
     IOLockUnlock(gAwdlLock);
     if (isSet && rq->req_type == SHENG_A80211_AWDL_PEER_PRESENCE)
         drainAwdlNodes();
