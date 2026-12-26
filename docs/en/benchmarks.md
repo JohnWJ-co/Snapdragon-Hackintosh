@@ -26,6 +26,25 @@ The [branch retest](npu.md#retest) used three alternating pairs on one bundle. M
 
 In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
 
+<a id="dec26"></a>
+
+### December 26: speakers, USB-C ports and Thunderbolt 3
+
+Yoga Slim 7x 83ED, macOS 27.3 (26C60), `X1E_USB4=1`. All values are measured.
+
+**Speakers on battery.** The two undervoltage settings were compared on one kernel with a silent audio file, while all 12 CPU cores were kept busy.
+
+| Undervoltage setting | Successful starts under full load | Shut-offs during playback with load pulses, two runs |
+| --- | ---: | ---: |
+| `0x77`, previous | 0 of 4 | 4 and 4 |
+| `0x33`, current | 4 of 4 | 0 and 0 |
+
+The lowest voltage read from the amplifiers was about 6.2 V. On AC power neither setting failed. The final driver then ran on battery from 40% to 37% with two lid-close sleeps of 158 s and 655 s. It had no failed start in 3 playbacks and no shut-off in 179 checks. A build without the supply settings had 6 shut-offs in about 5 minutes of playback. Full load below 20% charge has not been tested.
+
+**USB-C ports.** The network adapter of a dock ran at 5 Gb/s in 11 of 11 plugs, see [USB 3 on the USB-C ports](usb3-orientation.md). A USB-C monitor showed 3840×2160 at 60 Hz on all three ports in both orientations. A direct cable to a MacBook linked at 40 Gb/s on all three ports in both orientations, with 15.5 Gb/s sent and 11.7 Gb/s received over one TCP stream.
+
+**Thunderbolt 3.** An NVMe enclosure with a JHL7440 controller did not connect before. It now appeared in 3 of 3 plugs on the right port, with the drive at PCIe Gen3 x2. It linked at 40 Gb/s in one orientation and at 20 Gb/s in the other, cause unknown. Reads at 20 Gb/s reached 716–1082 MB/s with one thread and 824 MB/s in total with four. Writes were not tested. After a lid-close deep sleep the enclosure was back 8 s after wake.
+
 <a id="dec25-airdrop"></a>
 
 ### December 25: AirDrop transfers
