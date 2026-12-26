@@ -82,6 +82,7 @@ Four WSA8845 amplifiers on two SoundWire buses drive the speakers. An amplifier 
 - **Starting.** The amplifiers are switched on only after the DSP has confirmed the first audio buffers, so that their clock is running.
 - **Recovery.** While playing, the driver checks all four every 2 s. Two bad readings in a row, or a failed start, make it reset the amplifiers and start playback again, up to three times. After 30 s without a fault, or with the next playback, the count starts over. `debug.x1e_audio_status` reports `paReset`, `paCheck` and `paLost`.
 - **Supply.** The undervoltage, current and boost thresholds depend on the number of battery cells that the amplifier reports. The driver reads it at start and writes the matching values. Volume and overcurrent protection are unchanged.
+- **Undervoltage threshold.** On the 83ED the amplifiers report three cells, but the battery has two in series. The usual threshold then works out at about 6.9 V, and the battery drops below that under CPU load. The driver uses a lower setting, about 5.4 V. Both voltages are calculated from the measured step size. [Measurements](benchmarks.md#dec26)
 
 ## Safety design
 

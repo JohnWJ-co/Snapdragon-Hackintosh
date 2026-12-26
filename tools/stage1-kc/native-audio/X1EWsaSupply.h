@@ -26,11 +26,21 @@ constexpr uint8_t wsaSupply(uint8_t status, uint8_t known)
 
 // Every supply.
 static constexpr WsaField kWsaCommon[] = {
-    { 0x3005u, 0xFFu, 0x77u }, // UVLO_PROG
     { 0x3006u, 0xFFu, 0x40u }, // UVLO_PROG1
     { 0x3433u, 0xFFu, 0xC0u }, // PA_FSM_TIMER0
     { 0x3460u, 0xFFu, 0x1Du }, // UVLO_DEGLITCH_CTL
 };
+
+// UVLO_PROG: the high nibble is the supply below which the PA does not start,
+// the low nibble the one that shuts it off while playing. The chip scales both
+// with the supply it reports. Measured on the 83ED: it reports 3S, where a step
+// is about 0.35 V, yet runs from two cells that dip to about 6.2 V when the CPU
+// is busy. The usual 0x77 then means about 6.9 V and every dip silences the
+// speakers. 0x33, the vendor's other value, is about 5.4 V.
+constexpr uint8_t wsaUvloProg(uint8_t supply)
+{
+    return supply == kWsaSupply3S ? 0x33u : 0x77u;
+}
 
 // More than one cell.
 static constexpr WsaField kWsaMultiCell[] = {
@@ -78,6 +88,7 @@ bool wsaApplySupply(uint8_t supply, Write write)
 {
     if (!supply)
         return true;
+    if (!write((uint16_t)0x3005u, (uint8_t)0xFFu, wsaUvloProg(supply))) return false;
     for (const WsaField &f : kWsaCommon)
         if (!write(f.reg, f.mask, f.val)) return false;
     if (supply == kWsaSupply1S)
