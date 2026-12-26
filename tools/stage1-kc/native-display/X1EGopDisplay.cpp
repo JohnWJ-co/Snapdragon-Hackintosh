@@ -4811,6 +4811,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 hidFn();
             if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
                 gpuFn();
+            if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
+                wifiFn();
         }
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
@@ -4843,6 +4845,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 gpuFn();
             if (auto hidFn = __atomic_load_n(&shared->hidPostWakeFn, __ATOMIC_ACQUIRE))
                 hidFn();
+            if (auto wifiFn = __atomic_load_n(&shared->wifiPostWakeFn, __ATOMIC_ACQUIRE))
+                wifiFn();
             __atomic_store_n(&shared->systemSleeping, 0u, __ATOMIC_RELEASE);
         }
         if (gov >= 1 && gX1ECpuGovCall) {

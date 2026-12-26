@@ -47,6 +47,8 @@ extern "C" {
 #include <libkern/c++/OSString.h>
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
+#include "X1EWifiSleepMask.h"
+#include "../native-display/X1EPlatformShared.h"
 
 // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
 extern "C" {
@@ -582,6 +584,46 @@ volatile uint32_t gMsiIrqBits = 0;
 volatile uint32_t gMsiIrqEmpty = 0;
 uint32_t gMsiReadback = 0;
 uint64_t gMsiRouter = 0;
+x1e_wifi_sleep::State gWifiSleepState;
+
+uint32_t wifiDbiR32(void *, uint32_t off) { return gDbi.r32(off); }
+void wifiDbiW32(void *, uint32_t off, uint32_t val) { gDbi.w32(off, val); }
+void wifiDbiBarrier() { __asm__ volatile("dsb sy" ::: "memory"); }
+const x1e_wifi_sleep::RegOps kWifiSleepOps = { nullptr, wifiDbiR32, wifiDbiW32, wifiDbiBarrier };
+
+void wifiPreSleep()
+{
+    if (!gDbi.va)
+        return;
+    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
+    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
+    const uint32_t drained = x1e_wifi_sleep::enterSleep(&gWifiSleepState, &kWifiSleepOps,
+                                                        attached, fallback, &gMsiPending);
+    const uint32_t cyc = __atomic_load_n(&gWifiSleepState.sleepCycles, __ATOMIC_RELAXED);
+    if (cyc <= 8u || (cyc & 63u) == 0u) {
+        xlog("sleep mask enter #%u: attached=%u fallback=%u mask=%#x->%#x drained=%#x\n",
+             cyc, attached ? 1u : 0u, fallback ? 1u : 0u, gWifiSleepState.savedMask,
+             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), drained);
+    }
+}
+
+void wifiPostWake()
+{
+    if (!gDbi.va)
+        return;
+    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
+    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
+    const uint32_t latched = x1e_wifi_sleep::exitSleep(&gWifiSleepState, &kWifiSleepOps,
+                                                       attached, fallback, &gMsiPending);
+    const uint32_t cyc = __atomic_load_n(&gWifiSleepState.wakeCycles, __ATOMIC_RELAXED);
+    if (cyc <= 8u || (cyc & 63u) == 0u) {
+        xlog("sleep mask exit #%u: attached=%u fallback=%u mask=%#x latched=%#x pending=%#x\n",
+             cyc, attached ? 1u : 0u, fallback ? 1u : 0u,
+             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), latched,
+             __atomic_load_n(&gMsiPending, __ATOMIC_RELAXED));
+    }
+    wifiWake();
+}
 
 void msiIrq(void *)
 {
@@ -592,7 +634,7 @@ void msiIrq(void *)
         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
-    } else {
+    } else if (!__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE)) {
         const uint32_t empty = gMsiIrqEmpty + 1u;
         gMsiIrqEmpty = empty;
         if (empty > 100000u) {
@@ -620,6 +662,10 @@ void msiAttach()
     const IOReturn rc = armcpu_spi_attach(32u + kWifiMsiSpi, false, msiIrq, nullptr, &gMsiReadback, &gMsiRouter);
     if (rc == kIOReturnSuccess) {
         __atomic_store_n(&gMsiAttached, true, __ATOMIC_RELEASE);
+        if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
+            __atomic_store_n(&shared->wifiPreSleepFn, wifiPreSleep, __ATOMIC_RELEASE);
+            __atomic_store_n(&shared->wifiPostWakeFn, wifiPostWake, __ATOMIC_RELEASE);
+        }
         nw_wifi_irq_mode(1);
         xlog("MSI IRQ attached: SPI %u (INTID %u) rb=%#x router=%#llx\n",
              kWifiMsiSpi, 32u + kWifiMsiSpi, gMsiReadback, static_cast<unsigned long long>(gMsiRouter));

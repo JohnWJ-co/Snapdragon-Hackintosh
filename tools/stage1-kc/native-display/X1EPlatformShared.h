@@ -52,6 +52,10 @@ struct X1EPlatformShared {
     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
     volatile uint32_t cdspActiveCount;
     IOLock *rpmhLock;
+
+    // Sleep IRQ quiescing for PCIe4 Wi-Fi MSI (INTID 173 / SPI 141)
+    void (*volatile wifiPreSleepFn)(void);
+    void (*volatile wifiPostWakeFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
