@@ -2550,6 +2550,7 @@ struct Dp0State {
 
 /* 0 = HBR2 only (default), 1 = HBR3 and 6 bpc for modes HBR2 cannot carry, 2 = the same with a shorter vertical blank */
 static int gDpFastMode = 0;
+void parkUsb3(uint32_t port);   /* before the PHY leaves USB3; Dp0State.lock held */
 bool raiseDisplayRails();       /* MMCX/MXC to the top corner over RPMh; never lowered again, as for the video engine */
 
 static Dp0State *gDp0State = nullptr;
@@ -3110,6 +3111,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     MmioOps pio{&pc, kernRd32, kernWr32, kernDelayUs};
     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
     const bool comboUsb3   = (p0.pinAssign == 4u || p0.pinAssign == 6u);
+    if (!comboUsb3) parkUsb3(st->portIndex);
     if (desktopPort(p0)) savePortRouting(pio, st->route);
     (void)qmpComInitDp(pio, orient, comboUsb3);
     IODelay(50u);

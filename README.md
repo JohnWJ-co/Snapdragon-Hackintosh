@@ -58,7 +58,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | Built-in 2944×1840 OLED | ✅ | 60 / 90 Hz, 9 HiDPI scales, auto-brightness, True Tone, [On-demand Dynamic Island](docs/en/install.md#dynamic-island) (optional), [lower menu bar with the island](docs/en/install.md#compact-menubar) (optional) |
 | NVMe SSD / APFS | ✅ | Boots from the internal SSD, APFS read/write, LBA write whitelist |
 | Keyboard / trackpad / touchscreen | ✅ | Native multi-finger gestures; touchscreen mapped to the built-in display |
-| USB (xHCI) | ✅ | USB 2/3 peripherals |
+| USB (xHCI) | ✅ | USB 2/3 peripherals. A USB-C dock ran at 5 Gb/s on all three ports in both plug orientations. [Details](docs/en/usb3-orientation.md) |
 | Wi-Fi (WCN7850) | ✅ | WPA2 / WPA3, menu-bar network picker, auto-join at boot |
 | Bluetooth | ✅ | Headphones, mice and other peripherals |
 | AirDrop | ✅ | Fast two-way transfers with Macs |
