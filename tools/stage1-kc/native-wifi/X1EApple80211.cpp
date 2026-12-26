@@ -41,6 +41,7 @@ extern "C" {
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
 #include "WifiScanCacheNotify.h"
+#include "X1EApple80211Power.h"
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
 
@@ -972,8 +973,29 @@ int apple80211(bool set, apple80211req &rq)
             if (copy_in(rq, in, sizeof in))
                 return EFAULT;
             const bool on = in[2] != 0;
+            nw_wifi_status raw;
+            nw_wifi_status_get(&raw);
+            const x1e_a80211_power_action action =
+                x1e_a80211_classify_power_set(on, gPower, raw.state == NW_STA_OFF);
+            if (action == X1E_POWER_NOOP_ALREADY_ON) {
+                log("a80211: power set 1 (already on, state=%u; skipped nw_wifi_power)\n", raw.state);
+                if (raw.state < NW_STA_AUTH)
+                    gLinkSuppressed = false;
+                x1e_wifi_awdl_radio_power(1);
+                x1e_wifi_wake();
+                post_event(kEvPowerChanged, nullptr, 0);
+                return 0;
+            }
+            if (action == X1E_POWER_NOOP_ALREADY_OFF) {
+                log("a80211: power set 0 (already off; skipped nw_wifi_power)\n");
+                gLinkSuppressed = true;
+                cancel_scan_cache_updated();
+                x1e_wifi_awdl_radio_power(0);
+                post_event(kEvPowerChanged, nullptr, 0);
+                return 0;
+            }
             log("a80211: power set %u\n", on);
-            if (!on) {
+            if (action == X1E_POWER_TURN_OFF) {
                 // 4.33 log: airportd itself switches the radio off and on 2 ms after its ignored leave (128.310 s); that
                 // used to end the board's join for good (and the SSH link). Off only pauses it: power on resumes it,
                 // until the menu joins a network (gUserActed).
