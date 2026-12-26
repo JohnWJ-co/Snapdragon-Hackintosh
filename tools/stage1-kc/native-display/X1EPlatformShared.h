@@ -67,9 +67,8 @@ struct X1EPlatformShared {
     // Campaign B: USB DWC3 睡眠门控回调（尾部追加，保持既有偏移兼容）
     void (*volatile usbPreSleepFn)(void);
     void (*volatile usbPostWakeFn)(void);
-    // Filled in by usbPreSleepFn, read before the USB power domains are cut (x1e_board_pwr::gdscSkipMask):
-    // bit 31 = the USB driver has stopped touching its registers, bit n = Type-C port n has to stay powered.
-    volatile uint32_t usbPowerGate;
+    // Set by the display driver before usbPreSleepFn: a Type-C port drives a display through its combo PHY, so the USB clocks stay on.
+    volatile uint32_t usbPhyDrivesDisplay;
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

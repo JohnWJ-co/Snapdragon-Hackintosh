@@ -5203,7 +5203,14 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dispcc_sleep_mode,
 
 static bool gX1EUsb4Enabled = false; // boot-arg x1e-usb4
 
-static void x1eBoardGdscEnterSleep(uint32_t usbGate)
+// A Type-C port drives a display: its combo PHY and the display clocks stay on.
+static bool x1eDpInUse()
+{
+    const auto *dp = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
+    return dp && (dp->pipeActive || dp->route.saved || dp->retimerSaved);
+}
+
+static void x1eBoardGdscEnterSleep(bool dpInUse)
 {
     memset(&gX1EBoardGdscLast, 0, sizeof(gX1EBoardGdscLast));
     gX1ECxsdSnap.valid = false;
@@ -5217,9 +5224,7 @@ static void x1eBoardGdscEnterSleep(uint32_t usbGate)
     if (!map) return;
     void *base = reinterpret_cast<void *>(map->getVirtualAddress());
     x1e_board_pwr::MmioBus gcc = { base, x1eGccRd32, x1eGccWr32, x1eGccDelayUs };
-    const auto *dp = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
-    const bool dpInUse = dp && (dp->pipeActive || dp->route.saved || dp->retimerSaved);
-    const uint32_t skip = x1e_board_pwr::gdscSkipMask(usbGate, gX1EUsb4Enabled, dpInUse);
+    const uint32_t skip = x1e_board_pwr::gdscSkipMask(gX1EUsb4Enabled);
     x1e_board_pwr::gdscEnterSleep(gcc, mode, skip, gX1EBoardGdscLast);
     if (!dpInUse)
         x1eDispccEnterSleep();
@@ -5255,9 +5260,12 @@ static void x1ePlatformSleepAction(bool sleep)
 {
     X1EPlatformShared *shared = x1ePlatformShared();
     if (sleep) {
-        if (auto usbFn = shared ? __atomic_load_n(&shared->usbPreSleepFn, __ATOMIC_ACQUIRE) : nullptr)
+        const bool dpInUse = x1eDpInUse();
+        if (auto usbFn = shared ? __atomic_load_n(&shared->usbPreSleepFn, __ATOMIC_ACQUIRE) : nullptr) {
+            __atomic_store_n(&shared->usbPhyDrivesDisplay, dpInUse, __ATOMIC_RELEASE);
             usbFn();
-        x1eBoardGdscEnterSleep(shared ? __atomic_load_n(&shared->usbPowerGate, __ATOMIC_ACQUIRE) : 0u);
+        }
+        x1eBoardGdscEnterSleep(dpInUse);
     } else {
         x1eBoardGdscExitSleep();
         if (auto usbFn = shared ? __atomic_load_n(&shared->usbPostWakeFn, __ATOMIC_ACQUIRE) : nullptr)
@@ -5270,7 +5278,7 @@ static int x1eBoardGdscModeSysctl(struct sysctl_oid *oidp, void *, int, struct s
     int val = static_cast<int>(__atomic_load_n(&gX1EBoardGdscMode, __ATOMIC_ACQUIRE));
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
-    if (val < 0 || val > 3) return EINVAL;
+    if (val < 0 || val > 2) return EINVAL;
     __atomic_store_n(&gX1EBoardGdscMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
     IOLog("[x1e-gdsc] debug.x1e_board_gdsc_mode -> %d\n", val);
     return 0;
@@ -5278,7 +5286,7 @@ static int x1eBoardGdscModeSysctl(struct sysctl_oid *oidp, void *, int, struct s
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_board_gdsc_mode,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eBoardGdscModeSysctl, "I",
-                  "X1E Campaign B1: GCC GDSC sleep gate (0=off, 1=UFS+USB4, 2=+Tunnel, 3=+USB_RET)");
+                  "X1E Campaign B1: GCC GDSC sleep gate (0=off, 1=UFS+USB4, 2=+Tunnel)");
 
 static int x1eBoardGdscStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {

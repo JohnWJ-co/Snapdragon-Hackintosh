@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
 // X1EBoardPower.h — Lenovo Yoga Slim 7x (Qualcomm X1E80100 / Hamoa) 战役 B 板级降耗核心模型：
-//   1. GCC (0x00100000) 18 个精确 GDSC 偏移（100% 源自 Linux 主线 drivers/clk/qcom/gcc-x1e80100.c）
+//   1. GCC (0x00100000) 8 个精确 GDSC 偏移（100% 源自 Linux 主线 drivers/clk/qcom/gcc-x1e80100.c）
 //      分级安全门控：
 //        Tier 1 (mode>=1): 未用外设 (UFS PHY/MEM；x1e-usb4 关闭时含 USB4 0/1/2) — PWRSTS_OFF_ON
 //        Tier 2 (mode>=2): x1e-usb4 关闭时的 USB4 PCIe Tunnel 0/1/2 (VOTABLE)
-//        Tier 3 (mode>=3): 睡眠期 USB 控制器/PHY 保持态 (PWRSTS_RET_ON, 醒后逆序恢复)
+//      USB 的 9 个域在主线里都是 PWRSTS_RET_ON，软件不断电；睡眠时只关它们的时钟，见 native-usb/X1EUsbClocks.hpp。
 //      gdscSkipMask() 给出仍在使用、不得断电的域。
 //   2. DWC3 USB3 (0x0A000000/0x0A600000/0x0A800000) 睡眠期时钟门控与 U2/U3 SUSPHY 恢复状态机
 //   3. PCIe Base Spec 标准 Capability / Extended Capability 遍历器与 ASPM L1 / L1SS 严格有序切换模型
@@ -38,7 +38,7 @@ struct MmioBus {
 // ============================================================================
 
 static constexpr uint64_t kGccPhysBase = 0x00100000ULL;
-static constexpr uint32_t kGccPhysSize = 0x000C0000u; // 覆盖最大 GDSC 偏移 0xA3028
+static constexpr uint32_t kGccPhysSize = 0x000C0000u; // 覆盖最大 GDSC 与 USB 时钟偏移
 
 // GDSCR / CFG_GDSCR 位域 (Qualcomm gdsc.c)
 static constexpr uint32_t kGdscrSwCollapse      = (1u << 0);
@@ -51,11 +51,10 @@ static constexpr uint32_t kCfgGdscrPwrUpDone    = (1u << 16);
 enum GdscTier : uint8_t {
     kTierUnusedOff   = 1u, // UFS + USB4 0/1/2 (本机完全无驱动使用，PWRSTS_OFF_ON)
     kTierTunnelOff   = 2u, // USB4 PCIe Tunnel 0/1/2 (VOTABLE，未使用)
-    kTierUsbSleepRet = 3u, // USB 控制器与 PHY（PWRSTS_RET_ON，仅睡眠期挂起并醒后逆序恢复）
 };
 
-// Who may still need a domain. kPort0..kPort2 = the controller or PHY behind Type-C port 0..2.
-enum GdscUser : uint8_t { kPort0 = 0u, kPort1 = 1u, kPort2 = 2u, kUserNone, kUserUsb4 };
+// Who may still need a domain.
+enum GdscUser : uint8_t { kUserNone, kUserUsb4 };
 
 struct GdscDesc {
     const char *name;
@@ -78,39 +77,18 @@ static constexpr GdscDesc kX1EGdscs[] = {
     { "pcie0_tun",    0xA0004u, kTierTunnelOff,   true, true, kUserUsb4 },
     { "pcie1_tun",    0x2C004u, kTierTunnelOff,   true, true, kUserUsb4 },
     { "pcie2_tun",    0x13004u, kTierTunnelOff,   true, true, kUserUsb4 },
-    // Tier 3: 睡眠期 USB 保持态 (必须醒后逆序拉起，保留 QMP PHY 上下文)
-    { "usb20_prim",   0x29004u, kTierUsbSleepRet, true, true, kUserNone },
-    { "usb30_mp",     0x17004u, kTierUsbSleepRet, true, true, kUserNone },
-    { "usb30_prim",   0x39004u, kTierUsbSleepRet, true, true, kPort0 },
-    { "usb30_sec",    0xA1004u, kTierUsbSleepRet, true, true, kPort1 },
-    { "usb30_tert",   0xA2004u, kTierUsbSleepRet, true, true, kPort2 },
-    { "usb_mp_ss0",   0x1900Cu, kTierUsbSleepRet, true, true, kUserNone },
-    { "usb_mp_ss1",   0x5400Cu, kTierUsbSleepRet, true, true, kUserNone },
-    { "usb_0_phy",    0x50024u, kTierUsbSleepRet, true, true, kPort0 },
-    { "usb_1_phy",    0x2A024u, kTierUsbSleepRet, true, true, kPort1 },
-    { "usb_2_phy",    0xA3024u, kTierUsbSleepRet, true, true, kPort2 },
 };
 
 static constexpr uint32_t kX1EGdscCount =
     static_cast<uint32_t>(sizeof(kX1EGdscs) / sizeof(kX1EGdscs[0]));
 
-static constexpr uint32_t kUsbGateShut = 1u << 31; // X1EPlatformShared::usbPowerGate
-
-// The domains that must stay as they are during this sleep, as a mask over kX1EGdscs.
-//   usbGate    X1EPlatformShared::usbPowerGate: without kUsbGateShut no USB domain may be cut at all
-//   usb4InUse  the USB4 driver owns the USB4 routers and tunnels
-//   dpInUse    a Type-C port drives a display through its combo PHY
-static inline uint32_t gdscSkipMask(uint32_t usbGate, bool usb4InUse, bool dpInUse)
+// The domains that must stay as they are during this sleep, as a mask over kX1EGdscs: with USB4 in use, its routers and tunnels.
+static inline uint32_t gdscSkipMask(bool usb4InUse)
 {
     uint32_t skip = 0u;
-    for (uint32_t i = 0u; i < kX1EGdscCount; ++i) {
-        const GdscDesc &d = kX1EGdscs[i];
-        bool keep = d.user == kUserUsb4 && usb4InUse;
-        if (d.tier == kTierUsbSleepRet)
-            keep = !(usbGate & kUsbGateShut) || dpInUse || (d.user <= kPort2 && ((usbGate >> d.user) & 1u));
-        if (keep)
+    for (uint32_t i = 0u; i < kX1EGdscCount; ++i)
+        if (usb4InUse && kX1EGdscs[i].user == kUserUsb4)
             skip |= 1u << i;
-    }
     return skip;
 }
 
@@ -151,7 +129,7 @@ static inline uint32_t gdscProbeActiveMask(const MmioBus &gcc)
     return mask;
 }
 
-// 按灰度级别 maxTier (0=仅探测, 1=Tier1, 2=Tier1+2, 3=Tier1+2+3) 门控 GDSC，skipMask 中的域保持原样
+// 按灰度级别 maxTier (0=仅探测, 1=Tier1, 2=Tier1+2) 门控 GDSC，skipMask 中的域保持原样
 static inline void gdscEnterSleep(const MmioBus &gcc, uint32_t maxTier, uint32_t skipMask, GdscSleepState &st)
 {
     memset(&st, 0, sizeof(st));

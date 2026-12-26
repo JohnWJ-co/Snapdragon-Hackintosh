@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host-side ASan + UBSan white-box unit tests for X1E80100 deep sleep board power
-// gating (GCC 18-GDSC, DWC3 USB sleep gate, PCIe ASPM L1/L1SS, eDP D3 + Link Retrain)
+// gating (GCC GDSCs, DWC3 USB sleep gate, PCIe ASPM L1/L1SS, eDP D3 + Link Retrain)
 // and optional XNU sleep helpers (PDC v3.0 RTL fix, QTMR slicing, 19.2->24 MHz clock).
 //
 // Build (standalone driver tests):
@@ -82,27 +82,23 @@ static void test_gcc_gdsc()
     assert((st.alreadyOffMask & (1u << 1)) != 0u);
     assert((st.activeMaskBefore & (1u << 0)) != 0u);
 
-    x1e_board_pwr::gdscEnterSleep(bus, 3u, 0u, st);
-    assert((st.collapsedMask & (1u << 0)) != 0u);
-    assert((st.collapsedMask & (1u << 1)) == 0u);
-    assert((st.collapsedMask & (1u << 5)) == 0u);
-    assert((st.collapsedMask & (1u << 6)) != 0u);
-    assert((st.collapsedMask & (1u << 10)) != 0u);
+    x1e_board_pwr::gdscEnterSleep(bus, 2u, 0u, st);
+    assert(st.collapsedMask == 0xddu); // not 1 (off before) and not 5 (hardware controlled)
     assert(st.timeoutMask == 0u);
 
     // Retention is requested by a write of its own, before the one that cuts the power.
-    const uint32_t prim = x1e_board_pwr::kX1EGdscs[10].gdscrOff;
-    assert(m.wrLog.size() == 1u + 15u * 2u);
+    const uint32_t tun = x1e_board_pwr::kX1EGdscs[7].gdscrOff;
+    assert(m.wrLog.size() == 1u + 5u * 2u);
     assert(m.wrLog[0] == x1e_board_pwr::kX1EGdscs[0].gdscrOff && m.wrLog[1] != m.wrLog[0]);
-    assert((m.regs[prim / 4u] & x1e_board_pwr::kGdscrRetainFf) != 0u);
+    assert((m.regs[tun / 4u] & x1e_board_pwr::kGdscrRetainFf) != 0u);
     assert((m.regs[x1e_board_pwr::kX1EGdscs[0].gdscrOff / 4u] & x1e_board_pwr::kGdscrRetainFf) == 0u);
 
     m.wrLog.clear();
     x1e_board_pwr::gdscExitSleep(bus, st);
     assert(st.restoredMask == (st.collapsedMask & ~3u));
     assert((st.restoredMask & (1u << 6)) != 0u); // a USB4 tunnel comes back as well
-    assert(m.wrLog.size() == 15u * 2u && !m.lostContents);
-    assert(m.wrLog.front() == x1e_board_pwr::kX1EGdscs[17].gdscrOff);
+    assert(m.wrLog.size() == 5u * 2u && !m.lostContents);
+    assert(m.wrLog.front() == x1e_board_pwr::kX1EGdscs[7].gdscrOff);
     assert(m.wrLog.back() == x1e_board_pwr::kX1EGdscs[2].gdscrOff);
     for (uint32_t i = 2u; i < x1e_board_pwr::kX1EGdscCount; ++i) {
         const uint32_t before = x1e_board_pwr::kGdscrPwrOn | (i == 5u ? x1e_board_pwr::kGdscrHwControl : 0u);
@@ -112,7 +108,7 @@ static void test_gcc_gdsc()
 }
 
 // Collapses everything `skip` allows and returns the names of the domains that lost power.
-static std::vector<const char *> cutWith(uint32_t skip)
+static std::vector<const char *> cutWith(uint32_t skip, uint32_t tier = 2u)
 {
     static MockGcc m;
     m = MockGcc{};
@@ -122,7 +118,7 @@ static std::vector<const char *> cutWith(uint32_t skip)
     }
     x1e_board_pwr::MmioBus bus = { &m, mockGccRd, mockGccWr, noopDelay };
     x1e_board_pwr::GdscSleepState st{};
-    x1e_board_pwr::gdscEnterSleep(bus, 3u, skip, st);
+    x1e_board_pwr::gdscEnterSleep(bus, tier, skip, st);
     std::vector<const char *> cut;
     for (const auto &d : x1e_board_pwr::kX1EGdscs)
         if (!(m.regs[d.gdscrOff / 4u] & x1e_board_pwr::kGdscrPwrOn)) cut.push_back(d.name);
@@ -132,33 +128,18 @@ static std::vector<const char *> cutWith(uint32_t skip)
 static void test_gdsc_skip()
 {
     using x1e_board_pwr::gdscSkipMask;
-    using x1e_board_pwr::kUsbGateShut;
     auto has = [](const std::vector<const char *> &v, const char *n) {
         for (const char *e : v) if (!strcmp(e, n)) return true;
         return false;
     };
-    // The USB driver did not hand its controllers over: no USB domain may go, whatever the port bits say.
-    for (uint32_t gate : {0u, 1u, 7u}) {
-        const auto cut = cutWith(gdscSkipMask(gate, false, false));
-        assert(cut.size() == 8u);
-        for (const char *n : cut) assert(!strstr(n, "usb30") && !strstr(n, "usb20") && !strstr(n, "usb_"));
-        assert(has(cut, "usb4_0") && has(cut, "pcie2_tun") && has(cut, "ufs_phy"));
-    }
-    assert(cutWith(gdscSkipMask(kUsbGateShut, false, false)).size() == x1e_board_pwr::kX1EGdscCount);
-    // Each port keeps its own controller and PHY and nothing else.
-    const char *owned[3][2] = {{"usb30_prim", "usb_0_phy"}, {"usb30_sec", "usb_1_phy"}, {"usb30_tert", "usb_2_phy"}};
-    for (uint32_t p = 0u; p < 3u; ++p) {
-        const auto cut = cutWith(gdscSkipMask(kUsbGateShut | (1u << p), false, false));
-        assert(cut.size() == x1e_board_pwr::kX1EGdscCount - 2u);
-        assert(!has(cut, owned[p][0]) && !has(cut, owned[p][1]));
-    }
+    const auto all = cutWith(gdscSkipMask(false));
+    assert(all.size() == x1e_board_pwr::kX1EGdscCount && all.size() == 8u);
+    // The USB domains only know "on" and "retention": collapsing them cost all three controllers their memory access.
+    for (const char *n : all) assert(!strstr(n, "usb30") && !strstr(n, "usb20") && !strstr(n, "usb_"));
+    assert(cutWith(gdscSkipMask(false), 1u).size() == 5u && cutWith(gdscSkipMask(false), 0u).empty());
     // USB4 in use: its routers and tunnels stay.
-    const auto usb4 = cutWith(gdscSkipMask(kUsbGateShut, true, false));
-    assert(usb4.size() == x1e_board_pwr::kX1EGdscCount - 6u);
-    for (const char *n : usb4) assert(!strstr(n, "usb4") && !strstr(n, "tun"));
-    // A display on a Type-C port: every USB domain stays, the unused ones may still go.
-    const auto dp = cutWith(gdscSkipMask(kUsbGateShut, true, true));
-    assert(dp.size() == 2u && has(dp, "ufs_phy") && has(dp, "ufs_mem_phy"));
+    const auto usb4 = cutWith(gdscSkipMask(true));
+    assert(usb4.size() == 2u && has(usb4, "ufs_phy") && has(usb4, "ufs_mem_phy"));
     printf("[PASS] test_gdsc_skip\n");
 }
 
@@ -214,6 +195,14 @@ static void test_dwc3_sleep()
     assert(!x1e_board_pwr::dwc3ExitSleep(bus, sv));
     assert(memcmp(&before, &m, sizeof(m)) == 0);
     assert(x1e_board_pwr::dwc3ExitSleep(bus, sv)); // nothing saved, nothing touched
+    assert(memcmp(&before, &m, sizeof(m)) == 0);
+
+    // A device is plugged in: its PHYs are suspended, but the controller itself is AppleUSBXHCI's to stop and start.
+    x1e_board_pwr::dwc3EnterSleep(bus, 4u, true, sv);
+    assert(sv.saved && !sv.haltedXhci && m.regs[0x20u / 4u] == 0x00000005u);
+    assert(m.regs[x1e_board_pwr::kDwc3RegGusb2PhyCfg / 4u] == (0x40102408u | (1u << 6) | (1u << 8)));
+    assert(m.regs[x1e_board_pwr::kDwc3RegGusb3PipeCtl / 4u] == (0x010C0002u | (1u << 17)));
+    assert(x1e_board_pwr::dwc3ExitSleep(bus, sv));
     assert(memcmp(&before, &m, sizeof(m)) == 0);
     printf("[PASS] test_dwc3_sleep\n");
 }

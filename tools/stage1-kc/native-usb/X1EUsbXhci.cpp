@@ -50,6 +50,7 @@ boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #include "X1EUsbRx.h"
 #include "X1EUsbPoll.h"
+#include "X1EUsbClocks.hpp"
 #include "X1EUsbSleep.hpp"
 
 namespace {
@@ -73,7 +74,7 @@ static uint32_t gExcludedBus = 0;
 static uint32_t gUsb4PortMask = 0;
 static bool gBootIdle = false;
 #endif
-static X1EUsbSleep::MmioDoor gMmioDoor; // shut while the controllers' power domains may be down
+static X1EUsbSleep::MmioDoor gMmioDoor; // shut while the controllers' clocks may be off
 
 static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
 static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-smmu-500)
@@ -623,17 +624,20 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
 } // namespace
 
 
-// Sleep gating of the DWC3 hosts. 0 leaves them as AppleUSBXHCI suspended them; 1 or 2 stops the polling threads, parks the PHYs of
-// the controllers with nothing attached and lets debug.x1e_board_gdsc_mode=3 cut their power domains.
+// Sleep gating of the DWC3 hosts, see X1EUsbSleep::SleepMode. 0 leaves them as AppleUSBXHCI suspended them.
 static volatile uint32_t gUsbSleepMode = 0u;
+static volatile uint32_t gUsbClockKeep = 0u;    // test aid: clocks (bits of X1EUsbSleep::kClocks) that never stop
 static volatile uint32_t gUsbSleepActive = 0u;
 static volatile uint64_t gUsbSleepEntries = 0ULL;
 static volatile uint64_t gUsbWakeEntries = 0ULL;
-static volatile uint32_t gUsbKeptPorts = 0u;    // Type-C ports left powered at the last sleep
-static volatile uint32_t gUsbDoorBusy = 0u;     // sleeps that kept everything powered because a thread did not leave
+static volatile uint32_t gUsbKeptPorts = 0u;    // Type-C ports left alone at the last sleep
+static volatile uint32_t gUsbAttachedPorts = 0u; // Type-C ports that had a device at the last sleep
+static volatile uint32_t gUsbDoorBusy = 0u;     // sleeps that left USB alone because a thread did not leave
 static volatile uint32_t gUsbContextLost = 0u;  // controllers that came back without their registers
 static bool gUsbSleepSysctlsRegistered = false;
 static x1e_board_pwr::Dwc3SleepSave gDwc3SleepSave[3] = {};
+static X1EUsbSleep::ClockSave gUsbClockSave = {};
+static volatile uint32_t *gUsbGcc = nullptr;    // mapped once: waking up must not depend on a new mapping
 
 static uint32_t x1eUsbMmioRd32(void *ctx, uint32_t off)
 {
@@ -652,89 +656,102 @@ static void x1eUsbDelayUs(void *, uint32_t us)
     IODelay(us);
 }
 
-static volatile uint32_t *x1eUsbMapController(const X1EDwc3Desc &desc, IOMemoryMap *&map)
+static volatile uint32_t *x1eUsbMap(IOPhysicalAddress phys, uint32_t bytes, IOMemoryMap *&map)
 {
     map = nullptr;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, bytes, kIODirectionInOut);
     if (!md) return nullptr;
     map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
     md->release();
     return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
 }
 
+static x1e_board_pwr::MmioBus x1eUsbBus(volatile uint32_t *base)
+{
+    return { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
+}
+
 // Both run from the platform sleep actions: AppleUSBXHCI has suspended every controller before the first and resumes them only
 // after the second, so nothing but the polling threads can touch the registers in between.
 static void x1eUsbPreSleep()
 {
+    using X1EUsbSleep::PortUse;
     X1EPlatformShared *sh = x1ePlatformShared();
     if (!sh) return;
-    __atomic_store_n(&sh->usbPowerGate, 0u, __ATOMIC_RELEASE);
     const uint32_t mode = __atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE);
-    if (mode == 0u)
+    if (mode == X1EUsbSleep::kModeOff)
         return;
     if (!gMmioDoor.shutFor(100u, [] { IOSleep(1); })) {
         __atomic_add_fetch(&gUsbDoorBusy, 1u, __ATOMIC_RELAXED);
-        IOLog("[x1e-usb] PreSleep: a polling thread is still busy, USB stays powered\n");
+        IOLog("[x1e-usb] PreSleep: a polling thread is still busy, USB stays as it is\n");
         return;
     }
     __atomic_store_n(&gUsbSleepActive, 1u, __ATOMIC_RELEASE);
+    gUsbClockSave = {};
 
-    uint32_t kept = 0u;
+    PortUse use[3] = { PortUse::Foreign, PortUse::Foreign, PortUse::Foreign }; // by Type-C port
+    uint32_t kept = 0u, attached = 0u;
     for (uint32_t i = 0u; i < 3u; ++i) {
         const X1EDwc3Desc &desc = kControllers[i];
         const uint32_t portBit = 1u << desc.typecPort;
         gDwc3SleepSave[i] = {};
+        kept |= portBit;
 #if X1E_USB4_HANDOFF
-        if (desc.busNum == gExcludedBus || x1e_usb4::isBusReservedForUsb4(gUsb4PortMask, desc.busNum)) {
-            kept |= portBit; // belongs to the USB4 driver
+        if (desc.busNum == gExcludedBus || x1e_usb4::isBusReservedForUsb4(gUsb4PortMask, desc.busNum))
             continue;
-        }
 #endif
         IOMemoryMap *map = nullptr;
-        volatile uint32_t *base = x1eUsbMapController(desc, map);
-        if (!base) {
-            kept |= portBit;
-            OSSafeReleaseNULL(map);
-            continue;
+        if (volatile uint32_t *base = x1eUsbMap(desc.phys, kDwc3ProbeBytes, map)) {
+            const uint32_t capLen = mmioRead32(base, 0x00u) & 0xFFu;
+            const uint32_t maxPorts = (mmioRead32(base, 0x04u) >> 24) & 0xFFu;
+            uint32_t portsc[16] = {};
+            PortUse &u = use[desc.typecPort];
+            if (capLen >= 0x20u && maxPorts > 0u && maxPorts <= 16u) {
+                for (uint32_t p = 0u; p < maxPorts; ++p)
+                    portsc[p] = mmioRead32(base, capLen + 0x400u + p * 0x10u);
+                u = X1EUsbSleep::portUse(mmioRead32(base, capLen), portsc, maxPorts);
+            }
+            if (u == PortUse::Attached)
+                attached |= portBit;
+            if (u == PortUse::Idle || (u == PortUse::Attached && mode >= X1EUsbSleep::kModeAttachedClocks)) {
+                x1e_board_pwr::dwc3EnterSleep(x1eUsbBus(base), mode, u == PortUse::Attached, gDwc3SleepSave[i]);
+                kept &= ~portBit;
+            }
         }
-        const uint32_t capLen = mmioRead32(base, 0x00u) & 0xFFu;
-        const uint32_t maxPorts = (mmioRead32(base, 0x04u) >> 24) & 0xFFu;
-        uint32_t portsc[16] = {};
-        bool keep = true;
-        if (capLen >= 0x20u && maxPorts > 0u && maxPorts <= 16u) {
-            for (uint32_t p = 0u; p < maxPorts; ++p)
-                portsc[p] = mmioRead32(base, capLen + 0x400u + p * 0x10u);
-            keep = X1EUsbSleep::keepsPower(mmioRead32(base, capLen), portsc, maxPorts);
-        }
-        if (keep) {
-            kept |= portBit;
-        } else {
-            x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
-            x1e_board_pwr::dwc3EnterSleep(bus, mode, false, gDwc3SleepSave[i]);
-        }
-        map->release();
+        OSSafeReleaseNULL(map);
+    }
+    if (mode >= X1EUsbSleep::kModeIdleClocks) {
+        IOMemoryMap *map = nullptr; // never released
+        if (!gUsbGcc)
+            gUsbGcc = x1eUsbMap(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize, map);
+        IOSleep(6); // the USB2 PHYs take a few milliseconds to suspend and need the clocks for it
+        const uint32_t stop = X1EUsbSleep::clocksToStop(mode, use, __atomic_load_n(&sh->usbPhyDrivesDisplay, __ATOMIC_ACQUIRE)) &
+                              ~__atomic_load_n(&gUsbClockKeep, __ATOMIC_ACQUIRE);
+        if (gUsbGcc)
+            X1EUsbSleep::stopClocks(x1eUsbBus(gUsbGcc), stop, gUsbClockSave);
     }
     __atomic_store_n(&gUsbKeptPorts, kept, __ATOMIC_RELEASE);
-    __atomic_store_n(&sh->usbPowerGate, kept | x1e_board_pwr::kUsbGateShut, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUsbAttachedPorts, attached, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gUsbSleepEntries, 1ULL, __ATOMIC_RELAXED);
     __atomic_fetch_or(&sh->sleepQuiesceMask, 1u << 4, __ATOMIC_RELEASE);
-    IOLog("[x1e-usb] PreSleep: controllers parked (mode=%u, ports kept powered=%#x)\n", mode, kept);
+    IOLog("[x1e-usb] PreSleep: mode=%u, ports attached=%#x left alone=%#x, clocks running=%#x stopped=%#x late=%#x\n",
+          mode, attached, kept, gUsbClockSave.running, gUsbClockSave.stopped, gUsbClockSave.timeouts);
 }
 
 static void x1eUsbPostWake()
 {
     if (!__atomic_load_n(&gUsbSleepActive, __ATOMIC_ACQUIRE))
         return;
+    if (gUsbGcc)
+        X1EUsbSleep::startClocks(x1eUsbBus(gUsbGcc), gUsbClockSave);
     uint32_t restored = 0u, lost = 0u;
     for (int i = 2; i >= 0; --i) {
         if (!gDwc3SleepSave[i].saved)
             continue;
         IOMemoryMap *map = nullptr;
-        volatile uint32_t *base = x1eUsbMapController(kControllers[i], map);
-        if (base) {
-            x1e_board_pwr::MmioBus bus = { const_cast<uint32_t *>(base), x1eUsbMmioRd32, x1eUsbMmioWr32, x1eUsbDelayUs };
+        if (volatile uint32_t *base = x1eUsbMap(kControllers[i].phys, kDwc3ProbeBytes, map)) {
             const uint32_t portBit = 1u << kControllers[i].typecPort;
-            if (!x1e_board_pwr::dwc3ExitSleep(bus, gDwc3SleepSave[i])) {
+            if (!x1e_board_pwr::dwc3ExitSleep(x1eUsbBus(base), gDwc3SleepSave[i])) {
                 lost |= portBit;
                 __atomic_add_fetch(&gUsbContextLost, 1u, __ATOMIC_RELAXED);
             }
@@ -742,14 +759,13 @@ static void x1eUsbPostWake()
         }
         OSSafeReleaseNULL(map);
     }
-    if (X1EPlatformShared *sh = x1ePlatformShared()) {
-        __atomic_store_n(&sh->usbPowerGate, 0u, __ATOMIC_RELEASE);
+    if (X1EPlatformShared *sh = x1ePlatformShared())
         __atomic_fetch_and(&sh->sleepQuiesceMask, ~(1u << 4), __ATOMIC_RELEASE);
-    }
     __atomic_store_n(&gUsbSleepActive, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&gUsbWakeEntries, 1ULL, __ATOMIC_RELAXED);
     gMmioDoor.open();
-    IOLog("[x1e-usb] PostWake: controllers restored (ports=%#x, registers lost=%#x)\n", restored, lost);
+    IOLog("[x1e-usb] PostWake: ports restored=%#x, registers lost=%#x, clocks late=%#x\n",
+          restored, lost, gUsbClockSave.timeouts);
 }
 
 static int x1eUsbSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -758,7 +774,7 @@ static int x1eUsbSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct sy
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr)
         return err;
-    if (val < 0 || val > 2)
+    if (val < 0 || val > static_cast<int>(X1EUsbSleep::kModeMax))
         return EINVAL;
     __atomic_store_n(&gUsbSleepMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
     IOLog("[x1e-usb] debug.x1e_usb_sleep_mode -> %d\n", val);
@@ -767,23 +783,40 @@ static int x1eUsbSleepModeSysctl(struct sysctl_oid *oidp, void *, int, struct sy
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_sleep_mode,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eUsbSleepModeSysctl, "I",
-                  "X1E Campaign B1: DWC3 sleep gate for controllers with nothing attached (0=off, 1 or 2=SUSPHY+ClkGate)");
+                  "X1E: USB during system sleep (0=off, 1-2=suspend the PHYs of empty ports, 3=+their clocks, "
+                  "4=+controller clocks of ports in use, 5=+their PHY clocks, 6=+interconnect clocks)");
+
+static int x1eUsbClockKeepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gUsbClockKeep, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (!err && req->newptr)
+        __atomic_store_n(&gUsbClockKeep, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return err;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_clk_keep,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eUsbClockKeepSysctl, "I",
+                  "X1E: USB clocks that stay on during system sleep, bits of X1EUsbSleep::kClocks (test aid)");
 
 static int x1eUsbSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    char buf[256];
+    char buf[320];
     int n = snprintf(
         buf, sizeof(buf),
-        "mode=%u active=%u sleep_ok=%llu wake_ok=%llu kept_ports=%#x door_busy=%u ctx_lost=%u c0(gctl=%#x,p2=%#x,p3=%#x)",
+        "mode=%u active=%u sleep_ok=%llu wake_ok=%llu kept_ports=%#x attached=%#x door_busy=%u ctx_lost=%u "
+        "clk(on=%#x off=%#x late=%#x) c0(gctl=%#x,p2=%#x,p3=%#x)",
         __atomic_load_n(&gUsbSleepMode, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gUsbSleepActive, __ATOMIC_ACQUIRE),
         static_cast<unsigned long long>(__atomic_load_n(&gUsbSleepEntries, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gUsbWakeEntries, __ATOMIC_RELAXED)),
         __atomic_load_n(&gUsbKeptPorts, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gUsbAttachedPorts, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gUsbDoorBusy, __ATOMIC_RELAXED),
         __atomic_load_n(&gUsbContextLost, __ATOMIC_RELAXED),
+        gUsbClockSave.running, gUsbClockSave.stopped, gUsbClockSave.timeouts,
         gDwc3SleepSave[0].origGctl, gDwc3SleepSave[0].origPhy2, gDwc3SleepSave[0].origPipe3);
     if (n < 0)
         return EIO;
@@ -1638,6 +1671,7 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
         if (!gUsbSleepSysctlsRegistered) {
             sysctl_register_oid(&sysctl__debug_x1e_usb_sleep_mode);
             sysctl_register_oid(&sysctl__debug_x1e_usb_sleep_stats);
+            sysctl_register_oid(&sysctl__debug_x1e_usb_clk_keep);
             gUsbSleepSysctlsRegistered = true;
         }
         self->logUsbDiagnostics(tags[i]);

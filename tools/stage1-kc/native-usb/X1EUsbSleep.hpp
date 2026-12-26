@@ -38,7 +38,7 @@ static constexpr int runEdge(uint32_t before, uint32_t after)
     return int(after & 1u) - int(before & 1u);
 }
 
-// Keeps the polling threads away from the registers while their power domain is down. A thread holds the door for one pass at a
+// Keeps the polling threads away from the registers while the clocks behind them are off. A thread holds the door for one pass at a
 // time; it must not enter again before it has left.
 struct MmioDoor {
     uint32_t shut = 0;
@@ -69,14 +69,5 @@ struct MmioDoor {
     }
     void open() { __atomic_store_n(&shut, 0u, __ATOMIC_SEQ_CST); }
 };
-
-// Whether a controller has to stay powered: it still runs, or something is plugged into it.
-static constexpr bool keepsPower(uint32_t usbcmd, const uint32_t *portsc, unsigned ports)
-{
-    if (usbcmd & 1u) return true;
-    for (unsigned i = 0; i < ports; ++i)
-        if (portsc[i] & 1u) return true;   // PORTSC.CCS
-    return false;
-}
 
 } // namespace X1EUsbSleep
