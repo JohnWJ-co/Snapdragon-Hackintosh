@@ -55,7 +55,7 @@ GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU
 
 ### USB4、ThunderboltIP 與 DisplayPort 共用連接埠
 
-**驅動設計**　USB4 預設關閉（`X1E_USB4=0`）。Type-C 控制器分別回報各埠協商出的模式。`X1EUsb4` 只接管正在使用 USB4 的連接埠，並儲存 PHY 與側帶接腳設定。換接 DP Alt Mode 螢幕時，驅動程式關閉 USB4、還原設定並釋放連接埠。關閉 PHY 前先保持 MISC 重設訊號，使控制器能再次啟動。
+**驅動設計**　USB4 預設關閉（`X1E_USB4=0`）。Type-C 控制器分別回報各埠協商出的模式。`X1EUsb4` 只接管正在使用 USB4 的連接埠，並儲存 PHY 與側帶接腳設定。連接埠換接 DP Alt Mode 螢幕或 USB3 裝置，或者閒置 3 秒後，驅動程式關閉 USB4、還原設定並釋放連接埠。關閉 PHY 前先保持 MISC 重設訊號，使控制器能再次啟動。
 
 - **外接螢幕**　`X1ETypecDp.h` 讀取螢幕 EDID，在連線頻寬範圍內選擇時序，逐段訓練 DisplayPort 連線。左下埠用過螢幕後，如果首次 USB4 Gen3 協商停在 `CLd`，驅動程式會確認連接埠閒置、線材和時脈有效，再重設一次 PS8830 訊號重定時器。左上和右側沿用一般協商流程。
 - **儲存**　對實測的 ASM246x 外接盒，`X1EUsb4UsbHold` 在 Type-C 協商期間暫時占用 USB 儲存介面。USB4 驅動程式列舉下游路由器，建立 PCIe 通道，透過 `X1EUsb4NvmeBlock` 註冊外接 SSD。若斷線觸發 Wi-Fi 韌體復原，獨立的 Wi-Fi 元件會保護 DMA 配置中繼資料，並延後 AWDL 操作。
