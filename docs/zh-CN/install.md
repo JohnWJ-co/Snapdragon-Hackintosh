@@ -480,6 +480,7 @@ system_profiler SPDisplaysDataType
 - **「系统设置 → 用户与群组」修改登录密码报 `5103`（实测）**。由于缺少 Apple SEP，`SecureToken` 不可用，属于当前架构限制而非装机损坏。
 - **Apple 账户登录卡住并超时（`akd` 返回 `-7029`）或 iCloud 照片不同步（[社区实测 #69](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/69)）**。Wi-Fi 驱动必须上报 en0 链路质量；可用 `echo 'show State:/Network/Interface/en0/LinkQuality' | scutil` 检查（应返回 20、50 或 100，而不是缺失或 -2）。iCloud 照片同步还需要 DuetActivityScheduler：不要把 `/usr/libexec/dasd` 放进 `k27-deny-exec`（默认 `config/unixnu.toml` 已不包含它）。
 - **隔空投送互相搜不到，或要等很久**。先看 `sysctl -b debug.x1e_wifi_awdl_stats` 里的 `cc=`。驱动按信号最强的 AP 广播的国家码选社交信道：`US` 以 44 为主，`CN` 只用 149 和 6。AP 广播的国家码与所在地不符或经常变化时，Yoga 会和周围的苹果设备错开。在启动项里加 `x1e-awdl-cc=CN`（或所在地的国家码，也可写成 `awdl-cc=CN`）即可固定；状态会显示 `cc=CN(locked)`。默认不加，保持原行为。
+- <a id="airdrop-slow"></a>**隔空投送能找到设备，但传得慢**。保留 `x1e-awdl-dp=4`，再在启动项里加 `x1e-awdl-dpbulk=24`，与[实测配置](benchmarks.md#dec25-airdrop)一致。全部启动参数加起来不能超过 1023 字节。传输期间，`sysctl -b debug.x1e_wifi_awdl_stats` 的 `hwdp:` 一行应显示 `active=1`。日常使用请去掉 `x1e-wifi-debug=1`，详细日志会拖慢传输（实测）。
 - **已知预期现象（勿误判为故障）**。冷启动 Wi-Fi 自动关联约需 90–100 秒；开机偶发一次 `locationd` 报告（系统自动拉起）与日志里的 `MTLAssetUpgraderD` / `akd BAA failed` 均属已知背景噪声，不影响日常使用。
 - **macOS 卡住或黑屏**：长按电源键关机，再开机就会按原来的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次启动的内核日志**：macOS 的驱动会把日志写到 iSC 分区尾部的 512 KiB 环形缓冲区。回到 Linux 后执行：

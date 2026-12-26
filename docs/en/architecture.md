@@ -63,6 +63,18 @@ The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniX
 
 **Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. USB4 display tunnels, USB3 tunnels, docks combining USB3 with two-lane DP, and DSC remain unsupported. 3840×2400 at 120 Hz runs uncompressed over four HBR3 lanes at 6 bits per channel. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
 
+### AirDrop (AWDL) and Wi-Fi on one radio
+
+**Driver design.** AWDL devices meet on agreed channels, in 16 slots of 65.5 ms that repeat about once a second. The WCN7850 serves both `en0` and `awdl0` with one radio. Discovery and small frames go out during short visits to a slot's channel. When a TCP stream turns out to be a bulk transfer, the driver opens a separate interface on the chip's hardware data path and closes it once the data stops.
+
+- **Discovery.** The radio moves to the next slot's channel 20 ms early, or 32 ms when it leaves a slot in use. Without a clock to follow, it searches channel 6. Signal strength comes from each frame's own descriptor, so the Yoga no longer follows the clock of a distant device.
+- **Aggregation.** With `en0` and AWDL on the same channel, the firmware often misses the peer's management frames. Among them are the replies that agree on aggregation, and without those every frame is sent alone. The driver takes the radio to 2.4 GHz right before it opens the data path, and opens it again if no management frame arrives within 500 ms.
+- **Receiving.** A new data path starts with a receive window of one frame. The driver sets the window to 64 frames at the sequence number the peer has reached, then has the peer negotiate again.
+- **Sending.** The firmware may withhold the peer's sync frames during a transfer, which leaves the driver with an old slot table. If the peer was heard within the last 300 ms, the driver also sends in the slots announced as free, except the channel 6 slot. If many frames get lost there, it keeps to the announced slots for a minute.
+- **Recovery.** If the peer stays silent for 500 ms with data unacknowledged, the driver closes the data path and returns to slot visits. After a firmware crash it waits for the memory dump and tries the restart up to three times.
+
+**Known limits.** `en0` may drop out for about a second around a transfer, and its download rate falls while AWDL is on. [Settings](install.md#airdrop-slow) · [Measurements](benchmarks.md#dec25-airdrop)
+
 ## Safety design
 
 - The internal NVMe driver accepts a write only if it falls inside `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` and inside an Apple APFS or iSC partition. Every other write is rejected, and if no qualifying partition is found the whole disk stays read-only.
