@@ -43,3 +43,4 @@
 0043-x1e-dev-no-assertions.patch
 0044-x1e-mockfs-small-typenum.patch
 0046-x1e-reboot-watchdog-intent.patch
+0047-x1e-pm-ptrauth-override-checks.patch

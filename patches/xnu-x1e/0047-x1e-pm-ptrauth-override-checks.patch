@@ -1,0 +1,95 @@
+From: Snapdragon-X-Elite-Hackintosh Contributors
+Subject: [PATCH] iokit: fix ptrauth member-function override checks and stale clamshell sleep
+
+Without Apple clang's __builtin_load_member_function_pointer under
+ptrauth_member_function_pointer_type_discrimination, OSMemberFunctionCast()
+returns the same virtual thunk for every receiver. IOServicePM.cpp:1338 and
+IOWorkLoop.cpp:710 already guard against this, but two sites were missed:
+
+1. IOService::PMinit() (IOServicePM.cpp:510): fPCDFunctionOverride stayed
+   false for IOPMrootDomain and every IOService subclass, so
+   IOService::all_done() skipped IOPMrootDomain::powerChangeDone(ON_STATE)
+   and hung every sleep transition in SLEEP_STATE right after
+   "Finish Power State Trans." without calling IOCPUSleepKernel().
+   IOService::powerChangeDone() is an empty no-op, so setting
+   fPCDFunctionOverride = true matches the existing guards safely.
+
+2. IOPMrootDomain::notifySystemShutdown() (IOPMrootDomain.cpp:10860,10913):
+   the same thunk comparison always evaluated equal and skipped driver
+   systemWillShutdown() callbacks during poweroff/restart.
+   IOService::systemWillShutdown() acknowledges shutdown safely.
+
+3. IOPMrootDomain::evaluatePolicy() (IOPMrootDomain.cpp:9268): skip a
+   queued kStimulusDemandSystemSleep(kIOPMSleepReasonClamshell) when
+   x1e_sleep_enabled() and clamshellClosed has already cleared (e.g. lid
+   briefly closed and reopened before the delayed sleep request fires).
+---
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -9268,6 +9268,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, UInt32 arg )
+ 
+ 	case kStimulusDemandSystemSleep:
+ 		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);
++#if defined(__arm64__) && defined(BCM2837)
++		/* Skip queued clamshell sleep if the lid was reopened before dispatch. */
++		if (arg == kIOPMSleepReasonClamshell && x1e_sleep_enabled() && !clamshellClosed) {
++			break;
++		}
++#endif
+ 		displayIdleForDemandSleep = true;
+ 		if (wrangler && wranglerIdleSettings) {
+ 			// Request wrangler idle only when demand sleep is triggered
+@@ -10852,12 +10858,16 @@ notifySystemShutdown( IOService * root, UInt32 messageType )
+ 	unsigned int                     numWorkers;
+ 	unsigned int                     count;
+ 	int                              waitResult;
++#if !(!__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination))
+ 	void *                           baseFunc;
++#endif
+ 	bool                             ok;
+ 
+ 	DLOG("%s msgType = 0x%x\n", __FUNCTION__, messageType);
+ 
++#if !(!__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination))
+ 	baseFunc = OSMemberFunctionCast(void *, root, &IOService::systemWillShutdown);
++#endif
+ 
+ 	// Iterate the entire PM tree starting from root
+ 
+@@ -10909,10 +10919,12 @@ notifySystemShutdown( IOService * root, UInt32 messageType )
+ 				continue;
+ 			}
+ 
++#if !(!__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination))
+ 			if (baseFunc ==
+ 			    OSMemberFunctionCast(void *, node, &IOService::systemWillShutdown)) {
+ 				continue;
+ 			}
++#endif
+ 
+ 			depth = node->getDepth( gIOPowerPlane );
+ 			if (depth <= rootDepth) {
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -507,12 +507,19 @@ IOService::PMinit( void )
+ 		assert(fDriverCallEntry);
+ 
+ 		// Check for powerChangeDone override.
++#if !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination)
++		// Without Apple clang's __builtin_load_member_function_pointer, OSMemberFunctionCast
++		// returns the same virtual thunk for every receiver, so comparing thunks clears
++		// fPCDFunctionOverride and skips IOPMrootDomain::powerChangeDone() (SLEEP_STATE hang).
++		fPCDFunctionOverride = true;
++#else
+ 		if (OSMemberFunctionCast(void (*)(void),
+ 		    getResourceService(), &IOService::powerChangeDone) !=
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
+ 		}
++#endif
+ 
+ #if PM_VARS_SUPPORT
+ 		IOPMprot * prot = new IOPMprot;
