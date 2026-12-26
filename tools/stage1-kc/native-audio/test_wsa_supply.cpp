@@ -37,7 +37,7 @@ int main()
         };
         assert(wsaApplySupply(supply, put));
         if (!supply) { assert(!writes); continue; }
-        assert(reg[0x3005] == 0x77 && reg[0x3006] == 0x40 && reg[0x3433] == 0xC0 && reg[0x3460] == 0x1D);
+        assert(reg[0x3005] == (supply == 3 ? 0x33 : 0x77) && reg[0x3006] == 0x40 && reg[0x3433] == 0xC0 && reg[0x3460] == 0x1D);
         assert(reg[0x3040] == (supply == 1 ? 0xD3 : 0xD2));
         assert(reg[0x34D1] == (supply == 2 ? 0x21 : 0x81) && reg[0x34D2] == (supply == 2 ? 0x13 : 0x0C));
         assert(reg[0x306A] == (supply == 2 ? 0x02 : 0x00) && reg.count(0x3045) == (supply == 2 ? 1u : 0u));
