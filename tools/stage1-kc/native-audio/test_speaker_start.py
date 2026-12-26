@@ -18,6 +18,7 @@ def check(name, begin, end, before, after):
         exe = Path(temp) / (name + (".exe" if os.name == "nt" else ""))
         subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-O1",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-I" + str(Path(__file__).resolve().parent),
                         str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True, timeout=10)
 
@@ -169,7 +170,7 @@ int main(){
 }
 """)
 
-check("playback", "static void haltOutput()", "static void startInputPath()", r"""
+check("playback", "static void haltOutput()", "// Same reset and setup as at start-up", r"""
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -229,5 +230,129 @@ int main() {
     startOutputPath();
     assert(starts == 4 && stops == 4 && !control.state);
     puts("PASS start/stop, partial start, failure rollback, no retry, DMA fence");
+}
+""")
+
+# Everything from halting the graph to the per-loop decision, with chips that can
+# refuse to start, latch a fault while playing or never confirm a stop.
+check("recovery", "static void haltOutput()", "static void startInputPath()", r"""
+#include <cassert>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "X1ESpeakerRecovery.h"
+using namespace x1e_audio;
+enum { X1EAudioOutputRunning = 1, X1E_AR_OP_GRAPH_STOP, X1E_AR_OP_GRAPH_PREPARE,
+       X1E_AR_OP_GRAPH_START, kPeriodFrames = 480, kRingFrames = 4800,
+       kOutCh = 2, kInFlight = 4 };
+static uint8_t err[4], err1[4];
+static bool busOk = true, link_ = true, stopOk = true, initOk = true;
+static unsigned refuse, starts, resets, pulses, reads;
+struct SwrMaster {
+    unsigned base;
+    bool readReg(uint8_t dev, uint16_t reg, uint8_t *out) {
+        ++reads;
+        const unsigned i = base + dev - 1u;
+        assert(i < 4);
+        *out = reg == 0x3435 ? (err[i] ? 0x20 : 0x2f) : reg == 0x3438 ? err[i] : err1[i];
+        return busOk;
+    }
+};
+struct Control { unsigned state = 0; } control;
+struct Engine {
+    bool spkRunning = false, spkGraphOk = true, outputRejected = false, speakersActive = false;
+    bool outputFenced = false, ampsReady = true, badPlaybackPeriod = false;
+    unsigned routeOff = 0, routePre = 0, paGuardFault = 0, paFault = 0;
+    unsigned paResets = 0, paChecks = 0, paLost = 0;
+    unsigned irq0 = 0, irq1 = 0, sta1 = 0;
+    int lastErr = 0, stage = 70;
+    uint64_t playNext = 0;
+    struct { unsigned count = 0; } playback;
+    struct { uintptr_t va = 1; } lpiMap;
+    uint32_t ampState[4]{}, ampDiag[4]{};
+    SpeakerRecovery recovery;
+    SwrMaster swr0{0}, swr2{2};
+    Control *ctl = &control;
+    void *outRing = nullptr;
+} gEng;
+static void IOLog(const char *, ...) {}
+static bool x1eAudioGlinkIsUp() { return link_; }
+static unsigned causes;
+static void readFaultCauses() { assert(gEng.speakersActive); ++causes; } // before the stop clears them
+static bool clearStoppedPaLatches() { return true; }
+static uint32_t rxRouteStatus(bool) { return 0; }
+static uint64_t framesNow() { return 480; }
+static void fillPeriods() { gEng.playback.count = kInFlight; }
+static bool enableSpeakersHardware() {
+    ++starts;
+    if (refuse) { --refuse; memset(err, 2, 4); return false; }
+    return gEng.speakersActive = true;
+}
+static bool disableSpeakersHardware() { gEng.speakersActive = false; return true; }
+static bool spkGraphsCmd(unsigned op) { return op != X1E_AR_OP_GRAPH_STOP || stopOk; }
+static void pulseSpeakerReset(uintptr_t) { ++pulses; }
+static void initWsaAndSwr() {
+    assert(pulses == ++resets && !gEng.spkRunning && !gEng.playback.count);
+    gEng.stage = 50;
+    memset(err, 0, 4); memset(err1, 0, 4);
+    if ((gEng.ampsReady = initOk)) gEng.outputRejected = false;
+}
+""", r"""
+static uint64_t now;
+static void init() {
+    gEng = Engine{}; control = {}; memset(err, 0, 4); memset(err1, 0, 4);
+    busOk = link_ = stopOk = initOk = true;
+    refuse = starts = resets = pulses = reads = causes = 0; now = 1000;
+}
+static void run(unsigned ms) { for (uint64_t end = now + ms; now < end; now += 10) serviceOutput(true, now); }
+int main() {
+    init(); run(60000);
+    assert(starts == 1 && !resets && gEng.spkRunning && control.state && gEng.paChecks == 29);
+    serviceOutput(false, now);
+    assert(!gEng.spkRunning && !control.state);
+
+    init(); refuse = 1; run(190); assert(starts == 1 && !gEng.spkRunning && !resets);
+    run(30); assert(starts == 2 && resets == 1 && gEng.spkRunning && gEng.stage == 70 && !err[0]);
+
+    // A chip that never starts: three resets, then quiet until the next request.
+    init(); refuse = 1000; run(20000); assert(starts == 4 && resets == 3 && !gEng.spkRunning);
+    serviceOutput(false, now); run(20000); assert(starts == 8 && resets == 6);
+    init(); initOk = false; refuse = 1; run(20000); assert(starts == 1 && resets == 3 && !gEng.ampsReady);
+
+    for (unsigned i = 0; i < 4; ++i) {
+        init(); run(100); err[i] = 2; run(1950); assert(!gEng.paLost && gEng.spkRunning);
+        run(100); assert(gEng.paLost == 1 && causes == 1 && !gEng.spkRunning && !control.state);
+        assert(gEng.ampDiag[i] == 0x20000u && gEng.ampState[i] == 0x200000u);
+        run(300); assert(gEng.spkRunning && resets == 1 && starts == 2);
+        init(); run(100); err1[i] = 1; run(4000); assert(gEng.paLost == 1);
+    }
+    // One bad reading, or a bus that does not answer, is not a fault.
+    init(); run(100);
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned checks = gEng.paChecks;
+        err[0] = 2; while (gEng.paChecks == checks) run(10);
+        err[0] = 0; run(300);
+        assert(gEng.paChecks == checks + 2 && !gEng.paLost && gEng.spkRunning);
+    }
+    init(); run(100); busOk = false; err[0] = 2; run(20000); assert(!gEng.paLost && gEng.spkRunning);
+    init(); run(100); err[0] = 2; link_ = false; run(20000); assert(!gEng.paLost);
+
+    // Faults that keep coming back stop after three resets; a steady 30 s starts over.
+    init(); for (int i = 0; i < 8; ++i) { run(3000); memset(err, 2, 4); run(5000); }
+    assert(resets == 3 && gEng.paLost == 4 && !gEng.spkRunning);
+    init(); for (int i = 0; i < 8; ++i) { run(33000); memset(err, 2, 4); run(5000); }
+    assert(resets == 8 && gEng.spkRunning);
+
+    // DMA slots stay untouched until the DSP confirms the stop.
+    init(); refuse = 1; stopOk = false; run(500);
+    assert(gEng.outputFenced && !resets && gEng.playback.count == kInFlight);
+    stopOk = true; run(2000); assert(!gEng.outputFenced && resets == 1 && gEng.spkRunning);
+    init(); run(100); stopOk = false; serviceOutput(false, now); assert(gEng.outputFenced);
+    stopOk = true; run(150); assert(!resets); run(100); assert(resets == 1 && gEng.spkRunning);
+
+    init(); refuse = 1; gEng.lpiMap.va = 0; run(5000); assert(!resets && !pulses);
+    init(); gEng.spkGraphOk = false; run(5000); assert(!starts && !resets && !gEng.recovery.tries);
+    puts("PASS steady playback, retry limits, fault while playing, bus errors, DMA fence, powered-off guards");
 }
 """)

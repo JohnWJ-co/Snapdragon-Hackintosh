@@ -63,6 +63,13 @@ GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/Nativ
 
 **实测范围**　Yoga Slim 7x 可以在不同端口同时使用直连 BOE 显示器和 USB4 硬盘盒。USB4 显示隧道、USB3 隧道、USB3 与双通道 DP 共用的扩展坞、DSC 压缩均暂未支持。3840×2400 120 Hz 走 HBR3 四通道，不压缩，每通道 6 位色。[安装](install.md#usb4) · [实测](benchmarks.md#dec23)
 
+### 扬声器
+
+四颗 WSA8845 功放分布在两条 SoundWire 总线上。功放遇到时钟异常或电压过低时会锁存故障，此后音频流照常传输，但没有声音，要复位才能恢复。
+
+- **启动**　DSP 确认收到首批音频缓冲区后，驱动才打开功放，确保此时时钟已在运行。
+- **恢复**　播放期间，驱动每 2 秒检查一次四颗功放。连续两次读到故障，或者启动失败，就复位功放并重新开始播放，最多三次。连续 30 秒没有故障，或者开始下一次播放时，重新计数。`debug.x1e_audio_status` 中的 `paReset`、`paCheck`、`paLost` 分别是复位、检查和掉线次数。
+
 ## 安全设计
 
 - 内置 NVMe 驱动只接受落在 `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` 区间内、并且位于 Apple APFS 或 iSC 分区之内的写入。区间外的写入一律拒绝，找不到符合条件的分区时整块盘保持只读。

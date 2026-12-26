@@ -63,6 +63,13 @@ The GPU userland is the Metal plugin `NativeAdrenoMetalV2.bundle`, built on UniX
 
 **Tested scope.** The Yoga Slim 7x drove a directly connected BOE display and a USB4 NVMe enclosure on separate ports. USB4 display tunnels, USB3 tunnels, docks combining USB3 with two-lane DP, and DSC remain unsupported. 3840×2400 at 120 Hz runs uncompressed over four HBR3 lanes at 6 bits per channel. [Setup](install.md#usb4) · [Measurements](benchmarks.md#dec23)
 
+### Speakers
+
+Four WSA8845 amplifiers on two SoundWire buses drive the speakers. An amplifier that has seen a bad clock or too low a voltage latches the fault and stays silent until it is reset, although the audio stream goes on.
+
+- **Starting.** The amplifiers are switched on only after the DSP has confirmed the first audio buffers, so that their clock is running.
+- **Recovery.** While playing, the driver checks all four every 2 s. Two bad readings in a row, or a failed start, make it reset the amplifiers and start playback again, up to three times. After 30 s without a fault, or with the next playback, the count starts over. `debug.x1e_audio_status` reports `paReset`, `paCheck` and `paLost`.
+
 ## Safety design
 
 - The internal NVMe driver accepts a write only if it falls inside `[X1E_NVME_SAFE_FIRST, X1E_NVME_SAFE_LAST]` and inside an Apple APFS or iSC partition. Every other write is rejected, and if no qualifying partition is found the whole disk stays read-only.
