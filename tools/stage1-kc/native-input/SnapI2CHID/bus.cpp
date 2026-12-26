@@ -64,6 +64,10 @@ int SnapI2CHIDBus::attention(void *ctx)
 void SnapI2CHIDBus::deliver(void *ctx, const uint8_t *report, uint32_t len)
 {
     SnapI2CHIDBus *self = static_cast<SnapI2CHIDBus *>(ctx);
+    /* 休眠/停机阶段立即丢弃，避免队列积压或在睡眠切换期向 IOHIDFamily 派发 */
+    if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&self->fSystemSuspended, __ATOMIC_ACQUIRE))
+        return;
     if (self->fPendingReports)
         self->fPendingReports->enqueue(report, len);
 }
@@ -78,7 +82,9 @@ void SnapI2CHIDBus::flushPendingReports()
     for (;;) {
         {
             GeniBusLockGuard busGuard;
-            if (!fPendingReports->next(current, __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)))
+            const bool stop = __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+                              __atomic_load_n(&fSystemSuspended, __ATOMIC_ACQUIRE);
+            if (!fPendingReports->next(current, stop))
                 return;
         }
         const uint8_t *report = current.data;
@@ -310,6 +316,21 @@ void SnapI2CHIDBus::unregisterSleepHooks()
     if (gHidSleepListLock) IOLockUnlock(gHidSleepListLock);
 }
 
+static IOReturn snapAttemptGateBounded(IOCommandGate *gate, IOCommandGate::Action action,
+                                        uint32_t maxWaitMs, uint32_t *waitedMsOut)
+{
+    uint32_t waited = 0u;
+    IOReturn rc = gate->attemptAction(action);
+    while (rc == kIOReturnCannotLock && waited < maxWaitMs) {
+        IOSleep(2);
+        waited += 2u;
+        rc = gate->attemptAction(action);
+    }
+    if (waitedMsOut)
+        *waitedMsOut = waited;
+    return rc;
+}
+
 IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, void *)
 {
     auto *self = static_cast<SnapI2CHIDBus *>(owner);
@@ -317,20 +338,27 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
     self->cancelTrackpadTest();
 #endif
     __atomic_store_n(&self->fSystemSuspended, true, __ATOMIC_RELEASE);
+    if (self->fIrqSlot >= 0)
+        X1EHidIrqManager::instance().core.disarmSlot(self->fIrqSlot);
     if (self->fTimer)
         self->fTimer->cancelTimeout();
-    if (self->fKeyboardStarted)
-        self->fKeyboardStarted->releaseKeys();
+    /* 不在持有 gIOPMWorkLoop + fWorkLoop 时同步触发 releaseKeys()，改为醒后首拍在纯 workLoop 补清 */
+    __atomic_store_n(&self->fWakeReleaseKeys, true, __ATOMIC_RELEASE);
     {
-        /* Unconditional barrier under leaf gGeniBusLock: wait for any in-flight request()
-         * to finish GENI I2C before sleep, drain asserted attention, and discard pre-sleep reports. */
-        GeniBusLockGuard busGuard;
-        if (self->fDev && self->fAttention && attention(self)) {
-            for (int i = 0; i < 4 && attention(self); i++)
-                (void)i2c_hid_step(self->fDev);
+        /* 有界叶锁屏障：等待在途 request() 结束 GENI I2C 并排空硬件 FIFO，绝不无限阻塞 PM 线程 */
+        GeniBusTryLockGuard busGuard(20u);
+        if (busGuard.locked) {
+            if (self->fDev && self->fAttention && attention(self)) {
+                for (int i = 0; i < 4 && attention(self); i++)
+                    (void)i2c_hid_step(self->fDev);
+            }
+            if (self->fPendingReports) {
+                self->fPendingReports->count = 0;
+                self->fPendingReports->flushing = false;
+            }
+        } else {
+            IOLog("[x1e-sleep] HID preSleep addr=0x%02x skip drain (bus lock busy)\n", self->fCfg.address);
         }
-        if (self->fPendingReports)
-            self->fPendingReports->count = 0;
     }
     return kIOReturnSuccess;
 }
@@ -338,19 +366,9 @@ IOReturn SnapI2CHIDBus::gatedPreSleep(OSObject *owner, void *, void *, void *, v
 IOReturn SnapI2CHIDBus::gatedPostWake(OSObject *owner, void *, void *, void *, void *)
 {
     auto *self = static_cast<SnapI2CHIDBus *>(owner);
-    bool flush = false;
+    /* 避免在 WillPowerOn (仍持 gIOPMWorkLoop) 阶段直接读派发报告；交由 5 ms 后的纯 workLoop step() 统一排空并重挂 IRQ */
+    __atomic_store_n(&self->fWakeReleaseKeys, true, __ATOMIC_RELEASE);
     __atomic_store_n(&self->fSystemSuspended, false, __ATOMIC_RELEASE);
-    {
-        GeniBusLockGuard busGuard;
-        if (self->fDev && self->fAttention && attention(self)) {
-            for (int i = 0; i < 4 && attention(self); i++)
-                (void)i2c_hid_step(self->fDev);
-        }
-        if (self->fPendingReports)
-            flush = self->fPendingReports->beginFlush();
-    }
-    if (flush)
-        self->flushPendingReports();
     if (self->fTimer && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE))
         self->fTimer->setTimeoutMS(5);
     return kIOReturnSuccess;
@@ -366,13 +384,37 @@ void SnapI2CHIDBus::preSleepAll()
     }
     if (gHidSleepListLock) IOLockUnlock(gHidSleepListLock);
 
+    /* 第一阶段：无锁全局止动，先阻断 deliver() 并静默 TLMM 中断槽，防止等待门锁期间持续重入 */
+    for (int i = 0; i < 8; i++) {
+        if (snap[i] && !snap[i]->fStopping) {
+            __atomic_store_n(&snap[i]->fSystemSuspended, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&snap[i]->fWakeReleaseKeys, true, __ATOMIC_RELEASE);
+            if (snap[i]->fIrqSlot >= 0)
+                X1EHidIrqManager::instance().core.disarmSlot(snap[i]->fIrqSlot);
+        }
+    }
+
+    /* 第二阶段：有界 attemptAction 收尾，绝不无超时 runAction() 卡死 gIOPMWorkLoop */
+    uint32_t totalBuses = 0u, skipped = 0u;
     for (int i = 0; i < 8; i++) {
         if (snap[i]) {
-            if (!snap[i]->fStopping && snap[i]->fGate)
-                snap[i]->fGate->runAction(SnapI2CHIDBus::gatedPreSleep);
+            if (!snap[i]->fStopping && snap[i]->fGate) {
+                totalBuses++;
+                uint32_t waitedMs = 0u;
+                IOReturn rc = snapAttemptGateBounded(snap[i]->fGate, SnapI2CHIDBus::gatedPreSleep, 150u, &waitedMs);
+                if (rc != kIOReturnSuccess) {
+                    skipped++;
+                    IOLog("[x1e-sleep] HID preSleep SKIP addr=0x%02x rc=0x%x waitMs=%u (workLoop busy)\n",
+                          snap[i]->fCfg.address, rc, waitedMs);
+                } else if (waitedMs > 0u) {
+                    IOLog("[x1e-sleep] HID preSleep addr=0x%02x ok after %u ms\n",
+                          snap[i]->fCfg.address, waitedMs);
+                }
+            }
             snap[i]->release();
         }
     }
+    IOLog("[x1e-sleep] HID preSleepAll done (buses=%u skipped=%u)\n", totalBuses, skipped);
 }
 
 void SnapI2CHIDBus::postWakeAll()
@@ -385,13 +427,25 @@ void SnapI2CHIDBus::postWakeAll()
     }
     if (gHidSleepListLock) IOLockUnlock(gHidSleepListLock);
 
+    uint32_t totalBuses = 0u, skipped = 0u;
     for (int i = 0; i < 8; i++) {
         if (snap[i]) {
-            if (!snap[i]->fStopping && snap[i]->fGate)
-                snap[i]->fGate->runAction(SnapI2CHIDBus::gatedPostWake);
+            if (!snap[i]->fStopping && snap[i]->fGate) {
+                totalBuses++;
+                uint32_t waitedMs = 0u;
+                IOReturn rc = snapAttemptGateBounded(snap[i]->fGate, SnapI2CHIDBus::gatedPostWake, 150u, &waitedMs);
+                if (rc != kIOReturnSuccess) {
+                    skipped++;
+                    __atomic_store_n(&snap[i]->fWakeReleaseKeys, true, __ATOMIC_RELEASE);
+                    __atomic_store_n(&snap[i]->fSystemSuspended, false, __ATOMIC_RELEASE);
+                    IOLog("[x1e-sleep] HID postWake SKIP gate addr=0x%02x rc=0x%x waitMs=%u (async resume)\n",
+                          snap[i]->fCfg.address, rc, waitedMs);
+                }
+            }
             snap[i]->release();
         }
     }
+    IOLog("[x1e-sleep] HID postWakeAll done (buses=%u skipped=%u)\n", totalBuses, skipped);
 }
 
 void SnapI2CHIDBus::wakeFromIrqCb(void *ctx)
@@ -548,6 +602,13 @@ void SnapI2CHIDBus::step(bool fromIrq)
     bool flush = false;
     if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&fSystemSuspended, __ATOMIC_ACQUIRE) || !fDev)
         return;
+    if (__atomic_exchange_n(&fWakeReleaseKeys, false, __ATOMIC_ACQ_REL)) {
+        /* 唤醒首拍在纯 IOWorkLoop 上下文中统一补清按键与指针按钮，绝不牵连 gIOPMWorkLoop */
+        if (fKeyboard)
+            fKeyboard->releaseKeys();
+        if (fPointer)
+            fPointer->releaseButtons();
+    }
     X1EHidIrqManager &mgr = X1EHidIrqManager::instance();
     const uint64_t stepNowUs = ioNowUs(this);
     if (fromIrq) {

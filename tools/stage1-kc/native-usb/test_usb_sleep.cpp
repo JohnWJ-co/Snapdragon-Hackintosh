@@ -1,16 +1,80 @@
 // Host test: c++ -std=c++14 -fsanitize=address,undefined test_usb_sleep.cpp -o /tmp/test_usb_sleep
 #include "X1EUsbSleep.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
+#include <vector>
 
 static unsigned checks;
 #define CHECK(v) do { ++checks; if (!(v)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #v); std::exit(1); } } while (0)
 
 using namespace X1EUsbSleep;
 
+static void testDoor()
+{
+    MmioDoor d;
+    unsigned waits = 0;
+    CHECK(d.enter() && d.enter());
+    d.leave();
+
+    // One thread is still inside: it is waited for, and if it never leaves the door opens again.
+    CHECK(!d.shutFor(5, [&] { ++waits; CHECK(!d.enter()); }));
+    CHECK(waits == 5);
+    CHECK(d.enter());
+    d.leave();
+
+    waits = 0;
+    CHECK(d.shutFor(5, [&] { if (++waits == 3) d.leave(); }));
+    CHECK(waits == 3);
+    CHECK(!d.enter() && !d.enter());
+    d.open();
+    CHECK(d.enter());
+    d.leave();
+    CHECK(d.inside == 0 && d.shut == 0);
+
+    // Threads hammer the door while it is shut and opened: nobody is ever inside while the power is off.
+    std::atomic<bool> powered{true}, stop{false}, caught{false};
+    std::atomic<unsigned> passes{0};
+    std::vector<std::thread> pollers;
+    for (int i = 0; i < 4; ++i)
+        pollers.emplace_back([&] {
+            while (!stop) {
+                if (!d.enter()) { std::this_thread::yield(); continue; }
+                if (!powered) caught = true;
+                ++passes;
+                if (!powered) caught = true;
+                d.leave();
+            }
+        });
+    unsigned nights = 0;
+    for (unsigned i = 0; i < 3000; ++i) {
+        const unsigned seen = passes;
+        while (passes == seen) std::this_thread::yield();
+        if (!d.shutFor(100000, [] { std::this_thread::yield(); })) continue;
+        ++nights;
+        powered = false;
+        for (volatile int spin = 0; spin < 200; spin = spin + 1) {}
+        powered = true;
+        d.open();
+    }
+    stop = true;
+    for (auto &t : pollers) t.join();
+    CHECK(!caught);
+    CHECK(nights > 2900);
+    CHECK(d.inside == 0);
+}
+
 int main()
 {
+    testDoor();
+    const uint32_t empty[2] = {0x0e0002a0u, 0x0e0002a0u}, stick[2] = {0x0e0002a0u, 0x0e001263u};
+    CHECK(!keepsPower(0x4u, empty, 2));
+    CHECK(keepsPower(0x5u, empty, 2));
+    CHECK(keepsPower(0x4u, stick, 2));
+    CHECK(!keepsPower(0x4u, stick, 1));
+
     // Boot: no sleep yet, the guardian acts as soon as the controller runs.
     Gate g;
     CHECK(!g.allow(false, false));

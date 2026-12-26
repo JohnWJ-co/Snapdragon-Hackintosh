@@ -235,6 +235,13 @@ struct EngineState {
     volatile uint32_t sysErrCode = 0u;
     uint32_t          resetCount = 0u;
     uint32_t          consecResetFail = 0u;
+    /* 系统深睡下电控制与遥测（0=关闭, 1=深睡折断MVS0/MVS0C GDSC+PAS_SHUTDOWN，醒后按需拉起） */
+    volatile uint32_t sleepMode     = 0u;
+    volatile uint32_t sleeping      = 0u;
+    volatile uint64_t sleepOffOk    = 0u;
+    volatile uint64_t sleepSkipBusy = 0u;
+    volatile uint64_t sleepFail     = 0u;
+    volatile uint64_t lastSleepMs   = 0u;
     uint8_t           sampleHdr[24] = {};
     char              fwVersion[96] = {};
     char              detail[192]   = {};
@@ -2649,6 +2656,135 @@ static int resetVpuHardwareLocked(bool force)
     return rc;
 }
 
+/* 系统深睡彻底断电 VPU：折断 MVS0/MVS0C GDSC、停 481MHz PLL0 并执行 PAS_SHUTDOWN(9)，醒后按需拉起 */
+static int powerDownForSleepLocked(bool force)
+{
+    if (!gVpu.clocksUp && !gVpu.fwAuthed && !gVpu.sysReady) {
+        return 0;
+    }
+    if (!force) {
+        for (uint32_t i = 0; i < kMaxSessions; ++i) {
+            if (gVpu.sess[i].active) {
+                __atomic_add_fetch(&gVpu.sleepSkipBusy, 1ULL, __ATOMIC_RELAXED);
+                IOLog("[x1e-vpu33] sleep power-off skipped: active enc session %u\n", i);
+                return -16;
+            }
+        }
+        for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
+            if (gDecSess[i] && gDecSess[i]->active && gDecSess[i]->stage != DecStage::Faulted) {
+                __atomic_add_fetch(&gVpu.sleepSkipBusy, 1ULL, __ATOMIC_RELAXED);
+                IOLog("[x1e-vpu33] sleep power-off skipped: active dec session %u (stage=%d)\n",
+                      i, static_cast<int>(gDecSess[i]->stage));
+                return -16;
+            }
+        }
+    }
+
+    const uint64_t t0Us = nowUs();
+    for (uint32_t i = 0; i < EngineState::kMaxMailboxes; ++i) {
+        gVpu.mboxes[i].inUse = false;
+        gVpu.mboxes[i].sid   = 0u;
+        gVpu.mboxes[i].head  = 0u;
+        gVpu.mboxes[i].tail  = 0u;
+        gVpu.mboxes[i].count = 0u;
+    }
+
+    uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
+    const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
+    IODelay(1000);
+
+    if (gVpu.fwAuthed) {
+        if (!collapsedOk) {
+            __atomic_add_fetch(&gVpu.sleepFail, 1ULL, __ATOMIC_RELAXED);
+            IOLog("[x1e-vpu33] sleep power-off ABORT PAS_SHUTDOWN: GDSCs not collapsed mvs0c=%#x mvs0=%#x\n",
+                  mvs0cGdsc, mvs0Gdsc);
+            return -5;
+        }
+        ScmResult rShut = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN,
+                                   qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+                                   X1E_VPU33_PAS_ID, 0, 0, 0);
+        IOLog("[x1e-vpu33] sleep PAS_SHUTDOWN(9) x0=%lld x1=%#llx\n",
+              (long long)rShut.x0, (unsigned long long)rShut.x1);
+        IODelay(2000);
+        if (rShut.x0 != 0) {
+            __atomic_add_fetch(&gVpu.sleepFail, 1ULL, __ATOMIC_RELAXED);
+            return -5;
+        }
+    }
+
+    gVpu.clocksUp   = false;
+    gVpu.fwAuthed   = false;
+    gVpu.ctrlInited = false;
+    gVpu.fwBooted   = false;
+    gVpu.sysReady   = false;
+    gVpu.stage      = 0;
+    gVpu.mvs0Mhz    = 0u;
+    gVpu.ctrlStatus = 0u;
+    gVpu.sysErrCode = 0u;
+    snprintf(gVpu.detail, sizeof(gVpu.detail), "SLEEP_OFF mvs0c=%#x mvs0=%#x", mvs0cGdsc, mvs0Gdsc);
+
+    if (gVpu.ucMapped) {
+        x1e_hfi_queues_init(&gVpu.qctx);
+        cacheCleanRange(gVpu.queueBuf.va, X1E_HFI_UC_REGION_BYTES);
+    }
+
+    const uint64_t dtMs = (nowUs() - t0Us) / 1000ULL;
+    __atomic_store_n(&gVpu.lastSleepMs, dtMs, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gVpu.sleepOffOk, 1ULL, __ATOMIC_RELAXED);
+    IOLog("[x1e-vpu33] sleep power-off OK in %llu ms (mvs0c=%#x mvs0=%#x)\n",
+          static_cast<unsigned long long>(dtMs), mvs0cGdsc, mvs0Gdsc);
+    return 0;
+}
+
+static inline void prepareForSystemSleep()
+{
+    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
+    if (!p || !p->lock) return;
+    if (__atomic_load_n(&p->sleepMode, __ATOMIC_ACQUIRE) == 0u) return;
+    IOLockLock(p->lock);
+    __atomic_store_n(&p->sleeping, 1u, __ATOMIC_RELEASE);
+    (void)powerDownForSleepLocked(false);
+    IOLockUnlock(p->lock);
+}
+
+static inline void resumeFromSystemSleep()
+{
+    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
+    if (!p) return;
+    /* 醒后采用按需拉起策略：仅清除 sleeping 标记，待真正有编解码请求时由 ensureReadyLocked() 自动上电 */
+    __atomic_store_n(&p->sleeping, 0u, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t getSleepMode()
+{
+    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
+    return p ? __atomic_load_n(&p->sleepMode, __ATOMIC_ACQUIRE) : 0u;
+}
+
+static inline void setSleepMode(uint32_t mode)
+{
+    initLock();
+    __atomic_store_n(&gVpu.sleepMode, mode ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+static inline void formatSleepStats(char *buf, size_t cap)
+{
+    EngineState *p = __atomic_load_n(&gVpuPtr, __ATOMIC_ACQUIRE);
+    if (!p) {
+        snprintf(buf, cap, "mode=1 slp=0 ready=0 clk=0 fw=0 off_ok=0 skip_busy=0 fail=0 last_ms=0");
+        return;
+    }
+    snprintf(buf, cap,
+             "mode=%u slp=%u ready=%u clk=%u fw=%u off_ok=%llu skip_busy=%llu fail=%llu last_ms=%llu",
+             __atomic_load_n(&p->sleepMode, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&p->sleeping, __ATOMIC_ACQUIRE),
+             p->sysReady ? 1u : 0u, p->clocksUp ? 1u : 0u, p->fwAuthed ? 1u : 0u,
+             static_cast<unsigned long long>(__atomic_load_n(&p->sleepOffOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&p->sleepSkipBusy, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&p->sleepFail, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&p->lastSleepMs, __ATOMIC_RELAXED)));
+}
+
 /* =========================================================================
  * Public APIs (called from X1EGopDisplay sysctls & X1EVideoParavirt host UC)
  * ========================================================================= */
@@ -2709,6 +2845,8 @@ static inline int handleSysctlCtrl(int32_t cmd)
         rc = ensureReadyLocked();
         if (rc == 0) rc = runDecSelfTestLocked(false);
         if (rc == 0) rc = runDecSelfTestLocked(true);
+    } else if (cmd == 98) {
+        rc = powerDownForSleepLocked(false);
     } else if (cmd == 99) {
         rc = resetVpuHardwareLocked(true);
     } else if (cmd == 0) {

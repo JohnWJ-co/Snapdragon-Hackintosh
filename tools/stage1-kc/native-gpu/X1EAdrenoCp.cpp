@@ -17,6 +17,7 @@
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
 #include "X1EPlatformShared.h"
+#include "../native-display/X1EPowerContract.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -3290,22 +3291,39 @@ bool x1eGpuWakeFromSlumber()
 
 void x1eGpuPrepareForSystemSleep()
 {
-    x1eGmuPreSystemSleep();
-    if (!gCp.ready || !gCp.lock)
+    if (!gCp.ready || !gCp.lock) {
+        x1eGmuPreSystemSleep();
         return;
+    }
+    /* 先阻断外部提交并通知 GMU DCVS 停手，再单线程刷新 TLB、关断 GX 并门控非保留时钟 */
+    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
+    x1eGmuPreSystemSleep();
+    const uint64_t t0 = mach_absolute_time();
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
-    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
     bool ok = enterSlumberLocked(true);
+    bool clkGated = false;
+    if (ok) {
+        clkGated = x1eGmuSystemSleepGateClocks(true);
+    }
     IOLockUnlock(gCp.lock);
-    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d gxPowered=%d\n",
-          ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
+    uint64_t elapsedNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &elapsedNs);
+    if (ok) {
+        x1epower::markQuiesced(x1epower::kQuiesceGpu, true);
+    } else {
+        (void)x1epower::cancelSystemSleep("X1EAdreno", "gpu-slumber-failed");
+    }
+    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d clkGate=%d gxPowered=%d (%llu ms)\n",
+          ok ? 1 : 0, clkGated ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0, elapsedNs / 1000000ULL);
 }
 
 void x1eGpuResumeFromSystemSleep()
 {
+    x1epower::markQuiesced(x1epower::kQuiesceGpu, false);
     if (gCp.ready && gCp.lock) {
         IOLockLock(gCp.lock);
+        (void)x1eGmuSystemSleepGateClocks(false);
         bool ok = wakeFromSlumberLocked();
         __atomic_store_n(&gCp.systemSleepBlocked, false, __ATOMIC_RELEASE);
         IOLockUnlock(gCp.lock);

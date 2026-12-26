@@ -130,6 +130,31 @@ struct GeniBusLockGuard {
     }
 };
 
+/* 睡前收尾使用有限等待 TryLock，防止单条总线持有 gGeniBusLock 阻塞时连带卡死 PM 线程 */
+struct GeniBusTryLockGuard {
+    bool locked = false;
+    explicit GeniBusTryLockGuard(uint32_t maxWaitMs = 20u)
+    {
+        if (!gGeniBusLock) {
+            locked = true;
+            return;
+        }
+        for (uint32_t waited = 0; waited <= maxWaitMs; waited++) {
+            if (IORecursiveLockTryLock(gGeniBusLock)) {
+                locked = true;
+                return;
+            }
+            if (waited < maxWaitMs)
+                IOSleep(1);
+        }
+    }
+    ~GeniBusTryLockGuard()
+    {
+        if (locked && gGeniBusLock)
+            IORecursiveLockUnlock(gGeniBusLock);
+    }
+};
+
 /* The latest non-modifier key-down, in microseconds of uptime, from any SnapI2CHIDKeyboard: the
  * touchpad takes no tap within HID_PTP_TYPING_US of it (failure mode F17). 0 = none yet. */
 static uint64_t gSnapLastKeyDownUs;
@@ -538,6 +563,7 @@ private:
     SnapHIDReportQueue *fPendingReports = nullptr;
     volatile bool fStopping = false;
     volatile bool fSystemSuspended = false;
+    volatile bool fWakeReleaseKeys = false;
     int fSleepSlot = -1;
     IONotifier *fEventNotifier = nullptr;
 #if SNAP_I2C_HID_LATENCY

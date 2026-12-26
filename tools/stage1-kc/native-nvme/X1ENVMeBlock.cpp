@@ -24,7 +24,13 @@
 #include <kern/thread.h>
 #include <libkern/OSByteOrder.h>
 #include <mach/kmod.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include "../native-display/X1EPowerContract.h"
+#include "../native-display/X1EBoardPower.h"
+#include "x1e_nvme_pm_policy.h"
 
 extern "C" {
 extern char x1e_klog_early[16384];
@@ -168,6 +174,8 @@ class X1ENVMeBlock : public IOBlockStorageDevice {
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
     void free() override;
 
     IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -235,8 +243,23 @@ private:
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
     bool klog_ready_ = false;
+    uint8_t npss_ = 0;
+    uint8_t sleep_ps_ = 0;
+    uint8_t sleep_ps_non_op_ = 0;
+    uint8_t cur_ps_ = 0;
+    uint32_t sleep_ps_enlat_us_ = 0;
+    uint32_t sleep_ps_exlat_us_ = 0;
+    uint16_t sleep_ps_mw_ = 0;
+    volatile uint32_t suspended_ = 0;
+    volatile uint64_t sleep_ok_ = 0;
+    volatile uint64_t wake_ok_ = 0;
+    volatile uint64_t sleep_fail_ = 0;
+    volatile uint64_t last_sleep_ms_ = 0;
+    volatile uint64_t last_wake_ms_ = 0;
+    int set_power_state_locked(uint8_t ps);
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
+    friend int x1eNvmeSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
         if (!write_enabled_ || nblks == 0) {
             return false;
@@ -260,6 +283,159 @@ private:
 OSDefineMetaClassAndStructors(X1ENVMeBlock, IOBlockStorageDevice)
 
 X1ENVMeBlock *X1ENVMeBlock::s_instance_ = nullptr;
+
+namespace {
+volatile uint32_t gNvmeSleepMode = 0u; /* 0=off, 1=flush+stop-timer, 2=flush+NVMe SetFeatures(PS3/PS4) */
+volatile uint32_t gNvmeAspmSleep = 0u; /* 1=L1, 2=L1+L1SS */
+volatile uint64_t gNvmeAspmOk = 0ULL;
+x1e_board_pwr::PcieAspmState gNvmeAspmState = {};
+bool gNvmeSysctlsRegistered = false;
+
+static uint32_t nvmeMapRd32(void *ctx, uint32_t off)
+{
+    return static_cast<Mapping *>(ctx)->r32(off);
+}
+static void nvmeMapWr32(void *ctx, uint32_t off, uint32_t val)
+{
+    static_cast<Mapping *>(ctx)->w32(off, val);
+}
+static void nvmeDelayUs(void *, uint32_t us) { IODelay(us); }
+
+static void nvmeAspmEnterSleep()
+{
+    const uint32_t mode = __atomic_load_n(&gNvmeAspmSleep, __ATOMIC_ACQUIRE);
+    Mapping rp, ep;
+    if (!rp.map_io(kEcamRootPort, 0x1000) || !ep.map_io(kEcamSSD, 0x1000)) {
+        ep.release();
+        rp.release();
+        return;
+    }
+    x1e_board_pwr::MmioBus rpBus = { &rp, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+    x1e_board_pwr::MmioBus epBus = { &ep, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+    const uint32_t applied = x1e_board_pwr::pcieAspmEnterSleep(rpBus, epBus, mode, gNvmeAspmState);
+    if (applied > 0u) {
+        __atomic_add_fetch(&gNvmeAspmOk, 1ULL, __ATOMIC_RELAXED);
+        IOLog("[x1e-nvme] ASPM enter (mode=%u applied=%u rp_cap=%#x ep_cap=%#x rp_l1ss=%#x ep_l1ss=%#x)\n",
+              mode, applied, gNvmeAspmState.rp.lnkCap, gNvmeAspmState.ep.lnkCap,
+              gNvmeAspmState.rp.l1ssCap, gNvmeAspmState.ep.l1ssCap);
+    }
+    ep.release();
+    rp.release();
+}
+
+static void nvmeAspmExitSleep()
+{
+    if (!gNvmeAspmState.active)
+        return;
+    Mapping rp, ep;
+    if (rp.map_io(kEcamRootPort, 0x1000) && ep.map_io(kEcamSSD, 0x1000)) {
+        x1e_board_pwr::MmioBus rpBus = { &rp, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+        x1e_board_pwr::MmioBus epBus = { &ep, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+        x1e_board_pwr::pcieAspmExitSleep(rpBus, epBus, gNvmeAspmState);
+        IOLog("[x1e-nvme] ASPM exit restored (rp_ctl=%#x ep_ctl=%#x)\n",
+              gNvmeAspmState.rpSavedLnkCtl, gNvmeAspmState.epSavedLnkCtl);
+    }
+    ep.release();
+    rp.release();
+}
+
+static uint64_t nvmeNowMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+} // namespace
+
+static int x1eNvmeSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1;
+    (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&gNvmeSleepMode, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (val < 0 || val > 2)
+        return EINVAL;
+    __atomic_store_n(&gNvmeSleepMode, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+
+int x1eNvmeSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    char buf[256] = {};
+    X1ENVMeBlock *inst = X1ENVMeBlock::s_instance_;
+    if (inst) {
+        snprintf(buf, sizeof(buf),
+                 "mode=%u npss=%u sleep_ps=%u(nops=%u,mw=%u,en=%uus,ex=%uus) cur_ps=%u susp=%u sleep_ok=%llu wake_ok=%llu fail=%llu last_sleep_ms=%llu last_wake_ms=%llu",
+                 __atomic_load_n(&gNvmeSleepMode, __ATOMIC_ACQUIRE),
+                 inst->npss_, inst->sleep_ps_, inst->sleep_ps_non_op_, inst->sleep_ps_mw_,
+                 inst->sleep_ps_enlat_us_, inst->sleep_ps_exlat_us_, inst->cur_ps_,
+                 __atomic_load_n(&inst->suspended_, __ATOMIC_ACQUIRE),
+                 static_cast<unsigned long long>(__atomic_load_n(&inst->sleep_ok_, __ATOMIC_RELAXED)),
+                 static_cast<unsigned long long>(__atomic_load_n(&inst->wake_ok_, __ATOMIC_RELAXED)),
+                 static_cast<unsigned long long>(__atomic_load_n(&inst->sleep_fail_, __ATOMIC_RELAXED)),
+                 static_cast<unsigned long long>(__atomic_load_n(&inst->last_sleep_ms_, __ATOMIC_RELAXED)),
+                 static_cast<unsigned long long>(__atomic_load_n(&inst->last_wake_ms_, __ATOMIC_RELAXED)));
+    } else {
+        snprintf(buf, sizeof(buf), "not_ready");
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_sleep_mode,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eNvmeSleepModeSysctl, "I",
+                  "X1E M3: NVMe sleep mode (0=off, 1=flush, 2=flush+SetFeatures PS3/PS4)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_sleep_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eNvmeSleepStatsSysctl, "A",
+                  "X1E M3: NVMe sleep power-state telemetry");
+
+static int x1eNvmeAspmSleepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(__atomic_load_n(&gNvmeAspmSleep, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    __atomic_store_n(&gNvmeAspmSleep, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    IOLog("[x1e-nvme] debug.x1e_nvme_aspm_sleep -> %d\n", val);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm_sleep,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eNvmeAspmSleepSysctl, "I",
+                  "X1E Campaign B2: NVMe PCIe ASPM in sleep (0=probe, 1=L1, 2=L1+L1SS)");
+
+static int x1eNvmeAspmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    x1e_board_pwr::PciePortCaps rp = {}, ep = {};
+    Mapping mRp, mEp;
+    if (mRp.map_io(kEcamRootPort, 0x1000) && mEp.map_io(kEcamSSD, 0x1000)) {
+        x1e_board_pwr::MmioBus rb = { &mRp, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+        x1e_board_pwr::MmioBus eb = { &mEp, nvmeMapRd32, nvmeMapWr32, nvmeDelayUs };
+        x1e_board_pwr::pcieProbePort(rb, rp);
+        x1e_board_pwr::pcieProbePort(eb, ep);
+    }
+    mEp.release();
+    mRp.release();
+    char buf[320] = {};
+    snprintf(buf, sizeof(buf),
+             "mode=%u ok=%llu active=%u applied=%u rp(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x) ep(exp=%#x lcap=%#x lctl=%#x l1ss=%#x cap=%#x ctl=%#x)",
+             __atomic_load_n(&gNvmeAspmSleep, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&gNvmeAspmOk, __ATOMIC_RELAXED)),
+             gNvmeAspmState.active ? 1u : 0u, gNvmeAspmState.appliedMode,
+             rp.expOff, rp.lnkCap, rp.lnkCtlBoot, rp.l1ssOff, rp.l1ssCap, rp.l1ssCtl1Boot,
+             ep.expOff, ep.lnkCap, ep.lnkCtlBoot, ep.l1ssOff, ep.l1ssCap, ep.l1ssCtl1Boot);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eNvmeAspmStatsSysctl, "A",
+                  "X1E Campaign B2: NVMe PCIe6a ASPM L1/L1SS telemetry");
 
 // Per-machine disk layout (config/machine.env -> -D flags). The build refuses to run without them.
 #if !defined(X1E_NVME_SAFE_FIRST) || !defined(X1E_NVME_SAFE_LAST) || !defined(X1E_NVME_LOG_RING_LBA) || !defined(X1E_APFS_CONTAINER_UUID)
@@ -525,6 +701,15 @@ X1ENVMeBlock::adopt_controller()
         const uint8_t *id = static_cast<const uint8_t *>(ident.va);
         copy_trimmed(product_, sizeof(product_), id + 24, 40);
         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
+        const struct x1e_nvme_ps_choice ps = x1e_nvme_pick_sleep_ps(id, kPageSize, 0u);
+        npss_ = ps.npss;
+        sleep_ps_ = ps.sleep_ps;
+        sleep_ps_non_op_ = ps.non_op;
+        sleep_ps_enlat_us_ = ps.enlat_us;
+        sleep_ps_exlat_us_ = ps.exlat_us;
+        sleep_ps_mw_ = ps.max_power_mw;
+        IOLog("[x1e-nvme] PM: npss=%u target_ps=%u (nops=%u max_mw=%u enlat=%u us exlat=%u us)\n",
+              npss_, sleep_ps_, sleep_ps_non_op_, sleep_ps_mw_, sleep_ps_enlat_us_, sleep_ps_exlat_us_);
     }
 
     // Identify Namespace 1
@@ -703,6 +888,20 @@ X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
     return st;
 }
 
+int
+X1ENVMeBlock::set_power_state_locked(uint8_t ps)
+{
+    SQE c = {};
+    c.cdw0 = 0x09;   /* Admin Set Features */
+    c.cdw10 = 0x02;  /* Feature Identifier: Power Management */
+    c.cdw11 = static_cast<uint32_t>(ps & 0x1fu);
+    const int st = submit(admin_, c, nullptr);
+    if (st == 0) {
+        cur_ps_ = ps;
+    }
+    return st;
+}
+
 IOReturn
 X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 {
@@ -710,6 +909,9 @@ X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
         return kIOReturnSuccess;
     }
     IOLockLock(io_lock_);
+    if (cur_ps_ != 0u) {
+        (void)set_power_state_locked(0u);
+    }
     SQE c = {};
     c.cdw0 = 0x00;   // NVMe Flush
     c.nsid = 1;
@@ -746,6 +948,10 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
     IOReturn status = buffer->prepare();
     if (status == kIOReturnSuccess) {
         IOLockLock(io_lock_);
+        if (cur_ps_ != 0u) {
+            /* 极端竞态保护：若有内核 I/O 提前抵达，自动切回 PS0 防止读写超时 */
+            (void)set_power_state_locked(0u);
+        }
         const uint32_t csts = bar_.r32(kCSTS);
         if (csts == 0xffffffffu || (csts & kCSTS_CFS) || !(csts & kCSTS_RDY)) {
             IOLog("[x1e-nvme] controller not ready on I/O (CSTS=0x%08x)\n", csts);
@@ -877,6 +1083,27 @@ X1ENVMeBlock::start(IOService *provider)
         return false;
     }
     setup_klog_ring();
+    if (!s_instance_) {
+        s_instance_ = this;
+    }
+    uint32_t nvmeMode = 2u;
+    if (PE_parse_boot_argn("x1e-nvme-sleep-mode", &nvmeMode, sizeof(nvmeMode)) && nvmeMode <= 2u) {
+        __atomic_store_n(&gNvmeSleepMode, nvmeMode, __ATOMIC_RELEASE);
+    }
+    uint32_t nvmeAspm = 0u;
+    if (PE_parse_boot_argn("x1e-nvme-aspm-sleep", &nvmeAspm, sizeof(nvmeAspm)) && nvmeAspm <= 2u) {
+        __atomic_store_n(&gNvmeAspmSleep, nvmeAspm, __ATOMIC_RELEASE);
+    }
+    if (!gNvmeSysctlsRegistered) {
+        sysctl_register_oid(&sysctl__debug_x1e_nvme_sleep_mode);
+        sysctl_register_oid(&sysctl__debug_x1e_nvme_sleep_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_sleep);
+        sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_stats);
+        gNvmeSysctlsRegistered = true;
+    }
+    const IOReturn pmRc = x1epower::join(this);
+    IOLog("[x1e-nvme] IOPower tree join -> %#x (sleep-mode=%u target_ps=%u)\n",
+          pmRc, __atomic_load_n(&gNvmeSleepMode, __ATOMIC_ACQUIRE), sleep_ps_);
 
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
@@ -908,6 +1135,104 @@ X1ENVMeBlock::start(IOService *provider)
         registerService();
     }
     return true;
+}
+
+void
+X1ENVMeBlock::stop(IOService *provider)
+{
+    if (log_timer_) {
+        log_timer_->cancelTimeout();
+    }
+    PMstop();
+    IOBlockStorageDevice::stop(provider);
+}
+
+IOReturn
+X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+    (void)whatDevice;
+    const uint32_t mode = __atomic_load_n(&gNvmeSleepMode, __ATOMIC_ACQUIRE);
+    if (mode == 0u || !io_lock_)
+        return kIOPMAckImplied;
+
+    if (powerStateOrdinal == x1epower::kOff) {
+        if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u)
+            return kIOPMAckImplied;
+        const uint64_t t0 = nvmeNowMs();
+        if (log_timer_) {
+            log_timer_->cancelTimeout();
+        }
+        if (klog_ready_) {
+            flush_klog(false);
+        }
+        IOLockLock(io_lock_);
+        int flushSt = 0;
+        if (write_enabled_) {
+            SQE fl = {};
+            fl.cdw0 = 0x00; /* NVMe IO Flush */
+            fl.nsid = 1;
+            flushSt = submit(io_, fl, nullptr);
+        }
+        if (flushSt != 0) {
+            __atomic_add_fetch(&sleep_fail_, 1ULL, __ATOMIC_RELAXED);
+            IOLog("[x1e-nvme] setPowerState(kOff): Flush failed st=%d, requesting sleep-cancel\n", flushSt);
+        }
+        int psSt = 0;
+        if (flushSt == 0 && mode >= 2u && sleep_ps_ > 0u) { // unwritten data stays on a powered drive
+            psSt = set_power_state_locked(sleep_ps_);
+            if (psSt != 0) {
+                __atomic_add_fetch(&sleep_fail_, 1ULL, __ATOMIC_RELAXED);
+                IOLog("[x1e-nvme] setPowerState(kOff): SetFeatures PS%u failed st=%d, requesting sleep-cancel\n",
+                      sleep_ps_, psSt);
+            }
+        }
+        IOLockUnlock(io_lock_);
+        const bool lowPowerOk = flushSt == 0 && psSt == 0;
+        if (!lowPowerOk) {
+            const IOReturn cr = x1epower::cancelSystemSleep("X1ENVMeBlock", flushSt ? "nvme-flush-failed" : "nvme-set-ps-failed");
+            if (cr == kIOReturnSuccess) {
+                if (log_timer_)
+                    log_timer_->setTimeoutMS(3000);
+                return kIOPMAckImplied;
+            }
+        }
+        __atomic_store_n(&suspended_, 1u, __ATOMIC_RELEASE);
+        if (lowPowerOk)
+            nvmeAspmEnterSleep();
+        __atomic_add_fetch(&sleep_ok_, 1ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&last_sleep_ms_, nvmeNowMs() - t0, __ATOMIC_RELEASE);
+        x1epower::markQuiesced(x1epower::kQuiesceNvme, true);
+        IOLog("[x1e-nvme] setPowerState(kOff): done in %llu ms (flush=%d cur_ps=%u)\n",
+              static_cast<unsigned long long>(__atomic_load_n(&last_sleep_ms_, __ATOMIC_RELAXED)),
+              flushSt, cur_ps_);
+        return kIOPMAckImplied;
+    }
+
+    if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) == 0u)
+        return kIOPMAckImplied;
+    const uint64_t t0 = nvmeNowMs();
+    nvmeAspmExitSleep();
+    x1epower::markQuiesced(x1epower::kQuiesceNvme, false);
+    IOLockLock(io_lock_);
+    int wakeSt = 0;
+    if (cur_ps_ != 0u) {
+        wakeSt = set_power_state_locked(0u);
+        if (wakeSt != 0) {
+            __atomic_add_fetch(&sleep_fail_, 1ULL, __ATOMIC_RELAXED);
+            IOLog("[x1e-nvme] setPowerState(kOn): SetFeatures PS0 failed st=%d\n", wakeSt);
+        }
+    }
+    IOLockUnlock(io_lock_);
+    __atomic_store_n(&suspended_, 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&wake_ok_, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&last_wake_ms_, nvmeNowMs() - t0, __ATOMIC_RELEASE);
+    if (log_timer_) {
+        log_timer_->setTimeoutMS(3000);
+    }
+    IOLog("[x1e-nvme] setPowerState(kOn): done in %llu ms (wake_st=%d cur_ps=%u)\n",
+          static_cast<unsigned long long>(__atomic_load_n(&last_wake_ms_, __ATOMIC_RELAXED)),
+          wakeSt, cur_ps_);
+    return kIOPMAckImplied;
 }
 
 void

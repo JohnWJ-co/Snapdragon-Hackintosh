@@ -152,6 +152,56 @@ int x1e_geni_uart_enable_clocks(struct x1e_geni_uart *u)
     return e;
 }
 
+int x1e_geni_uart_suspend_clocks(struct x1e_geni_uart *u, uint32_t *vote2_out, uint32_t *cbcr_s6_out)
+{
+    if (!u || !u->io.rd_gcc || !u->io.wr_gcc || !u->io.rd_se || !u->io.wr_se || !u->io.delay_us)
+        return -EINVAL;
+
+    /* 先置手动 RFR not-ready 告知 WCN7850 主机即将休眠，再有序取消 SE6 TX/RX 引擎 */
+    wr_se(u, X1E_UART_MANUAL_RFR, UART_MANUAL_RFR_EN | UART_RFR_NOT_READY);
+    (void)stop_tx(u);
+    (void)stop_rx(u);
+
+    /* 仅撤销 SE6 独占时钟 X1E_GCC_WRAP1_S6 (bit 28)，严禁动共享的 WRAP1_CORE/AHB 防止影响 QUP1 SE0 触摸屏 */
+    uint32_t vote = rd_gcc(u, X1E_GCC_VOTE2);
+    if (vote & X1E_GCC_WRAP1_S6) {
+        vote &= ~X1E_GCC_WRAP1_S6;
+        wr_gcc(u, X1E_GCC_VOTE2, vote);
+    }
+
+    uint32_t cbcr = 0u;
+    for (unsigned i = 0; i < 1000u; i++) {
+        cbcr = rd_gcc(u, X1E_GCC_CBCR_S6);
+        if (cbcr == 0xFFFFFFFFu || (cbcr & (1u << 31)))
+            break;
+        u->io.delay_us(u->io.ctx, 1);
+    }
+    if (vote2_out)
+        *vote2_out = rd_gcc(u, X1E_GCC_VOTE2);
+    if (cbcr_s6_out)
+        *cbcr_s6_out = cbcr;
+    return 0;
+}
+
+int x1e_geni_uart_resume_clocks(struct x1e_geni_uart *u)
+{
+    if (!u || !u->io.rd_gcc || !u->io.wr_gcc || !u->io.rd_se || !u->io.wr_se || !u->io.delay_us)
+        return -EINVAL;
+
+    int e = x1e_geni_uart_enable_clocks(u);
+    if (e)
+        return e;
+    if (u->baud != 0u) {
+        e = x1e_geni_uart_set_baud(u, u->baud);
+        if (e)
+            return e;
+    }
+    x1e_geni_uart_set_flow(u, true);
+    if (!u->rx_running)
+        start_rx(u);
+    return 0;
+}
+
 static int select_rcg_for_baud(uint32_t baud, uint32_t osr, uint32_t *m_out, uint32_t *n_out, uint32_t *clk_div_out)
 {
     // Source is P_GCC_GPLL0_OUT_EVEN (300 MHz, parent_map src=6, hid_div=1).

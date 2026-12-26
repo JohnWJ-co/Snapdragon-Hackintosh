@@ -752,13 +752,20 @@ static int runSurveyOnly()
     kickSmp2p();
     gPas.stage = StSmp2p;
 
-    // 4. AOSS QMP load_state "adsp" = on
+    // 4. AOSS QMP load_state "adsp" = off -> on (R4.0: 对齐 qebspil 补丁，防止首次进入 DDR LPM 后 ADSP 失联)
     QcomQmp qmp{};
     qcom_qmp_init(&qmp, reinterpret_cast<volatile uint32_t *>(gAossW.va), kAossSize, kickAop, nullptr);
     for (unsigned t = 0; t < 300u && qcom_qmp_step(&qmp) > 0 && qmp.state != QcomQmpOpen; ++t)
         IOSleep(5);
     if (qmp.state == QcomQmpOpen) {
-        if (qcom_qmp_send(&qmp, "{class: image, res: load_state, name: adsp, val: on}") == QcomQmpSending) {
+        if (qcom_qmp_send(&qmp, "{class: image, res: load_state, name: adsp, val: off}") == QcomQmpSending) {
+            for (unsigned t = 0; t < 300u && qcom_qmp_step(&qmp) != QcomQmpOpen; ++t)
+                IOSleep(5);
+            if (qmp.state != QcomQmpOpen)
+                qcom_qmp_abandon(&qmp);
+        }
+        if (qmp.state == QcomQmpOpen &&
+            qcom_qmp_send(&qmp, "{class: image, res: load_state, name: adsp, val: on}") == QcomQmpSending) {
             for (unsigned t = 0; t < 300u && qcom_qmp_step(&qmp) != QcomQmpOpen; ++t)
                 IOSleep(5);
             if (qmp.state != QcomQmpOpen)
@@ -1333,6 +1340,105 @@ static inline size_t formatStatus(char *buf, size_t cap)
     }
     buf[pos] = '\0';
     return pos;
+}
+
+// ---- R3-2: ADSP SMP2P outbound "sleepstate" (bit 12: 0x1000=醒, 0x0000=睡) ----
+static inline int findOutEntryLocked(const volatile uint32_t *outW, const char *name)
+{
+    if (!outW || !name || outW[0] != QCOM_SMP2P_MAGIC)
+        return -1;
+    const uint32_t valid = outW[3] >> 16;
+    for (uint32_t i = 0; i < valid && i < QCOM_SMP2P_MAX_ENTRIES; ++i) {
+        const volatile uint32_t *ent = &outW[5u + 5u * i];
+        bool match = true;
+        for (unsigned j = 0; j < 16u; ++j) {
+            const char c = static_cast<char>(ent[j / 4u] >> (8u * (j % 4u)));
+            if (c != name[j]) { match = false; break; }
+            if (!c) break;
+        }
+        if (match)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+/* 纯只读探针：查看当前 APPS->ADSP SMP2P item 429 的全部出向条目与值 */
+static inline size_t probeSmp2pOutbound(char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) return 0u;
+    if (!mapBaseWindows()) {
+        int n = snprintf(buf, cap, "win=err");
+        return n > 0 ? static_cast<size_t>(n) : 0u;
+    }
+    QcomSmem smem = { gSmemW.va, kSmemSize };
+    QcomSmemPartition part{};
+    if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, kRemotePid, &part) != 0) {
+        int n = snprintf(buf, cap, "part=missing");
+        return n > 0 ? static_cast<size_t>(n) : 0u;
+    }
+    volatile uint8_t *outItem = findSmemItem(&smem, &part, kItemOut, nullptr);
+    if (!outItem) {
+        int n = snprintf(buf, cap, "item429=missing");
+        return n > 0 ? static_cast<size_t>(n) : 0u;
+    }
+    const volatile uint32_t *outW = reinterpret_cast<const volatile uint32_t *>(outItem);
+    const uint32_t magic = outW[0];
+    const uint32_t counts = outW[3];
+    const uint32_t valid = (magic == QCOM_SMP2P_MAGIC) ? (counts >> 16) : 0u;
+    int n = snprintf(buf, cap, "magic=%#x valid=%u", magic, valid);
+    size_t pos = (n > 0) ? (static_cast<size_t>(n) >= cap ? cap - 1u : static_cast<size_t>(n)) : 0u;
+    for (uint32_t i = 0; i < valid && i < QCOM_SMP2P_MAX_ENTRIES && pos + 36u < cap; ++i) {
+        const volatile uint32_t *ent = &outW[5u + 5u * i];
+        char ename[17] = {};
+        for (unsigned j = 0; j < 16u; ++j)
+            ename[j] = static_cast<char>(ent[j / 4u] >> (8u * (j % 4u)));
+        ename[16] = '\0';
+        int w = snprintf(buf + pos, cap - pos, " [%u:%s=%#x]", i, ename, ent[4]);
+        if (w > 0) pos += static_cast<size_t>(w);
+        if (pos >= cap) pos = cap - 1u;
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+/* 写入 ADSP SMP2P "sleepstate" (bit 12): awake=true -> 0x1000, awake=false -> 0x0000 */
+static inline int setSmp2pSleepState(bool awake, int32_t *outIdx, uint32_t *outVal)
+{
+    if (outIdx) *outIdx = -1;
+    if (outVal) *outVal = 0u;
+    if (!mapBaseWindows())
+        return -ENODEV;
+    QcomSmem smem = { gSmemW.va, kSmemSize };
+    QcomSmemPartition part{};
+    if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, kRemotePid, &part) != 0)
+        return -ENOENT;
+    volatile uint8_t *outItem = findSmemItem(&smem, &part, kItemOut, nullptr);
+    if (!outItem)
+        return -ENOENT;
+    volatile uint32_t *outW = reinterpret_cast<volatile uint32_t *>(outItem);
+    if (outW[0] != QCOM_SMP2P_MAGIC)
+        return -EIO;
+
+    QcomSmp2p p2p{};
+    p2p.out = outW;
+    p2p.local_pid = 0;
+    p2p.remote_pid = kRemotePid;
+
+    int idx = findOutEntryLocked(outW, "sleepstate");
+    bool added = false;
+    if (idx < 0) {
+        idx = qcom_smp2p_add_entry(&p2p, "sleepstate");
+        if (idx < 0)
+            return -ENOSPC;
+        added = true;
+    }
+    const uint32_t want = awake ? 0x1000u : 0x0000u;
+    const int chg = qcom_smp2p_update(&p2p, idx, 0xFFFFFFFFu, want);
+    if (added || chg)
+        kickSmp2p();
+    if (outIdx) *outIdx = idx;
+    if (outVal) *outVal = qcom_smp2p_out_value(&p2p, idx);
+    return 0;
 }
 
 } // namespace x1e_adsp_pas

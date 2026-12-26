@@ -1137,6 +1137,8 @@ if [[ "$DARWIN_VERSION" == 27.3.0 ]] && grep -Eq ': [1-9][0-9]* problem slots' "
 fi
 # DarwinBoot 要求 KC 顶层与 com.apple.kernel 成员的 cpusubtype 完全相同（1.3 首测 Load Error 的原因）
 python3 "$ROOT/tools/stage1-kc/kc_fix_subtype.py" "$KC_OUT"
+# 自编 kext 的 LC_UUID 随内容变化，否则换 KC 后 log show 会用旧字符串解码
+python3 "$ROOT/tools/stage1-kc/kc_member_uuids.py" "$KC_OUT"
 ls -lh "$KC_OUT"
 
 # Stage 5 W4: WCN7850 firmware travels as the DarwinBoot addon (<kernel>.gpuaddon + /chosen/memory-map/GpuAddon).

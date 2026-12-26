@@ -56,6 +56,20 @@ struct X1EPlatformShared {
     // Sleep IRQ quiescing for PCIe4 Wi-Fi MSI (INTID 173 / SPI 141)
     void (*volatile wifiPreSleepFn)(void);
     void (*volatile wifiPostWakeFn)(void);
+
+    // M1: 全栈电源树静默位图与 Wi-Fi MHI M3 睡眠遥测（仅在尾部追加，保持既有偏移兼容）
+    volatile uint32_t sleepQuiesceMask;
+    volatile uint32_t sleepPhase;
+    volatile uint32_t wifiM3State;
+    volatile uint32_t wifiM3Count;
+    volatile uint32_t wifiM3FailCount;
+
+    // Campaign B: USB DWC3 睡眠门控回调（尾部追加，保持既有偏移兼容）
+    void (*volatile usbPreSleepFn)(void);
+    void (*volatile usbPostWakeFn)(void);
+    // Filled in by usbPreSleepFn, read before the USB power domains are cut (x1e_board_pwr::gdscSkipMask):
+    // bit 31 = the USB driver has stopped touching its registers, bit n = Type-C port n has to stay powered.
+    volatile uint32_t usbPowerGate;
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

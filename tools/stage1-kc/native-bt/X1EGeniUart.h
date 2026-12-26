@@ -144,6 +144,8 @@ struct x1e_geni_uart {
 void x1e_geni_uart_trace_reset(struct x1e_geni_uart *u, bool enable);
 
 int x1e_geni_uart_enable_clocks(struct x1e_geni_uart *u);
+int x1e_geni_uart_suspend_clocks(struct x1e_geni_uart *u, uint32_t *vote2_out, uint32_t *cbcr_s6_out);
+int x1e_geni_uart_resume_clocks(struct x1e_geni_uart *u);
 int x1e_geni_uart_set_baud(struct x1e_geni_uart *u, uint32_t baud);
 int x1e_geni_uart_init(struct x1e_geni_uart *u, const struct x1e_geni_uart_io *io,
                        uint32_t qup_hw_ver, uint32_t initial_baud);

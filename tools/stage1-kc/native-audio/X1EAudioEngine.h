@@ -319,6 +319,20 @@ struct EngineState {
     volatile uint32_t halWant = 0; // bit0=out, bit1=in
     volatile uint32_t ctrlReq = 0; // bit0=play tone, bit1=mic probe, bit2=mute/stop
     volatile uint32_t stepReq = 0; // >=10: staged bring-up command
+    // M3+: 系统睡眠停放、LDO 与 ADSP PRM 13路投票释放状态
+    // sleepMode: 0=关闭, 1=停放+关LDO, 2=停放+关LDO+全撤13路PRM并醒后重拉LPASS/SWR
+    volatile uint32_t sleepMode = 0u;
+    volatile uint32_t parkReq = 0u;
+    volatile uint32_t workerParked = 0u;
+    volatile uint32_t suspended = 0u;
+    volatile uint32_t railsOff = 0u;
+    volatile uint32_t prmReleased = 0u;
+    volatile uint64_t prmReleaseOk = 0;
+    volatile uint64_t prmRestoreOk = 0;
+    volatile uint64_t sleepOk = 0;
+    volatile uint64_t wakeOk = 0;
+    volatile uint64_t lastSleepMs = 0;
+    volatile uint64_t lastWakeMs = 0;
 
     IOLock *lock = nullptr;
     // GPR RX answer ring (filled on GLINK poll thread, consumed on audio thread)
@@ -585,6 +599,20 @@ static bool sendCmdWait(const uint8_t *pkt, uint32_t len, uint32_t expectOp, uin
 }
 
 // ---- Step 30: PRM votes & clocks ----
+static constexpr struct { uint32_t id; uint32_t bit; } kPrmClks[11] = {
+    { 0x30Cu,  2u }, // TX_CORE_MCLK (DT 57)
+    { 0x305u,  3u }, // WSA_CORE_MCLK
+    { 0x306u,  4u }, // WSA_CORE_NPL_MCLK
+    { 0x310u,  5u }, // WSA2_CORE_MCLK
+    { 0x311u,  6u }, // WSA2_CORE_2X_MCLK
+    { 0x307u,  7u }, // VA_CORE_MCLK
+    { 0x308u,  8u }, // VA_CORE_2X_MCLK
+    { 0x314u,  9u }, // WSA_CORE_TX_MCLK (DT 66 - Yoga Slim 7x WSA0 MCLK!)
+    { 0x315u, 10u }, // WSA_CORE_TX_2X_MCLK (WSA0 2X / SoundWire!)
+    { 0x316u, 11u }, // WSA2_CORE_TX_MCLK (DT 68 - Yoga Slim 7x WSA2 MCLK!)
+    { 0x317u, 12u }, // WSA2_CORE_TX_2X_MCLK (WSA2 2X / SoundWire!)
+};
+
 static bool bringUpPrm()
 {
     uint8_t pkt[X1E_GPR_MAX_PACKET];
@@ -602,19 +630,6 @@ static bool bringUpPrm()
         okMask |= 1u << 1;
     gEng.prmStatus |= (st & 0xFFu) << 8;
 
-    static const struct { uint32_t id; uint32_t bit; } kClks[11] = {
-        { 0x30Cu,  2u }, // TX_CORE_MCLK (DT 57)
-        { 0x305u,  3u }, // WSA_CORE_MCLK
-        { 0x306u,  4u }, // WSA_CORE_NPL_MCLK
-        { 0x310u,  5u }, // WSA2_CORE_MCLK
-        { 0x311u,  6u }, // WSA2_CORE_2X_MCLK
-        { 0x307u,  7u }, // VA_CORE_MCLK
-        { 0x308u,  8u }, // VA_CORE_2X_MCLK
-        { 0x314u,  9u }, // WSA_CORE_TX_MCLK (DT 66 - Yoga Slim 7x WSA0 MCLK!)
-        { 0x315u, 10u }, // WSA_CORE_TX_2X_MCLK (WSA0 2X / SoundWire!)
-        { 0x316u, 11u }, // WSA2_CORE_TX_MCLK (DT 68 - Yoga Slim 7x WSA2 MCLK!)
-        { 0x317u, 12u }, // WSA2_CORE_TX_2X_MCLK (WSA2 2X / SoundWire!)
-    };
     for (unsigned c = 0; c < 11u; ++c) {
         static const struct { uint32_t hz, attr; } tries[3] = {
             { 19200000u, 1u }, { 9600000u, 1u }, { 19200000u, 0u }
@@ -622,9 +637,9 @@ static bool bringUpPrm()
         for (unsigned t = 0; t < 3u; ++t) {
             st = 0xFFu;
             if (sendCmdWait(pkt, x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
-                                                  kClks[c].id, tries[t].hz, tries[t].attr),
+                                                  kPrmClks[c].id, tries[t].hz, tries[t].attr),
                             X1E_AR_OP_PRM_REQUEST, &st)) {
-                okMask |= (1u << kClks[c].bit);
+                okMask |= (1u << kPrmClks[c].bit);
                 break;
             }
         }
@@ -633,11 +648,53 @@ static bool bringUpPrm()
     return (okMask & 0x3u) == 0x3u; // MACRO + DCODEC votes required for LPASS MMIO
 }
 
-// ---- Step 40: LDO rails (ldob15=1.8V, ldob12=1.2V) via RPMh active TCS 2 ----
-static void voteWsaRails()
+/* 系统深睡逆序撤销全部 11 路 LPASS MCLK 与 HW_DCODEC/HW_MACRO 投票，释放 ADSP/XO/CX 锁死 */
+static uint32_t releasePrm()
+{
+    uint32_t curMask = gEng.prmMask;
+    if (curMask == 0u || !x1eAudioGlinkIsUp())
+        return 0u;
+    uint8_t pkt[X1E_GPR_MAX_PACKET];
+    uint32_t relMask = 0u;
+    for (int c = 10; c >= 0; --c) {
+        const uint32_t bit = 1u << kPrmClks[c].bit;
+        if ((curMask & bit) == 0u) continue;
+        uint32_t st = 0xFFu;
+        if (sendCmdWait(pkt, x1e_ar_prm_clock(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
+                                              kPrmClks[c].id, 0u, 0u),
+                        X1E_AR_OP_PRM_RELEASE, &st)) {
+            curMask &= ~bit;
+            relMask |= bit;
+        }
+    }
+    if (curMask & (1u << 1)) {
+        uint32_t st = 0xFFu;
+        if (sendCmdWait(pkt, x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
+                                             X1E_AR_HW_DCODEC, 0),
+                        X1E_AR_OP_PRM_RELEASE, &st)) {
+            curMask &= ~(1u << 1);
+            relMask |= (1u << 1);
+        }
+    }
+    if (curMask & (1u << 0)) {
+        uint32_t st = 0xFFu;
+        if (sendCmdWait(pkt, x1e_ar_prm_vote(pkt, sizeof(pkt), X1E_AR_PRM_IID, ++gEng.token,
+                                             X1E_AR_HW_MACRO, 0),
+                        X1E_AR_OP_PRM_RELEASE, &st)) {
+            curMask &= ~(1u << 0);
+            relMask |= (1u << 0);
+        }
+    }
+    gEng.prmMask = curMask;
+    return relMask;
+}
+
+// ---- Step 40: LDO rails (ldob15=1.8V, ldob12=1.2V, ldob1=1.8V) via RPMh active TCS 2 ----
+static void setWsaRailsPower(bool on)
 {
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return;
+    X1ERpmhLockGuard rpmhGuard;
     MmioMap dbMap, rscMap;
     if (dbMap.open(kCmdDbPhys, kCmdDbSize) && rscMap.open(kRscDrv2Phys, kRscSize)) {
         for (uint32_t i = 0; i < kCmdDbSize; i += 4u) {
@@ -661,16 +718,27 @@ static void voteWsaRails()
         for (unsigned r = 0; r < 3u; ++r) {
             QcomRpmhResource res;
             if (qcom_cmd_db_find(db, kCmdDbSize, rails[r].name, &res) == 0) {
-                sendRpmh(res.address + 8u, 7u);           // HPM
-                sendRpmh(res.address + 0u, rails[r].mv);  // voltage mV
-                sendRpmh(res.address + 4u, 1u);           // enable
-                gEng.railMask |= (1u << rails[r].bit);
+                if (on) {
+                    sendRpmh(res.address + 8u, 7u);           // HPM
+                    sendRpmh(res.address + 0u, rails[r].mv);  // voltage mV
+                    sendRpmh(res.address + 4u, 1u);           // enable
+                    gEng.railMask |= (1u << rails[r].bit);
+                } else {
+                    sendRpmh(res.address + 4u, 0u);           // disable
+                    gEng.railMask &= ~(1u << rails[r].bit);
+                }
             }
         }
+        __atomic_store_n(&gEng.railsOff, on ? 0u : 1u, __ATOMIC_RELEASE);
     }
     rscMap.close();
     dbMap.close();
     IOFreeData(db, kCmdDbSize);
+}
+
+static void voteWsaRails()
+{
+    setWsaRailsPower(true);
 }
 
 // ---- Stage-1 APPS SMMU (0x15000000) + normal XNU RAM DMA buffer (no carveout writes!) ----
@@ -1564,6 +1632,25 @@ static void workerThread(void *, wait_result_t)
     }
 
     for (;;) {
+        if (__atomic_load_n(&gEng.parkReq, __ATOMIC_ACQUIRE) != 0u) {
+            /* M3: 系统睡眠期间停止音频流、取消 DOUT 看门狗并静默阻塞音频线程 */
+            cancelDout();
+            if (gEng.spkRunning) stopOutputPath();
+            if (gEng.micRunning) stopInputPath();
+            __atomic_store_n(&gEng.workerParked, 1u, __ATOMIC_RELEASE);
+            if (gEng.lock) {
+                IOLockLock(gEng.lock);
+                while (__atomic_load_n(&gEng.parkReq, __ATOMIC_ACQUIRE) != 0u) {
+                    IOLockSleep(gEng.lock, (void *)&gEng.parkReq, THREAD_UNINT);
+                }
+                IOLockUnlock(gEng.lock);
+            } else {
+                while (__atomic_load_n(&gEng.parkReq, __ATOMIC_ACQUIRE) != 0u)
+                    IOSleep(20);
+            }
+            __atomic_store_n(&gEng.workerParked, 0u, __ATOMIC_RELEASE);
+            continue;
+        }
         const uint32_t sreq = __atomic_exchange_n(&gEng.stepReq, 0u, __ATOMIC_ACQ_REL);
         const uint32_t creq = __atomic_exchange_n(&gEng.ctrlReq, 0u, __ATOMIC_ACQ_REL);
         if (creq & 4u) {
@@ -1666,6 +1753,119 @@ static inline void formatStatus(char *buf, size_t cap)
         __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE));
 }
 
+static inline void prepareForSystemSleep()
+{
+    const uint32_t mode = __atomic_load_n(&gEng.sleepMode, __ATOMIC_ACQUIRE);
+    if (mode == 0u || gEng.bootMode == 0 || !gEng.lock)
+        return;
+    if (__atomic_load_n(&gEng.suspended, __ATOMIC_ACQUIRE) != 0u)
+        return;
+    const uint64_t t0 = nowMs();
+    __atomic_store_n(&gEng.parkReq, 1u, __ATOMIC_RELEASE);
+    IOLockLock(gEng.lock);
+    IOLockWakeup(gEng.lock, &gEng.rxHead, false);
+    IOLockUnlock(gEng.lock);
+    for (uint32_t w = 0u; w < 300u; w += 5u) {
+        if (__atomic_load_n(&gEng.workerParked, __ATOMIC_ACQUIRE) != 0u)
+            break;
+        IOSleep(5);
+    }
+    /* 先停止 SoundWire 总线主控时钟，避免外部 LDO 断电后总线持续轮询报错 */
+    if (gEng.swr0.mmio.va) wr32(gEng.swr0.mmio.va, 0x5060u, 0u);
+    if (gEng.swr2.mmio.va) wr32(gEng.swr2.mmio.va, 0x5060u, 0u);
+    if (gEng.railMask != 0u) {
+        setWsaRailsPower(false);
+    }
+    uint32_t relMask = 0u;
+    if (mode >= 2u && gEng.prmMask != 0u && x1eAudioGlinkIsUp()) {
+        /* 关闭 WSA Macro 内部 SWR/MCLK 门控后再释放 ADSP PRM 全部 13 路投票 */
+        if (gEng.wsa0Map.va) {
+            wr32(gEng.wsa0Map.va, 0x008u, rd32(gEng.wsa0Map.va, 0x008u) & ~1u);
+            wr32(gEng.wsa0Map.va, 0x000u, rd32(gEng.wsa0Map.va, 0x000u) & ~1u);
+        }
+        if (gEng.wsa2Map.va) {
+            wr32(gEng.wsa2Map.va, 0x008u, rd32(gEng.wsa2Map.va, 0x008u) & ~1u);
+            wr32(gEng.wsa2Map.va, 0x000u, rd32(gEng.wsa2Map.va, 0x000u) & ~1u);
+        }
+        relMask = releasePrm();
+        if (relMask != 0u) {
+            __atomic_store_n(&gEng.prmReleased, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gEng.prmReleaseOk, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&gEng.suspended, 1u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gEng.sleepOk, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&gEng.lastSleepMs, nowMs() - t0, __ATOMIC_RELEASE);
+    if (X1EPlatformShared *shared = x1ePlatformShared())
+        __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 6, __ATOMIC_RELEASE);
+    IOLog("X1EAudio: PreSleep done in %llu ms (mode=%u parked=%u rails_off=%u prm_rel=%#x rem=%#x)\n",
+          static_cast<unsigned long long>(__atomic_load_n(&gEng.lastSleepMs, __ATOMIC_RELAXED)),
+          mode,
+          __atomic_load_n(&gEng.workerParked, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&gEng.railsOff, __ATOMIC_ACQUIRE),
+          relMask, gEng.prmMask);
+}
+
+static inline void resumeFromSystemSleep()
+{
+    if (__atomic_load_n(&gEng.suspended, __ATOMIC_ACQUIRE) == 0u)
+        return;
+    const uint64_t t0 = nowMs();
+    if (X1EPlatformShared *shared = x1ePlatformShared())
+        __atomic_fetch_and(&shared->sleepQuiesceMask, ~(1u << 6), __ATOMIC_RELEASE);
+    const bool wasPrmReleased = (__atomic_load_n(&gEng.prmReleased, __ATOMIC_ACQUIRE) != 0u);
+    const bool wasRailsOff = (__atomic_load_n(&gEng.railsOff, __ATOMIC_ACQUIRE) != 0u);
+    bool prmOk = !wasPrmReleased;
+    if (wasPrmReleased && x1eAudioGlinkIsUp()) {
+        prmOk = bringUpPrm();
+        if (prmOk) {
+            __atomic_store_n(&gEng.prmReleased, 0u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gEng.prmRestoreOk, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
+    if (wasRailsOff) {
+        setWsaRailsPower(true);
+    }
+    /* LDO 断电或 PRM 释放后需严格按序重初始化 LPI/VA/WSA/SWR 与 4 颗 WSA884x 功放，同时保留原 stage */
+    if ((wasRailsOff || wasPrmReleased) && prmOk && gEng.stage >= 50) {
+        const int32_t savedStage = gEng.stage;
+        initLpiPins();
+        initVaMacro();
+        initWsaAndSwr();
+        gEng.stage = savedStage;
+    }
+    __atomic_store_n(&gEng.parkReq, 0u, __ATOMIC_RELEASE);
+    if (gEng.lock) {
+        IOLockLock(gEng.lock);
+        IOLockWakeup(gEng.lock, (void *)&gEng.parkReq, false);
+        IOLockUnlock(gEng.lock);
+    }
+    __atomic_store_n(&gEng.suspended, 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gEng.wakeOk, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&gEng.lastWakeMs, nowMs() - t0, __ATOMIC_RELEASE);
+    IOLog("X1EAudio: PostWake done in %llu ms (prm=%#x rail=0x%x prm_ok=%u)\n",
+          static_cast<unsigned long long>(__atomic_load_n(&gEng.lastWakeMs, __ATOMIC_RELAXED)),
+          gEng.prmMask, gEng.railMask, prmOk ? 1u : 0u);
+}
+
+static inline void formatSleepStats(char *buf, size_t cap)
+{
+    snprintf(buf, cap,
+             "mode=%u susp=%u parked=%u rails_off=%u rail=0x%x prm=0x%x prm_rel=%u rel_ok=%llu rst_ok=%llu sleep_ok=%llu wake_ok=%llu last_sleep_ms=%llu last_wake_ms=%llu",
+             __atomic_load_n(&gEng.sleepMode, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gEng.suspended, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gEng.workerParked, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gEng.railsOff, __ATOMIC_ACQUIRE),
+             gEng.railMask, gEng.prmMask,
+             __atomic_load_n(&gEng.prmReleased, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&gEng.prmReleaseOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gEng.prmRestoreOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gEng.sleepOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gEng.wakeOk, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gEng.lastSleepMs, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&gEng.lastWakeMs, __ATOMIC_RELAXED)));
+}
+
 static inline void startIfEnabled()
 {
     // Default mode=1 (zero-MMIO dormant until explicitly triggered via sysctl debug.x1e_audio_ctrl)
@@ -1673,6 +1873,10 @@ static inline void startIfEnabled()
     // Pass x1e-audio=0 to disable completely, or x1e-audio=3 for auto bring-up after full ADSP PAS.
     uint32_t mode = 1u;
     (void)PE_parse_boot_argn("x1e-audio", &mode, sizeof(mode));
+    uint32_t sleepMode = 2u;
+    if (PE_parse_boot_argn("x1e-audio-sleep-mode", &sleepMode, sizeof(sleepMode)) && sleepMode <= 2u) {
+        __atomic_store_n(&gEng.sleepMode, sleepMode, __ATOMIC_RELEASE);
+    }
     if (mode == 0u) return;
     gEng.bootMode = (int32_t)mode;
     gEng.lock = IOLockAlloc();
