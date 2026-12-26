@@ -1873,8 +1873,9 @@ static inline void startIfEnabled()
     // Pass x1e-audio=0 to disable completely, or x1e-audio=3 for auto bring-up after full ADSP PAS.
     uint32_t mode = 1u;
     (void)PE_parse_boot_argn("x1e-audio", &mode, sizeof(mode));
-    uint32_t sleepMode = 2u;
-    if (PE_parse_boot_argn("x1e-audio-sleep-mode", &sleepMode, sizeof(sleepMode)) && sleepMode <= 2u) {
+    uint32_t sleepMode = x1epower::sleepDefault(2u);
+    PE_parse_boot_argn("x1e-audio-sleep-mode", &sleepMode, sizeof(sleepMode));
+    if (sleepMode <= 2u) {
         __atomic_store_n(&gEng.sleepMode, sleepMode, __ATOMIC_RELEASE);
     }
     if (mode == 0u) return;

@@ -8,9 +8,9 @@ This document describes the native deep sleep architecture, default settings, ha
 
 1. **Full Driver Power-Tree & Peripheral Power-Down**:
    - **Display & Samsung 3K OLED Cold Power-Off**: Halts DPU `INTF_5` scanout, sets `DISPCC MDSS_GDSC HW_CTRL` + gates `MDP/AHB CBCR`, transitions eDP to DPCD D3, and follows Samsung `ATNA45DC02-0` Note 3 power-off sequencing (deassert PMC8380 `EL_ON3`, wait 25 ms before stopping scanout, and wait 160 ms from `EL_ON3=0` before cutting `TLMM GPIO 70 / VREG_EDP_3P3`). On wake, runs `SW_MAINLINK_RESET` + Link Retrain, restores `DPCD 0x0300..0x030B` / `0x0720` and brightness, and pulses **`MMSS_DP_SDP_CFG3 (0x0AEA064C) UPDATE_SDP (1 -> 0)`** to re-transmit the VSC SDP for instant panel bring-up.
-   - **GPU / VPU / Audio / Bluetooth / Wi-Fi / Storage / USB**: GPU (GMU Slumber + RSCC `PDC_SLEEP` vote drop + `GPU_CC CX_GDSC HW_CTRL` + clock gating), VPU33 (full sleep power-down), Audio (drops all 13 PRM votes + 3 WSA LDOs), Bluetooth (gates SE6-exclusive clock without touching the shared QUP1 bus), Wi-Fi (AWDL quiesce + WMI WoW + MHI M3 without asserting `PERST#`), NVMe (Flush + PS3/PS4 + ASPM L1), USB (halts 3 xHCI threads + DWC3 gate), I2C-HID, and ALS all hook cleanly into `IOPower`.
+   - **GPU / VPU / Audio / Bluetooth / Wi-Fi / Storage / USB**: GPU (GMU Slumber + RSCC `PDC_SLEEP` vote drop + `GPU_CC CX_GDSC HW_CTRL` + clock gating), VPU33 (full sleep power-down), Audio (drops all 13 PRM votes + 3 WSA LDOs), Bluetooth (gates SE6-exclusive clock without touching the shared QUP1 bus), Wi-Fi (AWDL quiesce + WMI WoW + MHI M3 without asserting `PERST#`), NVMe (Flush + PS3/PS4 + ASPM L1), USB (stops the polling threads, suspends the PHYs, stops the controller and interconnect clocks, keeps the power domains on), I2C-HID, and ALS all hook cleanly into `IOPower`.
    - **ADSP & EC Coordination**: ADSP Power-Limits Modern Standby GLINK channel (pushes `adsp_isl` residency to `~96.7%` and cuts ADSP wake rate to `~10 Hz`), ADSP SMP2P `sleepstate` bit 12 notification, AOSS QMP `load_state off -> on` alignment, and Lenovo Yoga EC Modern Standby handshake.
-2. **Board-Level Power Gating**: Tiered GCC 18-GDSC collapse/restore (`X1EBoardPower.h`) and spec-ordered PCIe ASPM L1/L1SS entry/exit.
+2. **Board-Level Power Gating**: Tiered collapse/restore of the 8 GCC GDSCs of UFS and USB4 (`X1EBoardPower.h`) and spec-ordered PCIe ASPM L1/L1SS entry/exit.
 3. **Native Zero-Trampoline Power-Down (`pd_mode=4`)**: All 11 secondary cores power off via native XNU `processor_sleep -> PSCI_CPU_OFF`. In the single-core IRQ-masked window, the boot core arms Lid PDC pin 138 (`INTID 756`) and a 30 s always-on QTMR watchdog slice (`0x17801000`, `INTID 38`), parks EL1 timers far ahead (`timer_park=2`: `CNTV_CTL=0` + `CNTP=far|3`), programs APPS RSC DRV2 (`0x17520000`) `SLEEP TCS 3..4` / `WAKE TCS 5..6` (default `rpmh_mask=0x546`: `BCM + DDR_ZERO + MM_BCM + CORE_ARC + MXC_ARC`), and enters native zero-trampoline `PSCI_CPU_SUSPEND (0x4200c354)` (live-switchable back to `PSCI_SYSTEM_SUSPEND 0xC400000E`) for full APSS cluster hardware power-down.
 4. **Cross-Sleep 19.2 MHz -> 24 MHz Clock Compensation**: `x1e_cntvct_delta_to_ns()` converts raw `CNTVCT` ticks overflow-free into the 24 MHz XNU timebase, eliminating the 20% offline wake-clock skew.
 5. **Raw `mWh` Battery Telemetry**: `X1EBattery.h` exports raw ADSP `mWh` energy (`debug.x1e_batt_raw`, `71,440 mWh` design/full scale), replacing earlier 12-minute `mAh` short-window estimates that suffered from fuel-gauge quantization drift.
@@ -33,11 +33,11 @@ This document describes the native deep sleep architecture, default settings, ha
 
 ## Defaults, Boot Arguments & Rollback
 
-> `config/unixnu.toml` boot-args are close to UniXNU's `1023-byte` limit (`1009/1023 B`), so all verified sleep optimizations default to **enabled in code** without consuming extra boot-arg bytes.
+> `config/unixnu.toml` boot-args are close to UniXNU's `1023-byte` limit (`1009/1023 B`), so the single argument `x1e-sleep=1` turns on every sleep optimization that passed on hardware. Without it all of them are `0` and nothing changes.
 
-* **Enable**: Keep `x1e-sleep=1 x1e-gpu-slumber=1` on the chosen `unixnu.toml` entry to activate the full stack out of the box:
-  * Kernel defaults: `pd_mode=4`, `rpmh_mask=0x546`, `pdc_mode=3`, `timer_park=2`, `psci_ss3=1`, `cpuidle=1`.
-  * Driver defaults: `edp_pwr_sleep=1` (`flags=0x1F`), `edp_d3_mode=2`, `dpu_sleep_mode=1`, `dispcc_sleep_mode=2`, `board_gdsc_mode=3`, `gpu_rscc_sleep=2`, `vpu_sleep_mode=1`, `audio_sleep_mode=2`, `bt_sleep_mode=2`, `adsp_pwr_lmts=1`, `adsp_smp2p_sleep=1`, `ec_sleep_mode=1`, `aoss_cxsd_only=0`.
+* **Enable**: Add `x1e-sleep=1` to the chosen `unixnu.toml` entry. It selects these defaults, which the boot-args of the single features still override:
+  * Kernel defaults: `pd_mode=4`, `rpmh_mask=0x546`, `pdc_mode=3`, `timer_park=2`, `psci_ss3=1`, `mask_irq=1`, `poll_ms=200`.
+  * Driver defaults: `edp_pwr_sleep=1` (`flags=0x1F`), `edp_d3_mode=2`, `dpu_sleep_mode=1`, `dispcc_sleep_mode=2`, `board_gdsc_mode=2`, `usb_sleep_mode=5`, `nvme_sleep_mode=2`, `nvme_aspm_sleep=2`, `wifi_sleep_mode=2`, `wifi_aspm_sleep=2`, `gpu_sleep_clk=1`, `gpu_rscc_sleep=2`, `vpu_sleep_mode=1`, `audio_sleep_mode=2`, `bt_sleep_mode=2`, `adsp_pwr_lmts=1`, `adsp_smp2p_sleep=1`, `ec_sleep_mode=1`, `aoss_cxsd_only=0`.
 * **Live hot rollback (no reboot, no `sudo`)**:
   ```bash
   sysctl -w debug.x1e_sleep_rpmh_mask=0
@@ -45,10 +45,13 @@ This document describes the native deep sleep architecture, default settings, ha
   sysctl -w debug.x1e_edp_pwr_sleep=0
   sysctl -w debug.x1e_dispcc_sleep_mode=0
   sysctl -w debug.x1e_gpu_rscc_sleep=0
+  sysctl -w debug.x1e_usb_sleep_mode=0
   ```
 * **Boot-arg emergency rollback**: Add `x1e-sleep-pd=0 x1e-sleep-rpmh-mask=0 x1e-sleep-pdc=0 x1e-edp-pwr-sleep=0` (or `x1e-sleep=0`). Per-feature boot-arg overrides are also supported: `x1e-sleep-psci-ss3=0`, `x1e-sleep-timer-park=1`, `x1e-dispcc-sleep-mode=0`, `x1e-gpu-rscc-sleep=0`, `x1e-adsp-smp2p-sleep=0`.
 
 ## Hardware Safety Red Lines (Do Not Enable)
 
 * **Forbidden RPMh mask bits**: Never enable `0x10 (mmcx.lvl)` (powers down DPU, causing permanent black screen until reboot), `0x80 (xo.lvl)`, or `0x800 (lnoc.lvl / xo2.lvl)` (both trigger an immediate hard reboot back to Ubuntu; `0x800` is blocked by the `0x7FF` sysctl/boot-arg ceiling).
+* **USB power domains**: Only the USB clocks stop during sleep; the domains stay on. With the domains of the idle ports collapsed, none of the three controllers could reach memory after waking, and only a reboot brought them back (measured on a Yoga Slim 7x). Mainline Linux marks all nine as `PWRSTS_RET_ON` and never collapses them in software either.
+* **USB3 PHY clocks**: Stopping the PHY `aux` / `com_aux` clocks of a port in use (`usb_sleep_mode=6`) makes USB3 devices drop off and enumerate again on wake (measured), so the default stops at `5`.
 * **Peripheral & firmware constraints**: Never gate the shared QUP1 bus clock during Bluetooth sleep (breaks the I2C9 touchscreen and causes SError); never assert `PERST#` during Wi-Fi sleep; keep BIOS `Flip to Boot = Disabled`.

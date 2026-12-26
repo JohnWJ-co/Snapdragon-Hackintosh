@@ -1,0 +1,25 @@
+Subject: [PATCH] x1e: let x1e-sleep=1 select deep sleep
+
+x1e-sleep=1 only enabled S2Idle, and every deep sleep path had to be
+switched on by sysctl after each boot. Take the combination that passed
+on the Yoga Slim 7x instead. The boot-args of the single paths are still
+parsed after this and override it. Without x1e-sleep nothing changes.
+
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -3892,6 +3892,14 @@
+ 	uint32_t on = 0u;
+ 	if (PE_parse_boot_argn("x1e-sleep", &on, sizeof(on)) && on != 0u) {
+ 		os_atomic_store(&x1e_sleep_on, 1, release);
++		x1e_sleep_poll_ms = 200u;
++		os_atomic_store(&x1e_sleep_mask_irq, 1u, relaxed);
++		os_atomic_store(&x1e_sleep_psci, 1u, relaxed);
++		os_atomic_store(&x1e_sleep_pdc_mode, X1E_PDC_MODE_LID_SPMI, relaxed);
++		os_atomic_store(&x1e_timer_park_en, 2u, relaxed);
++		os_atomic_store(&x1e_sleep_rpmh_mask, X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_MM_BCM |
++		    X1E_RPMH_MASK_CORE_ARC | X1E_RPMH_MASK_MXC_ARC, relaxed);
++		os_atomic_store(&x1e_sleep_pd_mode, X1E_PD_MODE_DEEP_OFF, release);
+ 	}
+ 	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
+ 	if (x1e_sleep_poll_ms < 10u) {

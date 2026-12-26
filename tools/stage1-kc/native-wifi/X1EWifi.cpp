@@ -1869,11 +1869,13 @@ bool X1EWifi::start(IOService *provider)
     PE_parse_boot_argn("x1e-wifi-selfscan", &gSelfScan, sizeof(gSelfScan));
     PE_parse_boot_argn("x1e-wifi-linkwatch", &gLinkWatch, sizeof(gLinkWatch));
     PE_parse_boot_argn("x1e-wifi-irq", &gWantIrq, sizeof(gWantIrq));
-    uint32_t sleepMode = 2u;
-    if (PE_parse_boot_argn("x1e-wifi-sleep-mode", &sleepMode, sizeof(sleepMode)) && sleepMode <= 2u)
+    uint32_t sleepMode = x1epower::sleepDefault(2u);
+    PE_parse_boot_argn("x1e-wifi-sleep-mode", &sleepMode, sizeof(sleepMode));
+    if (sleepMode <= 2u)
         __atomic_store_n(&gWifiSleepMode, sleepMode, __ATOMIC_RELEASE);
-    uint32_t wifiAspm = 0u;
-    if (PE_parse_boot_argn("x1e-wifi-aspm-sleep", &wifiAspm, sizeof(wifiAspm)) && wifiAspm <= 2u)
+    uint32_t wifiAspm = x1epower::sleepDefault(2u);
+    PE_parse_boot_argn("x1e-wifi-aspm-sleep", &wifiAspm, sizeof(wifiAspm));
+    if (wifiAspm <= 2u)
         __atomic_store_n(&gWifiAspmSleep, wifiAspm, __ATOMIC_RELEASE);
     gTraceLock = IOLockAlloc();
     xlog("X1EWifi W14 start: enable=%u dma=%u MiB bufpool=%u MiB txq=%u/%uK flush=%u debug=%u trace=%u linkwatch=%u bhie-quiet=%u irq=%u\n",

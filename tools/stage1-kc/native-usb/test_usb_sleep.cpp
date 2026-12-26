@@ -131,7 +131,7 @@ static void testWhichClocks()
     CHECK(stopping(3, I, I, I) == (Set{"0c", "0p", "1c", "1p", "2c", "2p", "mc", "mp", "uc"}));
     CHECK(stopping(3, A, I, A) == (Set{"1c", "1p", "mc", "mp", "uc"}));
     CHECK(stopping(4, A, I, A) == (Set{"0c", "1c", "1p", "2c", "mc", "mp", "uc"}));
-    CHECK(stopping(5, A, I, A) == (Set{"0c", "0p", "1c", "1p", "2c", "2p", "mc", "mp", "uc"}));
+    CHECK(stopping(5, A, I, A) == (Set{"0c", "1c", "1p", "2c", "mc", "mp", "uc", "sc"}));
     CHECK(stopping(6, A, I, A) == (Set{"0c", "0p", "1c", "1p", "2c", "2p", "mc", "mp", "uc", "sc"}));
     CHECK(stopping(3, A, A, A) == none);
     for (uint32_t mode = 0; mode <= kModeMax; ++mode) {

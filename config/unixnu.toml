@@ -22,8 +22,8 @@ enabled = true
 # 26C60 CDSP diagnostics: x1e-cdsp=0, x1e-cdsp-fw selects the local firmware source.
 # Experimental only, default off. x1e-gpu-raw=1 enables cross-ring dependency waits.
 # Under load these waits can time out and reject a submission. Use a separate test entry.
-# Deep sleep (X1E-78-100, see docs/<lang>/sleep.md): x1e-sleep=1 enables s2idle. Everything beyond it is off by default and
-# switched on one by one with debug.x1e_sleep_* and the debug.x1e_*_sleep_mode sysctls, or with the matching boot arguments.
+# Deep sleep (X1E-78-100, see docs/<lang>/sleep.md): x1e-sleep=1 enables system sleep with every
+# power-saving path that passed. Without it they are all off. The matching boot arguments and debug.x1e_* sysctls override single ones.
 # Full desktop: native Adreno Metal (needs NativeAdrenoMetalV2.bundle installed), 90 Hz, Wi-Fi, BT, audio, battery.
 [[entry]]
 id = "macos"

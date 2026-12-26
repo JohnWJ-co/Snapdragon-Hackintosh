@@ -1054,8 +1054,9 @@ public:
         sysctl_register_oid(&sysctl__debug_x1e_bt_sleep_mode);
         sysctl_register_oid(&sysctl__debug_x1e_bt_sleep_stats);
 
-        uint32_t btSleepMode = 2u;
-        if (PE_parse_boot_argn("x1e-bt-sleep-mode", &btSleepMode, sizeof(btSleepMode)) && btSleepMode <= 2u) {
+        uint32_t btSleepMode = x1epower::sleepDefault(2u);
+        PE_parse_boot_argn("x1e-bt-sleep-mode", &btSleepMode, sizeof(btSleepMode));
+        if (btSleepMode <= 2u) {
             __atomic_store_n(&gBt.sleepMode, btSleepMode, __ATOMIC_RELEASE);
         }
 

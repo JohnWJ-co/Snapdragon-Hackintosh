@@ -58,6 +58,7 @@
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
+#include "X1EPowerContract.h"
 #include "X1EBoardPower.h"
 #include "X1EEdpLink.h"
 #include "X1EIomfbSwapCompat.h"
@@ -7104,14 +7105,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_edp_d3_mode);
     sysctl_register_oid(&sysctl__debug_x1e_edp_d3_stats);
     {
-        uint32_t dpuSleepArg = 1u;
-        if (PE_parse_boot_argn("x1e-dpu-sleep-mode", &dpuSleepArg, sizeof(dpuSleepArg)) && dpuSleepArg <= 1u)
+        uint32_t dpuSleepArg = x1epower::sleepDefault(1u);
+        PE_parse_boot_argn("x1e-dpu-sleep-mode", &dpuSleepArg, sizeof(dpuSleepArg));
+        if (dpuSleepArg <= 1u)
             __atomic_store_n(&gX1EDpuSleepMode, dpuSleepArg, __ATOMIC_RELEASE);
-        uint32_t gdscArg = 0u;
-        if (PE_parse_boot_argn("x1e-board-gdsc", &gdscArg, sizeof(gdscArg)) && gdscArg <= 3u)
+        uint32_t gdscArg = x1epower::sleepDefault(2u);
+        PE_parse_boot_argn("x1e-board-gdsc", &gdscArg, sizeof(gdscArg));
+        if (gdscArg <= 2u)
             __atomic_store_n(&gX1EBoardGdscMode, gdscArg, __ATOMIC_RELEASE);
-        uint32_t edpD3Arg = 2u;
-        if (PE_parse_boot_argn("x1e-edp-d3", &edpD3Arg, sizeof(edpD3Arg)) && edpD3Arg <= 2u) {
+        uint32_t edpD3Arg = x1epower::sleepDefault(2u);
+        PE_parse_boot_argn("x1e-edp-d3", &edpD3Arg, sizeof(edpD3Arg));
+        if (edpD3Arg <= 2u) {
             __atomic_store_n(&gX1EEdpD3Mode, edpD3Arg, __ATOMIC_RELEASE);
             gX1EEdpD3Enable = (edpD3Arg >= 2u) ? 1u : 0u;
         }
@@ -7141,12 +7145,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         uint32_t edpPwrArg = 1u;
         if (PE_parse_boot_argn("x1e-edp-pwr-sleep", &edpPwrArg, sizeof(edpPwrArg)) && edpPwrArg <= 2u)
             __atomic_store_n(&gX1EEdpPwrSleep, edpPwrArg, __ATOMIC_RELEASE);
-        uint32_t smp2pArg = 1u;
-        if (PE_parse_boot_argn("x1e-adsp-smp2p-sleep", &smp2pArg, sizeof(smp2pArg)) && smp2pArg <= 1u)
+        uint32_t smp2pArg = x1epower::sleepDefault(1u);
+        PE_parse_boot_argn("x1e-adsp-smp2p-sleep", &smp2pArg, sizeof(smp2pArg));
+        if (smp2pArg <= 1u)
             __atomic_store_n(&gX1EAdspSmp2pSleep, smp2pArg, __ATOMIC_RELEASE);
-        uint32_t dispccSleepArg = 2u;
-        if (PE_parse_boot_argn("x1e-dispcc-sleep-mode", &dispccSleepArg, sizeof(dispccSleepArg)) && dispccSleepArg <= 2u)
+        uint32_t dispccSleepArg = x1epower::sleepDefault(2u);
+        PE_parse_boot_argn("x1e-dispcc-sleep-mode", &dispccSleepArg, sizeof(dispccSleepArg));
+        if (dispccSleepArg <= 2u)
             __atomic_store_n(&gX1EDispccSleepMode, dispccSleepArg, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EPwrLmtsMode, x1epower::sleepDefault(1u), __ATOMIC_RELEASE);
+        if (x1epower::sleepDefault(1u))
+            x1e_vpu33::setSleepMode(1u);
     }
     sysctl_register_oid(&sysctl__debug_x1e_edp_pwr_sleep);
     sysctl_register_oid(&sysctl__debug_x1e_edp_pwr_stats);

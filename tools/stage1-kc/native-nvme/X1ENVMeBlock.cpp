@@ -1086,12 +1086,14 @@ X1ENVMeBlock::start(IOService *provider)
     if (!s_instance_) {
         s_instance_ = this;
     }
-    uint32_t nvmeMode = 2u;
-    if (PE_parse_boot_argn("x1e-nvme-sleep-mode", &nvmeMode, sizeof(nvmeMode)) && nvmeMode <= 2u) {
+    uint32_t nvmeMode = x1epower::sleepDefault(2u);
+    PE_parse_boot_argn("x1e-nvme-sleep-mode", &nvmeMode, sizeof(nvmeMode));
+    if (nvmeMode <= 2u) {
         __atomic_store_n(&gNvmeSleepMode, nvmeMode, __ATOMIC_RELEASE);
     }
-    uint32_t nvmeAspm = 0u;
-    if (PE_parse_boot_argn("x1e-nvme-aspm-sleep", &nvmeAspm, sizeof(nvmeAspm)) && nvmeAspm <= 2u) {
+    uint32_t nvmeAspm = x1epower::sleepDefault(2u);
+    PE_parse_boot_argn("x1e-nvme-aspm-sleep", &nvmeAspm, sizeof(nvmeAspm));
+    if (nvmeAspm <= 2u) {
         __atomic_store_n(&gNvmeAspmSleep, nvmeAspm, __ATOMIC_RELEASE);
     }
     if (!gNvmeSysctlsRegistered) {

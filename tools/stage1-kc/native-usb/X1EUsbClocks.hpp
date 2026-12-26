@@ -35,9 +35,9 @@ enum SleepMode : uint32_t {
     kModeHalt = 2,
     kModeIdleClocks = 3,      // + every clock of the empty controllers and of those without a driver
     kModeAttachedClocks = 4,  // + controllers with a device: PHYs suspended, controller clocks off
-    kModeAttachedPhy = 5,     // + their PHY clocks
-    kModeSharedClocks = 6,    // + the clocks of the USB interconnect
-    kModeMax = kModeSharedClocks,
+    kModeSharedClocks = 5,    // + the clocks of the USB interconnect
+    kModeAttachedPhy = 6,     // + the PHY clocks of controllers with a device: USB3 devices drop off and enumerate again on wake
+    kModeMax = kModeAttachedPhy,
 };
 
 enum ClockOwner : uint8_t { kClkPort0, kClkPort1, kClkPort2, kClkNoDriver, kClkShared };

@@ -13,6 +13,7 @@
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
 #include "X1EPlatformShared.h"
+#include "../native-display/X1EPowerContract.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -1932,11 +1933,12 @@ void x1eGmuStartDcvs()
     uint32_t slumberArg = 0u;
     PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
     __atomic_store_n(&gX1EGpuSlumberMode, slumberArg ? 1 : 0, __ATOMIC_RELEASE);
-    uint32_t sleepClkArg = 0u;
+    uint32_t sleepClkArg = x1epower::sleepDefault(1u);
     PE_parse_boot_argn("x1e-gpu-sleep-clk", &sleepClkArg, sizeof(sleepClkArg));
     __atomic_store_n(&gX1EGpuSleepClkGate, sleepClkArg ? 1 : 0, __ATOMIC_RELEASE);
-    uint32_t rsccSleepArg = 2u;
-    if (PE_parse_boot_argn("x1e-gpu-rscc-sleep", &rsccSleepArg, sizeof(rsccSleepArg)) && rsccSleepArg <= 2u)
+    uint32_t rsccSleepArg = x1epower::sleepDefault(2u);
+    PE_parse_boot_argn("x1e-gpu-rscc-sleep", &rsccSleepArg, sizeof(rsccSleepArg));
+    if (rsccSleepArg <= 2u)
         __atomic_store_n(&gX1EGpuRsccSleep, static_cast<int32_t>(rsccSleepArg), __ATOMIC_RELEASE);
     uint32_t slumberMsArg = x1e_slumber::kDefaultIdleThresholdMs;
     if (PE_parse_boot_argn("x1e-gpu-slumber-ms", &slumberMsArg, sizeof(slumberMsArg))) {

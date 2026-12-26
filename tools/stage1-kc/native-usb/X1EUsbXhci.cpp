@@ -23,6 +23,7 @@
 #include "X1EUsbTouch.h"
 #include "X1EUsbXhciABI.h"
 #include "../native-display/X1EPlatformShared.h"
+#include "../native-display/X1EPowerContract.h"
 #if X1E_USB4_HANDOFF
 #include "../native-usb4/X1EUsb4Reservation.h"
 #endif
@@ -626,7 +627,6 @@ static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
 
 // Sleep gating of the DWC3 hosts, see X1EUsbSleep::SleepMode. 0 leaves them as AppleUSBXHCI suspended them.
 static volatile uint32_t gUsbSleepMode = 0u;
-static volatile uint32_t gUsbClockKeep = 0u;    // test aid: clocks (bits of X1EUsbSleep::kClocks) that never stop
 static volatile uint32_t gUsbSleepActive = 0u;
 static volatile uint64_t gUsbSleepEntries = 0ULL;
 static volatile uint64_t gUsbWakeEntries = 0ULL;
@@ -725,8 +725,7 @@ static void x1eUsbPreSleep()
         if (!gUsbGcc)
             gUsbGcc = x1eUsbMap(x1e_board_pwr::kGccPhysBase, x1e_board_pwr::kGccPhysSize, map);
         IOSleep(6); // the USB2 PHYs take a few milliseconds to suspend and need the clocks for it
-        const uint32_t stop = X1EUsbSleep::clocksToStop(mode, use, __atomic_load_n(&sh->usbPhyDrivesDisplay, __ATOMIC_ACQUIRE)) &
-                              ~__atomic_load_n(&gUsbClockKeep, __ATOMIC_ACQUIRE);
+        const uint32_t stop = X1EUsbSleep::clocksToStop(mode, use, __atomic_load_n(&sh->usbPhyDrivesDisplay, __ATOMIC_ACQUIRE));
         if (gUsbGcc)
             X1EUsbSleep::stopClocks(x1eUsbBus(gUsbGcc), stop, gUsbClockSave);
     }
@@ -784,20 +783,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_sleep_mode,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eUsbSleepModeSysctl, "I",
                   "X1E: USB during system sleep (0=off, 1-2=suspend the PHYs of empty ports, 3=+their clocks, "
-                  "4=+controller clocks of ports in use, 5=+their PHY clocks, 6=+interconnect clocks)");
-
-static int x1eUsbClockKeepSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-{
-    int val = static_cast<int>(__atomic_load_n(&gUsbClockKeep, __ATOMIC_ACQUIRE));
-    int err = sysctl_handle_int(oidp, &val, 0, req);
-    if (!err && req->newptr)
-        __atomic_store_n(&gUsbClockKeep, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
-    return err;
-}
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_clk_keep,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-                  nullptr, 0, x1eUsbClockKeepSysctl, "I",
-                  "X1E: USB clocks that stay on during system sleep, bits of X1EUsbSleep::kClocks (test aid)");
+                  "4=+controller clocks of ports in use, 5=+interconnect clocks, 6=+PHY clocks of ports in use)");
 
 static int x1eUsbSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -1671,7 +1657,6 @@ void X1EUsbManager::diagThreadEntry(void *arg, wait_result_t)
         if (!gUsbSleepSysctlsRegistered) {
             sysctl_register_oid(&sysctl__debug_x1e_usb_sleep_mode);
             sysctl_register_oid(&sysctl__debug_x1e_usb_sleep_stats);
-            sysctl_register_oid(&sysctl__debug_x1e_usb_clk_keep);
             gUsbSleepSysctlsRegistered = true;
         }
         self->logUsbDiagnostics(tags[i]);
@@ -1864,8 +1849,9 @@ bool X1EUsbManager::start(IOService *provider)
     uint32_t enableHost = 1;
     uint32_t touchMode = 0;
     PE_parse_boot_argn("x1e-ets", &touchMode, sizeof(touchMode));
-    uint32_t usbSleep = 0u;
-    if (PE_parse_boot_argn("x1e-usb-sleep", &usbSleep, sizeof(usbSleep)) && usbSleep <= 2u)
+    uint32_t usbSleep = x1epower::sleepDefault(X1EUsbSleep::kModeSharedClocks);
+    PE_parse_boot_argn("x1e-usb-sleep", &usbSleep, sizeof(usbSleep));
+    if (usbSleep <= X1EUsbSleep::kModeMax)
         __atomic_store_n(&gUsbSleepMode, usbSleep, __ATOMIC_RELEASE);
     if (auto *shared = x1ePlatformSharedInit()) {
         __atomic_store_n(&shared->usbPreSleepFn, x1eUsbPreSleep, __ATOMIC_RELEASE);

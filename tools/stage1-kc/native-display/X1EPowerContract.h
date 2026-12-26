@@ -13,11 +13,20 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 
 #include "X1EPlatformShared.h"
 
 namespace x1epower {
+
+// Boot value of a power-saving path that only matters during system sleep: `passed`, the value that passed on the Yoga Slim 7x, when
+// the kernel was started with x1e-sleep=1, otherwise 0. The boot-arg of the path itself still overrides it.
+inline uint32_t sleepDefault(uint32_t passed)
+{
+    uint32_t on = 0u;
+    return PE_parse_boot_argn("x1e-sleep", &on, sizeof(on)) && on != 0u ? passed : 0u;
+}
 
 // 统一 2 态电源序号：0=已静默休眠（kOff），1=正常工作（kOn）
 enum : unsigned long {

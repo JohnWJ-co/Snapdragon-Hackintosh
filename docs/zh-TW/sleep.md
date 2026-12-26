@@ -8,9 +8,9 @@
 
 1. **全驅動電源樹與掛起協同**：
    - **顯示與三星 3K OLED 冷斷電**：停 DPU `INTF_5` 掃描 + `DISPCC MDSS_GDSC HW_CTRL` & `MDP/AHB CBCR` 門控 + eDP DPCD D3，隨後嚴格遵循 Samsung `ATNA45DC02-0` Note 3 時序（拉低 PMC8380 `EL_ON3` 等 25 ms 停流，距 `EL_ON3=0` 滿 160 ms 後切斷 `TLMM GPIO 70 / VREG_EDP_3P3`）；喚醒時執行 `SW_MAINLINK_RESET` + Link Retrain + 恢復 `DPCD 0x0300..0x030B` / `0x0720` 與亮度，並觸發 **`MMSS_DP_SDP_CFG3 (0x0AEA064C) UPDATE_SDP (1 -> 0)`** 重發 VSC SDP，確保開蓋秒亮。
-   - **GPU / VPU / 音訊 / 藍牙 / 網路 / 儲存 / USB**：GPU（GMU Slumber + RSCC `PDC_SLEEP` 撤票 + `GPU_CC CX_GDSC HW_CTRL` + 時鐘門控）、VPU33（睡眠完整下電）、Audio（13 路 PRM + 3 路 WSA LDO 全撤票）、Bluetooth（SE6 獨佔時鐘門控，不動 QUP1 共享匯流排）、Wi-Fi（AWDL 靜默 + WMI WoW + MHI M3，絕不拉低 `PERST#`）、NVMe（Flush + PS3/PS4 + ASPM L1）、USB（3 控制器停執行緒 + DWC3 門控）、I2C-HID 與 ALS 全部接入 `IOPower`。
+   - **GPU / VPU / 音訊 / 藍牙 / 網路 / 儲存 / USB**：GPU（GMU Slumber + RSCC `PDC_SLEEP` 撤票 + `GPU_CC CX_GDSC HW_CTRL` + 時鐘門控）、VPU33（睡眠完整下電）、Audio（13 路 PRM + 3 路 WSA LDO 全撤票）、Bluetooth（SE6 獨佔時鐘門控，不動 QUP1 共享匯流排）、Wi-Fi（AWDL 靜默 + WMI WoW + MHI M3，絕不拉低 `PERST#`）、NVMe（Flush + PS3/PS4 + ASPM L1）、USB（停輪詢執行緒，掛起 PHY，停控制器與互連時鐘，電源域保持供電）、I2C-HID 與 ALS 全部接入 `IOPower`。
    - **ADSP 與 EC 協同**：ADSP Power-Limits Modern Standby 通道（將 `adsp_isl` 推至 `~96.7%`，ADSP 喚醒率降至 `~10 Hz`）+ ADSP SMP2P `sleepstate` bit 12 通知 + AOSS QMP `load_state off -> on` 補齊 + Lenovo Yoga EC 現代待機握手。
-2. **板級外設電源門控**：GCC Tier1/2/3 共 18 組 GDSC 分級門控（`X1EBoardPower.h`）與 PCIe ASPM L1/L1SS 嚴格按規範順序進出。
+2. **板級外設電源門控**：GCC 中 UFS 與 USB4 共 8 組 GDSC 分級門控（`X1EBoardPower.h`）與 PCIe ASPM L1/L1SS 嚴格按規範順序進出。
 3. **原生零跳板深度斷電 (`pd_mode=4`)**：11 個次核透過 XNU 原生 `processor_sleep → PSCI_CPU_OFF` 斷電；主核在關中斷單核區武裝 Lid PDC 138 (`INTID 756`) 與 30 s 常電 QTMR 餵狗切片 (`0x17801000`, `INTID 38`)，執行 EL1 計時器遠期停放（`timer_park=2`：`CNTV_CTL=0` + `CNTP=far|3`），編程 APPS RSC DRV2 (`0x17520000`) `SLEEP TCS 3..4` / `WAKE TCS 5..6`（預設 `rpmh_mask=0x546`：`BCM + DDR_ZERO + MM_BCM + CORE_ARC + MXC_ARC`），隨後進入原生零跳板 `PSCI_CPU_SUSPEND (0x4200c354)`（可熱切回退至 `PSCI_SYSTEM_SUSPEND 0xC400000E`）實現 APSS 整簇硬體斷電。
 4. **跨深睡 19.2 MHz → 24 MHz 時鐘補償**：`x1e_cntvct_delta_to_ns()` 將硬體 `CNTVCT` 差值無溢位換算至 XNU 24 MHz timebase，消除離線長睡醒後時鐘偏慢 20%。
 5. **權威 `mWh` 電量標尺**：`X1EBattery.h` 直接匯出 ADSP 原始 `mWh` 讀數（`debug.x1e_batt_raw`，滿電 `71,440 mWh`），取代早期 12 分鐘 `mAh` 短測估算，避免庫侖計短時量化誤差。
@@ -33,11 +33,11 @@
 
 ## 預設開關、啟動參數與回退方法
 
-> `config/unixnu.toml` 的啟動參數已接近 UniXNU 的 `1023 bytes` 上限（`1009/1023 B`），所有經實機驗收的深度睡眠能力均已收口為**程式碼預設開啟**，無需在 `unixnu.toml` 中追加額外參數。
+> `config/unixnu.toml` 的啟動參數已接近 UniXNU 的 `1023 bytes` 上限（`1009/1023 B`），所有經實機驗收的深度睡眠能力都由 `x1e-sleep=1` 這一個參數開啟；不帶它時各項均為 `0`，行為與沒有深度睡眠時相同。
 
-* **啟用**：在 `unixnu.toml` 對應啟動項保持 `x1e-sleep=1 x1e-gpu-slumber=1` 即可開箱啟用全部預設配置：
-  * 核心預設：`pd_mode=4`、`rpmh_mask=0x546`、`pdc_mode=3`、`timer_park=2`、`psci_ss3=1`、`cpuidle=1`。
-  * 驅動預設：`edp_pwr_sleep=1`（`flags=0x1F`）、`edp_d3_mode=2`、`dpu_sleep_mode=1`、`dispcc_sleep_mode=2`、`board_gdsc_mode=3`、`gpu_rscc_sleep=2`、`vpu_sleep_mode=1`、`audio_sleep_mode=2`、`bt_sleep_mode=2`、`adsp_pwr_lmts=1`、`adsp_smp2p_sleep=1`、`ec_sleep_mode=1`、`aoss_cxsd_only=0`。
+* **啟用**：在 `unixnu.toml` 對應啟動項加入 `x1e-sleep=1`，各項即取下列預設值（單項啟動參數仍可覆蓋）：
+  * 核心預設：`pd_mode=4`、`rpmh_mask=0x546`、`pdc_mode=3`、`timer_park=2`、`psci_ss3=1`、`mask_irq=1`、`poll_ms=200`。
+  * 驅動預設：`edp_pwr_sleep=1`（`flags=0x1F`）、`edp_d3_mode=2`、`dpu_sleep_mode=1`、`dispcc_sleep_mode=2`、`board_gdsc_mode=2`、`usb_sleep_mode=5`、`nvme_sleep_mode=2`、`nvme_aspm_sleep=2`、`wifi_sleep_mode=2`、`wifi_aspm_sleep=2`、`gpu_sleep_clk=1`、`gpu_rscc_sleep=2`、`vpu_sleep_mode=1`、`audio_sleep_mode=2`、`bt_sleep_mode=2`、`adsp_pwr_lmts=1`、`adsp_smp2p_sleep=1`、`ec_sleep_mode=1`、`aoss_cxsd_only=0`。
 * **線上熱降級（免重啟、免 `sudo`）**：
   ```bash
   sysctl -w debug.x1e_sleep_rpmh_mask=0
@@ -45,10 +45,13 @@
   sysctl -w debug.x1e_edp_pwr_sleep=0
   sysctl -w debug.x1e_dispcc_sleep_mode=0
   sysctl -w debug.x1e_gpu_rscc_sleep=0
+  sysctl -w debug.x1e_usb_sleep_mode=0
   ```
 * **引導參數應急回退**：加入 `x1e-sleep-pd=0 x1e-sleep-rpmh-mask=0 x1e-sleep-pdc=0 x1e-edp-pwr-sleep=0`（或直接 `x1e-sleep=0`）；單模組回退亦支援 `x1e-sleep-psci-ss3=0`、`x1e-sleep-timer-park=1`、`x1e-dispcc-sleep-mode=0`、`x1e-gpu-rscc-sleep=0`、`x1e-adsp-smp2p-sleep=0`。
 
 ## 硬體實測紅線（嚴禁開啟）
 
 * **RPMh 禁區位**：嚴禁開啟 `0x10 (mmcx.lvl)`（DPU 掉電致永久黑屏）、`0x80 (xo.lvl)` 與 `0x800 (lnoc.lvl / xo2.lvl)`（均實測觸發硬重啟回 Ubuntu；程式碼層已透過上限 `0x7FF` 攔截 `0x800`）。
+* **USB 電源域**：睡眠時只停時鐘，不斷 USB 電源域。斷開閒置埠的域後，三個控制器醒來都無法存取記憶體，只有重啟能恢復（Yoga Slim 7x 實測）；Linux 主線也把這 9 個域標為 `PWRSTS_RET_ON`，軟體從不斷開它們。
+* **USB3 PHY 時鐘**：插著裝置的埠停掉 PHY 的 `aux` / `com_aux` 時鐘（`usb_sleep_mode=6`）後，USB3 裝置會斷鏈，醒來重新列舉（實測），因此預設只用到 `5`。
 * **外設與韌體約束**：藍牙睡眠嚴禁關閉 QUP1 共享匯流排時鐘（會傷及 I2C9 觸控螢幕並觸發 SError）；Wi-Fi 睡眠嚴禁拉低 `PERST#`；BIOS 需保持 `Flip to Boot = Disabled`。
