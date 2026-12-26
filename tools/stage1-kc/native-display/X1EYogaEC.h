@@ -2,6 +2,8 @@
 // Clean-room Lenovo Yoga Slim 7x (83ED) EC Fan RPM reader over Qualcomm GENI I2C5 (0x00B94000, addr 0x76).
 // Protocol verified from Yoga Slim 7x ACPI DSDT & Linux yoga_slim7x_fan:
 //   Write { 0x22, 0x01 } with repeated-start (STOP_STRETCH), Read 3 bytes { 0x02, rpm_lo, rpm_hi }.
+// Suspend reports follow the values documented for the same EC on the linux-kernel list (2024-09, lenovo-yoga-slim7x):
+//   Write { 0x23, event }. The EC then runs the power LED and the keyboard backlight.
 // Bounded microsecond polling only; never modifies clocks, GPIOs, or firmware cooling curves.
 #pragma once
 
@@ -41,6 +43,7 @@ static constexpr uint32_t kIrqErrMask       = kIrqNack | kIrqBusProto | kIrqArbL
 static constexpr uint32_t kCtrlCancel       = (1u << 0);
 static constexpr uint32_t kCtrlAbort        = (1u << 1);
 
+#ifndef X1E_YOGA_EC_TEST_IO // the host test supplies a simulated controller
 static inline uint32_t rd32(volatile uint8_t *b, uint32_t off) {
     return *reinterpret_cast<volatile uint32_t *>(b + off);
 }
@@ -48,6 +51,7 @@ static inline void wr32(volatile uint8_t *b, uint32_t off, uint32_t v) {
     *reinterpret_cast<volatile uint32_t *>(b + off) = v;
     __asm__ volatile("dsb sy" ::: "memory");
 }
+#endif
 
 static inline void cancelCmd(volatile uint8_t *b, void (*delayUs)(uint32_t)) {
     wr32(b, kMCmdCtrl, kCtrlCancel);
@@ -66,6 +70,58 @@ static inline void cancelCmd(volatile uint8_t *b, void (*delayUs)(uint32_t)) {
     }
 }
 
+// 0 = ready for a new command, negative = the error readFanRpm() and notify() report.
+static inline int prepare(volatile uint8_t *b, void (*delayUs)(uint32_t), uint32_t &fwRev) {
+    fwRev = rd32(b, kGeniFwRev);
+    if (fwRev == 0u || fwRev == 0xFFFFFFFFu) return -2; // controller not clocked/accessible
+    if (rd32(b, kGeniStatus) & kCmdActive) {
+        cancelCmd(b, delayUs);
+        if (rd32(b, kGeniStatus) & kCmdActive) return -3; // bus stuck active
+    }
+    return 0;
+}
+
+// Waits up to 5 ms for the running command and returns the final interrupt status.
+static inline uint32_t waitCmd(volatile uint8_t *b, void (*delayUs)(uint32_t)) {
+    uint32_t st = 0;
+    for (int i = 0; i < 200; ++i) {
+        st = rd32(b, kMIrqStatus);
+        if (st & (kIrqCmdDone | kIrqErrMask)) break;
+        delayUs(25);
+    }
+    return st;
+}
+
+static inline bool cmdOk(uint32_t st) {
+    return (st & kIrqCmdDone) && !(st & kIrqErrMask);
+}
+
+static constexpr uint8_t kRegSuspend = 0x23u;
+enum class Event : uint8_t { SuspendExit = 0x00u, SuspendEnter = 0x01u, ScreenOff = 0x03u, ScreenOn = 0x04u };
+
+static inline int notify(volatile uint8_t *b, void (*delayUs)(uint32_t), Event event) {
+    if (!b) return -1;
+    uint32_t fwRev = 0;
+    if (const int rc = prepare(b, delayUs, fwRev)) return rc;
+    wr32(b, kMIrqClear, 0xFFFFFFFFu);
+    wr32(b, kTxTransLen, 2u);
+    wr32(b, kMCmd0, kOpcodeWrite | ((uint32_t)kEcI2cAddr << 9));
+    wr32(b, kTxFifo, (uint32_t)kRegSuspend | ((uint32_t)event << 8));
+    const uint32_t st = waitCmd(b, delayUs);
+    wr32(b, kMIrqClear, st);
+    if (cmdOk(st)) return 0;
+    cancelCmd(b, delayUs);
+    return -4;
+}
+
+// The order the Linux driver uses: screen off before suspend, suspend exit before screen on. Returns the first error; the
+// second report is sent either way so that a lost first one cannot leave the EC in suspend.
+static inline int notifySleep(volatile uint8_t *b, void (*delayUs)(uint32_t), bool sleep) {
+    const int first = notify(b, delayUs, sleep ? Event::ScreenOff : Event::SuspendExit);
+    const int second = notify(b, delayUs, sleep ? Event::SuspendEnter : Event::ScreenOn);
+    return first ? first : second;
+}
+
 struct FanResult {
     int rc;           // 0 = OK, negative = error
     uint32_t rpm;
@@ -78,17 +134,9 @@ static inline FanResult readFanRpm(volatile uint8_t *b, void (*delayUs)(uint32_t
     FanResult r = { -1, 0, 0, 0, {} };
     if (!b) return r;
 
-    r.fwRev = rd32(b, kGeniFwRev);
-    if (r.fwRev == 0u || r.fwRev == 0xFFFFFFFFu) {
-        r.rc = -2; // controller not clocked/accessible
+    if (const int rc = prepare(b, delayUs, r.fwRev)) {
+        r.rc = rc;
         return r;
-    }
-    if (rd32(b, kGeniStatus) & kCmdActive) {
-        cancelCmd(b, delayUs);
-        if (rd32(b, kGeniStatus) & kCmdActive) {
-            r.rc = -3; // bus stuck active
-            return r;
-        }
     }
 
     // 1. Write { 0x22, 0x01 } with STOP_STRETCH
@@ -98,15 +146,10 @@ static inline FanResult readFanRpm(volatile uint8_t *b, void (*delayUs)(uint32_t
     wr32(b, kMCmd0, cmdW);
     wr32(b, kTxFifo, 0x00000122u); // LE bytes: 0x22, 0x01
 
-    uint32_t st = 0;
-    for (int i = 0; i < 200; ++i) {
-        st = rd32(b, kMIrqStatus);
-        if (st & (kIrqCmdDone | kIrqErrMask)) break;
-        delayUs(25);
-    }
+    uint32_t st = waitCmd(b, delayUs);
     r.irqSt = st;
     wr32(b, kMIrqClear, st);
-    if (!(st & kIrqCmdDone) || (st & kIrqErrMask)) {
+    if (!cmdOk(st)) {
         cancelCmd(b, delayUs);
         r.rc = -4;
         return r;
@@ -118,14 +161,9 @@ static inline FanResult readFanRpm(volatile uint8_t *b, void (*delayUs)(uint32_t
     uint32_t cmdR = kOpcodeRead | ((uint32_t)kEcI2cAddr << 9);
     wr32(b, kMCmd0, cmdR);
 
-    st = 0;
-    for (int i = 0; i < 200; ++i) {
-        st = rd32(b, kMIrqStatus);
-        if (st & (kIrqCmdDone | kIrqErrMask)) break;
-        delayUs(25);
-    }
+    st = waitCmd(b, delayUs);
     r.irqSt = st;
-    if (!(st & kIrqCmdDone) || (st & kIrqErrMask)) {
+    if (!cmdOk(st)) {
         wr32(b, kMIrqClear, st);
         cancelCmd(b, delayUs);
         r.rc = -5;

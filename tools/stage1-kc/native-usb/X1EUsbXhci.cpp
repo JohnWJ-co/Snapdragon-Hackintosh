@@ -49,6 +49,7 @@ boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #include "X1EUsbRx.h"
 #include "X1EUsbPoll.h"
+#include "X1EUsbSleep.hpp"
 
 namespace {
 
@@ -356,6 +357,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
     volatile uint32_t *bases[3] = { nullptr, nullptr, nullptr };
     uint32_t capLens[3] = { 0, 0, 0 };
     uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
+    X1EUsbSleep::Gate gates[3];
     uint32_t wakeLogs = 0;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
     bool hasP0Pair = false;
@@ -382,10 +384,14 @@ static void usbU3GuardianThread(void *, wait_result_t)
     }
 
     for (;;) {
+        const auto *shared = x1ePlatformShared();
+        const bool sleeping = shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE);
         for (uint32_t i = 0; i < 3u; i++) {
             volatile uint32_t *base = bases[i];
             if (!base || capLens[i] < 0x20u) continue;
             uint32_t cmd = mmioRead32(base, capLens[i] + 0x00u);
+            // A USB2 resume already under way is still finished while the gate is closed.
+            const bool mayWake = gates[i].allow(sleeping, cmd & 1u);
             if (!(cmd & 1u)) {
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
                 if (hasP0Pair && kControllers[i].busNum == 2u) p0Root::p0Idle(false);
@@ -410,7 +416,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                         }
                     }
                 }
-            } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
+            } else if (mayWake && (p1 & 3u) == 3u && p1Pls == 3u) {
                 uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
                 mmioWrite32(base, p1Off, wr15);
                 usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
@@ -427,7 +433,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
             if (hasP0Pair && kControllers[i].busNum == 2u)
                 p0Root::p0Idle(p1 == 0x0e0002a0u && p2 == 0x0e0002a0u);
 #endif
-            if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
+            if (mayWake && (p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
                 uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
                 mmioWrite32(base, p2Off, wr0);
                 if (wakeLogs < 24u) {
@@ -437,7 +443,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 }
             }
         }
-        IOSleep(5);
+        IOSleep(X1EUsbSleep::kGuardianPassMs);
     }
 }
 
@@ -1304,6 +1310,10 @@ public:
         if (regOff == 0x20u) {
             // USBCMD: clear EU3S (bit 10)
             value &= ~(1u << 10);
+            const auto *op = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base + offset - 0x20u));
+            if (const int edge = X1EUsbSleep::runEdge(op[0x20u / 4u], value))
+                IOLog("[x1e-usb] %s %s: PORTSC USB2 %#x USB3 %#x\n", getProvider() ? getProvider()->getName() : "?",
+                      edge > 0 ? "run" : "stop", op[0x420u / 4u], op[0x430u / 4u]);
         } else if (isPortSc) {
             // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
             if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {

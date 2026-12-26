@@ -2483,29 +2483,40 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_R
 static IOLock *gX1EEcLock = nullptr;
 static int gX1EEcFanRpm = -1;
 
-static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+// Runs fn(registers) with the EC bus mapped and to itself. fn is not called without the lock or the mapping.
+template <typename Fn>
+static void x1eWithEc(Fn fn)
 {
-    (void)arg1; (void)arg2;
-    if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
-    if (gX1EEcLock) IOLockLock(gX1EEcLock);
-
-    x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
+    if (!gX1EEcLock) return;
+    IOLockLock(gX1EEcLock);
     IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
     if (m) {
         IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
         m->release();
         if (mm) {
-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
-            fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs);
+            fn(reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress()));
             mm->release();
         }
     }
+    IOLockUnlock(gX1EEcLock);
+}
+
+static void x1eEcReportSleep(bool sleep)
+{
+    int rc = -1;
+    x1eWithEc([&](volatile uint8_t *base) { rc = x1e_yoga_ec::notifySleep(base, x1eAuxDelayUs, sleep); });
+    IOLog("[x1e-sleep] EC told %s: rc=%d\n", sleep ? "suspend" : "resume", rc);
+}
+
+static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)arg1; (void)arg2;
+    x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
+    x1eWithEc([&](volatile uint8_t *base) { fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs); });
     if (fr.rc == 0)
         gX1EEcFanRpm = (int)fr.rpm;
     else
         gX1EEcFanRpm = fr.rc;
-
-    if (gX1EEcLock) IOLockUnlock(gX1EEcLock);
 
     if (gX1EDisplay) {
         char buf[160];
@@ -4821,6 +4832,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
 #if X1E_USB4_HANDOFF
         x1eInvalidateReservedPan();
 #endif
+        x1eEcReportSleep(true);
         if (gX1ECpuFreqReady)
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
         if (messageArgument)
@@ -4829,6 +4841,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     }
     case kIOMessageSystemWillPowerOn: {
         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
+        x1eEcReportSleep(false);
         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
         x1eInvalidateTypecSnapshotsForPower();
@@ -4926,6 +4939,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_tsens);
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
+    gX1EEcLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);

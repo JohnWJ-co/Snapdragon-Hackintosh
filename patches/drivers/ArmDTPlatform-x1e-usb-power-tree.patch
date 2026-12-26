@@ -1,0 +1,80 @@
+--- a/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -19,6 +19,7 @@
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSIterator.h>
+ #include <pexpert/pexpert.h>
++#include "ArmDTPowerTree.h"
+ 
+ // Observation counters describe actual published nubs, not started drivers.
+ extern "C" {
+@@ -39,7 +40,9 @@
+   const char *excludeList (void) override;
+   long getGMTTimeOfDay (void) override;
+   void setGMTTimeOfDay (long secs) override;
++  void PMRegisterDevice (IOService *nub, IOService *device) override;
+ private:
++  bool fUsbPowerTree = true;
+   bool hasNVRAMProxy (IOService *provider);
+   bool createDeviceNubs (IOService *provider);
+   long fClockBaseSecs = 1796200000L; // 2026-12-02 UTC floor so codesign / System Information never see 1969
+@@ -80,6 +83,16 @@
+   }
+ }
+ 
++// USB devices get the power parent the hardware gives them, everything else stays below the root domain.
++// platform-pm-tree=0 puts every device back below the root domain.
++void ArmDTPlatform::PMRegisterDevice (IOService *nub, IOService *device)
++{
++  if (fUsbPowerTree && device != nullptr && armdt_attach_power_child (nub, device)) {
++    return;
++  }
++  IODTPlatformExpert::PMRegisterDevice (nub, device);
++}
++
+ bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
+ {
+   IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);
+@@ -164,6 +177,9 @@
+     IOLog ("ArmDTPlatform: /chosen does not supply a usable CHRP NVRAM proxy\n");
+     return false;
+   }
++  unsigned powerTree = 1;
++  PE_parse_boot_argn ("platform-pm-tree", &powerTree, sizeof (powerTree));
++  fUsbPowerTree = powerTree != 0;
+   unsigned platformStage = 0;
+   PE_parse_boot_argn ("sheng-platform-stage", &platformStage, sizeof (platformStage));
+   if (platformStage == 1) {
+--- /dev/null
++++ b/ArmDTPlatform/ArmDTPowerTree.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The power parent of a device. IOPlatformExpert::PMRegisterDevice makes every device a child of the root domain and leaves anything
++// better to the platform. USB needs better: AppleUSBHostPort holds itself on while it is empty and gives that request up once a device
++// exists, because the device, its power child, then asks for power. With all of them side by side below the root domain the request
++// never reaches the port. It went to sleep right after the first descriptor and every later transfer to the device failed.
++// From UniXNU/ArmDTPlatform 3f19fa8 (pull request 4, zus12873). Host test: Test/power-tree-host.cpp in that repository.
++#ifndef ARMDT_POWER_TREE_H
++#define ARMDT_POWER_TREE_H
++
++// Makes the device a power child of its nearest provider that takes part in power management, when it belongs to an xHCI controller.
++// Returns false when the caller has to use the root domain: every other device, and one with no such provider.
++template <class Service>
++bool
++armdt_attach_power_child (Service *nub, Service *device)
++{
++  bool usbHost = device->metaCast ("AppleUSBXHCI") != nullptr;
++  for (Service *s = nub; s != nullptr && !usbHost; s = s->getProvider ()) {
++    usbHost = s->metaCast ("AppleUSBXHCI") != nullptr;
++  }
++  if (!usbHost) {
++    return false;
++  }
++  for (Service *s = nub; s != nullptr; s = s->getProvider ()) {
++    if (s->addPowerChild (device) == 0) {           // fails for a service that is not power managed
++      return true;
++    }
++  }
++  return false;
++}
++#endif

@@ -688,7 +688,10 @@ print(f"  remapped {len(redefs)} AppleUSBXHCI/AppleUSBHostController vtable symb
             "CFBundleIdentifier": "com.x1e.driver.UsbXhci",
             "IOClass": "X1EUsbXhci",
             "IOProviderClass": "X1EUsbXhciNub",
-            "IOProbeScore": 1000
+            "IOProbeScore": 1000,
+            # VBUS stays on in S2Idle: let AppleUSBHostPort keep devices suspended instead of powering them off.
+            "kUSBSleepSupported": True,
+            "kUSBSleepPortCurrentLimit": 900
         },
         "X1EUsbTouchNative": {
             "CFBundleIdentifier": "com.x1e.driver.UsbXhci",
