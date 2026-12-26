@@ -4083,7 +4083,32 @@ static int x1eAudioCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAudioCtrlSysctl, "I",
-            "X1E AudioReach (1=tone, 2=mic, 4=stop, 60=30s DOUT trial, 61=restore)");
+            "X1E AudioReach (1=tone, 2=mic, 4=stop, 8=sample amps, 60=30s DOUT trial, 61=restore)");
+
+static int x1eAudioChMaskSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&x1e_audio::gEng.chMask, __ATOMIC_ACQUIRE) & 0xFu);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 15) return EINVAL;
+    __atomic_store_n(&x1e_audio::gEng.chMask, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_chmask, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioChMaskSysctl, "I",
+            "X1E Audio 4-speaker channel mask (0..15: b0=L-W, b1=L-T, b2=R-W, b3=R-T)");
+
+static int x1eAudioRegsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    char out[1024];
+    x1e_audio::formatRegs(out, sizeof(out));
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioRegsSysctl, "A",
+            "X1E Audio live WSA0/WSA2/SWR0/SWR2/amp register telemetry");
 
 static int x1eAlsInjectSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4877,6 +4902,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_chmask);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_regs);
     x1e_audio::startIfEnabled();
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_enable);

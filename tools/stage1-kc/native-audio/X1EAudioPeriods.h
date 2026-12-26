@@ -49,4 +49,33 @@ struct AudioPeriods {
     }
 };
 
+
+struct AudioClientRefcount {
+    // Idempotently close one HAL client instance (guarded by per-client `closed` flag)
+    // and atomically decrement `clients` without underflow. Clears `want` and returns
+    // true only when this call transitions the active client count to zero.
+    static inline bool releaseClient(volatile uint32_t &closed,
+                                     volatile uint32_t &clients,
+                                     volatile uint32_t &want)
+    {
+        if (__atomic_exchange_n(&closed, 1u, __ATOMIC_ACQ_REL) != 0u)
+            return false;
+        uint32_t cur = __atomic_load_n(&clients, __ATOMIC_ACQUIRE);
+        uint32_t rem = 0u;
+        while (cur > 0u) {
+            const uint32_t next = cur - 1u;
+            if (__atomic_compare_exchange_n(&clients, &cur, next,
+                                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                rem = next;
+                break;
+            }
+        }
+        if (rem == 0u) {
+            __atomic_store_n(&want, 0u, __ATOMIC_RELEASE);
+            return true;
+        }
+        return false;
+    }
+};
+
 }

@@ -44,7 +44,7 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi (GPL Ath12k built as a separate component), Apple80211 interface, AWDL (AirDrop) |
 | `native-bt/` | X1EBluetooth | GENI UART + QCA Bluetooth, `/dev/cu.BLTH`, H4 |
-| `native-audio/` | X1EAudio | ADSP AudioReach, SoundWire, and the matching CoreAudio HAL plugin |
+| `native-audio/` | X1EAudio | ADSP AudioReach, SoundWire v2.0 quad-speaker routing (4× WSA8845 bound by `unique_id`, with `debug.x1e_audio_chmask`/`debug.x1e_audio_regs` diagnostics), and the matching CoreAudio HAL plugin |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 hardware encode/decode + VideoToolbox daemon |
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
