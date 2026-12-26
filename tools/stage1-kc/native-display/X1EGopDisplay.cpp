@@ -4922,7 +4922,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_status, CTLTYPE_STRING | CTLFLAG_RD 
 static int x1eAudioStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[832];
+    char out[1536];
     x1e_audio::formatStatus(out, sizeof(out));
     if (gX1EDisplay) gX1EDisplay->setProperty("X1EAudioStatus", out);
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
