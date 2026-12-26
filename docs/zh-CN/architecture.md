@@ -38,7 +38,7 @@
 | 目录 | 驱动 | 功能 |
 | --- | --- | --- |
 | `native-nvme/` | X1ENVMeBlock | NVMe 块设备、GPT 写入白名单、内核日志环、APFS 在线扩容 |
-| `native-display/` | X1EGopDisplay | DPU 扫描输出、90 Hz、HiDPI、PCC 色彩、10 bit、背光、环境光、电池、CPU 调频、内存调频、Type-C DP |
+| `native-display/` | X1EGopDisplay | DPU 扫描输出、90 Hz、HiDPI、PCC 色彩、10 bit、背光、环境光、电池、CPU 调频、内存调频、Type-C DP、[USB-C 口的 USB 3 通道](usb3-orientation.md) |
 | `native-gpu/` | X1EAdreno* | Adreno X1-85：GMU、CP 环、页表、抢占、DCVS、slumber、UBWC 扫描输出 |
 | `native-input/` | X1EI2CHID | GENI I²C + HID：键盘、精确式触控板、Goodix 触摸屏（基于 Snapintosh SnapI2CHID，MIT） |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
@@ -61,7 +61,7 @@ GPU 用户态是 Metal 插件 `NativeAdrenoMetalV2.bundle`，基于 UniXNU/Nativ
 - **存储**　对实测的 ASM246x 硬盘盒，`X1EUsb4UsbHold` 在 Type-C 协商期间暂时占用 USB 存储接口。USB4 驱动枚举下游路由器，建立 PCIe 隧道，通过 `X1EUsb4NvmeBlock` 注册外置 SSD。若断链引发 Wi-Fi 固件恢复，独立的 Wi-Fi 组件会保护 DMA 分配元数据并延后 AWDL 操作。
 - **网络**　XDomain 发现对端及其网络服务。ThunderboltIP 协商端到端流控，发送分片的默认有效载荷为 2032 字节。
 
-**实测范围**　Yoga Slim 7x 可以在不同端口同时使用直连 BOE 显示器和 USB4 硬盘盒。USB4 显示隧道、USB3 隧道、USB3 与双通道 DP 共用的扩展坞、DSC 压缩均暂未支持。3840×2400 120 Hz 走 HBR3 四通道，不压缩，每通道 6 位色。[安装](install.md#usb4) · [实测](benchmarks.md#dec23)
+**实测范围**　Yoga Slim 7x 可以在不同端口同时使用直连 BOE 显示器和 USB4 硬盘盒。USB4 显示隧道、USB3 隧道、扩展坞的显示输出（USB3 与双通道 DP 共用）、DSC 压缩均暂未支持。3840×2400 120 Hz 走 HBR3 四通道，不压缩，每通道 6 位色。[安装](install.md#usb4) · [实测](benchmarks.md#dec23)
 
 ## 安全设计
 

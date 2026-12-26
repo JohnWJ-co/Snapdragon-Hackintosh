@@ -897,10 +897,6 @@ struct R1Context {
     uint64_t propReadLastTxNs = 0ULL;
     uint8_t propReadRetries = 0u;
     volatile bool hotplugMonitorEnabled = false;
-    // linkActive falls before storage, paths and the retimer are torn down.
-    // Publish completion separately. Never infer it from an idle link alone.
-    volatile bool dockDetached = false;
-    uint32_t dockProfileSaved = 0u;
     volatile bool linkActive = false;
     volatile bool hpUnplugSimulated = false;
     uint32_t lastUnplugSeen = 0u;
@@ -1424,8 +1420,8 @@ struct R1Context {
         reconnectCooldownUntilNs = monotonicNs() + 500000000ULL;
         boot.step = "detached";
         if (ringLock) IOLockUnlock(ringLock);
-        __atomic_store_n(&dockDetached, !targetPort && !disconnectRc && !retimerRc, __ATOMIC_RELEASE);
-        IOLog("[x1e-usb4-hp] detached cleanly (hpDisc=%u), waiting for re-attach\n", hotplugDisconnects);
+        IOLog("[x1e-usb4-hp] detached (hpDisc=%u mcu=%d retimer=%d), waiting for re-attach\n",
+              hotplugDisconnects, disconnectRc, retimerRc);
     }
 
     void syncQmpOrientationLocked(uint8_t ori)
@@ -3228,8 +3224,6 @@ struct R1Context {
         bus.targetPort = targetPort;
         // 先确认显示驱动没有占用该口，再碰任何硬件
         if (!claimPort(true)) { boot.step = "port-busy"; boot.err = kPortBusyError; return kPortBusyError; }
-        if (!boot.powered) dockProfileSaved = 0u;
-        __atomic_store_n(&dockDetached, false, __ATOMIC_RELEASE);
         if (!bus.mapAll()) { boot.step = "map-failed"; boot.err = -100; return -100; }
 
         size_t fwLen = 0;
@@ -3389,16 +3383,9 @@ struct R1Context {
                peerValid || pathsEnabled || tbipE2eActive || tbipPathsPending;
     }
 
-    // Keep only a previously observed USB3 + Pin D profile, paired with the
-    // pre-USB4 QMP selector. A reconnect sees the already-cleared retimer.
     void switchRetimerToUsb4(uint8_t ori, bool activeRetimer)
     {
-        __atomic_store_n(&dockDetached, false, __ATOMIC_RELEASE);
         ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
-        if (targetPort || ps8830Rc || !boot.phySaved.valid || dockProfileSaved) return;
-        if ((psBefore[0] == 0x21u || psBefore[0] == 0x23u) && psBefore[1] == 0x85u && !psBefore[2] &&
-            boot.phySaved.typec == (2u | ((psBefore[0] >> 1) & 1u)))
-            dockProfileSaved = (uint32_t(psBefore[0]) << 16) | (uint32_t(psBefore[1]) << 8);
     }
 
     bool retimerIdle()
@@ -4662,8 +4649,6 @@ struct R1Context {
     void shutdown()
     {
         stopKeepaliveThread();
-        __atomic_store_n(&dockDetached, false, __ATOMIC_RELEASE);
-        dockProfileSaved = 0u;
         hotplugMonitorEnabled = false;
         retimerRetry = false;
         if (usb4Net) usb4Net->setLinkUp(false);

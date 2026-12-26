@@ -36,6 +36,8 @@
 #include "X1ETypecPanSnapshot.h"
 #endif
 #include "X1ETypecDp.h"
+#include "X1EOutputPin.h"
+#include "X1EUsbRoute.h"
 #if X1E_USB4_HANDOFF
 #include "../native-usb4/X1EUsb4Reservation.h"
 #if !X1E_USB4_PORT2
@@ -155,6 +157,8 @@ static bool gX1ESecondPort = false;
 static x1e_typec::PanPublisher gTypecSnapshots{};
 #endif
 static x1e_typec_dp::DpConnectors gX1EDpConnectors{};
+static x1e_usb_route::Port gX1EUsbRoutes[x1e_typec_dp::kPortCount]{};      /* gX1EBattLock */
+static x1e_usb_route::Saved *gX1EUsbSaved[x1e_typec_dp::kPortCount]{};     /* Dp0State.lock, or gX1EBattLock while there is none */
 #if X1E_USB4_HANDOFF
 static x1e_usb4::ReservedPan gUsb4Pan{};
 #if !X1E_USB4_PORT2
@@ -3114,6 +3118,9 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                     gTypecSnapshots.notify(port,pm.orientation,pm.mux,svid,pm.flags,snapshotOK);
 #endif
                     gX1EDpConnectors.update(port, packed, restarting);
+                    auto plug = x1e_typec_dp::unpackPort(packed);
+                    if (!pm.mux) plug.valid = true;     /* an open port reports orientation 2 */
+                    gX1EUsbRoutes[port].notify(plug);
                     tp->pendingAckMask |= (1u << port);
                     IOLog("X1ETypecPAN: port=%u o=%u mux=%u op=0x%08x svid=0x%04x paySvid=0x%04x ext=0x%02x pin=0x%x hpd=%d irq=%d\n",
                           port, pm.orientation, pm.mux, hdr.opcode, svid, pm.svid, ext,
@@ -3354,6 +3361,159 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
     }
 }
 
+/* The DP code keeps a port from the first PHY write until both chips have their old values back. */
+static bool x1eDpHoldsPort(const x1e_typec_dp::Dp0State *link, uint32_t port)
+{
+    return link && link->portIndex == port && (link->pipeActive || link->route.saved || link->retimerSaved);
+}
+
+/* Reset pin of the PS8830 behind each port, active low: PM8550 GPIO 10, TLMM 176, TLMM 185 (hamoa-lenovo-yoga-slim7x.dts). Both
+ * drive functions refuse a pin that the firmware has not set up as an output. */
+static int x1eRetimerPin(uint32_t port, bool high)
+{
+    static constexpr uint32_t pins[] = {0x191u, 0x0f1b0000u, 0x0f1b9000u};
+    if (!port) return x1e_gpio::pmicDrive(pins[0], high);
+    uint32_t now = 0;
+    const int error = x1e_gpio::tlmmDrive(pins[port], high, &now);
+    return error ? error : ((now >> 1) & 1u) == uint32_t(high) ? 0 : EIO;
+}
+
+struct X1EUsbRouteBus {
+    explicit X1EUsbRouteBus(uint32_t index) : port(index), hw(x1e_typec_dp::kDpPorts[index]), bus(x1e_typec_dp::displayUsbBus(index)) {}
+    ~X1EUsbRouteBus() { for (auto *map : maps) OSSafeReleaseNULL(map); }
+
+    /* The USB driver has no idle state of its own, so awake and powered means the controller can be read. */
+    bool powered()
+    {
+        using namespace x1e_typec_dp;
+        static constexpr uint32_t controllers[] = {0xa000000u, 0xa600000u, 0xa800000u};
+        if (!map(0, kGccPhysBase, kGccPhysSize)) return false;
+        const GccSnapshot clocks = readGccSnapshot(base[0], hw);
+        if (!(clocks.uGdsc & mmioRd32(base[0], hw.phyReset + 0x24u) & kGdscPwrOnBit) ||
+            ((clocks.pAux | clocks.pCom) & kClkOffBit) || ((clocks.pRst0 | clocks.pRst1) & 1u)) return false;
+        if (!map(1, controllers[bus - 1u], 4096u) || !map(2, hw.phyBase, kQmpPhysSize)) return false;
+        /* CAPLENGTH, no reset under way, controller ready */
+        return (mmioRd32(base[1], 0u) & 0xffu) == 0x20u && !(rootRd(0x20u) & 2u) && !(rootRd(0x24u) & 0x800u);
+    }
+    uint32_t rootRd(uint32_t off) { return x1e_typec_dp::mmioRd32(base[1], off); }
+    uint32_t portsc() { return rootRd(0x430u); }
+    void portscWr(uint32_t value) { x1e_typec_dp::mmioWr32(base[1], 0x430u, value); }
+    uint32_t pipe() { return x1e_typec_dp::mmioRd32(base[0], hw.usbBase + 0x6cu); }
+    void pipeWr(uint32_t source)
+    {
+        x1e_typec_dp::mmioWr32(base[0], hw.usbBase + 0x6cu, (pipe() & ~3u) | source);
+        (void)pipe();
+        IODelay(2u);
+    }
+    void delay(uint32_t us)
+    {
+        if (us >= 1000u) IOSleep(us / 1000u);
+        else IODelay(us);
+    }
+    uint32_t phyRd(uint32_t off) { return x1e_typec_dp::mmioRd32(base[2], off); }
+    void phyWr(uint32_t off, uint32_t value) { x1e_typec_dp::mmioWr32(base[2], off, value); }
+    int retimerRd(uint8_t (&value)[3])
+    {
+        uint8_t first = 0;
+        return retimer(&first, 1u, value, 3u);
+    }
+    int retimerWr(uint8_t reg, uint8_t value)
+    {
+        const uint8_t packet[2] = {reg, value};
+        return retimer(packet, 2u, nullptr, 0u);
+    }
+    /* Linux: 60 ms from the release of the pin until the chip answers. */
+    int retimerReset()
+    {
+        const int low = x1eRetimerPin(port, false);
+        delay(10000u);
+        const int high = x1eRetimerPin(port, true);   /* also when the first call reported an error */
+        delay(60000u);
+        return low ? low : high;
+    }
+
+private:
+    bool map(unsigned index, uint64_t phys, uint64_t size)
+    {
+        if (!maps[index]) maps[index] = x1e_typec_dp::mapPhys(phys, size, &base[index]);
+        return maps[index] != nullptr;
+    }
+    int retimer(const uint8_t *tx, uint32_t txLen, uint8_t *rx, uint32_t rxLen)
+    {
+        using namespace x1e_typec_dp;
+        uint32_t m = 0, s = 0, se = 0;
+        if (!maps[3] && (!enableRetimerClocks(base[0], hw, &m, &s, &se) || !map(3, hw.i2cBase, kGeniPhysSize))) return EIO;
+        KernMmioCtx context{base[3]};
+        return geniI2cXfer(MmioOps{&context, kernRd32, kernWr32, kernDelayUs}, kPs8830I2cAddr, tx, txLen, rx, rxLen);
+    }
+
+    const uint32_t port;
+    const x1e_typec_dp::DpHardware &hw;
+    uint32_t bus;
+    IOMemoryMap *maps[4] = {};
+    volatile uint8_t *base[4] = {};
+};
+
+static x1e_usb_route::Saved *x1eUsbSaved(uint32_t index)
+{
+    auto *&saved = gX1EUsbSaved[index];
+    if (!saved) saved = static_cast<x1e_usb_route::Saved *>(IOMallocZero(sizeof(*saved)));
+    return saved;
+}
+
+static x1e_usb_route::Result x1eUsbPark(uint32_t index, x1e_usb_route::Trace &trace)
+{
+    auto *saved = x1eUsbSaved(index);
+    if (!saved) return x1e_usb_route::Result::None;
+    X1EUsbRouteBus bus(index);
+    const auto result = x1e_usb_route::park(bus, *saved, trace);
+    if (result != x1e_usb_route::Result::Parked)
+        IOLog("X1EUsbRoute: port=%u not parked: %s portsc=%x pipe=%x bad=%x\n", index, x1e_usb_route::name(result), trace.portsc,
+              result == x1e_usb_route::Result::PhyOff ? 0u : bus.pipe(), trace.bad);
+    return result;
+}
+
+void x1e_typec_dp::parkUsb3(uint32_t port)
+{
+    x1e_usb_route::Trace trace;
+    (void)x1eUsbPark(port, trace);
+}
+
+/* Bring USB3 up for the plug that is in, before the controller gets its acknowledge, or stop it for a four-lane display. USB4 and DP
+ * program the same chips: they stop USB3 themselves when they take a port, and it is started here after they gave the port back. */
+static void x1eUsbRouteLocked()
+{
+    using namespace x1e_usb_route;
+    if (__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE)) return;
+    for (uint32_t index = 0; index < x1e_typec_dp::kPortCount; ++index) {
+        auto &port = gX1EUsbRoutes[index];
+        if (!port.pending || gX1EDpConnectors.excludes(index)) continue;
+        const bool stop = port.goal() == Goal::Park;
+        if (!stop && gX1EDpConnectors.candidate() == index) continue;
+        auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
+        const bool locked = link && link->lock && IOLockTryLock(link->lock);
+        if (link && !locked) continue;
+        if (stop || !x1eDpHoldsPort(link, index)) {
+            Trace trace;
+            Result result = Result::None;
+            if (stop) {
+                result = x1eUsbPark(index, trace);
+            } else if (auto *saved = x1eUsbSaved(index)) {
+                X1EUsbRouteBus bus(index);
+                result = run(bus, port.plug, *saved, trace);
+            }
+            port.done(result, trace);
+            if (!port.pending)
+                IOLog("X1EUsbRoute: port=%u o=%u mux=%u %s tries=%u portsc=%x sel=%x bad=%x restored=%u wait=%u "
+                      "reset=%d ps=%02x.%02x.%02x -> %02x.%02x.%02x\n",
+                      index, port.plug.orientation, port.plug.mux, name(result), port.tries, trace.portsc, trace.typec, trace.bad,
+                      trace.restored, trace.waitedUs, trace.reset, trace.before[0], trace.before[1], trace.before[2], trace.after[0], trace.after[1],
+                      trace.after[2]);
+        }
+        if (locked) IOLockUnlock(link->lock);
+    }
+}
+
 static void x1eBattPollStepLocked()
 {
     if (!gX1EBattRunning) return;
@@ -3365,6 +3525,7 @@ static void x1eBattPollStepLocked()
         gX1EBattNeedStatus = true;
         gX1EBattNeedTime = true;
         gX1EBattNeedLimit = true;
+        for (auto &port : gX1EUsbRoutes) port.recheck();
     }
     if (woke || gX1EBattTime.expire(mach_absolute_time())) {
         if (!gX1EBattTime.statusDeadline) gX1EBattSnap.amperageMa = 0;
@@ -3445,6 +3606,7 @@ static void x1eBattPollStepLocked()
         for (int i = 0; i < 8; ++i) {
             if (qcom_glink_poll(&gX1EGlink) <= 0) break;
         }
+        x1eUsbRouteLocked();
         const int panMode = __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED);
         if (panMode != 0) {
             if (auto *tp = x1eTypecState()) {
@@ -4282,6 +4444,43 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_typec_status, CTLTYPE_STRING | CTLFLAG_R
             nullptr, 0, x1eTypecStatusSysctl, "A",
             "X1E 5.40a: Type-C PMIC GLINK PAN + UCSI status");
 
+static int x1eFlipStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (!gX1EBattLock) return ENXIO;
+    char out[1024] = {};
+    size_t used = 0;
+    IOLockLock(gX1EBattLock);
+    for (uint32_t index = 0; index < x1e_typec_dp::kPortCount; ++index) {
+        const auto &port = gX1EUsbRoutes[index];
+        const auto &t = port.trace;
+        uint32_t cmd = 0, sts = 0, usb2 = 0, usb3 = 0, select = 0, pipe = 0, pcs[3] = {};
+        X1EUsbRouteBus bus(index);
+        if (!__atomic_load_n(&gX1ECpuGovSleeping, __ATOMIC_ACQUIRE) && bus.powered()) {
+            cmd = bus.rootRd(0x20u);
+            sts = bus.rootRd(0x24u);
+            usb2 = bus.rootRd(0x420u);
+            usb3 = bus.rootRd(0x430u);
+            select = bus.phyRd(x1e_usb_route::kPhyTypec);
+            pipe = bus.pipe();
+            pcs[0] = bus.phyRd(x1e_usb_route::kPcsReset);
+            pcs[1] = bus.phyRd(x1e_usb_route::kPcsStart);
+            pcs[2] = bus.phyRd(x1e_usb_route::kPcsStatus);
+        }
+        const int count = snprintf(out + used, sizeof(out) - used,
+            "%sp%u o=%u m=%u wait=%u %s tries=%u started=%u bad=%x restored=%u us=%u reset=%d ps=%02x.%02x.%02x>%02x.%02x.%02x "
+            "now cmd=%x sts=%x usb2=%x usb3=%x sel=%x pipe=%x pcs=%x,%x,%x",
+            index ? "\n" : "", index, port.plug.orientation, port.plug.mux, unsigned(port.pending), x1e_usb_route::name(port.last),
+            port.tries, port.started, t.bad, t.restored, t.waitedUs, t.reset, t.before[0], t.before[1], t.before[2], t.after[0], t.after[1],
+            t.after[2], cmd, sts, usb2, usb3, select & 0xffu, pipe, pcs[0] & 0xffu, pcs[1] & 0xffu, pcs[2] & 0xffu);
+        if (count < 0 || size_t(count) >= sizeof(out) - used) break;
+        used += size_t(count);
+    }
+    IOLockUnlock(gX1EBattLock);
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_flip_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            nullptr, 0, x1eFlipStatusSysctl, "A", "USB3 per Type-C port: last change, and the live registers of root port and PHY");
+
 static int x1eTypecLogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
@@ -4885,6 +5084,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_vpu_ctrl);
     sysctl_register_oid(&sysctl__debug_x1e_typec_status);
     sysctl_register_oid(&sysctl__debug_x1e_typec_log);
+    sysctl_register_oid(&sysctl__debug_x1e_flip_status);
     sysctl_register_oid(&sysctl__debug_x1e_typec_pan);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_status);
     sysctl_register_oid(&sysctl__debug_x1e_dp0_ctrl);
@@ -6357,12 +6557,17 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
             bool ok = true;
             if (!param2) {
                 gX1EDpConnectors.release(uint32_t(index));
+                gX1EUsbRoutes[index].recheck();
             } else {
                 auto *link = __atomic_load_n(&x1e_typec_dp::gDp0State, __ATOMIC_ACQUIRE);
                 const bool locked = link && link->lock && IOLockTryLock(link->lock);
-                if (link && (!locked || (link->portIndex == index &&
-                                         (link->pipeActive || link->route.saved || link->retimerSaved)))) ok = false;
+                if (link && (!locked || x1eDpHoldsPort(link, uint32_t(index)))) ok = false;
                 if (ok) ok = gX1EDpConnectors.claim(uint32_t(index));
+                if (ok) {
+                    // Before the owner resets the PHY. Nothing to stop if the USB domain is off.
+                    x1e_usb_route::Trace trace;
+                    (void)x1eUsbPark(uint32_t(index), trace);
+                }
                 // Optional output for the new owner. Keep the history until a successful claim.
                 if (ok && locked && param3) {
                     *static_cast<bool *>(param3) = link->retimerUsedForDp[index];

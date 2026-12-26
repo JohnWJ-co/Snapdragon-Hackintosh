@@ -58,7 +58,7 @@ Snapdragon Hackintosh 让 macOS 27 **直接跑在骁龙 X Elite 笔记本上**�
 | 内置 OLED 2944×1840 | ✅ | 60 / 90 Hz，9 档 HiDPI，自动亮度，原彩显示，[灵动岛按需显示](docs/zh-CN/install.md#dynamic-island)（可选），[压低菜单栏、保留灵动岛](docs/zh-CN/install.md#compact-menubar)（可选） |
 | NVMe SSD / APFS | ✅ | 从内置 SSD 启动，APFS 读写，带 LBA 写保护白名单 |
 | 键盘 / 触控板 / 触摸屏 | ✅ | 原生多指手势，触屏绑定内置显示器 |
-| USB（xHCI） | ✅ | USB 2/3 外设 |
+| USB（xHCI） | ✅ | USB 2/3 外设。三个 USB-C 口正反面插扩展坞，实测均为 5 Gb/s。[说明](docs/zh-CN/usb3-orientation.md) |
 | Wi-Fi（WCN7850） | ✅ | WPA2 / WPA3，菜单栏选网，开机自动连接 |
 | 蓝牙 | ✅ | 耳机、鼠标等外设 |
 | 隔空投送 | ✅ | 与 Mac 双向高速传输 |
