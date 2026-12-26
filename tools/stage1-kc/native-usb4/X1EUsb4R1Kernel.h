@@ -31,6 +31,7 @@
 #include "X1EUsb4Ip.h"
 #include "X1EUsb4Cable.h"
 #include "X1EUsb4Net.h"
+#include "X1EUsb4RxPolicy.h"
 #define X1E_USB4_KERNEL 1
 #include "X1EUsb4Downstream.h"
 #include "X1EUsb4PcieTunnel.h"
@@ -1056,6 +1057,8 @@ struct R1Context {
         reasmNextIdx = 0u;
         if (rxQueue) rxQueue->reset();
         __atomic_store_n(&rxDeliverPause, false, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (rxQueue) thread_wakeup(reinterpret_cast<event_t>(rxQueue));
     }
 
     static bool netTxCallback(void *ctx, const uint8_t *eth, uint16_t len)
@@ -1911,12 +1914,31 @@ struct R1Context {
         auto *self = static_cast<R1Context *>(arg);
         __atomic_store_n(&self->rxDeliverExited, 0u, __ATOMIC_RELEASE);
         IOLog("[x1e-usb4-r6] p%u rxDeliver thread started\n", self->targetPort);
-        unsigned idleStreak = 0u;
+        uint32_t idleStreak = x1e_usb4_rx::kBurstSpinLimit; // Start sleep-ready; only spin after real RX frames
         const uint8_t *ptrs[32]{};
         uint32_t lens[32]{};
         while (__atomic_load_n(&self->rxDeliverRun, __ATOMIC_ACQUIRE)) {
-            if (__atomic_load_n(&self->rxDeliverPause, __ATOMIC_ACQUIRE) || !self->rxQueue || !self->usb4Net) {
-                IOSleep(1u);
+            const bool pausedOrDetached =
+                __atomic_load_n(&self->rxDeliverPause, __ATOMIC_ACQUIRE) || !self->rxQueue || !self->usb4Net;
+            if (pausedOrDetached) {
+                const auto act = x1e_usb4_rx::nextWait(false, false, false, true, idleStreak);
+                idleStreak = act.nextIdleStreak;
+                if (self->rxQueue) {
+                    assert_wait_timeout(reinterpret_cast<event_t>(self->rxQueue), THREAD_UNINT,
+                                        act.sleepMs, NSEC_PER_MSEC);
+                    __atomic_store_n(&self->rxDeliverSleeping, 1u, __ATOMIC_SEQ_CST);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    if (!__atomic_load_n(&self->rxDeliverRun, __ATOMIC_ACQUIRE) ||
+                        (!__atomic_load_n(&self->rxDeliverPause, __ATOMIC_ACQUIRE) && self->usb4Net)) {
+                        __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
+                        clear_wait(current_thread(), THREAD_AWAKENED);
+                    } else {
+                        thread_block(THREAD_CONTINUE_NULL);
+                        __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
+                    }
+                } else {
+                    IOSleep(act.sleepMs);
+                }
                 continue;
             }
             __atomic_store_n(&self->rxDeliverActive, 1u, __ATOMIC_RELEASE);
@@ -1954,13 +1976,15 @@ struct R1Context {
                 }
             }
             __atomic_store_n(&self->rxDeliverActive, 0u, __ATOMIC_RELEASE);
-            if (did > 0u) {
-                idleStreak = 0u;
-            } else if (idleStreak < 400u) {
-                idleStreak++;
-                IODelay(1u);
-            } else {
-                assert_wait_timeout(reinterpret_cast<event_t>(self->rxQueue), THREAD_UNINT, 5u, NSEC_PER_MSEC);
+            const bool queueNonEmpty = !self->rxQueue->small.isEmpty() || !self->rxQueue->big.isEmpty();
+            const bool linkUp = __atomic_load_n(&self->linkActive, __ATOMIC_RELAXED);
+            const auto act = x1e_usb4_rx::nextWait(did > 0u, queueNonEmpty, linkUp, false, idleStreak);
+            idleStreak = act.nextIdleStreak;
+            if (act.spinUs > 0u) {
+                IODelay(act.spinUs);
+            } else if (act.sleepMs > 0u) {
+                assert_wait_timeout(reinterpret_cast<event_t>(self->rxQueue), THREAD_UNINT,
+                                    act.sleepMs, NSEC_PER_MSEC);
                 __atomic_store_n(&self->rxDeliverSleeping, 1u, __ATOMIC_SEQ_CST);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 if (!self->rxQueue->small.isEmpty() || !self->rxQueue->big.isEmpty() ||
@@ -1968,11 +1992,9 @@ struct R1Context {
                     !__atomic_load_n(&self->rxDeliverRun, __ATOMIC_ACQUIRE)) {
                     __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
                     clear_wait(current_thread(), THREAD_AWAKENED);
-                    idleStreak = 0u;
                 } else {
                     thread_block(THREAD_CONTINUE_NULL);
                     __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
-                    idleStreak = 0u;
                 }
             }
         }
