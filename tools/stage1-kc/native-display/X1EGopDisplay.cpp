@@ -4650,9 +4650,15 @@ static thread_call_t gX1ECursorSysctlCall = nullptr;
 // CTLFLAG_PERMANENT, __security_const_late oid with a startup entry, and sysctl_register_oid() panics on it
 // ("Use sysctl_register_oid_early to register permanent nodes", 4.23 R1 boots 1 and 2, 2026-12-03). Registered from a
 // thread call some seconds after start() so that a failure here cannot keep the framebuffer from coming up.
-static constexpr uint64_t kX1ELidGpioPhys = 0x0F15C000ULL; // TLMM GPIO 92 (active-low: 1=open, 0=closed)
+static constexpr uint64_t kX1ELidGpioPhys = 0x0F15C000ULL;     // TLMM GPIO 92 (active-low: 1=open, 0=closed)
+static constexpr uint64_t kX1ELidPullGpioPhys = 0x0F147000ULL; // TLMM GPIO 71 (bridged with GPIO 92 on Yoga Slim 7x)
 static IOMemoryMap *gX1ELidMap = nullptr;
 static volatile uint32_t *gX1ELidReg = nullptr;
+static IOMemoryMap *gX1ELidPullMap = nullptr;
+static volatile uint32_t *gX1ELidPullReg = nullptr;
+static bool gX1ELidPullInited = false;
+static uint32_t gX1ELidPullCfgBefore = 0u;
+static uint32_t gX1ELidPullIoBefore = 0u;
 static thread_call_t gX1ELidPollCall = nullptr;
 static IONotifier *gX1ESleepNotifier = nullptr;
 static volatile int32_t gX1ELidOpenCached = 1;
@@ -4662,8 +4668,38 @@ static int32_t gX1ELidCandState = -1;
 static uint32_t gX1ELidCandStreak = 0u;
 static bool gX1ELidSysctlRegistered = false;
 
+// On Lenovo Yoga Slim 7x (83ED), TLMM GPIO 71 and GPIO 92 are bridged together on the board.
+// UEFI leaves GPIO 71 configured as output-high, which clamps the net at 1 and masks lid events on GPIO 92.
+// Match the documented pin state: GPIO function (0), output-disable (OE=0), bias-pull-up (PULL=3).
+static void x1eInitLidPullGpio()
+{
+    if (gX1ELidPullInited)
+        return;
+    gX1ELidPullInited = true;
+    if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidPullGpioPhys, 0x1000ULL)) {
+        gX1ELidPullMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+        m->release();
+        if (gX1ELidPullMap)
+            gX1ELidPullReg = reinterpret_cast<volatile uint32_t *>(gX1ELidPullMap->getVirtualAddress());
+    }
+    if (!gX1ELidPullReg) {
+        IOLog("[x1e-sleep] GPIO71 map failed at 0x%llx\n", (unsigned long long)kX1ELidPullGpioPhys);
+        return;
+    }
+    gX1ELidPullCfgBefore = gX1ELidPullReg[0];
+    gX1ELidPullIoBefore = gX1ELidPullReg[1];
+    uint32_t cfg = gX1ELidPullCfgBefore;
+    cfg &= ~((0x3u << 0) | (0xFu << 2) | (1u << 9)); // clear PULL[1:0], FUNC_SEL[5:2], OE[9]
+    cfg |= 0x3u;                                     // PULL_UP
+    gX1ELidPullReg[0] = cfg;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOLog("[x1e-sleep] GPIO71 lid-pull cfg 0x%08x -> 0x%08x (io 0x%08x -> 0x%08x)\n",
+          gX1ELidPullCfgBefore, gX1ELidPullReg[0], gX1ELidPullIoBefore, gX1ELidPullReg[1]);
+}
+
 static int x1eReadLidOpenRaw()
 {
+    x1eInitLidPullGpio();
     if (!gX1ELidReg) {
         if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidGpioPhys, 0x1000ULL)) {
             gX1ELidMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
@@ -4687,6 +4723,26 @@ static int x1eLidOpenSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_open, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eLidOpenSysctl, "I",
                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
+
+static int x1eLidDiagSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    (void)x1eReadLidOpenRaw();
+    char buf[160];
+    uint32_t cfg92 = gX1ELidReg ? gX1ELidReg[0] : 0u;
+    uint32_t io92  = gX1ELidReg ? gX1ELidReg[1] : 0u;
+    uint32_t cfg71 = gX1ELidPullReg ? gX1ELidPullReg[0] : 0u;
+    uint32_t io71  = gX1ELidPullReg ? gX1ELidPullReg[1] : 0u;
+    snprintf(buf, sizeof(buf),
+             "m92=%d cfg92=0x%08x io92=0x%08x m71=%d cfg71=0x%08x->0x%08x io71=0x%08x->0x%08x bit0=%u",
+             gX1ELidReg ? 1 : 0, cfg92, io92,
+             gX1ELidPullReg ? 1 : 0, gX1ELidPullCfgBefore, cfg71, gX1ELidPullIoBefore, io71,
+             io92 & 1u);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eLidDiagSysctl, "A",
+                  "X1E read-only TLMM GPIO 92/71 CFG/IN_OUT diagnostic");
 
 static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
 {
@@ -4916,6 +4972,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
     x1eAlsPublishStart();
     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
+    sysctl_register_oid(&sysctl__debug_x1e_lid_diag);
     gX1ELidSysctlRegistered = true;
     (void)x1eReadLidOpenRaw();
     if (!gX1ESleepNotifier)
@@ -5356,6 +5413,7 @@ void XnuDisplay::stop(IOService *provider)
             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
             if (gX1ELidSysctlRegistered) {
                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
+                sysctl_unregister_oid(&sysctl__debug_x1e_lid_diag);
                 gX1ELidSysctlRegistered = false;
             }
             gX1ECursorSysctlsRegistered = false;
