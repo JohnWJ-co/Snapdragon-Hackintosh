@@ -167,7 +167,8 @@ public:
             stats_.lastEventWords[i] = (len >= (i + 1u) * 4u) ? readBE(buf + i * 4u) : 0u;
     }
 
-    bool readConfig(ConfigRead req, uint32_t *out, uint32_t timeoutUs = 500000u)
+    // ingress: the adapter of the answering router that the request came in through.
+    bool readConfig(ConfigRead req, uint32_t *out, uint32_t timeoutUs = 500000u, uint8_t *ingress = nullptr)
     {
         if (!started_ || !out) return false;
         req.sequence = seq_;
@@ -215,9 +216,11 @@ public:
 
                 bool matched = false;
                 if (!(flags & 0x50u) && len <= kRing0BufSize && pdf == 1u) {
-                    uint8_t ingress = 0;
-                    if (req.decode(1u, rbuf, len, out, req.words, ingress))
+                    uint8_t from = 0;
+                    if (req.decode(1u, rbuf, len, out, req.words, from)) {
                         matched = true;
+                        if (ingress) *ingress = from;
+                    }
                 } else if (pdf != 1u) {
                     recordEvent(uint8_t(pdf), rbuf, len);
                 }
