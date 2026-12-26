@@ -44,7 +44,7 @@
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） |
 | `native-bt/` | X1EBluetooth | GENI UART + QCA 藍牙、`/dev/cu.BLTH`、H4 |
-| `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire，以及配套的 CoreAudio HAL 外掛 |
+| `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire v2.0 四揚聲器（4× WSA8845，依 `unique_id` 綁定低/高音通道與 `debug.x1e_audio_chmask`/`debug.x1e_audio_regs` 診斷），以及配套的 CoreAudio HAL 外掛 |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬體編解碼 + VideoToolbox 常駐程式 |
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
