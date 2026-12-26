@@ -28,6 +28,7 @@
 #include "X1EAudioPeriods.h"
 #include "X1ESoundWireDout.h"
 #include "X1ESpeakerRecovery.h"
+#include "X1EWsaSupply.h"
 #include "../native-display/X1EPlatformShared.h"
 
 extern "C" {
@@ -375,6 +376,8 @@ struct EngineState {
     uint32_t ampState[4] = {};
     uint32_t ampDiag[4] = {}; // packed (otp<<24)|(err0<<16)|(err1<<8)|paStatus0
     uint8_t  ampOtpId[4] = {};
+    uint8_t  ampSupply[4] = {}; // kWsaSupply*
+    uint8_t  ampSupplyRaw[4] = {};
     bool     speakersActive = false;
     bool     outputFenced = false, outputRejected = false, badPlaybackPeriod = false;
     uint32_t diagValid = 0, sampleSeq = 0, paFault = 0, paUnknown = 0;
@@ -1042,7 +1045,7 @@ static void initVaMacro()
     IOLog("X1EAudio: VA Macro configured (FS_BROADCAST_EN + DMIC0/1 shift4 + DMIC_SEL bit7 + HPF ungated)\n");
 }
 
-static bool initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
+static bool initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId, uint8_t &supply, uint8_t &supplyRaw)
 {
     uint8_t otp0 = 0;
     if (!swr.readReg(dev, 0x3880u, &otp0)) return false;
@@ -1086,8 +1089,19 @@ static bool initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
     for (unsigned i = 0; i < sizeof(kInitTable) / sizeof(kInitTable[0]); ++i)
         if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, kInitTable[i].reg, kInitTable[i].val)) return false;
 
+    for (unsigned i = 0; i < 5u; ++i) { // the chip was only just reset
+        if (!x1eAudioGlinkIsUp() || !swr.readReg(dev, kWsaVphxStatus, &supplyRaw)) return false;
+        supply = wsaSupply(supplyRaw, supply);
+        if (supply) break;
+        IOSleep(1);
+    }
+    if (!wsaApplySupply(supply, [&](uint16_t reg, uint8_t mask, uint8_t val) {
+            return x1eAudioGlinkIsUp() && swr.updateReg(dev, reg, mask, val);
+        }))
+        return false;
+
     // Mandatory Write-Only ANA_WO_CTL_0 (0x3504): DAC_CM_CLAMP_EN=1 | 0x0C | PA_AUX_GAIN
-    const uint8_t anaWo0 = (variant == 0x0Cu) ? 0x2Du : 0x1Du;
+    const uint8_t anaWo0 = wsaAnaWo0(supply, (variant == 0x0Cu) ? 0x2Du : 0x1Du);
     if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, 0x3504u, anaWo0)) return false;
 
     // Speaker mode gain & sense parameters
@@ -1334,8 +1348,9 @@ static bool enableSpeakersHardware()
             if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x341Au, 0x02u, 0x00u)) return false; // Speaker RXD mode
             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x34B0u, 0xF0u, 0xF0u)) return false; // DRE_CTL_0 PROG_DELAY = 0xF
-            // CURRENT_LIMIT: OVRD_EN=1 + limit=0x15 (0xD4) guarantees Boost current limit even if PBR is idle
-            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3091u, 0xFCu, 0xD4u)) return false;
+            // CURRENT_LIMIT: OVRD_EN=1 guarantees the Boost current limit even if PBR is idle
+            const uint8_t limit = wsaCurrentLimit(gEng.ampSupply[2u * master + dev - 1u]);
+            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3091u, 0xFCu, (uint8_t)(0x80u | (limit << 2)))) return false;
             // INTR_CLEAR0/1: what a later fault reports must come from this playback
             for (uint16_t reg = 0x3585u; reg <= 0x3586u; ++reg)
                 if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, reg, 0xFFu) || !swr.writeReg(dev, reg, 0x00u)) return false;
@@ -1466,8 +1481,10 @@ static void initWsaAndSwr()
 
     auto initWsaSwr = [](SwrMaster &swr, uint64_t phys, unsigned baseIdx) {
         if (!x1eAudioGlinkIsUp() || !swr.bringUp(phys) || (swr.devStatus & 0x3cu) != 0x14u) return false;
-        for (uint8_t dev = 1; dev <= 2; ++dev)
-            if (!initWsa884xChip(swr, dev, gEng.ampOtpId[baseIdx + (dev - 1u)])) return false;
+        for (uint8_t dev = 1; dev <= 2; ++dev) {
+            const unsigned i = baseIdx + (dev - 1u);
+            if (!initWsa884xChip(swr, dev, gEng.ampOtpId[i], gEng.ampSupply[i], gEng.ampSupplyRaw[i])) return false;
+        }
         return true;
     };
     gEng.ampsReady = initWsaSwr(gEng.swr0, kWsa0SwrPhys, 0u) && initWsaSwr(gEng.swr2, kWsa2SwrPhys, 2u);
@@ -2124,7 +2141,7 @@ static inline void formatStatus(char *buf, size_t cap)
         "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x"
         " paFail=%u paUnknown=%u diagValid=%x sample=%u fenceOut=%u"
         " paAck=%u/%x/%x paStart=%u/%x paStop=%x paBlock=%u rx=%x/%x/%x/%x/%x arm=%u/%u/%x irq=%x/%x/%x"
-        " paReset=%u paCheck=%u paLost=%u",
+        " paReset=%u paCheck=%u paLost=%u supply=%u%u%u%u(%x/%x/%x/%x)",
         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
@@ -2149,7 +2166,9 @@ static inline void formatStatus(char *buf, size_t cap)
         gEng.paAckCount, gEng.paAckLast, gEng.paAckPending, gEng.paStarted,
         gEng.paStartMask, gEng.paStopMask, gEng.paGuardFault, gEng.routeBoot, gEng.routePre,
         gEng.routeOn, gEng.routeReady, gEng.routeOff, gEng.primed, gEng.phaseAt, gEng.fsmAt,
-        gEng.irq0, gEng.irq1, gEng.sta1, gEng.paResets, gEng.paChecks, gEng.paLost);
+        gEng.irq0, gEng.irq1, gEng.sta1, gEng.paResets, gEng.paChecks, gEng.paLost,
+        gEng.ampSupply[0], gEng.ampSupply[1], gEng.ampSupply[2], gEng.ampSupply[3],
+        gEng.ampSupplyRaw[0], gEng.ampSupplyRaw[1], gEng.ampSupplyRaw[2], gEng.ampSupplyRaw[3]);
 }
 
 static inline void prepareForSystemSleep()

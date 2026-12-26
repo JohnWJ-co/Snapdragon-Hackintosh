@@ -81,6 +81,7 @@ Four WSA8845 amplifiers on two SoundWire buses drive the speakers. An amplifier 
 
 - **Starting.** The amplifiers are switched on only after the DSP has confirmed the first audio buffers, so that their clock is running.
 - **Recovery.** While playing, the driver checks all four every 2 s. Two bad readings in a row, or a failed start, make it reset the amplifiers and start playback again, up to three times. After 30 s without a fault, or with the next playback, the count starts over. `debug.x1e_audio_status` reports `paReset`, `paCheck` and `paLost`.
+- **Supply.** The undervoltage, current and boost thresholds depend on the number of battery cells that the amplifier reports. The driver reads it at start and writes the matching values. Volume and overcurrent protection are unchanged.
 
 ## Safety design
 
