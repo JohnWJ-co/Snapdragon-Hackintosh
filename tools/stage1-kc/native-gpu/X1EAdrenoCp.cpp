@@ -1389,6 +1389,8 @@ static bool recoverHungGpuLocked(const char *reason)
 
 static void initPreemptPagesLocked();
 static void servicePreemptLocked();
+static bool writeWptrFenced(uint32_t value);
+static bool isHwIdleAtWptrLocked(uint32_t *outHwWptr);
 
 // G-2a: Fast transparent resume from GMU Slumber power collapse (caller holds gCp.lock).
 // Does NOT touch faults/recoveryEpoch/poisoned and preserves monotonic gCp.seqno & completed fences.
@@ -1440,7 +1442,7 @@ static bool wakeFromSlumberLocked()
         initPreemptPagesLocked();
         if (gCp.preemptReady && !gCp.preempt.dead) {
             const uint64_t post0 = kIovaMemptrs0 + 64u;
-            uint32_t primeRing0[22] = {
+            const uint32_t primeRing0[17] = {
                 pm4Type7(0x56u, 12u),
                 0u, 0u, 0u,
                 1u, static_cast<uint32_t>(kIovaPreemptRec0), static_cast<uint32_t>(kIovaPreemptRec0 >> 32),
@@ -1448,9 +1450,31 @@ static bool wakeFromSlumberLocked()
                 4u, 0u, 0u,
                 pm4Type7(0x55u, 3u),
                 static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
-                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,
             };
-            ringSubmitAndWait(gpu, smmu, primeRing0, 22u, "SLUMBER_PREEMPT_PRIME");
+            // ringSubmitAndWait appends a fence. The idle ring must end in
+            // YIELD or the first switch waits for the scheduler's nudge.
+            bool idle = false;
+            if (ringSubmitAndWait(gpu, smmu, primeRing0, 17u, "SLUMBER_PREEMPT_PRIME")) {
+                const uint32_t yield[5] = { pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u };
+                ringEmit(yield, 5u);
+                __asm__ volatile("dsb sy" ::: "memory");
+                if (writeWptrFenced(gCp.wptr[0])) {
+                    for (unsigned t = 0; t < 1000u; ++t) {
+                        uint32_t wptr = 0;
+                        if (isHwIdleAtWptrLocked(&wptr) && wptr == gCp.wptr[0]) {
+                            idle = true;
+                            break;
+                        }
+                        IODelay(1);
+                    }
+                }
+            }
+            // Do not rewrite the records while the CP can still access them.
+            if (!idle) {
+                IOLog("[x1e-gpu] Slumber wake ring 0 prime failed\n");
+                __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
+                return false;
+            }
             initPreemptPagesLocked();
         }
         gCp.preempt.reset(0u, true);
