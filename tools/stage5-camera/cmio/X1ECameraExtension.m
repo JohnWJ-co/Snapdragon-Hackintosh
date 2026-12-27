@@ -259,7 +259,8 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
     BOOL shutterWasClosed = NO;
     uint64_t tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSDictionary *poolAux = @{ (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey : @(X1E_CMIO_POOL_BUFFERS) };
-    while ([self owns:gen]) {
+    /* A pool per frame: this thread has no run loop to drain what sending a frame autoreleases. */
+    while ([self owns:gen]) @autoreleasepool {
         size_t len = cap;
         if (sysctlbyname("debug.x1e_camera_next", buf, &len, NULL, 0) != 0) {
             if (errno == EAGAIN) continue;
