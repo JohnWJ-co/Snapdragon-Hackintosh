@@ -1,0 +1,73 @@
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -171,7 +171,9 @@
+ // Compute kernels (e.g. MXI astc_enc_4x4/8x8) heavily spill under ir3_ra and spike multi-GiB
+ // spill matrices when blocks * defs exceeds these tight limits.
+ inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 128000000ull;
+-inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 16777216ull;
++// 48Mi pairs = at most 384 MiB of spill distances. VideoToolbox's VTMTSComputeFunction, which Preview runs for every HEIC it
++// opens, needs 1803 blocks * 19091 defs = 34.4M; refusing it costs a quarter of a second each time and a slow CPU conversion.
++inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 50331648ull;
+ // Graphics uber-shaders (e.g. QuartzCore WindowServer fixed_frag_lph_cph with fc_generic=1:
+ // pre-finalize 4699*31625 = 148.6M, post-finalize 3085*25976 = 80.1M, peak RSS 462 MiB) have
+ // mutually exclusive branches with low register pressure and compile cleanly without spill OOM.
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -5530,8 +5530,9 @@
+         if (ir3_spill_matrix_exceeds_budget(1000000u, 0u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
+         if (ir3_spill_matrix_exceeds_budget(185u, 47944u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // MPSMatrix max (~8.87M)
+         if (ir3_spill_matrix_exceeds_budget(481u, 18190u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // RenderBox max (~8.75M)
+-        if (ir3_spill_matrix_exceeds_budget(4096u, 4096u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 16M boundary
+-        if (!ir3_spill_matrix_exceeds_budget(4096u, 4097u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 16M
++        if (ir3_spill_matrix_exceeds_budget(1803u, 19091u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // VTMTSComputeFunction (~34.4M)
++        if (ir3_spill_matrix_exceeds_budget(4096u, 12288u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Exact 48Mi boundary
++        if (!ir3_spill_matrix_exceeds_budget(4096u, 12289u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // Just over 48Mi
+         if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // MXI 4x4 (~313M)
+         if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;  // MXI 8x8 (~3.49B)
+         if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -382,6 +382,25 @@
+ #endif
+ 
+ #if NM_V2_HAS_AIR_CACHE
++// Compile requests the compiler has refused in this process. The key covers everything the compiler sees, so asking again gives
++// the same refusal at full price: Preview asked 15 times while opening one picture. Not kept on disk: a new build may accept it.
++static std::mutex gX1eAirFailedLock;
++static std::unordered_set<std::string> &nm_v2_air_failed_keys(void) {
++    static auto *keys = new std::unordered_set<std::string>();
++    return *keys;
++}
++static bool nm_v2_air_failed_before(const NmAirCacheKey &key) {
++    std::lock_guard<std::mutex> hold(gX1eAirFailedLock);
++    return nm_v2_air_failed_keys().count(std::string(reinterpret_cast<const char *>(key.bytes), sizeof(key.bytes))) != 0u;
++}
++static void nm_v2_air_note_failure(const NmAirCacheKey &key) {
++    std::lock_guard<std::mutex> hold(gX1eAirFailedLock);
++    if (nm_v2_air_failed_keys().size() < 1024u)
++        nm_v2_air_failed_keys().emplace(reinterpret_cast<const char *>(key.bytes), sizeof(key.bytes));
++}
++#endif
++
++#if NM_V2_HAS_AIR_CACHE
+ static const char *nm_v2_air_cache_dir(void) {
+     static char sCacheDir[1024] = {0};
+     static BOOL sCacheEnabled = NO;
+@@ -15900,6 +15919,9 @@
+                 nm_v2_oslog_err("nmv2-air-cache-only MISS fn=%s (refusing cold compile)",
+                                 req.function_name ? req.function_name : "?");
+                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
++            } else if (haveKey && nm_v2_air_failed_before(cacheKey)) {
++                // The same request already failed in this process and would fail the same way again.
++                ast = NM_AIR_ERR_IR3_COMPILE_FAILED;
+             } else {
+                 BOOL needArmTeardown = NO;
+                 NMV2_AIR_COMPILER_LOCK(st) {
+@@ -15919,6 +15941,7 @@
+                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                     }
+                 }
++                if (ast == NM_AIR_ERR_IR3_COMPILE_FAILED && haveKey) nm_v2_air_note_failure(cacheKey);
+                 if (ast == NM_AIR_OK && haveKey && cacheDir) {
+                     // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+                     (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
