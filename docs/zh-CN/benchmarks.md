@@ -236,10 +236,11 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 | `random_passes.mm` | 随机绘制、拷贝、上传与 CPU 模型对比 | `0 of N cases wrong` |
 | `depth_reuse.mm` | 重新载入的深度不受早先画面影响 | `0 cases wrong` |
 
-下面三个程序针对多层深度纹理（“天气”会用到）和 ASTC 压缩纹理（“天气”的地图会用到）。编译命令写在 `depth_mips_shader_read.mm` 和 `astc_textures.mm` 开头，`depth_stencil_mips.mm` 用同样的命令编译。返回 0 即通过：
+下面四个程序针对多层深度纹理（“天气”会用到）、ASTC 压缩纹理（“天气”的地图会用到）和 HDR 视频的像素格式。编译命令写在 `depth_mips_shader_read.mm`、`astc_textures.mm` 和 `two_plane_formats.mm` 开头，`depth_stencil_mips.mm` 用同样的命令编译。返回 0 即通过：
 
 | 程序（`tools/stage4-native-metal/probes/`） | 检查内容 | 通过时的输出 |
 | --- | --- | --- |
 | `native-metal/depth_stencil_mips.mm` | 向某一层深度/模板绘制、拷贝和回读。只能在本项目的驱动上运行，苹果 GPU 不允许它用到的纹理视图 | `PASS D32S8` |
 | `depth_mips_shader_read.mm` | 着色器读取和采样每一层深度/模板 | 六行 `ok`，最后是 `PASS` |
 | `astc_textures.mm` | 14 种块大小的 ASTC 纹理，LDR 与 sRGB。先在苹果 GPU 的 Mac 上运行 `write ref.bin` 生成参考数据，再在 Yoga 上运行 `check ref.bin` | `PASS 112 of 112` |
+| `two_plane_formats.mm` | HDR 视频读取画面所用的两种私有双平面格式，缺少时 HDR 画面全黑。`read()` 返回最近点色度时只作提示，不算失败 | 四行 `ok`，最后是 `PASS` |

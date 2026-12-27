@@ -13,6 +13,9 @@ file's header or in the upstream project, for example:
   NativeMetal-depth-frontend.patch and NativeMetal-x1e-fix-depth-mips.patch are by Dr_Black (pull request 106 of
   this project), adapted from UniXNU NativeMetal (BSD-2-Clause-Patent, UniXNU contributors, see
   tools/stage4-native-metal/LICENSE.NativeMetal)
+- tools/stage1-kc/native-video/ and patches/xnu-x1e/0051 and 0052: the decoder, power-off, pixel conversion and sandbox
+  grants are by arc (nwjq/Snapdragon-Hackintosh, branch acer/sfa14-11). The zero-copy picture layout follows VideoZeroCopy.h
+  of UniXNU-xiaomipad8pro (Leo Zhang, BSD-2-Clause-Patent)
 - patches/drivers/Ath12kWifi-*: patches to UniXNU Ath12kWifi (GPL-2.0;
   Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
