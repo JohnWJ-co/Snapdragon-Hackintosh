@@ -4521,6 +4521,10 @@ static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
     if (!gX1EBattRunning) return;
     if (gX1EBattLock) IOLockLock(gX1EBattLock);
     x1eBattPollStepLocked();
+    if (const X1EPlatformShared *shared = x1ePlatformShared())
+        x1e_sns::setReporting(&gX1EQrtrState, &gX1ESnsState,
+                              !__atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) &&
+                              !__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE));
     bool qrtrFast = false;
     if (gX1EQrtrEnabled && !gX1EQrtrState.eolSeen && gX1EQrtrFastTicks < 100u) {
         gX1EQrtrFastTicks++;
@@ -4915,6 +4919,7 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
         gX1EPwrLmtsChan = nullptr;
         gX1EQrtrChan = nullptr;
         x1e_frpc::resetChannelOnGlinkRebuild();
+        x1e_sns::forgetSession(&gX1ESnsState);
         gX1EPmicUp = false;
         gX1EAudioUp = false;
         __atomic_store_n(&gX1EPwrLmtsUp, false, __ATOMIC_RELEASE);
@@ -5608,22 +5613,27 @@ static thread_call_t gX1EAlsFastRpcCall = nullptr;
 static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
 {
     if (!gX1EBattRunning || !gX1EBattLock || !x1e_frpc::gFrpc.autoStartEnabled) return;
-    if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
+    const X1EPlatformShared *shared = x1ePlatformShared();
+    bool found = false;
+    if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) {
+        // Nothing is started across system sleep.
+    } else if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
         IOLog("[x1e-als] FastRPC listener is still exiting; retrying\n");
     } else {
         const int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
         if (rc != 0 || !x1e_frpc::gFrpc.running) {
             IOLog("[x1e-als] FastRPC start rc=%d; retrying\n", rc);
-        } else if (x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active) {
-            if (IOLockTryLock(gX1EBattLock)) {
+        } else if (x1e_frpc::gFrpc.stage >= 4 && IOLockTryLock(gX1EBattLock)) {
+            // The sensors register one after another once their registry is read, so the first lookup may find none.
+            found = x1e_sns::lightSensorFound(&gX1ESnsState);
+            if (!found && gX1ESnsState.probes < x1e_sns::kMaxProbes)
                 (void)x1e_sns::runProbe(&gX1EQrtrState, &gX1ESnsState);
-                IOLockUnlock(gX1EBattLock);
-            }
+            IOLockUnlock(gX1EBattLock);
         }
     }
     if (gX1EAlsFastRpcCall) {
         uint64_t dl = 0;
-        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
+        clock_interval_to_deadline(found ? 30000 : 5000, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
     }
 }

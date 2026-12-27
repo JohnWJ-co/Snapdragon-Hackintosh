@@ -22,10 +22,10 @@ class AlsAutostartTests(unittest.TestCase):
         self.assertIn("threadStarted && !x1e_frpc::gFrpc.running", callback)
         self.assertIn("autoStartEnabled", callback)
         self.assertIn("gX1EAlsFastRpcCall", callback)
-        self.assertIn("x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active", callback)
-        self.assertIn("IOLockTryLock(gX1EBattLock)", callback)
+        self.assertIn("x1e_frpc::gFrpc.stage >= 4 && IOLockTryLock(gX1EBattLock)", callback)
+        self.assertIn("!found && gX1ESnsState.probes < x1e_sns::kMaxProbes", callback)
         self.assertIn("x1e_sns::runProbe", callback)
-        self.assertIn("clock_interval_to_deadline(5000", callback)
+        self.assertIn("clock_interval_to_deadline(found ? 30000 : 5000", callback)
 
     def test_manual_stop_disables_and_cancels_retry(self):
         handler = DISPLAY[DISPLAY.index("static int x1eFastRpcStartSysctl"):]

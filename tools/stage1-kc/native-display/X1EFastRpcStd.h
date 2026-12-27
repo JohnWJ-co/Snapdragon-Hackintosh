@@ -37,6 +37,8 @@ extern int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t leng
 extern void x1e_adsp_fw_close(void *handle);
 }
 
+#include "X1ESensorSnapshot.h"
+
 namespace x1e_frpc {
 
 static constexpr uint64_t kAppsSmmuPhys   = 0x15000000ULL;
@@ -52,6 +54,8 @@ static constexpr uint32_t kMaxDirs        = 8u;
 static constexpr uint32_t kMaxRamFiles    = 1024u;
 static constexpr uint32_t kMaxRamFileSize = 32768u;
 static constexpr uint32_t kMaxDirEntries  = 512u;
+static constexpr uint32_t kListenerBusyMs = 250u;  // the DSP's file calls come in bursts: look every 1 ms this long
+static constexpr uint32_t kListenerIdleMs = 1000u; // then sleep until a message arrives, or at most this long
 
 static constexpr const char *kSensorFwRoot   = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors";
 static constexpr const char *kPersistRoRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/persist";
@@ -67,8 +71,8 @@ struct RamFile {
 
 struct OpenFd {
     bool     used;
-    uint8_t  kind;     // 1=vfs_ro, 2=const_mem, 3=ram_rw
-    void    *vfsHandle;
+    uint8_t  kind;     // 1=file_snapshot, 2=const_mem, 3=ram_rw
+    uint8_t *snapshot;
     uint64_t size;
     uint64_t pos;
     const uint8_t *constPtr;
@@ -134,6 +138,7 @@ struct State {
     uint32_t opensMiss = 0;
     uint32_t hostOpens = 0;
     uint32_t hostDirs = 0;
+    uint32_t hostFailed = 0;
     uint32_t writesOk = 0;
     uint32_t txCount = 0;
     uint32_t rxCount = 0;
@@ -566,6 +571,24 @@ static int allocFdSlot()
     return -1;
 }
 
+// The DSP may never send fclose, so the vnode is released before this returns. Consumes the handle.
+static int openSnapshot(void *vh, uint64_t size)
+{
+    uint8_t *bytes = snapshotSensorFile(vh, size);
+    const int fd = bytes ? allocFdSlot() : -1;
+    if (fd < 0) {
+        if (bytes) IOFree(bytes, static_cast<size_t>(size));
+        gFrpc.hostFailed++;
+        return -1;
+    }
+    gFrpc.fds[fd].kind = 1u;
+    gFrpc.fds[fd].snapshot = bytes;
+    gFrpc.fds[fd].size = size;
+    gFrpc.hostOpens++;
+    gFrpc.opensOk++;
+    return fd;
+}
+
 static int opsOpenFile(void *, const char *path, const char *mode)
 {
     if (!path || !mode) return -1;
@@ -639,15 +662,7 @@ static int opsOpenFile(void *, const char *path, const char *mode)
             void *vh = nullptr;
             uint64_t sz = 0;
             if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
-                int fd = allocFdSlot();
-                if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
-                gFrpc.fds[fd].kind = 1u;
-                gFrpc.fds[fd].vfsHandle = vh;
-                gFrpc.fds[fd].size = sz;
-                gFrpc.fds[fd].writable = false;
-                gFrpc.hostOpens++;
-                gFrpc.opensOk++;
-                return fd;
+                return openSnapshot(vh, sz);
             }
         }
         gFrpc.opensMiss++;
@@ -661,15 +676,7 @@ static int opsOpenFile(void *, const char *path, const char *mode)
         void *vh = nullptr;
         uint64_t sz = 0;
         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
-            int fd = allocFdSlot();
-            if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
-            gFrpc.fds[fd].kind = 1u;
-            gFrpc.fds[fd].vfsHandle = vh;
-            gFrpc.fds[fd].size = sz;
-            gFrpc.fds[fd].writable = false;
-            gFrpc.hostOpens++;
-            gFrpc.opensOk++;
-            return fd;
+            return openSnapshot(vh, sz);
         }
     }
 
@@ -681,9 +688,8 @@ static int opsOpenFile(void *, const char *path, const char *mode)
 static int opsCloseFile(void *, int fd)
 {
     if (fd <= 0 || fd >= static_cast<int>(kMaxFds) || !gFrpc.fds[fd].used) return -1;
-    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].vfsHandle) {
-        x1e_adsp_fw_close(gFrpc.fds[fd].vfsHandle);
-    }
+    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].snapshot)
+        IOFree(gFrpc.fds[fd].snapshot, static_cast<size_t>(gFrpc.fds[fd].size));
     bzero(&gFrpc.fds[fd], sizeof(gFrpc.fds[fd]));
     return 0;
 }
@@ -702,7 +708,8 @@ static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *out
     uint32_t want = (avail < cap) ? static_cast<uint32_t>(avail) : cap;
     if (want > 0u) {
         if (f.kind == 1u) {
-            if (x1e_adsp_fw_read(f.vfsHandle, f.pos, dst, want) != 0) return -1;
+            if (!f.snapshot) return -1;
+            memcpy(dst, f.snapshot + f.pos, want);
         } else if (f.kind == 2u) {
             memcpy(dst, f.constPtr + f.pos, want);
         } else if (f.kind == 3u) {
@@ -1041,9 +1048,26 @@ static void opsLogCall(void *, uint32_t handle, uint32_t method, uint32_t sc, co
 
 // ---- GLINK callbacks ----
 
+static void wakeListener()
+{
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)));
+}
+
+// The battery poll keeps draining GLINK every 200 ms and wakes this thread from glinkRecvCb.
+static void waitForMessage(uint32_t ms)
+{
+    assert_wait_timeout(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)), THREAD_UNINT, ms, NSEC_PER_MSEC);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gFrpc.rspReady, __ATOMIC_ACQUIRE) || !gFrpc.running || !gFrpc.chOpen)
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    else
+        thread_block(THREAD_CONTINUE_NULL);
+}
+
 static void glinkStateCb(void *, QcomGlinkChannel *, int up)
 {
     gFrpc.chOpen = (up != 0);
+    wakeListener();
     IOLog("[x1e-fastrpc] GLINK fastrpcglink-apps-dsp %s\n", up ? "UP" : "DOWN");
 }
 
@@ -1053,7 +1077,8 @@ static void glinkRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint32_
     X1EFrpcRsp rsp = {};
     if (x1e_frpc_parse_rsp(data, len, &rsp) == 0) {
         gFrpc.lastRsp = rsp;
-        __atomic_store_n(&gFrpc.rspReady, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&gFrpc.rspReady, true, __ATOMIC_SEQ_CST);
+        wakeListener();
     }
 }
 
@@ -1105,6 +1130,8 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
         if (fastSpins < 20u) {
             fastSpins++;
             IODelay(100);
+        } else if (timeoutMs == 0u && (nowMs() - t0) >= kListenerBusyMs) {
+            waitForMessage(kListenerIdleMs);
         } else {
             IOSleep(1);
         }
@@ -1112,14 +1139,13 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
     return -4;
 }
 
+// The listener is the sole owner of the virtual descriptors. Invoke only
+// on that thread after leaving the reverse RPC loop, never from stopListener.
 static void closeSessionFiles()
 {
     if (gFrpc.fds) {
         for (uint32_t i = 1; i < kMaxFds; ++i) {
-            OpenFd &fd = gFrpc.fds[i];
-            if (fd.used && fd.kind == 1u && fd.vfsHandle)
-                x1e_adsp_fw_close(fd.vfsHandle);
-            bzero(&fd, sizeof(fd));
+            if (gFrpc.fds[i].used) (void)opsCloseFile(nullptr, static_cast<int>(i));
         }
     }
     if (gFrpc.dirs) {
@@ -1302,6 +1328,7 @@ static inline void resetChannelOnGlinkRebuild()
 {
     gFrpc.ch = nullptr;
     gFrpc.chOpen = false;
+    wakeListener();
 }
 
 static inline int attachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
@@ -1322,16 +1349,6 @@ static inline int attachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
     if (gFrpc.ch->up) gFrpc.chOpen = true;
     IOLog("[x1e-fastrpc] registered GLINK fastrpcglink-apps-dsp (up=%d)\n", gFrpc.ch->up ? 1 : 0);
     return 0;
-}
-
-// Called with glinkLock held after ADSP PAS rebuilds gX1EGlink so an already
-// running listener thread re-binds its fastrpcglink-apps-dsp channel.
-static inline int reattachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
-                                      void (*pumpFn)(void *), void *pumpCtx)
-{
-    if (!gFrpc.running) return 0;
-    if (gFrpc.ch) return 0;
-    return attachGlinkLocked(glink, glinkLock, pumpFn, pumpCtx);
 }
 
 static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
@@ -1369,17 +1386,18 @@ static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
 static inline void stopListener()
 {
     gFrpc.running = false;
+    wakeListener();
 }
 
 static inline size_t formatStatus(char *buf, size_t cap)
 {
     if (!buf || cap == 0u) return 0u;
     int n = snprintf(buf, cap,
-                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u host=%u hdir=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
+                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u host=%u hdir=%u herr=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
                      (int)gFrpc.stage, gFrpc.running ? 1 : 0, gFrpc.chOpen ? 1 : 0,
                      gFrpc.smmuReady ? 1 : 0, gFrpc.smmuBank,
                      gFrpc.txCount, gFrpc.rxCount, gFrpc.calls,
-                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.hostOpens, gFrpc.hostDirs,
+                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.hostOpens, gFrpc.hostDirs, gFrpc.hostFailed,
                      gFrpc.writesOk, gFrpc.ramFileCount,
                      (int)gFrpc.lastErr, gFrpc.lastPath, gFrpc.firstMiss);
     if (n < 0) { buf[0] = '\0'; return 0u; }

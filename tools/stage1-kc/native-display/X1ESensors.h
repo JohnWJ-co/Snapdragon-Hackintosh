@@ -34,6 +34,7 @@ static constexpr uint16_t kQmiClientReq    = 0x0020u;
 static constexpr uint16_t kQmiReportInd1   = 0x0021u;
 static constexpr uint16_t kQmiReportInd2   = 0x0022u;
 static constexpr uint32_t kMsgAttrReq      = 1u;
+static constexpr uint32_t kMsgDisableReq   = 10u;
 static constexpr uint32_t kMsgAttrEvent    = 128u;
 static constexpr uint32_t kMsgSuidReq      = 512u;
 static constexpr uint32_t kMsgStreamCfg    = 513u;
@@ -47,8 +48,13 @@ struct Suid {
     uint64_t hi;
 };
 
+static constexpr uint32_t kMaxProbes = 24u; // one every 5 s: the sensors register some time after the listener is up
+
 struct State {
     uint8_t  active;
+    uint8_t  reporting; // a light sensor stream is configured on the ADSP
+    uint32_t probes;
+    uint32_t pauses;
     uint16_t nextTxn;
     uint32_t reqSent;
     uint32_t respOk;
@@ -270,6 +276,53 @@ static inline void noteSeenType(State *s, const char *name, uint32_t count)
     snprintf(s->seenTypes + cur, sizeof(s->seenTypes) - cur, "%s%s:%u", cur ? "," : "", name, count);
 }
 
+static inline int sendConfig(x1e_qrtr::State *qrtr, State *s, Suid suid, uint32_t msgId,
+                             const uint8_t *inner, uint32_t innerLen)
+{
+    uint8_t pb[128];
+    const uint32_t len = buildClientReqPb(pb, sizeof(pb), suid, msgId, inner, innerLen);
+    return len ? sendSnsPb(qrtr, s, pb, len) : -1;
+}
+
+static inline int configureAls(x1e_qrtr::State *qrtr, State *s)
+{
+    return sendConfig(qrtr, s, s->alsSuid, kMsgOnChangeCfg, nullptr, 0u);
+}
+
+static inline int configureColor(x1e_qrtr::State *qrtr, State *s)
+{
+    // ON_CHANGE_CFG(514), and STREAM_CFG(513) at 2.0 Hz (0x40000000) in case the sensor is streaming-type
+    const int rc = sendConfig(qrtr, s, s->colorSuid, kMsgOnChangeCfg, nullptr, 0u);
+    uint8_t rate[8];
+    const uint32_t rp = pbPutFixed32(rate, 0u, sizeof(rate), 1u, 0x40000000u); // 2.0f
+    return rc ? rc : sendConfig(qrtr, s, s->colorSuid, kMsgStreamCfg, rate, rp);
+}
+
+// Stops the light sensor while nobody looks at the display, and starts it again. Call it periodically with the state that is
+// wanted: a request that could not be sent is repeated by the next call. The ADSP reports the current value on a new subscription.
+static inline void setReporting(x1e_qrtr::State *qrtr, State *s, bool want)
+{
+    if (!s || !s->active || (!s->alsFound && !s->colorFound) || want == (s->reporting != 0u)) return;
+    int rc = 0;
+    if (s->alsFound) rc |= want ? configureAls(qrtr, s) : sendConfig(qrtr, s, s->alsSuid, kMsgDisableReq, nullptr, 0u);
+    if (s->colorFound) rc |= want ? configureColor(qrtr, s) : sendConfig(qrtr, s, s->colorSuid, kMsgDisableReq, nullptr, 0u);
+    if (rc) return;
+    s->reporting = want ? 1u : 0u;
+    if (!want) s->pauses++;
+}
+
+static inline bool lightSensorFound(const State *s) { return s->alsFound || s->colorFound; }
+
+// The GLINK link was rebuilt: the ADSP has forgotten this client. Keeps the sample callback.
+static inline void forgetSession(State *s)
+{
+    s->active = 0u;
+    s->reporting = 0u;
+    s->probes = 0u;
+    s->alsFound = 0u;
+    s->colorFound = 0u;
+}
+
 static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_t *pb, uint32_t len)
 {
     char dtype[40] = {};
@@ -316,9 +369,7 @@ static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_
     if (!strcmp(dtype, "ambient_light") && suidCnt) {
         s->alsFound = suidCnt;
         s->alsSuid = firstSuid;
-        uint8_t cfgPb[128];
-        uint32_t clen = buildClientReqPb(cfgPb, sizeof(cfgPb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
-        if (clen) (void)sendSnsPb(qrtr, s, cfgPb, clen);
+        if (configureAls(qrtr, s) == 0) s->reporting = 1u;
     }
     if (!strcmp(dtype, "color") && suidCnt) {
         s->colorFound = suidCnt;
@@ -327,16 +378,8 @@ static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_
         // 1. Query attributes (NAME / VENDOR)
         uint32_t alen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgAttrReq, nullptr, 0u);
         if (alen) (void)sendSnsPb(qrtr, s, pb, alen);
-        // 2. Subscribe ON_CHANGE_CFG(514)
-        uint32_t clen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
-        if (clen) (void)sendSnsPb(qrtr, s, pb, clen);
-        // 3. Also request STREAM_CFG(513) at 2.0 Hz (0x40000000) in case sensor is streaming-type
-        uint8_t rateInner[8];
-        uint32_t rp = pbPutFixed32(rateInner, 0u, sizeof(rateInner), 1u, 0x40000000u); // 2.0f
-        if (rp) {
-            uint32_t slen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgStreamCfg, rateInner, rp);
-            if (slen) (void)sendSnsPb(qrtr, s, pb, slen);
-        }
+        // 2. Subscribe
+        if (configureColor(qrtr, s) == 0) s->reporting = 1u;
     }
     if (!strcmp(dtype, "rgb") && suidCnt) { s->rgbFound = suidCnt; s->rgbSuid = firstSuid; }
     if (!strcmp(dtype, "proximity") && suidCnt) s->proxFound = suidCnt;
@@ -522,6 +565,7 @@ static inline int runProbe(x1e_qrtr::State *qrtr, State *s)
     if (x1e_qrtr::findRemote(qrtr, x1e_qrtr::kSvcQmiSnsClient) < 0)
         return -2; // QMI_SNS (0x190) not online yet
     s->active = 1u;
+    s->probes++;
     s->seenTypes[0] = '\0';
     static const char *const kQueries[] = { "registry", "ambient_light", "color", "rgb", "proximity", "accel", "hall", "suid" };
     int sent = 0;
@@ -537,9 +581,12 @@ static inline size_t formatStatus(const State *s, char *buf, size_t cap)
     if (!buf || cap == 0u) return 0u;
     int n = snprintf(
         buf, cap,
-        "act=%u req=%u respOk=%u respErr=%u ind=%u suidEv=%u attrEv=%u self=%u als=%u color=%u rgb=%u prox=%u reg=%u "
+        "act=%u rep=%u probes=%u pauses=%u req=%u respOk=%u respErr=%u ind=%u suidEv=%u attrEv=%u self=%u als=%u color=%u rgb=%u prox=%u reg=%u "
         "alsEv=%u n=%u v=[%u.%02u,%u.%02u,%u.%02u,%u.%02u] cname=\"%s\" cvend=\"%s\" seen=[%s]",
         s ? (unsigned)s->active : 0u,
+        s ? (unsigned)s->reporting : 0u,
+        s ? s->probes : 0u,
+        s ? s->pauses : 0u,
         s ? s->reqSent : 0u,
         s ? s->respOk : 0u,
         s ? s->respErr : 0u,
