@@ -69,6 +69,8 @@ struct X1EPlatformShared {
     void (*volatile usbPostWakeFn)(void);
     // Set by the display driver before usbPreSleepFn: a Type-C port drives a display through its combo PHY, so the USB clocks stay on.
     volatile uint32_t usbPhyDrivesDisplay;
+    // Level of mxc.lvl the video firmware needs as long as it is loaded, under rpmhLock. A vote replaces the one before from any driver.
+    uint32_t vpuMxcFloor;
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

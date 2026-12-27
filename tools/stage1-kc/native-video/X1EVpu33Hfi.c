@@ -606,8 +606,7 @@ bool x1e_hfi_calc_dec_buf_sizes(uint32_t codec, uint32_t width, uint32_t height,
     if (!avc && !hevc && !vp9 && !av1) return false;
     if (width < 16u || height < 16u || width > 8192u || height > 8192u) return false;
     if (avc && bit_depth != 8u) return false;
-    if ((hevc || vp9) && bit_depth != 8u && bit_depth != 10u) return false;
-    if (av1 && bit_depth != 8u) return false;
+    if (!avc && bit_depth != 8u && bit_depth != 10u) return false;
 
     const uint64_t defN = av1 ? 11u : vp9 ? 9u : 4u;
     const uint64_t N = min_out ? min_out : defN;

@@ -10,9 +10,11 @@ struct EmitWindow {
     uint64_t request = 0;
     int32_t firstError = 0;
 
+    bool full() const { return submitted - completed >= capacity; }
+
     bool reserve(uint64_t &sequence)
     {
-        if (submitted - completed >= capacity)
+        if (full())
             return false;
         sequence = submitted++;
         return true;

@@ -12,6 +12,7 @@ ssh "$MAC_HOST" "rm -rf $REMOTE_DIR && mkdir -p $REMOTE_DIR/daemon"
 scp -q "$ROOT/tools/stage1-kc/native-video/X1EVideoParavirtAbi.h" "$MAC_HOST:$REMOTE_DIR/"
 scp -q "$ROOT/tools/stage1-kc/native-video/daemon/HevcMultiTileDpbRewriter.h" \
        "$ROOT/tools/stage1-kc/native-video/daemon/X1EEmitWindow.h" \
+       "$ROOT/tools/stage1-kc/native-video/daemon/X1EPixelConvert.h" \
        "$ROOT/tools/stage1-kc/native-video/daemon/X1EVpu33Limits.h" \
        "$ROOT/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h" \
        "$ROOT/tools/stage1-kc/native-video/daemon/x1e_vt_encoderd.mm" "$MAC_HOST:$REMOTE_DIR/daemon/"

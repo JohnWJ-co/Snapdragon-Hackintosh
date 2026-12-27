@@ -17,6 +17,8 @@ static constexpr uint32_t kDecMaxN       = 18u;  /* 支持 AVC High 1080p 最多
 static constexpr uint32_t kDecNumBs      = 2u;   /* 双输入槽流水线 ETB */
 static constexpr uint32_t kDecOutRingCap = 32u;  /* 待消费输出帧事件环 */
 static constexpr uint32_t kDecAuMaxBytes = 4u * 1024u * 1024u;
+static constexpr uint32_t kDecMinPlaces  = 8u;   /* of a direct session, for its caller to arm six at a time */
+static constexpr uint32_t kDecPlaces     = 12u;  /* with room: a picture that comes back is still mapped */
 
 enum class DecStage : uint32_t {
     Closed       = 0u,
@@ -34,12 +36,13 @@ struct DecOpenCfg {
     uint32_t activeH;
     uint32_t codedW;
     uint32_t codedH;
-    uint32_t bitDepth;    /* 8 or 10 (HEVC only) */
+    uint32_t bitDepth;    /* 8, or 10 but for AVC */
     uint32_t profile;     /* HFI U32_ENUM */
     uint32_t level;       /* HFI U32_ENUM */
     uint32_t tier;        /* HEVC only */
     uint32_t colorInfo;   /* 32_PACKED */
     bool     decodeOrder; /* true -> DECODE_ORDER_OUTPUT=1 */
+    bool     direct;      /* into pictures the caller names, one for each it expects (decArmLocked) */
 };
 
 struct DecFrameEvent {
@@ -64,6 +67,32 @@ struct DecBufSlot {
     DmaBuf   d{};
     uint32_t type = 0, index = 0, port = 0, size = 0;
     bool     queued = false, pendingRelease = false, inConsumer = false;
+
+    /* Of a direct session: a place for one of the caller's pictures, which stays mapped for when its pool hands it out again. */
+    bool     armed = false;          /* waits for a picture to be decoded into it */
+    uint32_t place = 0, used = 0;
+    OSObject *surface = nullptr;
+    IOMemoryDescriptor *memory = nullptr;
+    uint64_t offset = 0;
+
+    void dropSurface() {
+        if (!surface) return;
+        smmuUnmap(place, size);      /* its pages may be anything next */
+        memory->complete();
+        memory->release();
+        surface->release();
+        surface = nullptr;
+        memory = nullptr;
+        d.iova = 0;
+    }
+};
+
+/* A picture to decode into: where it lies in memory, and its rows. */
+struct DecTarget {
+    OSObject *surface;
+    IOMemoryDescriptor *memory;
+    uint64_t offset, bytes;          /* of the first plane, and from there to the end */
+    uint64_t stride[2], uvOffset;
 };
 
 struct DecPscInfo {
@@ -77,13 +106,15 @@ struct DecSession {
     bool       active = false;
     bool       quarantined = false;
     bool       bwVoted = false;
+    bool       direct = false;
+    uint32_t   armClock = 0;
     DecStage   stage = DecStage::Closed;
     uint32_t   sid = 0;
     uint32_t   slotIdx = 0;
     DecOpenCfg cfg{};
     uint32_t   inputSlotBytes = kDecAuMaxBytes;
 
-    uint32_t   iovaBase = 0, iovaEnd = 0, iovaCur = 0;
+    DecRoom    room{};
     X1EHfiDecBufSizes sz0{}, sz1{};
     DecBufSlot bs[kDecNumBs]{};
     DecBufSlot persist{};
@@ -136,7 +167,7 @@ struct DecSession {
         for (uint32_t i = 0; i < kDecNumBs; ++i) bs[i].d.release();
         persist.d.release();
         for (uint32_t i = 0; i < 4u; ++i) { scr0[i].d.release(); scr1[i].d.release(); }
-        for (uint32_t i = 0; i < kDecMaxN; ++i) { dpb[i].d.release(); raw[i].d.release(); }
+        for (uint32_t i = 0; i < kDecMaxN; ++i) { dpb[i].d.release(); raw[i].d.release(); raw[i].dropSurface(); }
     }
 };
 
@@ -199,16 +230,40 @@ static inline uint32_t decStageFor(uint32_t w, uint32_t h)
     return (mbs < 80u * 45u && w < 1280u && h < 1280u) ? 1u : 2u;
 }
 
+static inline uint32_t decPages(uint32_t bytes) { return (bytes + 4095u) & ~4095u; }
+
+/* What is mapped once the first header is known, in this order: four scratch buffers at most, reference and output pictures. */
+static constexpr uint32_t kDecStreamPieces = 6u;
+static uint32_t decStreamPieces(DecPiece *piece, uint32_t codec, const X1EHfiDecBufSizes &z, uint32_t pictures, uint32_t places)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < decScratchCount(codec); ++i) piece[n++] = { decPages(decScratchBytes(codec, z, i)), 1u };
+    piece[n++] = { decPages(z.dpb_bytes), pictures };
+    piece[n++] = { decPages(z.raw_bytes), places };
+    return n;
+}
+
+static bool decMakeRoom(DecRoom &room, const DecSession *self, const DecPiece *piece, uint32_t pieces, bool grow = true)
+{
+    DecSpan others[kMaxDecSessions * kDecSpans];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < kMaxDecSessions; ++i) {
+        const DecSession *s = gDecSess[i];
+        if (!s || s == self || !(s->active || s->quarantined)) continue;
+        for (uint32_t k = 0; k < s->room.count; ++k) others[count++] = s->room.span[k];
+    }
+    return decReserve(room, others, count, piece, pieces, grow);
+}
+
 static bool decMapSlot(DecSession &s, DecBufSlot &b, uint32_t type, uint32_t index, uint32_t port, uint32_t bytes)
 {
-    const uint32_t span = (bytes + 4095u) & ~4095u;
-    if (!span || s.iovaCur < s.iovaBase || span > s.iovaEnd - s.iovaCur) {
-        IOLog("[x1e-vpu33] DEC IOVA OOM sid=%#x cur=%#x need=%#x end=%#x\n",
-              s.sid, s.iovaCur, span, s.iovaEnd);
+    const uint32_t span = decPages(bytes);
+    const uint32_t at = s.room.take(span);
+    if (!at) {
+        IOLog("[x1e-vpu33] DEC IOVA OOM sid=%#x type=%#x need=%#x\n", s.sid, type, span);
         return false;
     }
-    if (!allocAndMapDma(b.d, s.iovaCur, span)) return false;
-    s.iovaCur += span;
+    if (!allocAndMapDma(b.d, at, span)) return false;
     b.type = type; b.index = index; b.port = port; b.size = bytes;
     b.queued = b.pendingRelease = b.inConsumer = false;
     return true;
@@ -464,6 +519,7 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
     const bool dropFrame = noShow || s.curFrameError || (v.data_size == 0u);
 
     if (!dropFrame) {
+        b->armed = false;
         s.curHasFbd = true;
         b->inConsumer = true;
         decTrackInflightRemove(s, v.timestamp);
@@ -490,7 +546,7 @@ static void decHandleBufferLocked(DecSession &s, uint32_t port, const X1EHfiBuff
 
     /* 无像素输出：若是带 token 的 NOSHOW / 损坏丢帧，通知上层退还 token；立刻把 RAW 槽归还固件 */
     if (v.timestamp != 0ULL && !(isLast && v.data_size == 0u && !noShow && !s.curFrameError)) {
-        IOLog("[x1e-vpu33] DEC drop sid=%#x tok=%llu sz=%u flags=%#x pic=%#x fErr=%u info=%#x\n",
+        if (!noShow) IOLog("[x1e-vpu33] DEC drop sid=%#x tok=%llu sz=%u flags=%#x pic=%#x fErr=%u info=%#x\n",
               s.sid, (unsigned long long)v.timestamp, v.data_size, v.flags,
               s.curPicType, s.curFrameError ? 1u : 0u, s.curInfoType);
         s.curHasFbd = true;
@@ -694,6 +750,18 @@ static int decCompleteFirstPscLocked(DecSession &s)
     s.rawCount = p.n + 2u;
     if (s.rawCount < 4u) s.rawCount = 4u;
     if (s.rawCount > kDecMaxN) s.rawCount = kDecMaxN;
+    s.direct = s.cfg.direct && !s.cropX && !s.cropY;
+
+    const uint32_t places = s.direct ? kDecMinPlaces : s.rawCount;
+    DecPiece least[kDecStreamPieces], more[kDecStreamPieces];
+    const uint32_t pieces = decStreamPieces(least, s.cfg.codec, s.sz1, p.n, places);
+    decStreamPieces(more, s.cfg.codec, s.sz1, p.n, places > kDecPlaces ? places : kDecPlaces);
+    if (!decMakeRoom(s.room, &s, least, pieces, false) && !decMakeRoom(s.room, &s, more, pieces) &&
+        !decMakeRoom(s.room, &s, least, pieces)) {
+        IOLog("[x1e-vpu33] DEC no room for %ux%u N=%u\n", pw, ph, p.n);
+        decSetFault(s, -12, "no room");
+        return -12;
+    }
 
     const uint32_t scCnt = decScratchCount(s.cfg.codec);
     for (uint32_t i = 0; i < scCnt; ++i) {
@@ -709,7 +777,15 @@ static int decCompleteFirstPscLocked(DecSession &s)
             return -12;
         }
     }
-    for (uint32_t i = 0; i < s.rawCount; ++i) {
+    if (s.direct) {
+        for (s.rawCount = 0; s.rawCount < kDecMaxN; ++s.rawCount) {
+            DecBufSlot &b = s.raw[s.rawCount];
+            b.type = X1E_HFI_BUF_RAW; b.index = s.rawCount; b.port = X1E_HFI_PORT_RAW; b.size = s.sz1.raw_bytes;
+            b.place = s.room.take(decPages(b.size));
+            if (!b.place) break;
+        }
+    }
+    for (uint32_t i = 0; i < s.rawCount && !s.direct; ++i) {
         if (!decMapSlot(s, s.raw[i], X1E_HFI_BUF_RAW, i, X1E_HFI_PORT_RAW, s.sz1.raw_bytes)) {
             decSetFault(s, -12, "map raw");
             return -12;
@@ -723,14 +799,18 @@ static int decCompleteFirstPscLocked(DecSession &s)
     if (!rc) rc = decPair(s.sid, X1E_HFI_PROP_LINEAR_STRIDE_SCANLINE, X1E_HFI_PORT_RAW,
                           (pixStride << 16) | s.sz1.scanline_y, (pixStride << 16) | s.sz1.scanline_uv);
     if (s.cfg.codec == X1E_HFI_CODEC_DEC_AV1 && !rc) {
-        const uint32_t uvScan32 = ((ph + 1u) / 2u + 31u) & ~31u;
-        const uint32_t metaYw   = (((pw + 31u) / 32u) + 63u) & ~63u;
-        const uint32_t metaYh   = (((ph + 7u) / 8u) + 15u) & ~15u;
-        const uint32_t metaUvw  = ((((pw / 2u) + 15u) / 16u) + 63u) & ~63u;
-        const uint32_t metaUvh  = ((((ph / 2u) + 7u) / 8u) + 15u) & ~15u;
+        // The compressed references: QC08C, tiles of 32x8, or QC10C, 48x4 with three samples in four bytes (Linux iris_hfi_gen2_command.c).
+        const bool ten = s.cfg.bitDepth == 10u;
+        const uint32_t tileW    = ten ? 48u : 32u, tileH = ten ? 4u : 8u, rows = ten ? 16u : 32u;
+        const uint32_t refPitch = ten ? (pw * 4u / 3u + 255u) & ~255u : s.sz1.stride;
+        const uint32_t uvW = (pw + 1u) / 2u, uvH = (ph + 1u) / 2u;
+        const uint32_t metaYw   = ((pw + tileW - 1u) / tileW + 63u) & ~63u;
+        const uint32_t metaYh   = ((ph + tileH - 1u) / tileH + 15u) & ~15u;
+        const uint32_t metaUvw  = ((uvW + tileW / 2u - 1u) / (tileW / 2u) + 63u) & ~63u;
+        const uint32_t metaUvh  = ((uvH + tileH - 1u) / tileH + 15u) & ~15u;
         const uint32_t ubwc[4] = {
-            (s.sz1.stride << 16) | s.sz1.scanline_y,
-            (s.sz1.stride << 16) | uvScan32,
+            (refPitch << 16) | ((ph + rows - 1u) & ~(rows - 1u)),
+            (refPitch << 16) | ((uvH + rows - 1u) & ~(rows - 1u)),
             (metaYw << 16) | metaYh,
             (metaUvw << 16) | metaUvh,
         };
@@ -762,7 +842,7 @@ static int decCompleteFirstPscLocked(DecSession &s)
     if (!rc) rc = decSubscribeLocked(s, X1E_HFI_PORT_RAW, true);
     if (!rc) rc = decCmd(s.sid, X1E_HFI_CMD_START, X1E_HFI_PORT_RAW, 3u);
     for (uint32_t i = 0; i < p.n && !rc; ++i) rc = decQueueBufLocked(s, s.dpb[i], false);
-    for (uint32_t i = 0; i < s.rawCount && !rc; ++i) {
+    for (uint32_t i = 0; i < s.rawCount && !rc && !s.direct; ++i) {
         cacheInvRange(s.raw[i].d.va, s.raw[i].d.bytes);
         rc = decQueueBufLocked(s, s.raw[i], false);
     }
@@ -770,25 +850,23 @@ static int decCompleteFirstPscLocked(DecSession &s)
 
     s.outputStarted = true;
     s.stage = DecStage::Streaming;
-    IOLog("[x1e-vpu33] DEC PSC ready sid=%#x coded=%ux%u active=%ux%u depth=%u N=%u raw=%ux%u fg=%u sb=%u ret=%#x\n",
-          s.sid, pw, ph, s.activeW, s.activeH, s.cfg.bitDepth, p.n, s.rawCount, s.sz1.raw_bytes,
+    IOLog("[x1e-vpu33] DEC PSC ready sid=%#x coded=%ux%u active=%ux%u depth=%u N=%u raw=%ux%u%s fg=%u sb=%u ret=%#x\n",
+          s.sid, pw, ph, s.activeW, s.activeH, s.cfg.bitDepth, p.n, s.rawCount, s.sz1.raw_bytes, s.direct ? " direct" : "",
           p.filmGrain, p.superBlock, p.returned);
     return 0;
 }
 
-static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
+static int decPumpUntilLocked(DecSession &s, uint64_t deadlineUs)
 {
     uint8_t *raw = gVpu.msgScratch;
     if (!raw) return -12;
     (void)drainHfiMsgToMailboxesLocked();
-    uint32_t waitMs = timeoutMs;
     int got = 0;
     for (;;) {
-        const int r = mboxPopRawLocked(s.sid, raw, X1E_HFI_MAX_PKT_BYTES, waitMs);
+        const int r = mboxPopRawUntilLocked(s.sid, raw, X1E_HFI_MAX_PKT_BYTES, got ? 0 : deadlineUs);
         if (r < 0) { decSetFault(s, r, "mbox err"); return r; }
         if (r == 0) break;
         ++got;
-        waitMs = 0u;
         decProcessMsgLocked(s, raw, static_cast<uint32_t>(r));
         if (s.gotPsc && !s.outputStarted && s.stage != DecStage::Faulted) {
             const int rc = decCompleteFirstPscLocked(s);
@@ -825,8 +903,8 @@ static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
                     s.pscLastPaused = false;
                     rawResumed = 1u;
                     for (uint32_t i = 0; i < s.rawCount && !rc; ++i) {
-                        if (!s.raw[i].queued && !s.raw[i].inConsumer && !s.raw[i].pendingRelease) {
-                            cacheInvRange(s.raw[i].d.va, s.raw[i].d.bytes);
+                        if (!s.raw[i].queued && !s.raw[i].inConsumer && !s.raw[i].pendingRelease && (!s.direct || s.raw[i].armed)) {
+                            if (!s.direct) cacheInvRange(s.raw[i].d.va, s.raw[i].d.bytes);
                             rc = decQueueBufLocked(s, s.raw[i], false);
                         }
                     }
@@ -842,6 +920,11 @@ static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
         if (s.stage == DecStage::Faulted) return s.errCode;
     }
     return got;
+}
+
+static int decPumpOnceLocked(DecSession &s, uint32_t timeoutMs)
+{
+    return decPumpUntilLocked(s, timeoutMs ? nowUs() + uint64_t(timeoutMs) * 1000ULL : 0);
 }
 
 static void decCloseLocked(uint32_t slot)
@@ -891,19 +974,14 @@ static void decCloseLocked(uint32_t slot)
 
 static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
 {
-    const bool validDepth =
-        (cfg.bitDepth == 8u) ||
-        ((cfg.codec == X1E_HFI_CODEC_DEC_HEVC || cfg.codec == X1E_HFI_CODEC_DEC_VP9) && cfg.bitDepth == 10u);
+    const bool validDepth = cfg.bitDepth == 8u || (cfg.codec != X1E_HFI_CODEC_DEC_AVC && cfg.bitDepth == 10u);
     if (cfg.activeW < 16u || cfg.activeH < 16u || cfg.codedW > 4096u || cfg.codedH > 2304u ||
         cfg.activeW > cfg.codedW || cfg.activeH > cfg.codedH || !validDepth) {
         return -22;
     }
     int rc = ensureReadyLocked();
     if (rc != 0) return rc;
-    if (gVpu.sysErrCode != 0u) {
-        if (gVpu.consecResetFail >= 3u || resetVpuHardwareLocked(false) != 0)
-            return -5;
-    }
+    if (clearErrorLocked() != 0) return -5;
     if (!gVpu.msgScratch) return -12;
 
     uint32_t slot = kMaxDecSessions;
@@ -913,9 +991,33 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
             if (!gDecSess[i]) return -12;
             new (gDecSess[i]) DecSession();
         }
-        if (!gDecSess[i]->active && !gDecSess[i]->quarantined) { slot = i; break; }
+        if (slot == kMaxDecSessions && !gDecSess[i]->active && !gDecSess[i]->quarantined) slot = i;
     }
-    if (slot >= kMaxDecSessions) return -28;
+
+    const uint32_t initN = (cfg.codec == X1E_HFI_CODEC_DEC_AV1) ? 11u
+                         : (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? 9u : 4u;
+    const uint32_t guessN = initN < 8u ? 8u : initN;    /* the header tells */
+    X1EHfiDecBufSizes sz0{}, guess{};
+    if (!x1e_hfi_calc_dec_buf_sizes(cfg.codec, cfg.codedW, cfg.codedH, cfg.bitDepth, initN, &sz0) ||
+        !x1e_hfi_calc_dec_buf_sizes(cfg.codec, cfg.codedW, cfg.codedH, cfg.bitDepth, guessN, &guess))
+        return -22;
+    const uint32_t inputBytes = (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? sz0.bitstream_bytes
+                              : (cfg.codedW <= 1920u && cfg.codedH <= 1088u) ? kDecAuMaxBytes
+                              : sz0.bitstream_bytes;
+    DecPiece piece[2u + 2u * kDecStreamPieces] = { { decPages(inputBytes), kDecNumBs }, { decPages(sz0.persist_bytes), 1u } };
+    uint32_t pieces = 2u + decStreamPieces(piece + 2u, cfg.codec, sz0, 0u, 0u);
+    pieces += decStreamPieces(piece + pieces, cfg.codec, guess, guessN, kDecPlaces);
+    DecRoom room;
+    bool fits = slot != kMaxDecSessions && decMakeRoom(room, nullptr, piece, pieces);
+    if (slot != kMaxDecSessions && !fits) {
+        piece[pieces - 1u].count = kDecMinPlaces;
+        fits = decMakeRoom(room, nullptr, piece, pieces);
+    }
+    if (!fits) {
+        IOLog("[x1e-vpu33] DEC refused %ux%u %ubit, %s\n", cfg.codedW, cfg.codedH, cfg.bitDepth,
+              slot == kMaxDecSessions ? "too many sessions" : "no room");
+        return -28;
+    }
 
     DecSession &s = *gDecSess[slot];
     s.~DecSession();
@@ -924,19 +1026,11 @@ static int decOpenLocked(const DecOpenCfg &cfg, uint32_t &outSlot)
     s.cfg      = cfg;
     s.activeW  = cfg.activeW;
     s.activeH  = cfg.activeH;
-    s.iovaBase = kDecSlotBase[slot];
-    s.iovaEnd  = kDecSlotEnd[slot];
-    s.iovaCur  = s.iovaBase;
+    s.room     = room;
+    s.sz0      = sz0;
+    s.inputSlotBytes = inputBytes;
     s.sid      = gVpu.nextSid++;
     if (gVpu.nextSid == 0u) gVpu.nextSid = 0x100u;
-
-    const uint32_t initN = (cfg.codec == X1E_HFI_CODEC_DEC_AV1) ? 11u
-                         : (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? 9u : 4u;
-    if (!x1e_hfi_calc_dec_buf_sizes(cfg.codec, cfg.codedW, cfg.codedH, cfg.bitDepth, initN, &s.sz0))
-        return -22;
-    s.inputSlotBytes = (cfg.codec == X1E_HFI_CODEC_DEC_VP9) ? s.sz0.bitstream_bytes
-                     : (cfg.codedW <= 1920u && cfg.codedH <= 1088u) ? kDecAuMaxBytes
-                     : s.sz0.bitstream_bytes;
 
     for (uint32_t i = 0; i < kDecNumBs; ++i) {
         if (!decMapSlot(s, s.bs[i], X1E_HFI_BUF_BITSTREAM, i, X1E_HFI_PORT_BITSTREAM, s.inputSlotBytes)) {
@@ -1026,7 +1120,7 @@ static int decSubmitAuLocked(uint32_t slot, const uint8_t *au, uint32_t len, uin
         s.pausedAfterDrain = false;
         s.stage = DecStage::Streaming;
         for (uint32_t i = 0; i < s.rawCount; ++i) {
-            if (!s.raw[i].queued && !s.raw[i].inConsumer && !s.raw[i].pendingRelease) {
+            if (!s.raw[i].queued && !s.raw[i].inConsumer && !s.raw[i].pendingRelease && (!s.direct || s.raw[i].armed)) {
                 rrc = decQueueBufLocked(s, s.raw[i], false);
                 if (rrc != 0) {
                     decSetFault(s, rrc, "requeue raw after drain");
@@ -1058,9 +1152,11 @@ static int decPollEventLocked(uint32_t slot, DecFrameEvent &out, uint32_t timeou
     if (slot >= kMaxDecSessions || !gDecSess[slot] || !gDecSess[slot]->active) return -22;
     DecSession &s = *gDecSess[slot];
     if (s.outCount == 0u) {
-        const uint64_t dl = nowUs() + static_cast<uint64_t>(timeoutMs) * 1000ULL;
+        // Share the caller's deadline across input returns and other messages.
+        // Waiting for an empty mailbox spins with the VPU lock held.
+        const uint64_t dl = timeoutMs ? nowUs() + uint64_t(timeoutMs) * 1000ULL : 0;
         do {
-            const int r = decPumpOnceLocked(s, timeoutMs ? 20u : 0u);
+            const int r = decPumpUntilLocked(s, dl);
             if (r < 0) return r;
             if (s.outCount > 0u || s.stage == DecStage::Faulted) break;
         } while (timeoutMs > 0u && nowUs() < dl);
@@ -1082,11 +1178,83 @@ static int decFinishRawLocked(uint32_t slot, uint32_t rawIdx)
     if (rawIdx >= s.rawCount) return -22;
     DecBufSlot &b = s.raw[rawIdx];
     b.inConsumer = false;
+    if (s.direct) return 0;     /* the caller arms the next */
     if (s.outputStarted && !s.draining && !s.pausedAfterDrain && !s.pscLastPaused && s.stage == DecStage::Streaming &&
         !b.queued && !b.pendingRelease) {
         return decQueueBufLocked(s, b, false);
     }
     return 0;
+}
+
+static bool decMapSurface(DecBufSlot &b, const DecTarget &t, uint32_t bytes)
+{
+    if (t.offset > t.memory->getLength() || bytes > t.memory->getLength() - t.offset || t.memory->prepare() != kIOReturnSuccess)
+        return false;
+    bool mapped = true;
+    for (uint32_t off = 0; off < bytes && mapped;) {
+        IOByteCount length = 0;
+        const uint64_t pa = static_cast<uint64_t>(t.memory->getPhysicalSegment(t.offset + off, &length, kIOMemoryMapperNone));
+        mapped = pa && length >= 4096u;
+        for (IOByteCount at = 0; mapped && at + 4096u <= length && off < bytes; at += 4096u, off += 4096u)
+            mapped = smmuMapPage(b.place + off, pa + at);
+    }
+    smmuPublish(b.place, bytes);
+    if (!mapped) {
+        smmuUnmap(b.place, bytes);
+        t.memory->complete();
+        return false;
+    }
+    t.surface->retain();
+    t.memory->retain();
+    b.surface = t.surface;
+    b.memory = t.memory;
+    b.offset = t.offset;
+    b.d.iova = b.place;
+    return true;
+}
+
+/* Have the next picture decoded into the target, or into memory of ours that the caller copies (none given). Each picture takes one, in
+ * the order given. Returns its index, -EINVAL for a target the engine cannot write, -EAGAIN before the first header and with none free. */
+static int decArmLocked(uint32_t slot, const DecTarget *target)
+{
+    if (slot >= kMaxDecSessions || !gDecSess[slot] || !gDecSess[slot]->active) return -22;
+    DecSession &s = *gDecSess[slot];
+    if (s.stage == DecStage::Faulted) return s.errCode;
+    if (!s.direct || !s.outputStarted) return -11;
+    const uint32_t bytes = (s.sz1.raw_bytes + 4095u) & ~4095u;
+    if (target && ((target->offset & 4095u) || target->bytes < bytes || target->stride[0] != s.sz1.stride ||
+                   target->stride[1] != s.sz1.stride || target->uvOffset != s.sz1.uv_offset)) return -22;
+
+    DecBufSlot *into = nullptr;
+    for (uint32_t i = 0; i < s.rawCount; ++i) {
+        DecBufSlot &b = s.raw[i];
+        const bool same = target ? b.surface == target->surface && b.memory == target->memory && b.offset == target->offset
+                                 : b.d.desc != nullptr;
+        const bool busy = b.armed || b.queued || b.inConsumer || b.pendingRelease;
+        if (same && busy && target) return -22;
+        if (busy) continue;
+        if (same) { into = &b; break; }
+        const bool empty = !b.surface && !b.d.desc, taken = into && (into->surface || into->d.desc);
+        if (!into || (taken && (empty || b.used < into->used))) into = &b;
+    }
+    if (!into) return -11;
+    const bool have = target ? into->surface == target->surface && into->memory == target->memory && into->offset == target->offset
+                             : into->d.desc != nullptr;
+    if (!have) {
+        into->dropSurface();
+        into->d.release();
+        if (target ? !decMapSurface(*into, *target, bytes) : !allocAndMapDma(into->d, into->place, bytes)) return -22;
+    }
+    into->used = ++s.armClock;
+    into->armed = true;
+    if (!s.draining && !s.pausedAfterDrain && !s.pscLastPaused && s.stage == DecStage::Streaming) {
+        const int rc = decQueueBufLocked(s, *into, false);
+        if (rc) {
+            into->armed = false;
+            return rc;
+        }
+    }
+    return static_cast<int>(into->index);
 }
 
 static int decDrainLocked(uint32_t slot, bool keepAlive)
@@ -1218,26 +1386,46 @@ static int runDecSelfTestLocked(bool hevc)
 static inline int apiDecOpen(const DecOpenCfg &cfg, uint32_t &outSlot)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = decOpenLocked(cfg, outSlot);
+    noteIdleLocked();
     IOLockUnlock(gVpu.lock);
     return rc;
 }
 
-static inline int apiDecSubmitAu(uint32_t slot, const uint8_t *au, uint32_t len, uint64_t token)
+/* 与本次提交/轮询一起取样，避免解锁后另一会话重开清掉故障。 */
+static inline bool decSystemErrorLocked(int rc)
+{
+    const uint32_t code = gVpu.sysErrCode;
+    return rc == -5 && code >= X1E_HFI_SYSTEM_ERR_BEGIN && code <= X1E_HFI_SYSTEM_ERR_END;
+}
+
+static inline int apiDecSubmitAu(uint32_t slot, const uint8_t *au, uint32_t len, uint64_t token,
+                                 bool &systemError)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = decSubmitAuLocked(slot, au, len, token);
+    systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
     return rc;
 }
 
-static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeoutMs)
+static inline int apiDecPoll(uint32_t slot, DecFrameEvent &out, uint32_t timeoutMs, bool &systemError)
 {
     initLock();
-    IOLockLock(gVpu.lock);
-    int rc = decPollEventLocked(slot, out, timeoutMs);
+    lockEngine();
+    // The lock is open while it waits, and the processor may rest: a 4K picture takes about 4 ms.
+    const uint64_t deadline = nowUs() + uint64_t(timeoutMs) * 1000ULL;
+    int rc;
+    while (!(rc = decPollEventLocked(slot, out, 0u))) {
+        const uint64_t now = nowUs();
+        if (now >= deadline) break;
+        uint64_t until = 0;
+        clock_interval_to_deadline(messageIrqLocked() ? uint32_t(deadline - now) : 200u, kMicrosecondScale, &until);
+        waitMessageLocked(until);
+    }
+    systemError = decSystemErrorLocked(rc);
     IOLockUnlock(gVpu.lock);
     return rc;
 }
@@ -1246,14 +1434,48 @@ template <typename CopyFn>
 static inline int apiDecConsumeRaw(uint32_t slot, uint32_t rawIdx, CopyFn copyFn)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = -22;
     if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
         rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
         DecSession &s = *gDecSess[slot];
         DecBufSlot &rb = s.raw[rawIdx];
-        cacheInvRange(rb.d.va, rb.d.bytes);
-        rc = copyFn(rb.d.va, s.activeW, s.activeH, s.cropX, s.cropY, s.sz1.stride, s.sz1.uv_offset, s.cfg.bitDepth);
+        // The engine's writes snoop the caches (dma-coherent, and mapped so): nothing to invalidate before the read.
+        rc = !rb.d.va ? -22 : copyFn(rb.d.va, s.activeW, s.activeH, s.cropX, s.cropY, s.sz1.stride, s.sz1.uv_offset, s.cfg.bitDepth);
+        (void)decFinishRawLocked(slot, rawIdx);
+    }
+    IOLockUnlock(gVpu.lock);
+    return rc;
+}
+
+/* Whether to arm: 0 not a direct session, or not yet one. */
+static inline bool apiDecWantsTargets(uint32_t slot)
+{
+    lockEngine();
+    const DecSession *s = slot < kMaxDecSessions ? gDecSess[slot] : nullptr;
+    const bool wants = s && s->active && s->direct && s->outputStarted;
+    IOLockUnlock(gVpu.lock);
+    return wants;
+}
+
+static inline int apiDecArm(uint32_t slot, const DecTarget *target)
+{
+    initLock();
+    lockEngine();
+    const int rc = decArmLocked(slot, target);
+    IOLockUnlock(gVpu.lock);
+    return rc;
+}
+
+/* The caller is done with a picture. */
+static inline int apiDecFinishRaw(uint32_t slot, uint32_t rawIdx)
+{
+    initLock();
+    lockEngine();
+    int rc = -22;
+    if (slot < kMaxDecSessions && gDecSess[slot] && gDecSess[slot]->active &&
+        rawIdx < gDecSess[slot]->rawCount && gDecSess[slot]->raw[rawIdx].inConsumer) {
+        rc = 0;
         (void)decFinishRawLocked(slot, rawIdx);
     }
     IOLockUnlock(gVpu.lock);
@@ -1263,7 +1485,7 @@ static inline int apiDecConsumeRaw(uint32_t slot, uint32_t rawIdx, CopyFn copyFn
 static inline int apiDecDrain(uint32_t slot, bool keepAlive)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     int rc = decDrainLocked(slot, keepAlive);
     IOLockUnlock(gVpu.lock);
     return rc;
@@ -1272,8 +1494,9 @@ static inline int apiDecDrain(uint32_t slot, bool keepAlive)
 static inline void apiDecClose(uint32_t slot)
 {
     initLock();
-    IOLockLock(gVpu.lock);
+    lockEngine();
     decCloseLocked(slot);
+    noteIdleLocked();
     IOLockUnlock(gVpu.lock);
 }
 

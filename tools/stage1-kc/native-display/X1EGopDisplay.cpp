@@ -5699,6 +5699,19 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
             nullptr, 0, x1eVpuCtrlSysctl, "I",
             "X1E 5.39: VPU33 control (0=close sessions, 1=RO probe, 2=boot+SYS_INIT, 3=HEVC selftest, 4=AVC selftest, 20-22=dec selftest, 98=power-off)");
 
+static int x1eVideoIdleSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int value = static_cast<int>(__atomic_load_n(&x1e_vpu33::gVideoIdleMs, __ATOMIC_RELAXED));
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value < 0 || value > 600000) return EINVAL;
+    __atomic_store_n(&x1e_vpu33::gVideoIdleMs, static_cast<uint32_t>(value), __ATOMIC_RELAXED);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_video_idle_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eVideoIdleSysctl, "I",
+            "VPU33 power-off delay after the last session (0=never)");
+
 static int x1eVpuSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -5712,12 +5725,12 @@ static int x1eVpuSleepModeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vpu_sleep_mode,
                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
                   nullptr, 0, x1eVpuSleepModeSysctl, "I",
-                  "X1E: VPU33 sleep power-off mode (0=off, 1=power-off GDSCs+PAS_SHUTDOWN on sleep)");
+                  "X1E: VPU33 sleep power-off mode (0=off, 1=power off on sleep, open sessions go on after it)");
 
 static int x1eVpuSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr) return EPERM;
-    char buf[224] = {};
+    char buf[400] = {};
     x1e_vpu33::formatSleepStats(buf, sizeof(buf));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
@@ -7364,6 +7377,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_vpu_ctrl);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_sleep_mode);
     sysctl_register_oid(&sysctl__debug_x1e_vpu_sleep_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_video_idle_ms);
     sysctl_register_oid(&sysctl__debug_x1e_adsp_pwr_lmts_mode);
     sysctl_register_oid(&sysctl__debug_x1e_adsp_pwr_lmts_stats);
     sysctl_register_oid(&sysctl__debug_x1e_ec_sleep_mode);

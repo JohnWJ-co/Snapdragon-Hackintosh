@@ -11,7 +11,7 @@ int main()
         assert(window.reserve(sequence));
         assert(sequence == index);
     }
-    assert(!window.reserve(sequence));
+    assert(window.full() && !window.reserve(sequence));
     assert(!window.drained());
     assert(!window.finish(0, -1));
     window.request = 1;
@@ -19,6 +19,7 @@ int main()
     assert(!window.reserve(sequence));
     assert(window.finish(1, -3));
     assert(!window.finish(1, 0));
+    assert(!window.full());
     assert(window.reserve(sequence) && sequence == window.capacity);
     for (uint64_t request = 2; request <= window.capacity + 1; ++request) {
         window.request = request;

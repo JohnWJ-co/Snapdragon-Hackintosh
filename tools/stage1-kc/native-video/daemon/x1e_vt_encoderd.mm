@@ -39,6 +39,7 @@
 #include <vector>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -46,6 +47,7 @@
 #include "../X1EVideoParavirtAbi.h"
 #include "HevcMultiTileDpbRewriter.h"
 #include "X1EEmitWindow.h"
+#include "X1EPixelConvert.h"
 #include "X1EVpu33Limits.h"
 
 namespace {
@@ -53,6 +55,7 @@ namespace {
 static std::atomic<bool> gRunning{true};
 static bool gVerbose = false;
 static bool gDecDisabled = false;
+static constexpr int kDecSystemError = -2;
 
 static void logMsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logMsg(const char *fmt, ...) {
@@ -495,6 +498,8 @@ public:
     uint32_t pbPoolW = 0;
     uint32_t pbPoolH = 0;
     OSType   pbPoolFmt = 0;
+    uint64_t copyNs = 0, convertNs = 0;
+    uint32_t pictures = 0;
 
     CVPixelBufferRef allocPooledPixelBufferLocked(uint32_t w, uint32_t h, OSType fmt) {
         if (!pbPool || pbPoolW != w || pbPoolH != h || pbPoolFmt != fmt) {
@@ -602,6 +607,13 @@ public:
         return true;
     }
 
+    /* The kernel keeps an app's pictures mapped for the next frames. */
+    void dropViews(uint32_t clientId) {
+        if (!conn) return;
+        uint64_t in[1] = {clientId};
+        IOConnectCallScalarMethod(conn, X1E_VTPV_HOST_SEL_DROP_VIEWS, in, 1, nullptr, nullptr);
+    }
+
     void vpuClose(uint32_t slot) {
         if (!conn) return;
         uint64_t in[1] = {slot};
@@ -636,6 +648,7 @@ public:
             nullptr, nullptr, nullptr, nullptr);
         if (kr == KERN_SUCCESS) return 1;
         if (kr == kIOReturnBusy) return 0;
+        if (kr == kIOReturnDeviceError) return kDecSystemError;
         return -1;
     }
 
@@ -647,9 +660,19 @@ public:
             conn, X1E_VTPV_HOST_SEL_VPU_DEC_POLL,
             in, 2, nullptr, 0,
             nullptr, nullptr, &resp, &outSz);
+        if (kr == kIOReturnDeviceError) return kDecSystemError;
         if (kr != KERN_SUCCESS || outSz < sizeof(resp)) return -1;
         if (resp.status == -35) return 0; /* EAGAIN */
         return (resp.status == 0) ? 1 : -1;
+    }
+
+    int vpuDecArm(uint32_t surfaceId, uint32_t slot) {
+        if (!conn) return -1;
+        const uint64_t in[2] = {surfaceId, slot};
+        uint64_t raw = 0;
+        uint32_t n = 1;
+        const kern_return_t kr = IOConnectCallScalarMethod(conn, X1E_VTPV_HOST_SEL_VPU_DEC_ARM, in, 2, &raw, &n);
+        return kr == KERN_SUCCESS ? int(raw) : -1;
     }
 
     bool vpuDecEmit(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t rawIdx) {
@@ -753,6 +776,7 @@ public:
         uint64_t in[2] = {clientId, surfaceId};
         X1EVtSurfaceInfo info = {};
         size_t outSz = sizeof(info);
+        const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         kern_return_t kr = IOConnectCallMethod(
             conn, X1E_VTPV_HOST_SEL_READ_SURFACE,
             in, 2, nullptr, 0, nullptr, nullptr, &info, &outSz);
@@ -762,6 +786,7 @@ public:
             return nullptr;
         }
         if (outSrcFmt) *outSrcFmt = info.pixel_format;
+        const uint64_t copied = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
         const uint32_t w = targetW ? targetW : info.width;
         const uint32_t h = targetH ? targetH : info.height;
@@ -851,26 +876,7 @@ public:
             const uint32_t copyW = std::min<uint32_t>(w, info.width);
             const uint32_t copyH = std::min<uint32_t>(h, info.height);
             if (srcStr >= 4ULL * w && uint64_t(copyH) * srcStr <= info.bytes_copied) {
-                for (uint32_t y = 0; y < copyH; ++y) {
-                    const uint8_t *src = surfBuf + y * srcStr;
-                    uint8_t *dy = dstY + y * dstYStride;
-                    for (uint32_t x = 0; x < copyW; ++x) {
-                        int B = src[4 * x + 0], G = src[4 * x + 1], R = src[4 * x + 2];
-                        dy[x] = uint8_t(((47 * R + 157 * G + 16 * B + 128) >> 8) + 16);
-                    }
-                }
-                for (uint32_t y = 0; y < copyH / 2; ++y) {
-                    const uint8_t *s0 = surfBuf + (2 * y) * srcStr;
-                    const uint8_t *s1 = surfBuf + (2 * y + 1) * srcStr;
-                    uint8_t *duv = dstUV + y * dstUVStride;
-                    for (uint32_t x = 0; x < copyW / 2; ++x) {
-                        int B = (s0[8 * x + 0] + s0[8 * x + 4] + s1[8 * x + 0] + s1[8 * x + 4]) >> 2;
-                        int G = (s0[8 * x + 1] + s0[8 * x + 5] + s1[8 * x + 1] + s1[8 * x + 5]) >> 2;
-                        int R = (s0[8 * x + 2] + s0[8 * x + 6] + s1[8 * x + 2] + s1[8 * x + 6]) >> 2;
-                        duv[2 * x + 0] = uint8_t(((-26 * R - 87 * G + 112 * B + 128) >> 8) + 128);
-                        duv[2 * x + 1] = uint8_t(((112 * R - 102 * G - 10 * B + 128) >> 8) + 128);
-                    }
-                }
+                x1e_px::bgraTo420v(surfBuf, srcStr, dstY, dstYStride, dstUV, dstUVStride, copyW, copyH);
                 ok = true;
             }
         } else {
@@ -882,6 +888,13 @@ public:
         if (!ok) {
             CVPixelBufferRelease(pb);
             return nullptr;
+        }
+        copyNs += copied - began;
+        convertNs += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - copied;
+        if (++pictures == 600u) {
+            logMsg("pictures in: copy %.2f ms, conversion %.2f ms on average of %u", copyNs / 1e6 / pictures,
+                   convertNs / 1e6 / pictures, pictures);
+            copyNs = convertNs = pictures = 0;
         }
         return pb;
     }
@@ -926,6 +939,9 @@ struct DecBridgeImpl final : x1e_vt_dec::IDecBridge {
     }
     int decPoll(uint32_t slot, X1EVtVpuDecPollResp &resp, uint32_t timeoutMs) override {
         return gBridge.vpuDecPoll(slot, resp, timeoutMs);
+    }
+    int decArm(uint32_t surfaceId, uint32_t slot) override {
+        return gBridge.vpuDecArm(surfaceId, slot);
     }
     bool decEmit(uint32_t clientId, uint32_t surfaceId, uint32_t slot, uint32_t rawIdx) override {
         return gBridge.vpuDecEmit(clientId, surfaceId, slot, rawIdx);
@@ -1204,7 +1220,8 @@ public:
     bool configured = false;
     bool invalidated = false;
     std::atomic<bool> invalidatedAtomic{false};
-    std::atomic<uint32_t> pendingEncodes{0};
+    std::atomic<uint32_t> pendingEncodes{0}, mostPending{0};
+    std::atomic<bool> liveClient{false}; /* it has set RealTime: rather lose a frame than be late */
 
     std::mutex mu;
     NSMutableDictionary *props = nil;
@@ -2127,6 +2144,7 @@ public:
         (void)wasHw;
         if (hadAny) {
             dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            gBridge.dropViews(clientId);
             uint64_t outSnap = 0;
             double avgEnc = 0.0;
             double avgSz = 0.0;
@@ -2144,14 +2162,14 @@ public:
                     std::lock_guard<std::mutex> elk(emitMu);
                     dpbFailSnap = dpbRewriteFailCount;
                 }
-                logMsg("closed cid=%u pid=%d %s %ux%u mode=%d tiles=%u: in=%llu out=%llu hit=%llu drop=%llu dpbFail=%u avgEnc=%.2fms avgSz=%.1fKB",
+                logMsg("closed cid=%u pid=%d %s %ux%u mode=%d tiles=%u: in=%llu out=%llu hit=%llu drop=%llu queued=%u dpbFail=%u avgEnc=%.2fms avgSz=%.1fKB",
                        clientId, pid, ccStr(codec).c_str(), width, height,
                        tileCfg.mode, count,
                        (unsigned long long)framesIn.load(std::memory_order_relaxed),
                        (unsigned long long)outSnap,
                        (unsigned long long)framesCacheHit.load(std::memory_order_relaxed),
                        (unsigned long long)framesDropped.load(std::memory_order_relaxed),
-                       dpbFailSnap, avgEnc, avgSz);
+                       mostPending.load(), dpbFailSnap, avgEnc, avgSz);
             }
         }
     }
@@ -2269,11 +2287,14 @@ public:
             const uint64_t req = h.request;
             auto self = shared_from_this();
 
-            /* 实时背压：4-Tile 模式允许 12 帧并行深度，单会话保持 6 帧，防止无界堆积 */
+            /* 实时背压：4-Tile 模式允许 12 帧并行深度，单会话保持 6 帧，防止无界堆积。
+             * An export sends as fast as it can and needs every one of its frames back, so those wait in line. */
             const bool realtimeTiles = isHighPerfScreenTile();
+            const bool mayDrop = realtimeTiles || liveClient;
             const uint32_t maxPending = realtimeTiles ? kMaxPendingTile : kMaxPendingSingle;
             const uint32_t queued = pendingEncodes.fetch_add(1u, std::memory_order_acq_rel);
-            if (queued >= maxPending) {
+            if (queued >= mostPending) mostPending = queued + 1u;
+            if (mayDrop && queued >= maxPending) {
                 pendingEncodes.fetch_sub(1u, std::memory_order_acq_rel);
                 framesDropped.fetch_add(1u, std::memory_order_relaxed);
                 sendReply(cc("efrm"), req, kVTVideoEncoderNotAvailableNowErr, true, 0);
@@ -2318,7 +2339,10 @@ public:
                 uint64_t seq = 0;
                 int32_t admissionError = 0;
                 {
-                    std::lock_guard<std::mutex> lock(self->emitMu);
+                    std::unique_lock<std::mutex> lock(self->emitMu);
+                    if (!mayDrop) /* until the client has taken some of its output */
+                        self->emitCv.wait_for(lock, std::chrono::seconds(60),
+                                              [&] { return self->emitStop || !self->emitWindow.full(); });
                     if (self->emitStop)
                         admissionError = kVtInvalidSession;
                     else if (!self->emitWindow.reserve(seq))
@@ -2800,6 +2824,7 @@ public:
                               !vpuProfileSupported(codec, nil, v, tileCfg.mode == 6 && isHighPerfScreenTile()))))
                 return kVtUnsupported;
             if (v) props[k] = v;
+            if ([k isEqualToString:@"RealTime"]) liveClient = [v isKindOfClass:[NSNumber class]] && [v boolValue];
             if (tileVts[0]) {
                 if (isHighPerfScreenTile() && tileCfg.mode >= 1) {
                     /* 高性能条带模式下核心控码与 GOP 参数已在创建时钉死，忽略运行期外部覆写，
@@ -3032,7 +3057,10 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
             }
         }
         if (doomed) doomed->stopSession();
-        if (doomedDec) doomedDec->stopSession();
+        if (doomedDec) {
+            doomedDec->stopSession();
+            gBridge.dropViews(hdr->client_id);
+        }
         return;
     }
 
@@ -3129,7 +3157,9 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
                 oldDec = it->second;
                 gDecSessions.erase(it);
             }
-            if (gDecSessions.size() >= 2u) {
+            if (gDecSessions.size() >= X1E_VPU_DEC_SESSIONS) {
+                logMsg("+dec refused, %zu sessions open, cid=%u pid=%d codec=%s", gDecSessions.size(), hdr->client_id, hdr->pid,
+                       ccStr(codec).c_str());
                 WireBuilder w(h.type, kFlagReply, h.uuid, h.request);
                 w.s32(cc(",err"), kVtUnsupported);
                 gBridge.sendToGuest(hdr->client_id, w.buf.data(), uint32_t(w.buf.size()));
@@ -3197,7 +3227,10 @@ static void handleGuestPacket(const X1EVtHostPacketHeader *hdr, const uint8_t *p
                 gDecSessions.erase(it);
             }
         }
-        if (doomed) doomed->stopSession();
+        if (doomed) {
+            doomed->stopSession();
+            gBridge.dropViews(hdr->client_id);
+        }
         return;
     }
 
@@ -3272,6 +3305,21 @@ static void drainRxQueue() {
     }
 }
 
+/* Have the secure firmware check and start the video firmware once, while the machine is still busy starting. A driver that switches the
+ * block off between sessions keeps it from then on, so no later session waits for that or depends on it. Older drivers would leave
+ * the block on. They load it with the first session. */
+static void loadFirmware() {
+    int idleMs = 0, boot = 2;
+    size_t n = sizeof(idleMs);
+    if (sysctlbyname("debug.x1e_video_idle_ms", &idleMs, &n, nullptr, 0) != 0 || idleMs <= 0) return;
+    const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const int rc = sysctlbyname("debug.x1e_vpu_ctrl", nullptr, nullptr, &boot, sizeof(boot));
+    char status[400] = {};
+    n = sizeof(status) - 1u;
+    (void)sysctlbyname("debug.x1e_vpu_status", status, &n, nullptr, 0);
+    logMsg("video firmware: rc=%d in %.0f ms, %s", rc, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1e6, status);
+}
+
 static void onSignal(int) {
     gRunning = false;
     if (gBridge.notifyPort != MACH_PORT_NULL) {
@@ -3322,6 +3370,7 @@ int main(int argc, char **argv) {
     gBridge.setActive(true, !gDecDisabled);
     logMsg("attached and active (HEVC=%s, AVC=%s, dec=%d)",
            kAveHevcId, kAveAvcId, gDecDisabled ? 0 : 1);
+    std::thread(loadFirmware).detach();
 
     while (gRunning) {
         drainRxQueue();

@@ -3,7 +3,7 @@
  * vt_dec_e2e.mm — VideoToolbox hardware decoder E2E test harness for X1E VPU33 (D1 / D2)
  * Tests:
  *   vt_dec_e2e d1                  # Single-frame AVC/HEVC golden FNV check + 20x loop + fallback check
- *   vt_dec_e2e d2 <mp4>            # Full-stream MP4 decode via AVAssetReader + VTDecompressionSession
+ *   vt_dec_e2e d2 <mp4> [frames]   # Optionally require this many visible frames
  *   vt_dec_e2e switch <mp4_a> <mp4_b> # Dynamic resolution/session switch test
  *   vt_dec_e2e concurrent <mp4>    # Concurrent VPU33 HW encode + HW decode stress test
  */
@@ -516,7 +516,7 @@ static bool runHwEncodeTest(bool hevc, int w, int h, int count) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s caps | d1 | d2 <mp4> | dec_4k <mp4> | enc_h264 [w h n] | enc_hevc [w h n] | switch <a.mp4> <b.mp4> | concurrent <mp4>\n", argv[0]);
+        fprintf(stderr, "Usage: %s caps | d1 | d2 <mp4> [frames] | dec_4k <mp4> [frames] | enc_h264 [w h n] | enc_hevc [w h n] | switch <a.mp4> <b.mp4> | concurrent <mp4>\n", argv[0]);
         return 2;
     }
     @autoreleasepool {
@@ -551,7 +551,12 @@ int main(int argc, char **argv) {
         }
         if ((strcmp(argv[1], "d2") == 0 || strcmp(argv[1], "dec_4k") == 0) && argc >= 3) {
             Mp4Stats st{};
-            const bool ok = runMp4Decode(argv[2], st);
+            // An acknowledged NOSHOW callback also retires a submission.
+            // A known clip can additionally verify actual display output.
+            char *end = nullptr;
+            const auto expected = argc > 3 ? strtoul(argv[3], &end, 10) : 0;
+            if (argc > 4 || (argc == 4 && (!expected || expected > UINT32_MAX || *end))) return 2;
+            const bool ok = runMp4Decode(argv[2], st) && (!expected || st.decoded == expected);
             const double fps = st.elapsedMs > 0 ? (st.decoded * 1000.0 / st.elapsedMs) : 0.0;
             printf("%s %s: size=%ux%u hw=%d decoded=%u err=%u elapsed=%.1fms fps=%.1f -> %s\n",
                    (strcmp(argv[1], "dec_4k") == 0) ? "DEC_4K" : "D2",
