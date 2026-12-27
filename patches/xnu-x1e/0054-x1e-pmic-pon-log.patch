@@ -1,0 +1,132 @@
+Subject: [PATCH] x1e: read the PMIC power-on and reset log at boot
+
+When the machine loses power during a sleep, the kernel log ends before
+the last steps. The PMK8550 records every reset trigger, fault and
+power-on in two SDAM blocks that survive a power-off. Read them once at
+boot through the read-only SPMI observer channels, together with the
+reason registers of the PON block, and export the raw bytes as
+machdep.x1e_pon_log. tools/pon-log.py decodes them. Nothing is written
+to the PMIC.
+
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -520,6 +520,59 @@
+ 	return found;
+ }
+ 
++/*
++ * The PMIC keeps its own log of power-on, reset and fault events in two SDAM blocks (PMK8550 0x7400 and 0x7500), which survives a reset
++ * and a power-off. Together with the PON block's reason registers it tells why the machine lost power when the kernel log cannot.
++ * Read once at boot, through the read-only observer channels. tools/pon-log.py decodes it.
++ */
++#define X1E_PON_LOG_BYTES       (2u * 0x80u)    /* 0x40-0xBF of each SDAM */
++#define X1E_PON_PBS_BYTES       16u             /* 0xC0-0xCF of PON_PBS */
++
++static uint8_t x1e_pon_log[X1E_PON_LOG_BYTES + X1E_PON_PBS_BYTES];
++static uint32_t x1e_pon_log_valid = 0u;         /* bit 0/1: SDAM 5/6, bit 2: PON_PBS */
++
++static bool
++x1e_spmi_read_range(uint32_t ppid, uint32_t reg, uint8_t *out, uint32_t n)
++{
++	const int apid = x1e_spmi_find_apid(ppid);
++	if (apid < 0) {
++		return false;
++	}
++	for (uint32_t i = 0u; i < n; i += 8u) {
++		if (x1e_spmi_read_obsrvr(apid, (uint8_t)(reg + i), out + i, 8u) != 0) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++x1e_pon_log_capture(void)
++{
++	uint32_t ok = 0u;
++	ok |= x1e_spmi_read_range(0x074u, 0x40u, &x1e_pon_log[0x00], 0x80u) ? 1u : 0u;
++	ok |= x1e_spmi_read_range(0x075u, 0x40u, &x1e_pon_log[0x80], 0x80u) ? 2u : 0u;
++	ok |= x1e_spmi_read_range(0x008u, 0xC0u, &x1e_pon_log[X1E_PON_LOG_BYTES], X1E_PON_PBS_BYTES) ? 4u : 0u;
++	x1e_pon_log_valid = ok;
++	printf("[x1e-pon] log valid=%#x push=%#x/%u\n", ok, x1e_pon_log[0x06], x1e_pon_log[0x07]);
++}
++
++size_t
++x1e_pon_log_format(char *buf, size_t len)
++{
++	static const char hex[] = "0123456789abcdef";
++	int n = snprintf(buf, len, "valid=%#x ", x1e_pon_log_valid);
++	size_t at = n > 0 ? (size_t)n : 0u;
++	for (uint32_t i = 0u; i < sizeof(x1e_pon_log) && at + 3u <= len; i++) {
++		buf[at++] = hex[x1e_pon_log[i] >> 4];
++		buf[at++] = hex[x1e_pon_log[i] & 0xFu];
++	}
++	if (at < len) {
++		buf[at] = '\0';
++	}
++	return at;
++}
++
+ static int
+ x1e_read_pwrkey(void)
+ {
+@@ -877,6 +930,7 @@
+ 		if ((ver >> 28) == 7u && cnt != 0u && cnt <= 1024u) {
+ 			x1e_spmi_count = cnt;
+ 			x1e_pon_apid = x1e_spmi_find_apid(X1E_PON_PPID);
++			x1e_pon_log_capture();
+ 		}
+ 	}
+ 
+@@ -3981,6 +4035,7 @@
+ bool x1e_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused) { return false; }
+ void x1e_sleep_system_up(void) {}
+ size_t x1e_sleep_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
++size_t x1e_pon_log_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
+ int  x1e_s2idle_cancel(const char *who __unused, const char *why __unused) { return X1E_CANCEL_OFF; }
+ void x1e_s2idle_cancel_window(bool fresh __unused, bool lid_sleep __unused) {}
+ void x1e_s2idle_lid_opened(void) {}
+diff --git a/osfmk/arm64/x1e_s2idle.h b/osfmk/arm64/x1e_s2idle.h
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -62,6 +62,7 @@
+ bool x1e_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
+ void x1e_sleep_system_up(void);
+ size_t x1e_sleep_format(char *buf, size_t len);
++size_t x1e_pon_log_format(char *buf, size_t len);
+ int  x1e_s2idle_cancel(const char *who, const char *why);
+ void x1e_s2idle_cancel_window(bool fresh, bool lid_sleep);
+ void x1e_s2idle_lid_opened(void);
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -475,6 +475,7 @@
+ extern uint32_t x1e_sleep_get_max_secs(void);
+ extern void x1e_sleep_set_max_secs(uint32_t secs);
+ extern size_t x1e_sleep_format(char *buf, size_t len);
++extern size_t x1e_pon_log_format(char *buf, size_t len);
+ extern int  x1e_cpuidle_get_level(void);
+ extern int  x1e_cpuidle_set_level(int level);
+ extern size_t x1e_cpuidle_format(char *buf, size_t len);
+@@ -515,6 +516,20 @@
+     "X1E80100 S2Idle sleep state and wake reason telemetry");
+ 
+ static int
++sysctl_machdep_x1e_pon_log SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[640];
++	size_t n = x1e_pon_log_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, x1e_pon_log,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_machdep_x1e_pon_log, "A",
++    "Raw PMIC power-on, reset and fault log as found at boot");
++
++static int
+ sysctl_debug_x1e_sleep_enable SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2)
