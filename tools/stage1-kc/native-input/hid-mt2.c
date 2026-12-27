@@ -230,17 +230,19 @@ static uint32_t travel_um(const struct hid_mt2 *m, const struct hid_mt2_track *t
 
 /* M11: every frame at least 1 ms after the previous one, on the device's clock when it has one.
  * device: a touchpad report (scan time valid if has_scan): its time is the previous report's plus
- * the Scan Time delta (0.1..100 ms), else the host's delta clamped to 1..100 ms; a tick (device 0)
+ * the Scan Time delta (0.1..100 ms) while reports keep coming, else the host's delta since the last
+ * frame, 1 ms..HID_MT2_PAUSE_MAX_US, so a pause between touches keeps its length; a tick (device 0)
  * advances by the host's delta. Returns the frame's 21-bit millisecond field. */
 static uint32_t stamp(struct hid_mt2 *m, int device, uint32_t scan, int has_scan, uint64_t now)
 {
     uint64_t host = now > m->last_host_us ? now - m->last_host_us : 0, t, ms;
-    uint64_t host_dt = host < 1000u ? 1000u : host > 100000u ? 100000u : host;
+    uint64_t host_dt = host < 1000u ? 1000u : host > HID_MT2_PAUSE_MAX_US ? HID_MT2_PAUSE_MAX_US : host;
     uint32_t d = (scan - m->last_scan) & 0xffffu;
     if (!m->have_time) {
         m->have_time = 1;
         t = 1000000u;
-    } else if (device && has_scan && m->have_scan && d >= 1u && d <= 1000u) {
+    } else if (device && has_scan && m->have_scan && d >= 1u && d <= 1000u &&
+               now - m->report_host_us < HID_MT2_SCAN_TRUST_US) {
         t = m->frame_us + (uint64_t)d * 100u;
     } else {
         if (device && has_scan && m->have_scan)
@@ -259,6 +261,7 @@ static uint32_t stamp(struct hid_mt2 *m, int device, uint32_t scan, int has_scan
     m->last_host_us = now;
     if (device) {
         m->frame_us = t;
+        m->report_host_us = now;
         m->last_scan = scan;
         m->have_scan = (uint8_t)(has_scan != 0);
     }
