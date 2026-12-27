@@ -2,7 +2,7 @@
 # Lay out ~/x1e-native-metal on a Mac (Apple Silicon or Intel x86_64) so build-bundle-on-mac.sh can build
 # NativeAdrenoMetalV2.bundle (v59, Geekbench 7 Metal 20,619 / OpenCL 15,427 on the Yoga Slim 7x).
 #
-#   src/                 UniXNU/NativeMetal f884d7e (MIT) + v59 + compat (see LICENSE.NativeMetal)
+#   src/                 UniXNU/NativeMetal f884d7e (MIT) + v59 + compat + patches/NativeMetal-x1e-fix-*.patch (see LICENSE.NativeMetal)
 #   mesa/                Mesa 85fda3b36405 (MIT) + patches/mesa-85fda3b-x1e-ir3.patch (ir3 offset / subgroup / preamble fixes)
 #                        + patches/mesa-85fda3b-loop-fmad.patch (keep loop fmad on the vector ALU)
 #   build-mesa-arm64e/   static arm64e Mesa compiler archives the bundle links against
@@ -12,6 +12,9 @@
 # trackA-rt-pass-opt.patch, ui-smoothness-6layer-b1-b4.patch and air-absdiff-and-opencl.patch, which are kept
 # only as history in history/.
 #
+# NativeMetal-x1e-fix-*.patch hold one defect each on top of v59 + compat. They touch separate lines, so they apply in
+# any order and one can be left out by deleting its file.
+#
 # Needs on the Mac: Xcode (macOS 27 SDK), Homebrew python (>= 3.10) meson ninja bison llvm@22, rustup nightly with rust-src.
 # Usage: MAC_HOST=<ssh alias of your Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh [--force]
 set -euo pipefail
@@ -20,11 +23,14 @@ MAC_HOST="${MAC_HOST:-mac-builder}"
 FORCE="${1:-}"
 
 WORK_DIR="${X1E_NM_WORK:-x1e-native-metal}"   # relative to the Mac user's home; build-bundle-on-mac.sh expects the default
-ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches"
+shopt -s nullglob
+FIXES=("$ROOT/tools/stage4-native-metal/patches/"NativeMetal-x1e-fix-*.patch)
+ssh "$MAC_HOST" "mkdir -p ~/$WORK_DIR/patches && find ~/$WORK_DIR/patches -name 'NativeMetal-x1e-fix-*.patch' -delete"
 scp -q "$ROOT/tools/stage4-native-metal/patches/"{NativeMetal-x1e-v59.patch,NativeMetal-x1e-compat.patch,mesa-85fda3b-x1e-ir3.patch,mesa-85fda3b-loop-fmad.patch} \
-  "$MAC_HOST":"$WORK_DIR"/patches/
+  ${FIXES[@]+"${FIXES[@]}"} "$MAC_HOST":"$WORK_DIR"/patches/
 ssh "$MAC_HOST" "FORCE=$FORCE WORK_DIR=$WORK_DIR bash -s" <<'REMOTE_EOF'
 set -euo pipefail
+shopt -s nullglob
 WORK="$HOME/$WORK_DIR"
 cd "$WORK"
 if [ "$FORCE" = --force ]; then rm -rf src mesa build-mesa-arm64e; fi
@@ -34,10 +40,15 @@ if [ ! -d src ]; then
   git -C src checkout -q f884d7ea60213e366d6b3da4d3427ac151b41ad2
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-v59.patch"
   git -C src apply --whitespace=nowarn "$WORK/patches/NativeMetal-x1e-compat.patch"
+  for fix in "$WORK/patches/"NativeMetal-x1e-fix-*.patch; do
+    git -C src apply --whitespace=nowarn "$fix"
+  done
 fi
 
-# Keep an old source directory intact if it lacks the paired API changes.
-if ! git -C src apply -R --check "$WORK/patches/NativeMetal-x1e-compat.patch"; then
+# Keep an old source directory intact if it lacks the paired API changes or one of the fixes. Checked as one stream
+# because a fix may change a line that compat added.
+if ! cat "$WORK/patches/NativeMetal-x1e-compat.patch" "$WORK/patches/"NativeMetal-x1e-fix-*.patch |
+    git -C src apply -R --check; then
   echo "Source tree needs a refresh. Save any local changes before preparing again with --force." >&2
   exit 1
 fi
@@ -111,5 +122,5 @@ ninja -C build-mesa-arm64e \
   src/compiler/nir/libnir.a src/freedreno/common/libfreedreno_common.a src/freedreno/ir3/libfreedreno_ir3.a \
   src/freedreno/isa/libir3decode.a src/freedreno/isa/libir3encode.a src/util/blake3/libblake3.a \
   src/util/libmesa_util.a src/util/libmesa_util_simd.a
-echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + compat, Mesa 85fda3b + ir3 fixes"
+echo "~/$WORK_DIR ready: NativeMetal f884d7e + v59 + compat + fixes, Mesa 85fda3b + ir3 fixes"
 REMOTE_EOF

@@ -1,0 +1,155 @@
+Copy rows with an unaligned pitch on the 2D engine instead of 8 bytes at a time on the CP.
+
+The A2D path needs 64-byte aligned pitches, so every other buffer <-> texture copy fell back to one
+CP_MEM_TO_MEM per 8 bytes: about 25 MB/s, during which the CP cannot be preempted. Uploading a 2808x1580 BGRA8
+image (11232 bytes per row) blocked the whole GPU, WindowServer included, for 0.7 to 1.0 s. k rows of such a
+pitch add up to a multiple of 64 bytes for some k <= 16, so k interleaved blits cover the rectangle.
+Copies of up to 512 bytes stay on the CP.
+Regression test: probes/buffer_texture_rows.mm
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -622,6 +622,123 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
+ 
+ } // namespace
+ 
++// Copies `rows` rows of `row_bytes` bytes between two linear, 4-byte aligned layouts with the 2D engine, as raw 32-bit
++// texels. The engine wants 64-byte aligned bases and pitches. A base can always be rounded down and the rest expressed
++// as an x offset; a pitch cannot, but k pitches add up to a multiple of 64 bytes for some k <= 16, so rows y, y + k,
++// y + 2k, ... form an aligned surface of their own and k interleaved blits cover the rectangle.
++template <typename AttachRefs>
++static NmEmitStatus emit_linear_rows_a2d(IbWriter &writer, uint64_t src, uint32_t src_pitch, uint64_t dst,
++                                         uint32_t dst_pitch, uint64_t row_bytes, uint32_t rows,
++                                         uint32_t bo_refs, uint32_t relocs, AttachRefs attach_refs) {
++    constexpr uint32_t kMaxPitch = 0x1FFFC0u;      // TPL1_A2D_SRC_TEXTURE_PITCH: 21 bits
++    constexpr uint64_t kStripBytes = 32768u;       // 8192 texels; the 2D engine's x is 14 bits. A multiple of 64.
++    enum a3xx_color_swap swap{};
++    enum a6xx_2d_ifmt ifmt{};
++    bool srgb = false;
++    const enum a6xx_format fmt = map_copy_pixel_format(NM_FMT_R32_UINT, swap, ifmt, srgb);
++    const auto phase = [](uint32_t pitch) { return pitch & 63u ? 64u / (pitch & (0u - pitch)) : 1u; };
++    uint32_t groups = std::max(phase(src_pitch), phase(dst_pitch));
++    const bool single = static_cast<uint64_t>(groups) * std::max(src_pitch, dst_pitch) > kMaxPitch;
++    if (single || groups > rows) groups = rows;    // One row per blit: its pitch is never applied.
++    const bool one_row = groups == rows;
++    const uint32_t src_step = one_row ? kStripBytes + 64u : src_pitch * groups;
++    const uint32_t dst_step = one_row ? kStripBytes + 64u : dst_pitch * groups;
++
++    const auto state = [&]() -> NmEmitStatus {
++        NmEmitStatus st = attach_refs();
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_disable_all_draw_states();
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t marker = pack_set_marker(RM6_BLIT2DSCALE);
++        st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
++            .rotate = ROTATE_0, .color_format = fmt, .scissor = true, .mask = 0xFu,
++            .ifmt = ifmt, .raster_mode = TYPE_TILED));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
++            A7XX, .rotate = ROTATE_0, .color_format = fmt, .scissor = true, .mask = 0xFu,
++            .ifmt = ifmt, .raster_mode = TYPE_TILED));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(A7XX, .type = A6XX_TEX_2D, .start_offset_texels = 0));
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
++            A7XX, .half_precision = false, .ifmt_type = map_a2d_output_ifmt_type(NM_FMT_R32_UINT),
++            .color_format = fmt, .srgb = false, .mask = 0xFu));
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t no_flags[3] = {0u, 0u, 0u};
++        st = writer.emit_pkt4(__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<A7XX>({}).reg, no_flags, 3);
++        if (st != NM_EMIT_OK) return st;
++        return writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, no_flags, 3);
++    };
++
++    bool ready = false;
++    for (uint32_t g = 0; g < groups; ++g) {
++        const uint32_t height = (rows - g + groups - 1u) / groups;
++        for (uint64_t at = 0; at < row_bytes; at += kStripBytes) {
++            const uint32_t width = static_cast<uint32_t>(std::min(kStripBytes, row_bytes - at) / 4u);
++            const uint64_t from = src + static_cast<uint64_t>(g) * src_pitch + at;
++            const uint64_t to = dst + static_cast<uint64_t>(g) * dst_pitch + at;
++            const uint64_t from_base = from & ~63ULL, to_base = to & ~63ULL;
++            const uint32_t sx = static_cast<uint32_t>(from - from_base) / 4u;
++            const uint32_t dx = static_cast<uint32_t>(to - to_base) / 4u;
++            const uint32_t seg = writer.segment_count();
++            NmEmitStatus st = writer.ensure_budget(72, bo_refs, relocs, NM_IB_SEG_CONTAINS_BLIT);
++            if (st != NM_EMIT_OK) return st;
++            if (!ready || writer.segment_count() != seg) {
++                st = state();
++                if (st != NM_EMIT_OK) return st;
++                ready = true;
++            }
++            const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
++                A7XX, .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
++                .srgb = false, .samples = MSAA_ONE, .unk20 = true, .unk22 = true, );
++            const uint32_t src_regs[5] = {
++                static_cast<uint32_t>(src_info.value),
++                static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_SIZE(A7XX, .width = sx + width, .height = height).value),
++                static_cast<uint32_t>(from_base & 0xFFFFFFFFu), static_cast<uint32_t>(from_base >> 32u),
++                static_cast<uint32_t>(TPL1_A2D_SRC_TEXTURE_PITCH(A7XX, .pitch = src_step).value),
++            };
++            st = writer.emit_pkt4(src_info.reg, src_regs, 5);
++            if (st != NM_EMIT_OK) return st;
++            const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++                .color_format = fmt, .tile_mode = TILE6_LINEAR, .color_swap = swap, .flags = false,
++                .srgb = false, .samples = MSAA_ONE, );
++            const uint32_t dst_regs[4] = {
++                static_cast<uint32_t>(dst_info.value),
++                static_cast<uint32_t>(to_base & 0xFFFFFFFFu), static_cast<uint32_t>(to_base >> 32u),
++                static_cast<uint32_t>(A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_step).value),
++            };
++            st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++            if (st != NM_EMIT_OK) return st;
++            const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = dx, .y = 0);
++            const auto br = GRAS_A2D_DEST_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
++            const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
++            st = writer.emit_pkt4(tl.reg, rect, 2);
++            if (st != NM_EMIT_OK) return st;
++            const auto x0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = static_cast<int32_t>(sx));
++            const auto x1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(sx + width - 1u));
++            const auto y0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
++            const auto y1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(height - 1u));
++            const uint32_t window[4] = {static_cast<uint32_t>(x0.value), static_cast<uint32_t>(x1.value),
++                                        static_cast<uint32_t>(y0.value), static_cast<uint32_t>(y1.value)};
++            st = writer.emit_pkt4(x0.reg, window, 4);
++            if (st != NM_EMIT_OK) return st;
++            const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = dx, .y = 0);
++            const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = dx + width - 1u, .y = height - 1u);
++            const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
++            st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
++            if (st != NM_EMIT_OK) return st;
++            const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
++            st = writer.emit_pkt7(CP_BLIT, &blit, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
++    }
++    return NM_EMIT_OK;
++}
++
+ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
+                                             uint64_t expected_as_generation, const IbLimits &limits,
+                                             int verify_checksum, SegmentedBatch &out) {
+@@ -5603,6 +5720,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 cp.buf_bytes_per_row, cp.tex_bytes_per_row);
+                         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                     }
++                    // One CP_MEM_TO_MEM per 8 bytes keeps the CP busy, and the ring unpreemptable, for 700 ms on a
++                    // 2808x1580 BGRA8 upload (11232 bytes per row). Only tiny copies are cheaper on the CP.
++                    if (row_bytes * eff_copy_h > 512ULL) {
++                        const uint64_t tex0 = cp.tex_va +
++                            static_cast<uint64_t>(eff_origin_y) * cp.tex_bytes_per_row + x_off_bytes;
++                        st = emit_linear_rows_a2d(
++                            writer, b2t ? cp.buf_va : tex0, b2t ? cp.buf_bytes_per_row : cp.tex_bytes_per_row,
++                            b2t ? tex0 : cp.buf_va, b2t ? cp.tex_bytes_per_row : cp.buf_bytes_per_row,
++                            row_bytes, eff_copy_h, n_bos + 2, n_relocs, attach_cmd_refs);
++                        if (st != NM_EMIT_OK) return st;
++                        break;
++                    }
+                     bool attached_once = false;
+                     for (uint32_t y = 0; y < eff_copy_h; ++y) {
+                         const uint64_t row_buf = cp.buf_va + static_cast<uint64_t>(y) * cp.buf_bytes_per_row;

@@ -223,3 +223,13 @@ The `sysinfo.txt`, `microbench-*.txt` and drag JSON files in the output folder a
 If your change touches the GPU or display, also run `tools/stage4-native-metal/probes/pixel_regression.m`; it must pass 21/21. A PR that raises scores but breaks rendering will not be accepted.
 
 To check compute stores at different mip levels, build and run `tools/stage4-native-metal/probes/mip_writes.mm` using the command in its header. The probe rotates bindings and switches pipelines for 2, 4 and 8 textures. All 12 rows should report `bad=0`. A value from a higher mip at level 0 can indicate that stores still target the base level.
+
+The five programs below cover broken browser drawing and cache errors. The build command is at the top of each file. They compute the right answer themselves, so no reference image is needed; exit status 0 means passed.
+
+| Program (`tools/stage4-native-metal/probes/`) | What it checks | Output when it passes |
+| --- | --- | --- |
+| `gl_depth_steps.m` | OpenGL depth written and read back one step at a time | `correct 1024 of 1024` for all three formats |
+| `resource_completion.mm` | A resource the GPU still uses must not report that it is complete | `0 of 20` on every line |
+| `buffer_texture_rows.mm` | Copies between buffers and textures, including row pitches that are not a multiple of 64 bytes | `0 of N copies wrong`; the slowest copy should take a few milliseconds |
+| `random_passes.mm` | Random drawing, copies and uploads compared with a CPU model | `0 of N cases wrong` |
+| `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |

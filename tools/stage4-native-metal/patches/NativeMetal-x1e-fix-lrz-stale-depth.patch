@@ -1,0 +1,51 @@
+Drop the coarse depth (LRZ) of a surface that something else has written.
+
+The LRZ slot of a depth texture stayed valid when a blit wrote the texture, or when a pass with another size or
+format rendered depth into it. The next pass that loaded the depth rejected visible pixels against the old
+coarse values.
+Regression test: probes/depth_reuse.mm
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -828,6 +828,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+         }
+     };
++    // A write that bypasses the depth test makes the coarse depth kept for that surface stale.
++    auto invalidate_lrz_write = [&](uint64_t va, uint64_t bytes) {
++        if (!limits.lrz_tracker || va == 0ULL) return;
++        for (auto &slot : limits.lrz_tracker->slots) {
++            const uint64_t span = ((slot.width + 63ULL) & ~63ULL) * ((slot.height + 63ULL) & ~63ULL) * 8ULL;
++            if (slot.valid && va < slot.depth_va + span && slot.depth_va < va + std::max<uint64_t>(bytes, 1ULL)) slot.valid = 0u;
++        }
++    };
+     auto invalidate_lrz_cmd_resources = [&](const NmCommandRecord &c) {
+         if (!limits.lrz_tracker || c.resource_count == 0u) return;
+         for (uint32_t r = 0u; r < c.resource_count; ++r) {
+@@ -4281,6 +4289,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     } else {
+                                         slot.valid = 0u;
+                                     }
++                                } else {
++                                    // This pass writes depth no slot follows (other size or format).
++                                    invalidate_lrz_va(ds.va);
+                                 }
+                             } else {
+                                 invalidate_lrz_va(ds.va);
+@@ -5567,6 +5578,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+ 
+                 const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
++                if (b2t) invalidate_lrz_write(cp.tex_va, static_cast<uint64_t>(cp.tex_bytes_per_row) * cp.tex_height);
+                 const bool a2d_aligned =
+                     ((cp.buf_va & 0x3FULL) == 0ULL) &&
+                     ((cp.tex_va & 0x3FULL) == 0ULL) &&
+@@ -5805,6 +5817,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 uint32_t height = static_cast<uint32_t>(cmd.inline_args[2] >> 32);
+                 const uint32_t src_stride = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
+                 const uint32_t dst_stride = static_cast<uint32_t>(cmd.inline_args[3] >> 32);
++                invalidate_lrz_write(dst_va, static_cast<uint64_t>(dst_stride) * height);
+                 uint16_t src_fmt = static_cast<uint16_t>(cmd.inline_args[4] & 0xFFFFu);
+                 uint16_t dst_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16) & 0xFFFFu);
+                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);

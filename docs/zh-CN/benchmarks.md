@@ -223,3 +223,13 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 改动涉及 GPU 或显示时，必须同时跑 `tools/stage4-native-metal/probes/pixel_regression.m`，结果须为 21/21 通过。只提升跑分、但破坏渲染正确性的 PR 不会被接受。
 
 要检查计算着色器向不同 mip 层写入的结果，请按 `tools/stage4-native-metal/probes/mip_writes.mm` 文件开头的命令编译并运行。测试轮换绑定并切换管线，分别覆盖 2、4、8 张纹理。12 行结果应全部为 `bad=0`。若第 0 层读到更高层的值，请检查写入是否仍指向纹理基准层。
+
+下面五个程序针对浏览器花屏和缓存错误，编译命令写在各文件开头。它们自带标准答案，不需要参考图，返回 0 即通过：
+
+| 程序（`tools/stage4-native-metal/probes/`） | 检查内容 | 通过时的输出 |
+| --- | --- | --- |
+| `gl_depth_steps.m` | OpenGL 深度逐级写入和回读 | 三种格式都是 `correct 1024 of 1024` |
+| `resource_completion.mm` | GPU 还在使用的资源不能回答“已完成” | 每行 `0 of 20` |
+| `buffer_texture_rows.mm` | 缓冲区与纹理互拷，含非 64 字节对齐的行距 | `0 of N copies wrong`，最慢一次应在几毫秒内 |
+| `random_passes.mm` | 随机绘制、拷贝、上传与 CPU 模型对比 | `0 of N cases wrong` |
+| `depth_reuse.mm` | 重新载入的深度不受早先画面影响 | `0 cases wrong` |
