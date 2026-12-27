@@ -1,0 +1,138 @@
+Report memoryless render targets and make unused ones free.
+
+CoreAnimation picks its backdrop-aware vibrancy path from supportsMemorylessRenderTargets. With NO it goes
+through an intermediate texture and leaves out the layer opacity, so the text of an inactive sidebar turns black
+(AMD Macs do the same). With YES it adds a memoryless RGBA16F color(1) to every pass and reads it back with
+framebuffer fetch, as on Apple GPUs. X1-85 has to back that texture with DDR, so three parts keep it free:
+- the emitter drops trailing transient attachments that no pipeline of the pass reads back,
+- trailing outputs with a zero write mask are not exported,
+- a memoryless texture taken from the pool keeps its UBWC flags, because its contents are undefined anyway.
+Regression tests: probes/transient_attachments.mm, probes/backdrop_vibrancy.mm
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -994,6 +994,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         }
+         return mask;
+     };
++    // Read a BEGIN_PASS payload and drop trailing transient color attachments that no pipeline of the
++    // pass reads back. CoreAnimation attaches a memoryless RGBA16F scratch color(1) to every pass once
++    // supportsMemorylessRenderTargets is YES, although only the passes with backdrop-aware vibrancy read
++    // it. The attachment has no contents to load and nothing to keep, so without a framebuffer fetch its
++    // writes are not observable; it otherwise shrinks the GMEM tiles and costs a full-size sysmem target.
++    // Pipelines may still write it: both pass setups zero RB_MRT_BUF_INFO of the missing slots, and
++    // format 0 makes RB discard the writes (Mesa tu_cmd_buffer.cc, unused attachments).
++    // Every BEGIN_PASS reader must use this helper so that pass fusion sees the same attachments.
++    auto read_render_pass = [&](uint32_t b_ci) -> NmRenderPassBeginPayload {
++        const auto &bc = commands[b_ci];
++        NmRenderPassBeginPayload rp{};
++        std::memcpy(&rp, batch_bytes + hdr.payload_offset + bc.payload_offset, sizeof(rp));
++        if (rp.color_count < 2u || rp.color_count > 8u || rp.sample_count > 1u) return rp;
++        auto transient = [&](uint32_t i) -> bool {
++            const auto &a = rp.colors[i];
++            return a.pixel_format == NM_FMT_NONE ||
++                   (a.load_action == NM_LOAD_ACTION_DONT_CARE && a.store_action == NM_STORE_ACTION_DONT_CARE &&
++                    (a.flags & NM_ATT_FLAG_HAS_RESOLVE_TARGET) == 0u);
++        };
++        if (!transient(rp.color_count - 1u)) return rp;
++        uint32_t read_mask = 0u;
++        for (uint32_t j = b_ci + 1u; j < hdr.command_count && commands[j].opcode != NM_CMD_END_PASS; ++j) {
++            read_mask |= bind_fb_fetch_mask(commands[j]);
++        }
++        while (rp.color_count > 1u && transient(rp.color_count - 1u) &&
++               (read_mask & (1u << (rp.color_count - 1u))) == 0u) {
++            rp.color_count -= 1u;
++            rp.colors[rp.color_count] = NmRenderPassAttachmentDesc{};
++        }
++        return rp;
++    };
+     uint32_t active_sysmem_resolve_mask = 0u;
+     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
+     NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
+@@ -2039,8 +2070,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (cmd.payload_bytes < sizeof(NmRenderPassBeginPayload)) {
+                         return NM_EMIT_ERR_INVALID_ARGUMENT;
+                     }
+-                    NmRenderPassBeginPayload rp{};
+-                    std::memcpy(&rp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(rp));
++                    NmRenderPassBeginPayload rp = read_render_pass(ci);
+                     g_pm4_last_rp = rp;
+                     g_pm4_has_rp = true;
+                     g_pm4_last_tag = "begin_pass";
+@@ -3112,10 +3142,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     const uint32_t next_pid = static_cast<uint32_t>(next_cmd.inline_args[0]);
+                                     const bool next_unspl = (next_cmd.inline_args[1] != 0) ||
+                                         ((next_cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
+-                                    NmRenderPassBeginPayload rp2{};
+-                                    std::memcpy(&rp2,
+-                                                batch_bytes + hdr.payload_offset + next_cmd.payload_offset,
+-                                                sizeof(rp2));
++                                    NmRenderPassBeginPayload rp2 = read_render_pass(next_ci);
+                                     if (rp2.render_mode != NM_RENDER_MODE_GMEM || rp2.color_count > 8u) {
+                                         break;
+                                     }
+@@ -4559,8 +4586,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             if (nb.inline_args[3] == 0ULL &&
+                                 nb.payload_bytes >= sizeof(NmRenderPassBeginPayload) &&
+                                 hdr.payload_offset + nb.payload_offset + sizeof(NmRenderPassBeginPayload) <= batch_len) {
+-                                NmRenderPassBeginPayload nrp{};
+-                                std::memcpy(&nrp, batch_bytes + hdr.payload_offset + nb.payload_offset, sizeof(nrp));
++                                const NmRenderPassBeginPayload nrp = read_render_pass(nci);
+                                 const auto &ca = cur_sysmem_active_rp.colors[0];
+                                 const auto &na = nrp.colors[0];
+                                 if (!nrp.has_depth_stencil && nrp.color_count == 1u && nrp.sample_count <= 1u &&
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1912,6 +1912,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         mrts[0].color_write_mask = static_cast<uint8_t>(pl.color_write_mask & 0xFu);
+     }
+ 
++    // A trailing color output with a zero write mask cannot change its attachment, but exporting it still
++    // costs RB throughput (a full-screen pass takes 139 us instead of 93 us on X1-85). CoreAnimation binds
++    // two-output shaders with mask 0 on color(1) for most layers. Dual-source blending is not affected: it
++    // looks at mrts[1].ps_output_regid, not at the MRT count.
++    while (eff_mrt_count > 1u && (mrts[eff_mrt_count - 1u].color_write_mask & 0xFu) == 0u) {
++        eff_mrt_count -= 1u;
++    }
++
+     enum a6xx_format mrt_hw_fmt[8]{};
+     bool mrt_srgb[8]{};
+     bool mrt_active[8]{};
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -31170,12 +31170,13 @@ - (BOOL)supportsImageBlocks { return NO; }
+ // returning YES for continuous-corner masks and generic fallback blending.
+ - (BOOL)supportsProgrammableBlending { return YES; }
+ - (BOOL)isFramebufferReadSupported { return YES; }
+-// Contract 7 honest reporting (Stage B Run #7): Adreno 740 Sysmem fallback requires DDR backing,
+-// so we do not claim zero-DDR Apple-TBDR memoryless render targets (matches Mac2 GPUs &
+-// isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
+-// from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
+-// Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
+-- (BOOL)supportsMemorylessRenderTargets { return NO; }
++// CoreAnimation picks its backdrop-aware vibrancy path from this answer. With NO it composites
++// `vibrantColorMatrixSourceOver` text through an intermediate texture and leaves out the layer opacity
++// (the same happens on AMD GPUs), so inactive sidebars turn black. With YES it uses a memoryless
++// RGBA16F color(1) and framebuffer fetch, as on Apple GPUs. Adreno has no zero-DDR guarantee for
++// sysmem passes, so those textures keep a DDR backing; the PM4 emitter drops the attachment from every
++// pass that does not touch it.
++- (BOOL)supportsMemorylessRenderTargets { return YES; }
+ - (BOOL)supportsPlacementHeaps { return YES; }
+ - (BOOL)isPlacementHeapSupported { return YES; }
+ - (BOOL)supportsResourceHeaps { return YES; }
+@@ -32018,7 +32019,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                            outInfo:&info
+                           outEpoch:&poolEpoch]) {
+             // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
+-            if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
++            // Memoryless contents are undefined at the start of every pass, and the pooled flags still match
++            // the pooled pixels (same format, size and layout), so the 0.4 ms reset of a full-screen target
++            // that the compositor creates per frame is not needed.
++            if (desc.storageMode == MTLStorageModeMemoryless ||
++                nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags,
+                                                 (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                 (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {

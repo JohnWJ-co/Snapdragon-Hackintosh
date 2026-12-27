@@ -1,0 +1,29 @@
+Keep raster order for shaders that read their own render target in every WindowServer mode.
+
+Mode 9 (the default of x1e_ws_gmem_mode) set GRAS_SC_CNTL.single_prim_mode to NO_FLUSH even for programmable
+blending. Overlapping primitives of one draw then read a colour value from before the previous primitive and
+CoreAnimation's vibrancy drew thin grey lines and dark specks around sidebar icons and text. Other passes are
+not affected: they keep NO_FLUSH.
+Regression test: probes/framebuffer_fetch_order.mm
+
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1150,7 +1150,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     if (use_fast_chain) {
+         const auto gras_sc_fc = GRAS_SC_CNTL(
+             A7XX,
+-            .single_prim_mode = (raster_order_feedback && x1eTurboMode < 9u) ? (writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP) : NO_FLUSH,
++            .single_prim_mode = raster_order_feedback ? (writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP) : NO_FLUSH,
+             .raster_mode = TYPE_TILED,
+             .raster_direction = LR_TB,
+             .sequenced_thread_distribution = DIST_SCREEN_COORD,
+@@ -1257,7 +1257,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     );
+     const auto gras_sc = GRAS_SC_CNTL(
+         A7XX,
+-        .single_prim_mode = (raster_order_feedback && x1eTurboMode < 9u) ? (writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP) : NO_FLUSH,
++        .single_prim_mode = raster_order_feedback ? (writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP) : NO_FLUSH,
+         .raster_mode = TYPE_TILED,
+         .raster_direction = LR_TB,
+         .sequenced_thread_distribution = DIST_SCREEN_COORD,
