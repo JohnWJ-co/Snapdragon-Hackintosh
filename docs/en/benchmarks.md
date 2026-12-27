@@ -235,3 +235,11 @@ The five programs below cover broken browser drawing and cache errors. The build
 | `buffer_texture_rows.mm` | Copies between buffers and textures, including row pitches that are not a multiple of 64 bytes | `0 of N copies wrong`; the slowest copy should take a few milliseconds |
 | `random_passes.mm` | Random drawing, copies and uploads compared with a CPU model | `0 of N cases wrong` |
 | `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |
+
+The three programs below cover depth textures with several levels, which Weather uses, and ASTC compressed textures, which its map uses. The build command is at the top of `depth_mips_shader_read.mm` and `astc_textures.mm`; build `depth_stencil_mips.mm` the same way. Exit status 0 means passed.
+
+| Program (`tools/stage4-native-metal/probes/`) | What it checks | Output when it passes |
+| --- | --- | --- |
+| `native-metal/depth_stencil_mips.mm` | Drawing to one depth/stencil level, copying it and reading it back. It runs only on this project's driver; Apple GPUs do not allow the texture views it uses | `PASS D32S8` |
+| `depth_mips_shader_read.mm` | Shaders reading and sampling every depth/stencil level | Six `ok` lines, then `PASS` |
+| `astc_textures.mm` | ASTC textures with all 14 block sizes, LDR and sRGB. First run `write ref.bin` on a Mac with an Apple GPU to make the reference data, then `check ref.bin` on the Yoga | `PASS 112 of 112` |

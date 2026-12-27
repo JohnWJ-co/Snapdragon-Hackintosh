@@ -235,3 +235,11 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 | `buffer_texture_rows.mm` | 緩衝區與紋理互相複製，含非 64 位元組對齊的列距 | `0 of N copies wrong`，最慢一次應在幾毫秒內 |
 | `random_passes.mm` | 隨機繪製、複製、上傳與 CPU 模型對比 | `0 of N cases wrong` |
 | `depth_reuse.mm` | 重新載入的深度不受先前畫面影響 | `0 cases wrong` |
+
+下面三個程式針對多層深度紋理（「天氣」會用到）和 ASTC 壓縮紋理（「天氣」的地圖會用到）。編譯命令寫在 `depth_mips_shader_read.mm` 和 `astc_textures.mm` 開頭，`depth_stencil_mips.mm` 用同樣的命令編譯。返回 0 即通過：
+
+| 程式（`tools/stage4-native-metal/probes/`） | 檢查內容 | 通過時的輸出 |
+| --- | --- | --- |
+| `native-metal/depth_stencil_mips.mm` | 向某一層深度/模板繪製、複製和回讀。只能在本專案的驅動上執行，蘋果 GPU 不允許它用到的紋理檢視 | `PASS D32S8` |
+| `depth_mips_shader_read.mm` | 著色器讀取和取樣每一層深度/模板 | 六行 `ok`，最後是 `PASS` |
+| `astc_textures.mm` | 14 種區塊大小的 ASTC 紋理，LDR 與 sRGB。先在蘋果 GPU 的 Mac 上執行 `write ref.bin` 產生參考資料，再在 Yoga 上執行 `check ref.bin` | `PASS 112 of 112` |
