@@ -1,0 +1,69 @@
+Subject: [PATCH] x1e: keep the cores out of retention while the drivers sleep
+
+With x1e-cpuidle=2 the machine sometimes loses power on its way into
+sleep: the CPUCP stops answering SCMI in the sleep coordinator and the
+SoC resets shortly after. With x1e-cpuidle=0 the same kernel slept
+normally. Add x1e_cpuidle_pause(), which takes a zero-latency hold and
+interrupts every core so that none stays in a state it entered before,
+and x1e_cpuidle_resume() for the end of the wake path.
+
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -3780,6 +3780,35 @@
+ 	ml_set_interrupts_enabled(istate);
+ }
+ 
++static int x1e_cpuidle_pause_hold = -1;
++
++static void
++x1e_cpuidle_pause_kick(void *arg __unused)
++{
++}
++
++/*
++ * Keep every core out of the retention states while the drivers put the hardware to sleep, until they have it back after wake.
++ * The cross call returns once each online core has taken an interrupt, so none is still in a state it entered before the hold.
++ * Both calls come from the sleep coordinator's thread, one after the other; pause may block.
++ */
++void
++x1e_cpuidle_pause(void)
++{
++	if (x1e_cpuidle_pause_hold < 0) {
++		x1e_cpuidle_pause_hold = x1e_cpuidle_latency_hold(0u);
++	}
++	(void)cpu_broadcast_xcall_simple(TRUE, x1e_cpuidle_pause_kick, NULL);
++}
++
++void
++x1e_cpuidle_resume(void)
++{
++	const int h = x1e_cpuidle_pause_hold;
++	x1e_cpuidle_pause_hold = -1;
++	x1e_cpuidle_latency_release(h);
++}
++
+ int
+ x1e_cpuidle_get_level(void)
+ {
+@@ -4048,6 +4077,8 @@
+ size_t x1e_cpuidle_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
+ int  x1e_cpuidle_latency_hold(uint32_t max_exit_us __unused) { return -1; }
+ void x1e_cpuidle_latency_release(int handle __unused) {}
++void x1e_cpuidle_pause(void) {}
++void x1e_cpuidle_resume(void) {}
+ uint32_t x1e_sleep_get_rpmh_mask(void) { return 0u; }
+ int  x1e_sleep_set_rpmh_mask(uint32_t mask __unused) { return ENOTSUP; }
+ uint32_t x1e_sleep_get_psci_state(void) { return 0u; }
+diff --git a/osfmk/arm64/x1e_s2idle.h b/osfmk/arm64/x1e_s2idle.h
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -76,6 +76,8 @@
+ size_t x1e_cpuidle_format(char *buf, size_t len);
+ int  x1e_cpuidle_latency_hold(uint32_t max_exit_us);
+ void x1e_cpuidle_latency_release(int handle);
++void x1e_cpuidle_pause(void);
++void x1e_cpuidle_resume(void);
+ /* M4/M5: APPS RSC DRV2 RPMh Sleep/Wake TCS、SMEM 阻断雷达与 PDC 零轮询唤醒接口 */
+ uint32_t x1e_sleep_get_rpmh_mask(void);
+ int  x1e_sleep_set_rpmh_mask(uint32_t mask);

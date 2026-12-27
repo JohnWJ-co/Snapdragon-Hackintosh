@@ -71,6 +71,8 @@
 extern "C" int x1e_boot_wdog_get(void);
 extern "C" void x1e_boot_wdog_disarm(void);
 extern "C" bool x1e_sleep_enabled(void);
+extern "C" void x1e_cpuidle_pause(void);
+extern "C" void x1e_cpuidle_resume(void);
 extern "C" void (* volatile x1e_klog_flush_fn)(void);
 extern "C" int x1e_get_cpu_busy_idle(unsigned int cpu_id, uint64_t *busy_mach, uint64_t *idle_mach);
 extern "C" int ml_get_cpu_number(uint32_t phys_id);
@@ -2397,7 +2399,8 @@ static int x1eCpuFreqProbeLocked(char *outBuf, size_t outSize)
     return (rv.rc == 0 && rcGet[0] == 0) ? 0 : EIO;
 }
 
-static int x1eCpuFreqSetAllClustersKhz(uint32_t wantKhz)
+// scmiRc, if given, gets the last failed transfer's own code instead of a plain EIO
+static int x1eCpuFreqSetAllClustersKhz(uint32_t wantKhz, int *scmiRc = nullptr)
 {
     if (!gX1ECpuFreqLock)
         gX1ECpuFreqLock = IOLockAlloc();
@@ -2419,6 +2422,7 @@ static int x1eCpuFreqSetAllClustersKhz(uint32_t wantKhz)
                                           d, lvl, gX1EScmiToken++, x1eAuxDelayUs);
         if (r != 0) rc = r;
     }
+    if (scmiRc) *scmiRc = rc;
     uint32_t rb = 0;
     (void)x1e_cpufreq::perfGetLevel(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                          0u, &rb, gX1EScmiToken++, x1eAuxDelayUs);
@@ -7176,6 +7180,9 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         uint64_t hidMs = 0, gpuMs = 0, cpuMs = 0;
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
         x1e_klog_sleep_entry(true);
+        // A logged power loss had the CPUCP stop answering in the steps below, and only happened with cluster retention on: keep the cores out of it
+        x1e_cpuidle_pause();
+        x1eSleepStep("deep idle paused");
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 0, __ATOMIC_RELEASE);
@@ -7213,7 +7220,12 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             thread_call_cancel(gX1ECpuGovCall);
         if (gX1ECpuFreqReady) {
             const uint64_t t0 = x1eSleepCoordNowMs();
-            (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
+            int cpuRc = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (i) IOSleep(20);
+                if (x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0], &cpuRc) == 0) break;
+                x1eSleepStep("cpu speed not set, scmi=%d", cpuRc);
+            }
             cpuMs = x1eSleepCoordNowMs() - t0;
         }
         x1eSleepStep("cpu at the lowest speed");
@@ -7223,10 +7235,16 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             (void)x1e_memlat::setGroupMinFreqKhz(gX1ECpucpTxBase, gX1EScmiShmemBase,
                                                  x1e_memlat::kHwDdr, 4u, 200000u,
                                                  gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
-            if (x1e_memlat::stopHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
-                                      gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState) == 0) {
-                gX1EMemlatSleepStopped = true;
-                memlatStopped = 1;
+            for (int i = 0; i < 3 && !memlatStopped; ++i) {
+                if (i) IOSleep(20);
+                if (x1e_memlat::stopHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
+                                          gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState) == 0) {
+                    gX1EMemlatSleepStopped = true;
+                    memlatStopped = 1;
+                } else {
+                    x1eSleepStep("memory governor not stopped, scmi=%d status=%d",
+                                 gX1EMemlatState.lastRc, (int)gX1EMemlatState.lastScmiStatus);
+                }
             }
         }
         if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
@@ -7299,6 +7317,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             clock_interval_to_deadline(20u, kMillisecondScale, &dl);
             thread_call_enter_delayed(gX1ECpuGovCall, dl);
         }
+        x1e_cpuidle_resume();
         IOLog("[x1e-sleep] Driver PostWake coordinator done (total=%llu ms cpu=%llu gpu=%llu hid=%llu)\n",
               x1eSleepCoordNowMs() - tStart, cpuMs, gpuMs, hidMs);
         x1e_klog_sleep_entry(false);

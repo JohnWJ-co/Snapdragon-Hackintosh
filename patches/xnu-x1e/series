@@ -50,3 +50,4 @@
 0052-x1e-sandbox-grant-by-developer.patch
 0053-x1e-sandbox-grant-to-a-media-decoder.patch
 0054-x1e-pmic-pon-log.patch
+0055-x1e-cpuidle-pause-for-sleep.patch
