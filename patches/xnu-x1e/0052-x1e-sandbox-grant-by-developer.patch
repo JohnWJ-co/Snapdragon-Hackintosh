@@ -1,0 +1,41 @@
+Subject: [PATCH] x1e: grant one service to an application by team and signing identifier
+
+Chrome decodes video in its GPU process, whose sandbox profile names the
+video decoders Apple ships and not AppleVideoToolboxParavirtualizationDriver.
+Let the driver name one application from outside Apple by team identifier
+and signing identifier, both taken from its code signature.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4552,10 +4552,29 @@
+ 	return identity && want->isEqualTo(identity);
+ }
+ 
++/*
++ * NativeSandboxGrantDeveloper does the same for an application from outside Apple: team identifier, a dot, signing identifier. A browser's
++ * own profile may name the services of the video decoders Apple ships, never this driver.
++ */
+ static bool
++native_sandbox_grant_developer(IOService * service)
++{
++	OSString * want = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantDeveloper"));
++	proc_t proc = current_proc();
++	if (!want || !proc) {
++		return false;
++	}
++	const char * team = csproc_get_teamid(proc);
++	const char * identity = csproc_get_identity(proc);
++	const char * spec = want->getCStringNoCopy();
++	const size_t length = team ? strlen(team) : 0;
++	return length && identity && 0 == strncmp(spec, team, length) && spec[length] == '.' && 0 == strcmp(spec + length + 1, identity);
++}
++
++static bool
+ native_sandbox_grant(IOService * service)
+ {
+-	if (native_sandbox_grant_identity(service)) {
++	if (native_sandbox_grant_identity(service) || native_sandbox_grant_developer(service)) {
+ 		return true;
+ 	}
+ 	OSString * list = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));

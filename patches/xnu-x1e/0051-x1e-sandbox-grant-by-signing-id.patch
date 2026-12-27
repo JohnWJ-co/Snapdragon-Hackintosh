@@ -1,0 +1,40 @@
+Subject: [PATCH] x1e: grant one service to a platform binary by signing identifier
+
+WebKit's GPU process may open AppleVideoToolboxParavirtualizationDriver
+only when the sandbox sees a virtual device. The process-name grant
+compares 16 characters and would also cover com.apple.WebKit.WebContent.
+Match the full identifier of an Apple platform binary instead.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4535,9 +4535,29 @@
+  * grants its own user client in place of the sandbox's verdict: the original profiles name no class of that driver. Nothing else is affected.
+  */
+ extern "C" void proc_selfname(char * buf, int size);
++
++/*
++ * NativeSandboxGrantIdentity names one Apple platform binary by its full code-signing identifier. Process names hold 16 characters, too few
++ * to tell com.apple.WebKit.GPU from the web content process, which must keep the sandbox's verdict.
++ */
++static bool
++native_sandbox_grant_identity(IOService * service)
++{
++	OSString * want = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantIdentity"));
++	proc_t proc = current_proc();
++	if (!want || !proc || !csproc_get_platform_binary(proc)) {
++		return false;
++	}
++	const char * identity = csproc_get_identity(proc);
++	return identity && want->isEqualTo(identity);
++}
++
+ static bool
+ native_sandbox_grant(IOService * service)
+ {
++	if (native_sandbox_grant_identity(service)) {
++		return true;
++	}
+ 	OSString * list = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
+ 	char name[17] = {};
+ 	if (!list) {

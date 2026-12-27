@@ -46,3 +46,6 @@
 0047-x1e-pm-ptrauth-override-checks.patch
 0045-x1e-deep-sleep-psci-rpmh-pdc.patch
 0048-x1e-deep-sleep-defaults.patch
+0051-x1e-sandbox-grant-by-signing-id.patch
+0052-x1e-sandbox-grant-by-developer.patch
+0053-x1e-sandbox-grant-to-a-media-decoder.patch

@@ -1,0 +1,114 @@
+Subject: [PATCH] x1e: grant one service to a browser's decoder, not to its web content
+
+Firefox and the browsers made from it decode video in a child process
+that has the same code signature as the web content processes. The
+parent names the kind of a child in its last argument. Let exec keep
+whether that is "rdd", the media decoder, and let an entry of
+NativeSandboxGrantDeveloper ask for it with ":rdd" at the end. The
+property now takes several applications, separated by commas.
+
+diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -551,6 +551,7 @@
+ #define P_LRAGE_VNODES  0x00400000
+ #define P_LREGISTER     0x00800000      /* thread start fns registered  */
+ #define P_LVMRSRCOWNER  0x01000000      /* can handle the resource ownership of  */
++#define P_LDECODER              0x02000000      /* x1e: exec'd as a browser's media decoder, see proc_is_decoder() */
+ #define P_LTERM_DECRYPTFAIL     0x04000000      /* process terminating due to key failure to decrypt */
+ #define P_LTERM_JETSAM          0x08000000      /* process is being jetsam'd */
+ #define P_LWASSOFT              0x10000000      /* process had soft mode disabled due to ptrace */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6548,6 +6548,27 @@
+ 
+ 
+ /*
++ * x1e: Firefox and the browsers made from it name the kind of a child process in its last argument. "rdd" is the one that decodes media. It
++ * carries the same code signature as the web content processes, so the kind is taken here, from the kernel's copy of the arguments. The
++ * process can overwrite its own copy later, and web content may not exec.
++ */
++bool proc_is_decoder(proc_t p);
++
++bool
++proc_is_decoder(proc_t p)
++{
++	return p != PROC_NULL && (os_atomic_load(&p->p_lflag, relaxed) & P_LDECODER);
++}
++
++static bool
++exec_last_argument_is_rdd(const struct image_params *imgp)
++{
++	static const char last[] = "\0rdd";
++	return imgp->ip_argc > 1 && imgp->ip_endargv - imgp->ip_startargv > (long)sizeof(last) &&
++	       0 == memcmp(imgp->ip_endargv - sizeof(last), last, sizeof(last));
++}
++
++/*
+  * exec_copyout_strings
+  *
+  * Copy out the strings segment to user space.  The strings segment is put
+@@ -6722,6 +6743,11 @@
+ 	proc_lock(p);
+ 	p->p_argc = imgp->ip_argc;
+ 	p->p_argslen = (int)(*stackp - string_area);
++	if (exec_last_argument_is_rdd(imgp)) {
++		p->p_lflag |= P_LDECODER;
++	} else {
++		p->p_lflag &= ~P_LDECODER;
++	}
+ 	proc_unlock(p);
+ 
+ 	/* Return the initial stack address: the location of argc */
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4553,9 +4553,12 @@
+ }
+ 
+ /*
+- * NativeSandboxGrantDeveloper does the same for an application from outside Apple: team identifier, a dot, signing identifier. A browser's
+- * own profile may name the services of the video decoders Apple ships, never this driver.
++ * NativeSandboxGrantDeveloper does the same for applications from outside Apple, separated by commas: team identifier, a dot, signing
++ * identifier. A browser's own profile may name the services of the video decoders Apple ships, never this driver. Where the signature is
++ * the same for the process that decodes and for web content, ":rdd" at the end leaves only the former (proc_is_decoder in kern_exec.c).
+  */
++extern "C" bool proc_is_decoder(proc_t p);
++
+ static bool
+ native_sandbox_grant_developer(IOService * service)
+ {
+@@ -4566,9 +4569,24 @@
+ 	}
+ 	const char * team = csproc_get_teamid(proc);
+ 	const char * identity = csproc_get_identity(proc);
+-	const char * spec = want->getCStringNoCopy();
+-	const size_t length = team ? strlen(team) : 0;
+-	return length && identity && 0 == strncmp(spec, team, length) && spec[length] == '.' && 0 == strcmp(spec + length + 1, identity);
++	if (!team || !*team || !identity || !*identity) {
++		return false;
++	}
++	const size_t teamLength = strlen(team);
++	const size_t identityLength = strlen(identity);
++	for (const char * at = want->getCStringNoCopy(); *at;) {
++		size_t length = 0;
++		while (at[length] && at[length] != ',') {
++			++length;
++		}
++		const bool decoder = length > 4 && 0 == strncmp(at + length - 4, ":rdd", 4);
++		if ((decoder ? length - 4 : length) == teamLength + 1 + identityLength && 0 == strncmp(at, team, teamLength) &&
++		    at[teamLength] == '.' && 0 == strncmp(at + teamLength + 1, identity, identityLength) && (!decoder || proc_is_decoder(proc))) {
++			return true;
++		}
++		at += length + (at[length] == ',' ? 1 : 0);
++	}
++	return false;
+ }
+ 
+ static bool
+392:static int exec_activate_image(struct image_params *imgp);
+395:static int execargs_alloc(struct image_params *imgp);
+396:static int execargs_free(struct image_params *imgp);
+397:static int exec_check_permissions(struct image_params *imgp);
+324:	unsigned int    p_lflag;                /* local flags  (PL) */
