@@ -5,6 +5,7 @@
  */
 #include "X1ECdspService.h"
 #include "X1ECdspPas.h"
+#include "X1ECdspIdlePolicy.h"
 
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -369,8 +370,10 @@ static void glinkPollerThread(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "x1e-cdsp-glink");
     IOLog("[x1e-cdsp] GLINK poller thread started\n");
     uint32_t activeLoops = 0u;
+    uint32_t idleIters = 0u;
 
     while (!__atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
+        const uint32_t seenEpoch = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
         bool pumped = false;
         if (x1e_cdsp_pas::gPas.glinkChanUp && gMux.lock) {
             IOLockLock(gMux.lock);
@@ -386,6 +389,7 @@ static void glinkPollerThread(void *, wait_result_t)
 
         const uint32_t fg = __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE);
         if (fg > 0u) {
+            idleIters = 0u;
             if (pumped) {
                 activeLoops = 0u;
                 continue;
@@ -422,15 +426,31 @@ static void glinkPollerThread(void *, wait_result_t)
         }
 
         activeLoops = 0u;
+        if (pumped) {
+            idleIters = 0u;
+            continue;
+        }
+        const bool irqActive =
+            (__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0 &&
+             __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&gCdspIrqTripped, __ATOMIC_ACQUIRE));
+        const uint32_t waitMs = x1e_cdsp_idle_wait_ms(irqActive, idleIters);
+        if (idleIters < 1000u) ++idleIters;
         uint64_t dl = 0;
-        clock_interval_to_deadline(5u, NSEC_PER_MSEC, &dl);
+        clock_interval_to_deadline(waitMs, NSEC_PER_MSEC, &dl);
         assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)),
                              THREAD_UNINT, dl);
-        if (__atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
+        if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seenEpoch ||
+            __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
             __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
             clear_wait(current_thread(), THREAD_AWAKENED);
+            idleIters = 0u;
         } else {
             thread_block(THREAD_CONTINUE_NULL);
+            if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seenEpoch ||
+                __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u) {
+                idleIters = 0u;
+            }
         }
     }
 
