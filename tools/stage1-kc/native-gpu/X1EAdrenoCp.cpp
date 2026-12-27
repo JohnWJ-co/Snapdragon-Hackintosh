@@ -261,10 +261,12 @@ struct GpuBuf {
     }
 };
 
-// Experimental cross-ring dependency waits can time out under load,
-// rejecting otherwise valid submissions. Require x1e-gpu-raw=1 to opt in.
-// Explicit submit fences and scanout synchronization remain independent.
-static bool gRawEnabled = false;
+// WindowServer owns ring 0 and can preempt a client between two of its
+// submissions, so a read of an imported page must wait for the other ring's
+// pending write or it composites a recycled surface. The wait is bounded: when
+// it runs out, the submission proceeds and is counted, never rejected.
+// x1e-gpu-raw=0 turns the tracking off.
+static bool gRawEnabled = true;
 static uint64_t gRawBatches = 0, gRawWaits[2]{}, gRawUs = 0, gRawErrors = 0, gRawIncomplete = 0;
 static uint64_t gR1Lease = 0;
 static X1ER1Stats gR1Stats{};
@@ -1970,7 +1972,7 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
                         volatile uint32_t *gmuCoreVa)
 {
     uint32_t rawArg = 0u;
-    gRawEnabled = PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) && rawArg == 1u;
+    gRawEnabled = !PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) || rawArg != 0u;
     uint32_t preemptArg = 0u;
     PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
     if (preemptArg > 3u)

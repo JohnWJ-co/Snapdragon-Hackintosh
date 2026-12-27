@@ -255,7 +255,9 @@ For the control, set `profile` to `26C60-control` and repeat both commands with 
 
 <a id="dynamic-island"></a>
 
-**Experimental GPU dependency tracking** is off by default. Page-table recycling and the larger buffer limit work without it. For cross-ring diagnostics only, add `x1e-gpu-raw=1` to a separate test entry. Heavy concurrent work can cause the dependency wait to time out and reject a submission. Check `X1EGpuRawWaitTimeout` in IORegistry. Remove the option and reboot to restore the normal path. Explicit fences remain active in both modes.
+**Waiting across the two GPU queues** is on by default. `x1e-gpu-preempt=3` gives WindowServer the high-priority ring 0, so it can run between two submissions of another program. If it reads a shared surface that the other program is still drawing, blocks of the previous page appear on screen. A submission now checks first whether the other ring has finished writing those pages and waits if it has not: 80 ms at most, or 240 ms while the other ring keeps making progress. If that is not enough, the submission goes ahead; it is never rejected.
+
+The counters are in IORegistry: `X1EGpuRawWaitFromR0` / `FromR1` count the waits, `X1EGpuRawWaitUs` is the total in microseconds, and `X1EGpuRawProceeded` counts submissions that went ahead without the result. If that last number keeps growing, some program is holding the GPU for a long time. To compare, add `x1e-gpu-raw=0` and reboot; that turns the check off. Explicit fences are not affected.
 
 ### 6.2 Optional on-demand Dynamic Island (26C60 only)
 
