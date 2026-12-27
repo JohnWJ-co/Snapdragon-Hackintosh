@@ -130,7 +130,7 @@ static int setStream(int mode)
         float mean[3];
         x1e_isp_means(raw, h->stride, h->width, h->height, h->black_level, mean);
         if (mode == 1) {
-            x1e_isp_gray_world(isp, mean, 0.1f);
+            x1e_isp_white_balance(isp, raw, h->stride, h->width, h->height, 0.1f);
             /* the sensor is at its limits in a dark room: a little digital gain after it, smoothed */
             const float target = 0.18f * (1023.0f - (float)h->black_level);
             float want = mean[1] > 0.5f ? target / mean[1] : 8.0f;
@@ -141,8 +141,7 @@ static int setStream(int mode)
             boost += (want - boost) * 0.1f;
             isp->exposure = boost;
         } else {
-            isp->wb[0] = isp->wb[1] = isp->wb[2] = 1.0f;
-            isp->exposure = 1.0f;
+            x1e_isp_plain(isp);
         }
         NSMutableData *px = [NSMutableData dataWithLength:(size_t)OW * OH * 4u];
         if (!px.mutableBytes) continue;

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Host run of x1e_isp.h on a saved frame: isp_host <frame.raw> <out.ppm> [exposure] [--no-wb] [--mirror]
- * Prints the channel means, the gray-world gains and the time per frame; writes a 1920x1080 binary PPM.
+ * Prints the channel means, the white balance gains and the time per frame; writes a 1920x1080 binary PPM.
  * cc -O2 -std=c11 -Wall -Wextra -Werror -I. isp_host.c -lm -o /tmp/isp_host
  */
 #define _POSIX_C_SOURCE 199309L
@@ -32,7 +32,7 @@ int main(int argc, char **argv)
     isp.exposure = exposure;
     float mean[3];
     x1e_isp_means(raw, STRIDE, W, H, 64, mean);
-    if (wb) x1e_isp_gray_world(&isp, mean, 1.0f);
+    if (wb) x1e_isp_white_balance(&isp, raw, STRIDE, W, H, 1.0f);
     printf("means r=%.1f g=%.1f b=%.1f  wb r=%.3f b=%.3f\n", mean[0], mean[1], mean[2], isp.wb[0], isp.wb[2]);
     static uint8_t rgb[OW * OH * 3];
     struct timespec t0, t1;
