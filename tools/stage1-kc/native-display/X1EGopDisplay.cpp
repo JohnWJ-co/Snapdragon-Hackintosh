@@ -5617,6 +5617,8 @@ static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
     bool found = false;
     if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) {
         // Nothing is started across system sleep.
+    } else if (x1e_frpc::gFrpc.sessionHeld) {
+        // Only a restart of the DSP helps, and that clears the flag.
     } else if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
         IOLog("[x1e-als] FastRPC listener is still exiting; retrying\n");
     } else {
@@ -5633,7 +5635,7 @@ static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
     }
     if (gX1EAlsFastRpcCall) {
         uint64_t dl = 0;
-        clock_interval_to_deadline(found ? 30000 : 5000, kMillisecondScale, &dl);
+        clock_interval_to_deadline(found || x1e_frpc::gFrpc.sessionHeld ? 30000 : 5000, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
     }
 }
@@ -5653,6 +5655,7 @@ static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     }
     if (val != 1) return EINVAL;
     x1e_frpc::gFrpc.autoStartEnabled = true;
+    x1e_frpc::gFrpc.sessionHeld = false;
     if (!gX1EBattRunning) return ENODEV;
     int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
     if (rc == 0 && gX1EAlsFastRpcCall) {

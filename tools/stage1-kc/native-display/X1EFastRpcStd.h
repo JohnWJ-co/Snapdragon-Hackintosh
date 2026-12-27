@@ -100,6 +100,7 @@ struct State {
     volatile bool running = false;
     volatile bool threadStarted = false;
     volatile bool autoStartEnabled = false;
+    volatile bool sessionHeld = false; // the DSP still holds an earlier session and takes no new one until it restarts
 
     // SMMU + DMA
     bool smmuReady = false;
@@ -1154,6 +1155,9 @@ static void closeSessionFiles()
     }
 }
 
+// Measured: what INIT_ATTACH returns after a listener stopped and another one starts while the DSP kept running.
+constexpr uint32_t kDspSessionHeld = 0x8000041Au;
+
 static void listenerThreadEntry(void *, wait_result_t)
 {
     IOLog("[x1e-fastrpc] listener thread started\n");
@@ -1191,6 +1195,7 @@ static void listenerThreadEntry(void *, wait_result_t)
     // Step 1: INIT_ATTACH(SENSORS_PD=2)
     int32_t cidArg = kClientId;
     X1EFrpcArg attachArgs[1] = { {&cidArg, sizeof(cidArg)} };
+    unsigned held = 0;
     for (unsigned attempt = 0; attempt < 12u && gFrpc.running; ++attempt) {
         dspRet = -1;
         rc = invokeSync(0, X1E_FRPC_HANDLE_INIT,
@@ -1202,6 +1207,11 @@ static void listenerThreadEntry(void *, wait_result_t)
         }
         IOLog("[x1e-fastrpc] INIT_ATTACH(SENSORS_PD) attempt=%u rc=%d dsp=%d (0x%x)\n",
               attempt + 1u, rc, dspRet, static_cast<uint32_t>(dspRet));
+        if (static_cast<uint32_t>(dspRet) == kDspSessionHeld && ++held >= 3u) {
+            IOLog("[x1e-fastrpc] the DSP still holds the previous session; not asking again until it restarts\n");
+            gFrpc.sessionHeld = true;
+            break;
+        }
         IOSleep(150);
     }
     if (rc != 0 || dspRet != 0) {
@@ -1326,6 +1336,7 @@ static void listenerThreadEntry(void *, wait_result_t)
 
 static inline void resetChannelOnGlinkRebuild()
 {
+    gFrpc.sessionHeld = false;
     gFrpc.ch = nullptr;
     gFrpc.chOpen = false;
     wakeListener();

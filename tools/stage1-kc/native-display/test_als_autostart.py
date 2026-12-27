@@ -25,7 +25,17 @@ class AlsAutostartTests(unittest.TestCase):
         self.assertIn("x1e_frpc::gFrpc.stage >= 4 && IOLockTryLock(gX1EBattLock)", callback)
         self.assertIn("!found && gX1ESnsState.probes < x1e_sns::kMaxProbes", callback)
         self.assertIn("x1e_sns::runProbe", callback)
-        self.assertIn("clock_interval_to_deadline(found ? 30000 : 5000", callback)
+        self.assertIn("clock_interval_to_deadline(found || x1e_frpc::gFrpc.sessionHeld ? 30000 : 5000", callback)
+
+    def test_session_held_by_the_dsp_stops_the_retries_until_it_restarts(self):
+        callback = DISPLAY[DISPLAY.index("static void x1eAlsFastRpcStart"):]
+        callback = callback[:callback.index("\n}\n") + 2]
+        self.assertLess(callback.index("gFrpc.sessionHeld)"), callback.index("startListener("))
+        attach = FRPC[FRPC.index("INIT_ATTACH(SENSORS_PD=2)"):]
+        attach = attach[:attach.index("gFrpc.stage = 2")]
+        self.assertIn("== kDspSessionHeld && ++held >= 3u", attach)
+        reset = FRPC[FRPC.index("static inline void resetChannelOnGlinkRebuild"):]
+        self.assertIn("gFrpc.sessionHeld = false", reset[:reset.index("\n}\n")])
 
     def test_manual_stop_disables_and_cancels_retry(self):
         handler = DISPLAY[DISPLAY.index("static int x1eFastRpcStartSysctl"):]
