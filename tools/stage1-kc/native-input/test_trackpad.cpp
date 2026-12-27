@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 
 #define X1E_TRACKPAD_TEST 1
@@ -192,12 +193,63 @@ static void testFourFingerSwipe(bool interrupt)
     assert(!X1ETrackpadSwipe::compatible(layout));
 }
 
+static uint32_t frameMs(const uint8_t *report)
+{
+    const uint8_t *frame = report + HID_MT2_HEADER_BYTES;
+    return (frame[1] >> 3) | uint32_t(frame[2]) << 5 | uint32_t(frame[3]) << 13;
+}
+
+// One finger touches for 5 reports, lifts, and touches again after pauseUs: the frames' clock must
+// show that pause, or the gesture engine takes unrelated touches for a double tap.
+static void testPause(uint64_t pauseUs, uint32_t minMs, uint32_t maxMs, bool hasScan)
+{
+    struct hid_mt2 sensor = {};
+    auto layout = makeLayout();
+    assert(hid_mt2_init(&sensor, &layout) == HID_MT2_OK);
+    uint8_t report[HID_MT2_MAX_REPORT] = {};
+    uint64_t nowUs = 5000000u;
+    struct hid_ptp_contact contact = {};
+    contact.x = contact.y = 1000;
+    contact.confident = 1;
+    auto send = [&](bool tip) {
+        contact.tip = tip;
+        assert(hid_mt2_frame(&sensor, &contact, 1, 0, uint32_t(nowUs / 100u) & 0xffffu, hasScan, nowUs,
+                             report, sizeof(report)));
+        return frameMs(report);
+    };
+    uint32_t last = 0;
+    for (int touch = 0; touch < 2; ++touch) {
+        for (int i = 0; i < 5; ++i, nowUs += 7000u) {
+            const uint32_t ms = send(true);
+            if (i)
+                assert(ms - last == 7);
+            else if (touch)
+                assert(ms - last >= minMs && ms - last <= maxMs);
+            last = ms;
+        }
+        last = send(false);
+        const uint64_t liftUs = nowUs;
+        for (int i = 0; i < 4; ++i) {
+            nowUs += 8000u;
+            (void)hid_mt2_tick(&sensor, nowUs, report, sizeof(report));
+        }
+        assert(!hid_mt2_busy(&sensor));
+        nowUs = liftUs + pauseUs;
+    }
+}
+
 int main()
 {
+    for (bool hasScan : { true, false }) { // 6.6 s: Scan Time has wrapped to a short delta
+        for (uint64_t pauseUs : { 60000u, 150000u, 400000u, 2000000u, 6553600u, 6600000u })
+            testPause(pauseUs, uint32_t(pauseUs / 1000u) - 2, uint32_t(pauseUs / 1000u) + 2, hasScan);
+        // The cap counts from the trailing frames after the lift, up to 32 ms later.
+        testPause(3600000000u, HID_MT2_PAUSE_MAX_US / 1000u, HID_MT2_PAUSE_MAX_US / 1000u + 34, hasScan);
+    }
     testSchedule();
     testVendorFeature(0xc6, 1280); // Unrelated oversized feature
     testVendorFeature(0xc5, 4);    // Same usage as the blob, outside Touch Pad
     testFourFingerSwipe(false);
     testFourFingerSwipe(true);
-    puts("trackpad PASS: idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
+    puts("trackpad PASS: pauses between touches, idle handover, bounded kicks, PTP features, four-finger PTP merge, MT stages, interrupted release");
 }
