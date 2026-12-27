@@ -61,6 +61,7 @@ struct X1ERawDiag {
     uint64_t extensions;
     uint64_t extendedSuccess;
     uint64_t waitPeakUs;
+    uint64_t proceeded;
 };
 struct X1ERawStats {
     uint64_t batches, fromR0, fromR1, us, errors, incomplete;
