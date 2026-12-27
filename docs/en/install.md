@@ -518,6 +518,9 @@ If USB4 startup fails, leave that port free and use a working port for the displ
 sudo tools/fetch-xnu-log.sh
 ```
 
+  macOS can read it too, from an administrator account: `sysctl -b debug.x1e_klog_prev` is the log of the previous boot. `sysctl -b debug.x1e_klog_kept` is the last log that ended during a sleep or within two minutes of waking; it survives further reboots, and `sudo KEPT=1 tools/fetch-xnu-log.sh` reads it from Linux.
+- **Power is lost during sleep**: run `sysctl -n machdep.x1e_pon_log | python3 tools/pon-log.py` to see the resets, faults and power-ons that the power management chip recorded. The record survives a power-off but has no clock. It is only read when sleep is enabled (`x1e-sleep=1`).
+
 - **Boot entries got messed up**: restore the ESP and entries using the `RESTORE.md` in your backup.
 - **Remove macOS**: delete `EFI/UniXNU/` from the ESP, delete the UniXNU entry with `efibootmgr -b <number> -B`, then delete the APFS and iSC partitions.
 

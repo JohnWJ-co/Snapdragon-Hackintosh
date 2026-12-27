@@ -495,6 +495,9 @@ system_profiler SPDisplaysDataType
 sudo tools/fetch-xnu-log.sh
 ```
 
+  在 macOS 里也能直接读（需要管理员账户）：`sysctl -b debug.x1e_klog_prev` 是上一次启动的日志；`sysctl -b debug.x1e_klog_kept` 是最近一次停在睡眠中、或唤醒后两分钟内的日志，多次重启也不会丢，在 Linux 下用 `sudo KEPT=1 tools/fetch-xnu-log.sh` 读取。
+- **睡眠中突然断电**：执行 `sysctl -n machdep.x1e_pon_log | python3 tools/pon-log.py`，查看电源管理芯片记录的复位、故障和上电原因。这份记录断电后仍在，但没有时间。需要启用睡眠（`x1e-sleep=1`）才会读取。
+
 - **启动项弄乱了**：按备份里 `RESTORE.md` 的说明恢复 ESP 和启动项。
 - **只想卸载 macOS**：删除 ESP 上的 `EFI/UniXNU/`，用 `efibootmgr -b <编号> -B` 删除 UniXNU 启动项，再删掉 APFS 和 iSC 两个分区。
 

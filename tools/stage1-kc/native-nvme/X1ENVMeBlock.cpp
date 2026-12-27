@@ -27,10 +27,12 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include "../native-display/X1EPowerContract.h"
 #include "../native-display/X1EBoardPower.h"
 #include "x1e_nvme_pm_policy.h"
+#include "X1EKlogRing.h"
 
 extern "C" {
 extern char x1e_klog_early[16384];
@@ -237,12 +239,21 @@ private:
     static void panicFlushLog(void);
     void setup_klog_ring();
     void flush_klog(bool panic_ctx);
+    bool write_klog_blocks_locked(uint32_t first, uint32_t count, bool fua);
+    void keep_previous_klog();
+    void set_klog_state(uint32_t state);
     IOWorkLoop *log_wl_ = nullptr;
     IOTimerEventSource *log_timer_ = nullptr;
     uint8_t *klog_page_ = nullptr;
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
     bool klog_ready_ = false;
+    bool klog_full_ = true;            // the next write covers the whole ring
+    volatile uint32_t klog_state_ = x1eklog::kRunning;
+    uint32_t klog_last_state_ = x1eklog::kRunning;
+    uint32_t klog_sleeps_ = 0;
+    uint64_t klog_resumed_ms_ = 0;
+    uint8_t *klog_prev_ = nullptr;     // the ring as the previous boot left it, header included
     uint8_t npss_ = 0;
     uint8_t sleep_ps_ = 0;
     uint8_t sleep_ps_non_op_ = 0;
@@ -259,6 +270,7 @@ private:
     int set_power_state_locked(uint8_t ps);
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
+    friend int x1eKlogSavedSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     friend int x1eNvmeSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
         if (!write_enabled_ || nblks == 0) {
@@ -277,7 +289,7 @@ private:
     int submit(Queue &q, SQE cmd, uint32_t *dw0_out);
     bool adopt_controller();
     void discover_apfs_write_whitelist();
-    int rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks);
+    int rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks, bool fua = false);
 };
 
 OSDefineMetaClassAndStructors(X1ENVMeBlock, IOBlockStorageDevice)
@@ -445,9 +457,126 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_nvme_aspm_stats,
 namespace {
 constexpr uint64_t kLogRingFirstLba = X1E_NVME_LOG_RING_LBA;  // last 1 MiB of the iSC partition (tail slack after the 500 MiB container)
 constexpr uint32_t kLogRingTotalBytes = 512 * 1024;   // 1024 LBAs = 512 KiB
-constexpr uint32_t kLogRingHdrBytes = 64;
+constexpr uint32_t kLogRingHdrBytes = x1eklog::kHdrBytes;
 constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
+constexpr uint32_t kLogRingBlocks = kLogRingTotalBytes / 512;
+constexpr uint64_t kLogKeepFirstLba = kLogRingFirstLba + kLogRingBlocks; // the other half of that 1 MiB: the last ring that ended around a sleep
+constexpr uint64_t kLogResumeFastMs = 20000;  // after a wake: write every 250 ms
+constexpr uint64_t kLogResumeMs = 120000;     // after a wake: a power loss still counts as one around a sleep
 } // namespace
+
+// Reads what the previous boot logged before this one overwrites it. A log that stops in or right after a sleep also goes to the second half
+// of the log area, where it survives further reboots.
+void
+X1ENVMeBlock::keep_previous_klog()
+{
+    uint8_t *old = static_cast<uint8_t *>(IOMallocData(kLogRingTotalBytes));
+    if (!old) {
+        return;
+    }
+    const uint32_t chunk = (uint32_t)(kBounceBytes / block_size_);
+    const uint32_t total = kLogRingTotalBytes / (uint32_t)block_size_;
+    x1eklog::Header h = {};
+    bool ok = true;
+    bool kept = false;
+    IOLockLock(io_lock_);
+    for (uint32_t b = 0; ok && b < total; b += chunk) {
+        ok = rw_blocks_locked(false, kLogRingFirstLba + b, chunk) == 0;
+        if (ok) {
+            memcpy(old + b * block_size_, bounce_.va, chunk * block_size_);
+        }
+    }
+    ok = ok && x1eklog::decode(old, kLogRingTotalBytes, &h);
+    if (ok && x1eklog::worthKeeping(h) && is_write_allowed(kLogKeepFirstLba, total) && rw_blocks_locked(false, kLogKeepFirstLba, 1) == 0) {
+        // Only over an empty area or an earlier copy.
+        const uint8_t *cur = static_cast<const uint8_t *>(bounce_.va);
+        bool mine = memcmp(cur, "X1ELOG01", 8) == 0;
+        if (!mine) {
+            mine = true;
+            for (uint32_t i = 0; mine && i < block_size_; i++) {
+                mine = cur[i] == 0;
+            }
+        }
+        kept = mine;
+        for (uint32_t b = 0; kept && b < total; b += chunk) {
+            memcpy(bounce_.va, old + b * block_size_, chunk * block_size_);
+            kept = rw_blocks_locked(true, kLogKeepFirstLba + b, chunk, true) == 0;
+        }
+    }
+    IOLockUnlock(io_lock_);
+    if (!ok) {
+        IOFreeData(old, kLogRingTotalBytes);
+        IOLog("[x1e-klog] no readable log from the previous boot\n");
+        return;
+    }
+    klog_prev_ = old;
+    static const char *const names[] = {"running", "asleep", "just woken"};
+    IOLog("[x1e-klog] previous boot: last write while %s, seq=%u bytes=%u sleeps=%u time=%llu kept=%d\n",
+          h.state < 3u ? names[h.state] : "?", h.seq, h.pos, h.sleeps, static_cast<unsigned long long>(h.wallSecs), kept ? 1 : 0);
+}
+
+// debug.x1e_klog_prev: the previous boot's log. debug.x1e_klog_kept: the last one that ended around a sleep. Plain text, for administrators
+// only, like the system log.
+int
+x1eKlogSavedSysctl(struct sysctl_oid *, void *, int fromDisk, struct sysctl_req *req)
+{
+    if (req->newptr) {
+        return EPERM;
+    }
+    kauth_cred_t cred = kauth_cred_get();
+    int admin = 0;
+    if (kauth_cred_getuid(cred) != 0 && (kauth_cred_ismember_gid(cred, 80 /* admin */, &admin) != 0 || !admin)) {
+        return EPERM;
+    }
+    X1ENVMeBlock *self = X1ENVMeBlock::s_instance_;
+    if (!self || (!fromDisk && !self->klog_prev_)) {
+        return ENOENT;
+    }
+    uint8_t *raw = self->klog_prev_;
+    int err = 0;
+    if (fromDisk) {
+        if (__atomic_load_n(&self->suspended_, __ATOMIC_ACQUIRE)) {
+            return EBUSY;
+        }
+        raw = static_cast<uint8_t *>(IOMallocData(kLogRingTotalBytes));
+        if (!raw) {
+            return ENOMEM;
+        }
+        const uint32_t chunk = (uint32_t)(kBounceBytes / self->block_size_);
+        const uint32_t total = kLogRingTotalBytes / (uint32_t)self->block_size_;
+        IOLockLock(self->io_lock_);
+        for (uint32_t b = 0; !err && b < total; b += chunk) {
+            err = self->rw_blocks_locked(false, kLogKeepFirstLba + b, chunk) ? EIO : 0;
+            if (!err) {
+                memcpy(raw + b * self->block_size_, self->bounce_.va, chunk * self->block_size_);
+            }
+        }
+        IOLockUnlock(self->io_lock_);
+    }
+    x1eklog::Header h = {};
+    if (!err && !x1eklog::decode(raw, kLogRingTotalBytes, &h)) {
+        err = ENOENT;
+    }
+    if (!err) {
+        char head[128];
+        snprintf(head, sizeof(head), "[x1e-klog] state=%u sleeps=%u seq=%u bytes=%u time=%llu\n", h.state, h.sleeps, h.seq, h.pos,
+                 static_cast<unsigned long long>(h.wallSecs));
+        err = SYSCTL_OUT(req, head, strlen(head));
+        x1eklog::Span s[2];
+        const unsigned n = x1eklog::orderedSpans(h, s);
+        for (unsigned i = 0; !err && i < n; i++) {
+            err = SYSCTL_OUT(req, raw + kLogRingHdrBytes + s[i].first, s[i].count);
+        }
+    }
+    if (fromDisk) {
+        IOFreeData(raw, kLogRingTotalBytes);
+    }
+    return err;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_klog_prev, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, x1eKlogSavedSysctl, "S", "Kernel log of the previous boot");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_klog_kept, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 1, x1eKlogSavedSysctl, "S", "Last kernel log that ended during or right after a sleep");
 
 void
 X1ENVMeBlock::setup_klog_ring()
@@ -455,6 +584,7 @@ X1ENVMeBlock::setup_klog_ring()
     if (!is_write_allowed(kLogRingFirstLba, kLogRingTotalBytes / 512)) {
         return;
     }
+    keep_previous_klog();
     klog_page_ = static_cast<uint8_t *>(IOMallocData(kLogRingTotalBytes));
     if (!klog_page_) {
         return;
@@ -492,45 +622,74 @@ X1ENVMeBlock::setup_klog_ring()
     }
 }
 
+bool
+X1ENVMeBlock::write_klog_blocks_locked(uint32_t first, uint32_t count, bool fua)
+{
+    const uint32_t max_chunk_blks = (uint32_t)(kBounceBytes / block_size_);
+    while (count > 0) {
+        const uint32_t chunk = count < max_chunk_blks ? count : max_chunk_blks;
+        memcpy(bounce_.va, klog_page_ + first * block_size_, chunk * block_size_);
+        if (rw_blocks_locked(true, kLogRingFirstLba + first, chunk, fua) != 0) {
+            return false;
+        }
+        first += chunk;
+        count -= chunk;
+    }
+    return true;
+}
+
+void
+X1ENVMeBlock::set_klog_state(uint32_t state)
+{
+    __atomic_store_n(&klog_state_, state, __ATOMIC_RELEASE);
+}
+
 void
 X1ENVMeBlock::flush_klog(bool panic_ctx)
 {
     if (!klog_ready_ || !klog_page_) {
         return;
     }
-    const uint32_t cur_pos = x1e_klog_pos;
-    if (!panic_ctx && cur_pos == klog_last_pos_) {
-        return;
-    }
     if (!panic_ctx) {
+        if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE)) {
+            return; // the drive is in its sleep state; the wake path writes what piled up
+        }
+        if (x1e_klog_pos == klog_last_pos_ && klog_state_ == klog_last_state_) {
+            return;
+        }
         IOLockLock(io_lock_);
     }
-    klog_seq_++;
-    memcpy(klog_page_, "X1ELOG01", 8);
-    OSWriteLittleInt32(klog_page_, 8, klog_seq_);
-    OSWriteLittleInt32(klog_page_, 12, cur_pos);
-    OSWriteLittleInt32(klog_page_, 16, kLogRingBodyCap);
-    OSWriteLittleInt32(klog_page_, 20, cur_pos > kLogRingBodyCap ? 1u : 0u);
-
-    const uint32_t max_chunk_blks = (uint32_t)(kBounceBytes / block_size_);
-    const uint32_t total_blks = kLogRingTotalBytes / (uint32_t)block_size_;
-    uint32_t done_blks = 0;
-    while (done_blks < total_blks) {
-        const uint32_t chunk = (total_blks - done_blks < max_chunk_blks) ? (total_blks - done_blks) : max_chunk_blks;
-        const uint32_t bytes = chunk * (uint32_t)block_size_;
-        memcpy(bounce_.va, klog_page_ + done_blks * block_size_, bytes);
-        if (rw_blocks_locked(true, kLogRingFirstLba + done_blks, chunk) != 0) {
-            break;
-        }
-        done_blks += chunk;
+    const uint32_t cur_pos = x1e_klog_pos;
+    x1eklog::Header h = {++klog_seq_, cur_pos, kLogRingBodyCap, klog_state_, klog_sleeps_, 0};
+    if (!panic_ctx) {
+        clock_sec_t secs = 0;
+        clock_usec_t usecs = 0;
+        clock_get_calendar_microtime(&secs, &usecs);
+        h.wallSecs = static_cast<uint64_t>(secs);
     }
+    x1eklog::encode(klog_page_, h);
+
+    // Around a sleep the write must survive a power loss that follows at once.
+    const bool fua = h.state != x1eklog::kRunning;
+    x1eklog::Span span[2] = {{0u, kLogRingTotalBytes / (uint32_t)block_size_}, {0u, 0u}};
+    unsigned spans = 1;
+    if (!panic_ctx && !klog_full_) {
+        spans = x1eklog::dirtyBlocks(klog_last_pos_, cur_pos, kLogRingBodyCap, 4096, (uint32_t)block_size_, span);
+    }
+    bool ok = true;
+    for (unsigned i = 0; ok && i < spans; i++) {
+        ok = write_klog_blocks_locked(span[i].first, span[i].count, fua);
+    }
+    ok = ok && write_klog_blocks_locked(0, 1, fua); // the header after the text it describes
     if (panic_ctx) {
         SQE fl = {};
         fl.cdw0 = 0x00;
         fl.nsid = 1;
         submit(io_, fl, nullptr);
     }
+    klog_full_ = !ok;
     klog_last_pos_ = cur_pos;
+    klog_last_state_ = h.state;
     if (!panic_ctx) {
         IOLockUnlock(io_lock_);
     }
@@ -540,10 +699,20 @@ void
 X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
     auto *self = OSDynamicCast(X1ENVMeBlock, owner);
-    if (self) {
-        self->flush_klog(false);
-        sender->setTimeoutMS(3000);
+    if (!self || self->klog_state_ == x1eklog::kSleeping) {
+        return; // setPowerState() starts the timer again
     }
+    uint32_t next = 3000;
+    if (self->klog_state_ == x1eklog::kResumed) {
+        const uint64_t since = nvmeNowMs() - self->klog_resumed_ms_;
+        if (since < kLogResumeFastMs) {
+            next = 250;
+        } else if (since >= kLogResumeMs) {
+            self->set_klog_state(x1eklog::kRunning);
+        }
+    }
+    self->flush_klog(false);
+    sender->setTimeoutMS(next);
 }
 
 // Stage 5 W4: synchronous flush for other native kexts' bring-up tracing (thread context only, takes io_lock_).
@@ -842,7 +1011,7 @@ X1ENVMeBlock::discover_apfs_write_whitelist()
 }
 
 int
-X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
+X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks, bool fua)
 {
     const IOByteCount bytes = (IOByteCount)nblks * block_size_;
     const unsigned pages = (unsigned)((bytes + kPageSize - 1) / kPageSize);
@@ -873,7 +1042,7 @@ X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
     }
     c.cdw10 = (uint32_t)lba;
     c.cdw11 = (uint32_t)(lba >> 32);
-    c.cdw12 = nblks - 1;
+    c.cdw12 = (nblks - 1) | (fua ? 1u << 30 : 0u); // Force Unit Access: on the medium before it completes
 
     int st = submit(io_, c, nullptr);
     if (st == 0) {
@@ -1101,6 +1270,8 @@ X1ENVMeBlock::start(IOService *provider)
         sysctl_register_oid(&sysctl__debug_x1e_nvme_sleep_stats);
         sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_sleep);
         sysctl_register_oid(&sysctl__debug_x1e_nvme_aspm_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_klog_prev);
+        sysctl_register_oid(&sysctl__debug_x1e_klog_kept);
         gNvmeSysctlsRegistered = true;
     }
     const IOReturn pmRc = x1epower::join(this);
@@ -1161,6 +1332,8 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
         if (__atomic_load_n(&suspended_, __ATOMIC_ACQUIRE) != 0u)
             return kIOPMAckImplied;
         const uint64_t t0 = nvmeNowMs();
+        klog_sleeps_++;
+        set_klog_state(x1eklog::kSleeping);
         if (log_timer_) {
             log_timer_->cancelTimeout();
         }
@@ -1193,6 +1366,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
         if (!lowPowerOk) {
             const IOReturn cr = x1epower::cancelSystemSleep("X1ENVMeBlock", flushSt ? "nvme-flush-failed" : "nvme-set-ps-failed");
             if (cr == kIOReturnSuccess) {
+                set_klog_state(x1eklog::kRunning);
                 if (log_timer_)
                     log_timer_->setTimeoutMS(3000);
                 return kIOPMAckImplied;
@@ -1228,12 +1402,17 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
     __atomic_store_n(&suspended_, 0u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&wake_ok_, 1ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&last_wake_ms_, nvmeNowMs() - t0, __ATOMIC_RELEASE);
-    if (log_timer_) {
-        log_timer_->setTimeoutMS(3000);
-    }
     IOLog("[x1e-nvme] setPowerState(kOn): done in %llu ms (wake_st=%d cur_ps=%u)\n",
           static_cast<unsigned long long>(__atomic_load_n(&last_wake_ms_, __ATOMIC_RELAXED)),
           wakeSt, cur_ps_);
+    klog_resumed_ms_ = nvmeNowMs();
+    set_klog_state(x1eklog::kResumed);
+    if (wakeSt == 0) {
+        flush_klog(false); // the rest of the wake may not get far enough for the timer
+    }
+    if (log_timer_) {
+        log_timer_->setTimeoutMS(wakeSt == 0 ? 250 : 3000);
+    }
     return kIOPMAckImplied;
 }
 
