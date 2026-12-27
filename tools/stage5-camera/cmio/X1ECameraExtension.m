@@ -6,7 +6,7 @@
  *   frames   the X1ECamera kext's level 4 stream (X1ECameraABI.h) through its read-only sysctls: reading
  *            debug.x1e_camera_next starts the stream and returns the next RAW10 frame, reading debug.x1e_camera_release
  *            stops it. The system runs CMIO extensions under the "cmioextension" sandbox, which denies sysctl writes.
- *   ISP      x1e_isp.h (gray-world white balance, demosaic, colour matrix, sRGB) into a 1920x1080 BGRA scratch,
+ *   ISP      x1e_isp.h (demosaic, lens shading, white balance, colour matrix, sRGB) into a 1920x1080 BGRA scratch,
  *            then scale/crop and publish as BT.709 420v (preferred, video-call path) or BGRA (compatibility fallback).
  *   formats  420v BT.709 1280x720 (default), 1920x1080, 640x480; BGRA 1280x720, 1920x1080, 640x480; 15..30 fps.
  *   pools    IOSurface-backed, Metal-compatible, minimum 24 buffers, 24-buffer allocation threshold.
@@ -292,7 +292,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         }
         x1e_isp_means(raw, hd->stride, hd->width, hd->height, hd->black_level, mean);
         if (hd->mode == 1) {
-            x1e_isp_gray_world(isp, mean, first ? 1.0f : 0.1f);
+            x1e_isp_white_balance(isp, raw, hd->stride, hd->width, hd->height, first ? 1.0f : 0.1f);
             const float target = 0.18f * (1023.0f - (float)hd->black_level);
             float want = mean[1] > 0.5f ? target / mean[1] : 8.0f;
             want = want < 1.0f ? 1.0f : want > 6.0f ? 6.0f : want;
@@ -300,8 +300,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
             boost += (want - boost) * 0.1f;
             isp->exposure = boost;
         } else {
-            isp->wb[0] = isp->wb[1] = isp->wb[2] = 1.0f;
-            isp->exposure = 1.0f;
+            x1e_isp_plain(isp);
         }
         /* not mirrored: CMIO clients (Photo Booth, FaceTime) mirror the preview themselves */
         x1e_isp_process(isp, raw, hd->stride, hd->width, hd->height, ((hd->width - SW) / 2u) & ~1u,

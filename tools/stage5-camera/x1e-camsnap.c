@@ -92,7 +92,7 @@ int main(int argc, char **argv)
             const double a = now_s();
             float mean[3];
             x1e_isp_means(raw, h->stride, h->width, h->height, h->black_level, mean);
-            x1e_isp_gray_world(&isp, mean, 0.2f);
+            if (!bars) x1e_isp_white_balance(&isp, raw, h->stride, h->width, h->height, 0.2f);
             x1e_isp_process(&isp, raw, h->stride, h->width, h->height, (h->width - OW) / 2, (h->height - OH) / 2, OW, OH, rgb,
                             OW * 3, X1E_ISP_RGB, mirror);
             ispMs += (now_s() - a) * 1e3;
@@ -120,7 +120,7 @@ int main(int argc, char **argv)
         const uint8_t *raw = buf + h->header_bytes;
         float mean[3];
         x1e_isp_means(raw, h->stride, h->width, h->height, h->black_level, mean);
-        if (!bars) x1e_isp_gray_world(&isp, mean, 1.0f);
+        if (!bars) x1e_isp_white_balance(&isp, raw, h->stride, h->width, h->height, 1.0f);
         x1e_isp_process(&isp, raw, h->stride, h->width, h->height, (h->width - OW) / 2, (h->height - OH) / 2, OW, OH, rgb,
                         OW * 3, X1E_ISP_RGB, mirror);
         FILE *f = fopen(ppm, "wb");
