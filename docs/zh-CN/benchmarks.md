@@ -174,6 +174,7 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 - `tools/frame-pacing/`：在浏览器里测量帧间隔（`frame-pacing.html`）并生成报告（`report.py`）。
 - `tools/perf-suite/ui_smoothness_6layer.py`：从输入到合成到显示，逐层统计 p50 / p95 / p99。
 - 主要看**平均 FPS、1% low、超过 16 ms 的帧占比**。90 Hz 下每帧预算是 11.11 ms。
+- 内核侧看 IORegistry 的 `X1EPresentLatch`：`slow` 是等 GPU 超过 60 ms 才上屏的帧数，`slowmax` 是其中最长的一次（微秒），`gaveup` 是等满 1 秒仍没画完、放弃翻页的帧数。`gpuskip` 和 `gaveup` 在正常使用中应保持 0。它们增加时，屏幕可能闪出没画完的画面。登录前后有几十帧 `slow` 属正常，之后不应持续增加。
 
 ### 正确性
 

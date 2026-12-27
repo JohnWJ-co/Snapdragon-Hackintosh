@@ -174,6 +174,7 @@ The `sysinfo.txt`, `microbench-*.txt` and drag JSON files in the output folder a
 - `tools/frame-pacing/`: measures frame intervals in a browser (`frame-pacing.html`) and builds a report (`report.py`).
 - `tools/perf-suite/ui_smoothness_6layer.py`: p50 / p95 / p99 for each layer, from input through compositing to display.
 - The key numbers are **average FPS, 1% low, and the share of frames over 16 ms**. At 90 Hz each frame has an 11.11 ms budget.
+- On the kernel side, read `X1EPresentLatch` in IORegistry. `slow` counts frames that waited more than 60 ms for the GPU before they were shown, `slowmax` is the longest of them in microseconds, and `gaveup` counts frames that were still not drawn after 1 s and were completed without a flip. `gpuskip` and `gaveup` should stay at 0 in normal use; when they grow, the screen can flash a half-drawn frame. A few dozen `slow` frames around login are normal, but the number should not keep growing afterwards.
 
 ### Correctness
 
