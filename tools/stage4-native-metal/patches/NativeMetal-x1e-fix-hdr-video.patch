@@ -1,0 +1,67 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -868,6 +868,14 @@
+     out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
+ }
+ 
++// MTLPixelFormatRGB8_420_2P (540) and RGB10_420_2P (543), private formats: both planes of a 4:2:0 surface as one texture,
++// with no YCbCr conversion. HDRProcessing reads HDR video through them. Measured on an M4 Pro (2026-12-27): every read
++// returns (Cr, Y, Cb, 1), chroma interpolated linearly from the block centre.
++static inline bool nm_v2_is_raw_two_plane(uint64_t mtlFmt, uint16_t nmFmt) {
++    return (mtlFmt == 540u && (nmFmt == NM_FMT_YCBCR_420V || nmFmt == NM_FMT_YCBCR_420F)) ||
++           (mtlFmt == 543u && nmFmt == NM_FMT_YCBCR_P010);
++}
++
+ static inline NSUInteger nm_v2_total_slices_for_desc(MTLTextureDescriptor *desc) {
+     if (!desc) return 1;
+     const NSUInteger arr = desc.arrayLength ? desc.arrayLength : 1;
+@@ -13538,6 +13546,14 @@
+                                        swizzle:swiz];
+ }
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
++    uint8_t rawSwiz[4];
++    const uint8_t *swiz = _swizzle;
++    if (nm_v2_is_raw_two_plane((uint64_t)_desc.pixelFormat, _nmPixelFormat)) {
++        // The sampler returns (Y, Cb, Cr); these formats are read as (Cr, Y, Cb).
++        const uint8_t order[4] = {NM_A740_SWIZ_BLUE, NM_A740_SWIZ_RED, NM_A740_SWIZ_GREEN, NM_A740_SWIZ_ALPHA};
++        for (int c = 0; c < 4; ++c) rawSwiz[c] = nm_v2_compose_tex_swizzle(_swizzle[c], order);
++        swiz = rawSwiz;
++    }
+     if (!outDwords || !_desc || _res.gpu_va == 0) return NO;
+     if (_cachedA740DescState.load(std::memory_order_acquire) == 2u && _cachedA740DescGpuVa == _res.gpu_va) {
+         memcpy(outDwords, _cachedA740Descriptor, sizeof(_cachedA740Descriptor));
+@@ -13572,7 +13588,7 @@
+     // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
+     // must never write the shared cache while another thread copies it.
+     uint32_t localDesc[16];
+-    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {
++    if (nm_a740_pack_texture_descriptor_ex(&p, swiz, _minLodClamp, localDesc) != NM_EMIT_OK) {
+         return NO;
+     }
+     uint8_t expected = 0u;
+@@ -16183,6 +16199,7 @@
+             }
+             noteReflectedSlot(is.desc_slot);
+             NmA740SamplerDescParams sp{};
++            sp.chroma_linear = 1; // two-plane formats only: chroma is interpolated whatever the filter
+             sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+             sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+             sp.mip_filter = is.mip_filter;
+@@ -32465,7 +32482,8 @@
+     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
+     const BOOL bindBiPlanarYCbCr =
+         (ycbcrFmt != NM_FMT_NONE) &&
+-        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
++        (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u) ||
++         nm_v2_is_raw_two_plane(rawMtlFmt, ycbcrFmt));
+ 
+     // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
+     // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
+@@ -36653,6 +36671,7 @@
+     NMV2SamplerState *s = [[NMV2SamplerState alloc] init];
+     s->_device = (id<MTLDevice>)self;
+     NmA740SamplerDescParams sp{};
++    sp.chroma_linear = 1; // two-plane formats only: chroma is interpolated whatever the filter
+     sp.max_anisotropy = 1u;
+     sp.lod_min_clamp = 0.0f;
+     sp.lod_max_clamp = 1000.0f;
