@@ -2413,6 +2413,7 @@ void x1eGpuGetRawStats(X1ERawStats *out)
     out->diag.extensions = load(&gRawDiag.extensions);
     out->diag.extendedSuccess = load(&gRawDiag.extendedSuccess);
     out->diag.waitPeakUs = load(&gRawDiag.waitPeakUs);
+    out->diag.proceeded = load(&gRawDiag.proceeded);
 }
 
 static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t knownRing, uint64_t rawLimit);
@@ -2429,6 +2430,12 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     uint64_t previousRawTarget = 0;
     uint64_t fallbackEndUs = 0, fallbackLimit = 0;
     bool chased = false;
+    bool stopWaiting = false; // Dependency wait given up: submit as if untracked.
+    auto giveUp = [&](uint64_t &reason) {
+        rawCount(reason);
+        rawCount(gRawDiag.proceeded);
+        stopWaiting = true;
+    };
     if (!gCp.ready || !iovas || !dwords || !count || !outFence)
         return kIOReturnBadArgument;
 
@@ -2484,16 +2491,13 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
             const uint32_t other = r ^ 1u;
             batch->ledger->retire(0, gCp.memptrs[0].cpu[1], reap);
             batch->ledger->retire(1, gCp.memptrs[1].cpu[1], reap);
+            if (stopWaiting) break;
             uint64_t target = 0;
-            if (!batch->ledger->room(r,*batch)) {
-                IOLockUnlock(gCp.lock);
-                return rawReject(gRawDiag.ledgerFull,kIOReturnNoResources);
-            }
             bool conservative = false;
             if (!batch->ledger->dependency(r,*batch,target,&conservative) ||
                 (conservative && (!target || target > gCp.seqno))) {
-                IOLockUnlock(gCp.lock);
-                return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
+                giveUp(gRawDiag.compareLimit);
+                break;
             }
             if (!target) break;
             // Sample scheduler state while locked. Progress is observed on
@@ -2524,10 +2528,19 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
             }
             const uint64_t endUs = conservative && fallbackEndUs < rawDeadlineUs ?
                                    fallbackEndUs : rawDeadlineUs;
-            if (start >= endUs)
-                return rawReject(gRawDiag.chaseBudget,kIOReturnTimeout);
-            if (spin >= 2000u)
-                return rawReject(gRawDiag.spinLimit,kIOReturnTimeout);
+            if (start >= endUs || spin >= 2000u) {
+                giveUp(start >= endUs ? gRawDiag.chaseBudget : gRawDiag.spinLimit);
+                IOLockLock(gCp.lock);
+                if (!gCp.ready || __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != epoch ||
+                    usePreempt != (gCp.preemptReady && !gCp.preempt.dead)) {
+                    IOLockUnlock(gCp.lock);
+                    return rawReject(gRawDiag.stateChanged,kIOReturnNotReady);
+                }
+                continue;
+            }
             uint64_t windowStart = start;
             for (unsigned attempt = 0; ; ++attempt) {
                 const uint64_t end = endUs + windowUs * attempt;
@@ -2569,8 +2582,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                     uint64_t latest = 0;
                     bool uncertain = false;
                     if (!batch->ledger->dependency(r,*batch,latest,&uncertain)) {
-                        IOLockUnlock(gCp.lock);
-                        return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
+                        giveUp(gRawDiag.compareLimit);
+                        break;
                     }
                     if (!uncertain && latest == target) {
                         windowStart = nowUs();
@@ -2583,14 +2596,14 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                         }
                     }
                 }
-                IOLockUnlock(gCp.lock);
                 if (chased) rawCount(gRawDiag.timeoutChased);
                 if (wasLoaded) rawCount(gRawDiag.timeoutLoaded);
                 if (wasArmed) rawCount(gRawDiag.timeoutArmed);
                 if (progress) rawCount(gRawDiag.timeoutProgress);
-                return rawReject(gRawDiag.waitTimeout,kIOReturnTimeout);
+                giveUp(gRawDiag.waitTimeout);
+                break; // Lock held, state checked above.
             }
-            // A writer could have submitted while unlocked. Recheck room,
+            // A writer could have submitted while unlocked. Recheck ring space,
             // ring selection and the live dependency set before emitting PM4.
             continue;
         }
@@ -2720,7 +2733,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
             IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
         }
     }
-    if (batch) batch->ledger->record(r,*batch,fence);
+    if (batch && !batch->ledger->record(r,*batch,fence))
+        rawCount(gRawDiag.ledgerFull);
     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
     if (usePreempt) {
