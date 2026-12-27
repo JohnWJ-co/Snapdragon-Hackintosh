@@ -1,5 +1,6 @@
 // Host test: c++ -std=c++14 -fsanitize=address,undefined test_usb_sleep.cpp -o /tmp/test_usb_sleep
 #include "X1EUsbClocks.hpp"
+#include "X1EUsbPhy.hpp"
 #include "X1EUsbSleep.hpp"
 
 #include <atomic>
@@ -248,8 +249,190 @@ static void testStopAndStart()
     CHECK(sv.timeouts == 0);
 }
 
+// A domain that may only move while the clocks behind it stand still, like the hardware wants it.
+static void testDomains()
+{
+    static const std::map<uint32_t, char> owner = {
+        {0x29004, 'n'}, {0x17004, 'n'}, {0x1900c, 'n'}, {0x5400c, 'n'}, {0x50024, '0'}, {0x2a024, '1'}, {0xa3024, '2'}};
+    for (const Domain &d : kDomains) CHECK(d.off != 0x39004u && d.off != 0xa1004u && d.off != 0xa2004u);   // the controllers in use
+    CHECK(kDomainCount == owner.size());
+    std::set<uint32_t> offs;
+    for (const Domain &d : kDomains) CHECK(owner.count(d.off) && offs.insert(d.off).second && d.off + 8u <= x1e_board_pwr::kGccPhysSize);
+    const uint32_t every = (1u << kDomainCount) - 1u;
+    auto cut = [&](const PortUse (&use)[3], const ClockSave &sv, uint32_t want) {
+        std::string out;
+        const uint32_t m = domainsToCut(want, use, sv);
+        CHECK(!(m & ~want));
+        for (char o : {'n', '0', '1', '2'}) {
+            unsigned have = 0, all = 0;
+            for (unsigned i = 0; i < kDomainCount; ++i)
+                if (owner.at(kDomains[i].off) == o) { all += (want >> i) & 1u; have += (m >> i) & 1u; }
+            CHECK(have == 0 || have == all);
+            if (have) out += o;
+        }
+        return out;
+    };
+    auto after = [](uint32_t mode, const PortUse (&use)[3], bool display = false) {
+        ClockSave sv = {};
+        sv.running = ~0u;
+        sv.stopped = clocksToStop(mode, use, display);
+        return sv;
+    };
+    const auto F = PortUse::Foreign, A = PortUse::Attached, I = PortUse::Idle;
+    const PortUse empty[3] = {I, I, I}, usual[3] = {A, I, A}, usb4[3] = {I, F, I};
+    CHECK(cut(empty, after(5, empty), every) == "n012" && cut(usual, after(5, usual), every) == "n1");
+    CHECK(cut(usual, after(6, usual), every) == "n1");                      // clocks off, but a device is waiting there
+    CHECK(cut(usb4, after(5, usb4), every) == "n02" && cut(empty, after(5, empty), 0).empty());
+    CHECK(cut(empty, after(2, empty), every).empty() && cut(empty, after(6, empty, true), every).empty());
+    for (unsigned c = 0; c < kClockCount; ++c) {                            // one clock that did not stop keeps the domains of its owner
+        const char o = kNames.at(kClocks[c].off)[0];
+        std::string want = "n012";
+        if (o != 's') want.erase(want.find(o == 'm' || o == 'u' ? 'n' : o), 1);
+        ClockSave late = after(5, empty), left = late;
+        late.timeouts = 1u << c;
+        left.stopped &= ~(1u << c);
+        CHECK(cut(empty, late, every) == want && cut(empty, left, every) == want);
+        left.running &= ~(1u << c);                                         // it was off all along
+        CHECK(cut(empty, left, every) == "n012");
+    }
+
+    struct Gdsc {
+        std::map<uint32_t, uint32_t> regs;
+        std::vector<std::pair<uint32_t, uint32_t>> log;
+        uint32_t stuck = 0;
+        static uint32_t rd(void *c, uint32_t off) { return static_cast<Gdsc *>(c)->regs.at(off); }
+        static void wr(void *c, uint32_t off, uint32_t v)
+        {
+            auto &g = *static_cast<Gdsc *>(c);
+            const bool was = g.regs.at(off) & 1u;
+            g.regs[off] = v;
+            g.log.push_back({off, v});
+            if (off != g.stuck && was != bool(v & 1u)) g.regs[off + 4u] = (v & 1u) ? 1u << 15 : 1u << 16;
+        }
+        static void us(void *, uint32_t) {}
+        x1e_board_pwr::MmioBus bus() { return {this, rd, wr, us}; }
+    } g;
+    const uint32_t on = 0x8022f004u, retain = 1u << 11;
+    for (const Domain &d : kDomains) { g.regs[d.off] = on; g.regs[d.off + 4u] = 1u << 16; }
+    g.regs[0x17004] = on | 1u;            // off already, not ours to turn on
+    g.regs[0x17008] = 1u << 15;
+    g.regs[0x5400c] = on | 2u;            // under hardware control
+    const auto before = g.regs;
+    DomainSave sv;
+    cutDomains(g.bus(), every, sv);
+    CHECK(__builtin_popcount(sv.off) == 5 && sv.timeouts == 0 && g.log.size() == 10);
+    std::map<uint32_t, size_t> at;
+    for (size_t i = 0; i < g.log.size(); i += 2) {
+        CHECK(g.log[i].second == (on | retain) && g.log[i + 1] == std::make_pair(g.log[i].first, on | retain | 1u));
+        at[g.log[i].first] = i;
+    }
+    CHECK(!at.count(0x17004) && !at.count(0x5400c));
+    const auto down = g.log;
+    g.log.clear();
+    restoreDomains(g.bus(), sv);
+    CHECK(sv.timeouts == 0 && g.log.size() == 10 && g.regs == before);
+    for (size_t i = 0; i < 10; i += 2) {
+        CHECK(g.log[i] == std::make_pair(down[8 - i].first, on | retain) && g.log[i + 1] == std::make_pair(down[8 - i].first, on));
+    }
+    cutDomains(g.bus(), 1u << 5, sv);
+    CHECK(sv.off == 1u << 5 && (g.regs[0x2a024] & 1u) && g.regs[0x50024] == on);
+    g.stuck = 0x2a024;
+    restoreDomains(g.bus(), sv);
+    CHECK(sv.timeouts == 1u << 5 && g.regs[0x2a024] == (on | retain));      // retention stays until the power is back
+    g.stuck = 0x50024;
+    cutDomains(g.bus(), 1u << 4, sv);
+    CHECK(sv.off == 1u << 4 && sv.timeouts == 1u << 4);
+}
+
+// A PHY that loses everything with its power, and only runs once it was reset, set up as before and started.
+struct FakePhy {
+    std::map<uint32_t, uint32_t> phy, gcc;
+    std::vector<std::pair<uint32_t, uint32_t>> resets;
+    unsigned polls = 0, needed = 3;
+    bool wasReset = false;
+    uint32_t phyRd(uint32_t off)
+    {
+        using namespace x1e_usb4;
+        if (off == kQmpUsb3PcsOff + kPcsStatus1) {
+            ++polls;
+            const bool run = wasReset && !(phy[kQmpComOff + kComSwReset] & 1u) && !(phy[kQmpUsb3PcsOff + kPcsSwReset] & 1u) &&
+                             (phy[kQmpUsb3PcsOff + kPcsStartCtrl] & 3u) == 3u && (phy[kQmpUsb3PcsOff + kPcsPowerDownCtrl] & 1u);
+            return run && polls >= needed ? 0u : 0x40404040u;
+        }
+        return phy[off] * 0x01010101u;
+    }
+    void phyWr(uint32_t off, uint32_t v) { phy[off] = v & 0xffu; }
+    uint32_t gccRd(uint32_t off) { return gcc[off]; }
+    void gccWr(uint32_t off, uint32_t v)
+    {
+        resets.push_back({off, v});
+        if (off == 0x2a000u && (gcc[off] & 1u) && !(v & 1u)) wasReset = true;
+        gcc[off] = v;
+    }
+    void udelay(uint32_t) {}
+};
+
+static void testPhy()
+{
+    using namespace x1e_usb4;
+    static const uint64_t regs[3] = {0xfd5000, 0xfda000, 0xfdf000};
+    for (unsigned p = 0; p < 3; ++p) {
+        const Domain &d = kDomains[kPhys[p].domain];
+        CHECK(kPhys[p].phys == regs[p] && unsigned(d.owner) == p && (d.off & 0xfffu) == 0x024u);
+        CHECK(kPhys[p].resetUsb3 == d.off - 0x24u && kPhys[p].resetDp == d.off - 0x14u);
+    }
+    FakePhy f;
+    for (const QmpRange &r : kQmpSharedRanges)
+        for (uint32_t i = 0; i < r.words; ++i) f.phy[r.base + i * 4u] = ((r.base + i * 4u) * 7u / 4u) & 0xffu;
+    f.phyWr(kComPhyModeCtrl, 3u);
+    f.phyWr(kComTypecCtrl, 3u);
+    f.phyWr(kComPowerDownCtrl, 1u);
+    f.phyWr(kComSwiCtrl, 0u);
+    f.phyWr(kComSwReset, 0u);
+    f.phyWr(kComResetOvrdCtrl, 0u);
+    f.phyWr(kQmpPcsAonOff + kPcsAonUsb4Clamp, 1u);
+    f.phyWr(kQmpUsb3PcsOff + kPcsSwReset, 0u);
+    f.phyWr(kQmpUsb3PcsOff + kPcsPowerDownCtrl, 1u);
+    f.phyWr(kQmpUsb3PcsOff + kPcsStartCtrl, 3u);
+    f.phy[kQmpUsb3PcsOff + kPcsStatus1] = 0u;
+    f.gcc[0x2a010] = 0x4u;   // an unrelated bit
+    const auto before = f.phy;
+
+    QmpSnapshot snap;
+    CHECK(savePhy(f, snap) && f.phy == before && f.resets.empty());
+    for (auto &r : f.phy) r.second = 0u;
+    PhyResult r = restorePhy(f, kPhys[1], snap);
+    CHECK(r.wrote > 500 && r.ready && f.polls == 3 && f.phy == before);
+    const std::vector<std::pair<uint32_t, uint32_t>> pulse = {{0x2a000, 1u}, {0x2a010, 5u}, {0x2a010, 4u}, {0x2a000, 0u}};
+    CHECK(f.resets == pulse);
+    r = restorePhy(f, kPhys[1], snap);                                      // the copy is used once
+    CHECK(r.wrote == -1 && !r.ready && f.resets == pulse);
+
+    CHECK(savePhy(f, snap));                                                // kept its registers: still reset and started
+    f.wasReset = false;
+    f.polls = 0;
+    r = restorePhy(f, kPhys[1], snap);
+    CHECK(r.wrote == 0 && r.ready && f.phy == before);
+    f.needed = 100000;
+    CHECK(savePhy(f, snap));
+    f.polls = 0;
+    r = restorePhy(f, kPhys[1], snap);
+    CHECK(!r.ready && f.polls == 1000);
+
+    CHECK(savePhy(f, snap));                                                // not used that night
+    f.phyWr(0x1010, 0x5au);
+    CHECK(savePhy(f, snap));
+    f.phyWr(0x1010, 0u);
+    restorePhy(f, kPhys[1], snap);
+    CHECK(f.phy.at(0x1010) == 0x5au);
+    f.phyWr(kComPhyModeCtrl, 4u);
+    CHECK(!savePhy(f, snap) && restorePhy(f, kPhys[1], snap).wrote == -1);  // USB4 owns it
+}
+
 int main()
 {
+    testDomains();
+    testPhy();
     testDoor();
     testPortUse();
     testWhichClocks();

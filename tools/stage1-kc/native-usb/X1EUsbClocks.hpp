@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// The USB clocks that stop during system sleep.
+// The USB clocks and power domains that go off during system sleep.
 //
-// Only the clocks: the power domains stay on. Linux marks all nine USB domains PWRSTS_RET_ON (gcc-x1e80100.c), so software never
-// collapses them there, and collapsing just the idle ones on a Yoga Slim 7x left all three controllers unable to reach memory until
-// the next boot (measured). Offsets are relative to GCC and come from gcc-x1e80100.c; the clock list of a controller and the order
+// Never the domains of the three Type-C controllers: cutting even one that is idle left all three unable to reach memory until the
+// next boot (measured on a Yoga Slim 7x). Linux marks every USB domain PWRSTS_RET_ON (gcc-x1e80100.c), so software never collapses
+// them there. The PHYs of empty ports and the controllers without a driver do go off; X1EUsbPhy.hpp sets the PHYs up again. Offsets are relative to GCC and come from gcc-x1e80100.c; the clock list of a controller and the order
 // "suspend the PHYs, wait, stop the clocks" from the usb nodes of x1e80100.dtsi and dwc3-qcom.c.
 #pragma once
 
@@ -35,7 +35,7 @@ enum SleepMode : uint32_t {
     kModeHalt = 2,
     kModeIdleClocks = 3,      // + every clock of the empty controllers and of those without a driver
     kModeAttachedClocks = 4,  // + controllers with a device: PHYs suspended, controller clocks off
-    kModeSharedClocks = 5,    // + the clocks of the USB interconnect
+    kModeSharedClocks = 5,    // + the clocks of the USB interconnect and the power domains in kDomains
     kModeAttachedPhy = 6,     // + the PHY clocks of controllers with a device: USB3 devices drop off and enumerate again on wake
     kModeMax = kModeAttachedPhy,
 };
@@ -162,6 +162,84 @@ static inline void startClocks(const x1e_board_pwr::MmioBus &gcc, ClockSave &sv)
             (void)gcc.rd32(gcc.ctx, kClocks[i].off);
         else if (!waitClock(gcc, kClocks[i].off, false))
             sv.timeouts |= 1u << i;
+    }
+}
+
+// The power domains behind those clocks, in the order they go off; they come back the other way round.
+struct Domain {
+    uint32_t off;   // GDSCR
+    ClockOwner owner;
+};
+
+static constexpr Domain kDomains[] = {
+    { 0x29004u, kClkNoDriver },   // usb20 prim
+    { 0x17004u, kClkNoDriver },   // usb30 mp
+    { 0x1900Cu, kClkNoDriver },   // usb3 mp ss0 phy
+    { 0x5400Cu, kClkNoDriver },   // usb3 mp ss1 phy
+    { 0x50024u, kClkPort0 },      // usb 0 phy
+    { 0x2A024u, kClkPort1 },      // usb 1 phy
+    { 0xA3024u, kClkPort2 },      // usb 2 phy
+};
+static constexpr unsigned kDomainCount = sizeof(kDomains) / sizeof(kDomains[0]);
+
+// Which of the wanted domains may go off after stopClocks() filled `clk`. Only those of empty controllers and of the ones without a
+// driver, and only when no clock of the owner runs any more: a controller cut off while its bus clock runs can leave a transfer
+// hanging in the interconnect it shares with the others.
+static inline uint32_t domainsToCut(uint32_t want, const PortUse (&use)[3], const ClockSave &clk)
+{
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < kDomainCount; ++i) {
+        const ClockOwner owner = kDomains[i].owner;
+        bool quiet = owner == kClkNoDriver || use[owner] == PortUse::Idle;
+        for (unsigned c = 0; c < kClockCount; ++c)
+            if (kClocks[c].owner == owner && ((clk.running & ~clk.stopped) | clk.timeouts) & (1u << c)) quiet = false;
+        if (quiet) mask |= want & (1u << i);
+    }
+    return mask;
+}
+
+struct DomainSave {
+    uint32_t off;        // cut by us
+    uint32_t timeouts;   // did not report the new state in time
+    uint32_t orig[kDomainCount];
+};
+
+static inline bool waitDomain(const x1e_board_pwr::MmioBus &gcc, uint32_t off, uint32_t done)
+{
+    for (unsigned t = 0; t < 200u; ++t) {
+        if (gcc.rd32(gcc.ctx, off + 4u) & done) return true;
+        gcc.delayUs(gcc.ctx, 50u);
+    }
+    return false;
+}
+
+static inline void cutDomains(const x1e_board_pwr::MmioBus &gcc, uint32_t mask, DomainSave &sv)
+{
+    using namespace x1e_board_pwr;
+    sv = {};
+    for (unsigned i = 0; i < kDomainCount; ++i) {
+        const uint32_t off = kDomains[i].off, v = sv.orig[i] = gcc.rd32(gcc.ctx, off);
+        if (!(mask & (1u << i)) || (v & (kGdscrSwCollapse | kGdscrHwControl))) continue;
+        gcc.wr32(gcc.ctx, off, v | kGdscrRetainFf);   // the registers have to survive
+        gcc.wr32(gcc.ctx, off, v | kGdscrRetainFf | kGdscrSwCollapse);
+        sv.off |= 1u << i;
+        if (!waitDomain(gcc, off, kCfgGdscrPwrDownDone)) sv.timeouts |= 1u << i;
+    }
+}
+
+// Has to come before startClocks().
+static inline void restoreDomains(const x1e_board_pwr::MmioBus &gcc, DomainSave &sv)
+{
+    using namespace x1e_board_pwr;
+    for (unsigned i = kDomainCount; i-- > 0;) {
+        if (!(sv.off & (1u << i))) continue;
+        const uint32_t off = kDomains[i].off;
+        gcc.wr32(gcc.ctx, off, (sv.orig[i] | kGdscrRetainFf) & ~kGdscrSwCollapse);
+        if (!waitDomain(gcc, off, kCfgGdscrPwrUpDone)) {
+            sv.timeouts |= 1u << i;
+            continue;
+        }
+        gcc.wr32(gcc.ctx, off, sv.orig[i]);   // only once the power is back: retention covers the way up as well
     }
 }
 
