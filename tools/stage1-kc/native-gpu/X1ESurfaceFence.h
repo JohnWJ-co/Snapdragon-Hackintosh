@@ -22,6 +22,19 @@ struct X1ESurfaceFenceReply {
     uint8_t  pad[2];
 };
 
+// Whether a submission's access list names every surface it writes. The plugin says so with HAS_MANIFEST and COMPLETE; when an
+// import could not be resolved or did not fit it clears COMPLETE and gives a reason. The surface left out can be the one about to
+// be shown, so such a submission has to count as a possible write to any surface.
+static constexpr uint32_t kManifestWhole = 3u;               // HAS_MANIFEST | COMPLETE
+static constexpr uint32_t kManifestUnresolved = 1u << 8;     // reason: an import the plugin could not resolve
+static constexpr uint32_t kManifestTooMany = 1u << 12;       // reason: more imports than the list holds
+static constexpr uint32_t kManifestReasons = 0xff00u;
+
+inline bool manifestListsAllWrites(uint32_t flags)
+{
+    return (flags & kManifestWhole) == kManifestWhole && !(flags & kManifestReasons);
+}
+
 template <typename Elapsed, typename Wait>
 bool waitForScanout(const X1ESurfaceFenceReply &reply, uint64_t submitted, uint64_t budgetNs,
                     Elapsed elapsed, Wait wait)

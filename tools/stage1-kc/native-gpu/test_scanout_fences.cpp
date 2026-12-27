@@ -48,6 +48,33 @@ static void checkTable()
     assert(table.overflowFence(0) && table.overflowFence(1));
 }
 
+// A submission whose list was cut short can be drawing the very surface that is about to be shown without naming it.
+static void checkIncompleteManifest()
+{
+    assert(manifestListsAllWrites(3u) && manifestListsAllWrites(3u | 4u));   // 4: CPU tags, says nothing about completeness
+    assert(!manifestListsAllWrites(0u) && !manifestListsAllWrites(1u) && !manifestListsAllWrites(2u));
+    assert(!manifestListsAllWrites(1u | kManifestTooMany) && !manifestListsAllWrites(1u | kManifestUnresolved));
+    for (uint32_t bit = 8; bit < 16; ++bit)
+        assert(!manifestListsAllWrites(3u | 1u << bit));
+
+    const uint64_t shown[3] = {0x100000, 0x200000, 0x300000};
+    const uint64_t icon = 0x900000;
+    SurfaceFenceTable table;
+    X1ESurfaceFenceReply reply{};
+    uint64_t fence = 0;
+    for (uint32_t frame = 0; frame < 3000; ++frame) {
+        const uint64_t target = shown[frame % 3u];
+        const bool cut = frame > 3u && (frame & 1u);
+        const uint32_t flags = cut ? 1u | kManifestTooMany : 3u;
+        table.recordSubmit(cut ? &icon : &target, 1, manifestListsAllWrites(flags), ++fence, 0);
+        table.query(target, &reply);
+        assert(reply.matched && reply.ringFence[0] == fence);   // the flip waits for this frame's own drawing
+        table.recordSubmit(&icon, 1, true, ++fence, 1);         // a complete list elsewhere does not hold the frame up
+        table.query(target, &reply);
+        assert(reply.ringFence[0] == fence - 1u && !reply.ringFence[1]);
+    }
+}
+
 static void checkDeadlines()
 {
     X1ESurfaceFenceReply reply{};
@@ -144,6 +171,7 @@ static void checkSwapWait()
 int main()
 {
     checkTable();
+    checkIncompleteManifest();
     checkDeadlines();
     checkSwapWait();
     FenceRingMap mapping;
