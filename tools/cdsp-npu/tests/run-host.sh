@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+cleanup() {
+    rm -f "$tmp/cdsp.o" "$tmp/rpc.o" "$tmp/host" "$tmp/compare"
+    rmdir "$tmp"
+}
+trap cleanup EXIT
 cdsp=../../stage1-kc/native-cdsp
 display=../../stage1-kc/native-display
 flags=(-g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -I"$cdsp" -I"$display")

@@ -2525,11 +2525,13 @@ static void x1e_nc2pc_pow2_worker(uint32_t tid, uint32_t nt, void *vctx) {
             for (uint32_t c = 0u; c < C; ++c) v[c] = t[c];
         }
         __fp16 *dst = p->out + ((size_t)s * P + p0) * C;
-        uint32_t rem = n * C;
-        for (uint32_t c = 0u; c < C && rem; ++c) {
-            if (rem >= 64u) { hvx_storeu_f16_unaligned(dst + (size_t)c * 64u, v[c]); rem -= 64u; }
-            else { x1e_vstoreu_bytes(dst + (size_t)c * 64u, v[c], 2u * rem); rem = 0u; }
-        }
+        /* Clang 21 can truncate the hardware loop to full vectors. Keep the tail outside it. */
+        const uint32_t full = (n * C) / 64u;
+        const uint32_t tail = (n * C) % 64u;
+        for (uint32_t c = 0u; c < full; ++c)
+            hvx_storeu_f16_unaligned(dst + (size_t)c * 64u, v[c]);
+        if (tail)
+            x1e_vstoreu_bytes(dst + (size_t)full * 64u, v[full], 2u * tail);
     }
 }
 
