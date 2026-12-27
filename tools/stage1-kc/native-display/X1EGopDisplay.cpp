@@ -60,6 +60,7 @@
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
 #include "X1EPowerContract.h"
+#include "X1ESleepTrace.h"
 #include "X1EBoardPower.h"
 #include "X1EEdpLink.h"
 #include "X1EIomfbSwapCompat.h"
@@ -1911,6 +1912,7 @@ static int x1eEdpSetPanelPower(bool on, uint32_t pwrModeOverride = 0xFFFFFFFFu)
                         __atomic_store_n(&gX1EEdpPwrIsOff, 1u, __ATOMIC_RELEASE);
                         __atomic_add_fetch(&gX1EEdpPwrOffOk, 1ULL, __ATOMIC_RELAXED);
                         IOLog("XnuDisplay: R3.3 OLED VREG_EDP_3P3 (gpio70) powered OFF\n");
+                        x1e_klog_sleep_entry(true);
                     } else {
                         __atomic_add_fetch(&gX1EEdpPwrFail, 1ULL, __ATOMIC_RELAXED);
                         IOLog("XnuDisplay: R3.3 OLED gpio70 OFF failed rc=%d\n", grc);
@@ -7173,6 +7175,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         const uint64_t tStart = x1eSleepCoordNowMs();
         uint64_t hidMs = 0, gpuMs = 0, cpuMs = 0;
         IOLog("[x1e-sleep] Driver PreSleep coordinator entering\n");
+        x1e_klog_sleep_entry(true);
         if (shared) {
             __atomic_store_n(&shared->systemSleeping, 1u, __ATOMIC_RELEASE);
             __atomic_fetch_or(&shared->sleepQuiesceMask, 1u << 0, __ATOMIC_RELEASE);
@@ -7181,18 +7184,24 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
                 hidFn();
                 hidMs = x1eSleepCoordNowMs() - t0;
             }
+            x1eSleepStep("hid done");
             if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE)) {
                 const uint64_t t0 = x1eSleepCoordNowMs();
                 gpuFn();
                 gpuMs = x1eSleepCoordNowMs() - t0;
             }
+            x1eSleepStep("gpu done");
             if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
                 wifiFn();
         }
         x1e_vpu33::prepareForSystemSleep();
+        x1eSleepStep("video done");
         x1e_audio::prepareForSystemSleep();
+        x1eSleepStep("audio done");
         x1eAdspPwrLmtsSetStandby(true);
+        x1eSleepStep("adsp standby sent");
         x1eAdspSmp2pSetAwake(false);
+        x1eSleepStep("adsp sleep state sent");
         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
         x1eInvalidateTypecSnapshotsForPower();
@@ -7207,6 +7216,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
             cpuMs = x1eSleepCoordNowMs() - t0;
         }
+        x1eSleepStep("cpu at the lowest speed");
         int memlatStopped = 0;
         if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
         if (gX1EMemlatState.running && x1eCpuFreqEnsureMappedLocked()) {
@@ -7224,9 +7234,11 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
             __atomic_load_n(&gX1EAossApplied, __ATOMIC_ACQUIRE) == 0u) {
             (void)x1eAossSetCxsdOnly(true);
         }
+        x1eSleepStep("memory governor stopped=%d", memlatStopped);
         x1eEcReportSleep(true);
         IOLog("[x1e-sleep] Driver PreSleep coordinator done (total=%llu ms hid=%llu gpu=%llu cpu=%llu memlat_stop=%d)\n",
               x1eSleepCoordNowMs() - tStart, hidMs, gpuMs, cpuMs, memlatStopped);
+        x1e_klog_flush_now();
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;
@@ -7289,6 +7301,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
         }
         IOLog("[x1e-sleep] Driver PostWake coordinator done (total=%llu ms cpu=%llu gpu=%llu hid=%llu)\n",
               x1eSleepCoordNowMs() - tStart, cpuMs, gpuMs, hidMs);
+        x1e_klog_sleep_entry(false);
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;

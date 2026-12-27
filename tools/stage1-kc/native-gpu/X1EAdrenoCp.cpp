@@ -18,6 +18,7 @@
 #include "X1EGpuTlbBatch.h"
 #include "X1EPlatformShared.h"
 #include "../native-display/X1EPowerContract.h"
+#include "../native-display/X1ESleepTrace.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -3319,6 +3320,7 @@ void x1eGpuPrepareForSystemSleep()
     IOLockLock(gCp.lock);
     bool ok = enterSlumberLocked(true);
     bool clkGated = false;
+    x1eSleepStep("gpu: slumber=%d", ok ? 1 : 0);
     if (ok) {
         clkGated = x1eGmuSystemSleepGateClocks(true);
     }

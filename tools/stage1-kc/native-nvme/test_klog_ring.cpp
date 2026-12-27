@@ -74,6 +74,8 @@ int main()
     CHECK(decode(raw.data(), 8192, &h) && !worthKeeping(h) && h.pos == 10 && h.wallSecs == 0);
     encode(raw.data(), {5, 10, 8192 - 64, kSleeping, 3, 0x1122334455ull});
     CHECK(decode(raw.data(), 8192, &h) && worthKeeping(h) && h.sleeps == 3 && h.wallSecs == 0x1122334455ull);
+    encode(raw.data(), {5, 10, 8192 - 64, kEntering, 3, 1});
+    CHECK(decode(raw.data(), 8192, &h) && worthKeeping(h));
     // A torn or foreign header must not make the reader run past the buffer.
     put32(raw.data() + 16, 8192);
     CHECK(!decode(raw.data(), 8192, &h));

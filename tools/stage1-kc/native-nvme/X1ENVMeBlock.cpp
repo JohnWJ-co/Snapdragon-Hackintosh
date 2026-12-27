@@ -41,6 +41,7 @@ extern volatile uint32_t x1e_klog_cap;
 extern volatile uint32_t x1e_klog_pos;
 extern void (* volatile x1e_klog_flush_fn)(void);
 extern "C" void x1e_klog_flush_now(void);
+extern "C" void x1e_klog_sleep_entry(bool entering);
 }
 
 namespace {
@@ -242,6 +243,7 @@ private:
     bool write_klog_blocks_locked(uint32_t first, uint32_t count, bool fua);
     void keep_previous_klog();
     void set_klog_state(uint32_t state);
+    void note_sleep_entry(bool entering);
     IOWorkLoop *log_wl_ = nullptr;
     IOTimerEventSource *log_timer_ = nullptr;
     uint8_t *klog_page_ = nullptr;
@@ -252,7 +254,7 @@ private:
     volatile uint32_t klog_state_ = x1eklog::kRunning;
     uint32_t klog_last_state_ = x1eklog::kRunning;
     uint32_t klog_sleeps_ = 0;
-    uint64_t klog_resumed_ms_ = 0;
+    uint64_t klog_since_ms_ = 0;       // when kEntering or kResumed began
     uint8_t *klog_prev_ = nullptr;     // the ring as the previous boot left it, header included
     uint8_t npss_ = 0;
     uint8_t sleep_ps_ = 0;
@@ -270,6 +272,7 @@ private:
     int set_power_state_locked(uint8_t ps);
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
+    friend void x1e_klog_sleep_entry(bool);
     friend int x1eKlogSavedSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     friend int x1eNvmeSleepStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
@@ -462,6 +465,7 @@ constexpr uint32_t kLogRingBodyCap = kLogRingTotalBytes - kLogRingHdrBytes;
 constexpr uint32_t kLogRingBlocks = kLogRingTotalBytes / 512;
 constexpr uint64_t kLogKeepFirstLba = kLogRingFirstLba + kLogRingBlocks; // the other half of that 1 MiB: the last ring that ended around a sleep
 constexpr uint64_t kLogResumeFastMs = 20000;  // after a wake: write every 250 ms
+constexpr uint64_t kLogEntryMs = 60000;       // after the display went dark: write every 250 ms, then assume that no sleep follows
 constexpr uint64_t kLogResumeMs = 120000;     // after a wake: a power loss still counts as one around a sleep
 } // namespace
 
@@ -510,9 +514,9 @@ X1ENVMeBlock::keep_previous_klog()
         return;
     }
     klog_prev_ = old;
-    static const char *const names[] = {"running", "asleep", "just woken"};
+    static const char *const names[] = {"running", "asleep", "just woken", "going to sleep"};
     IOLog("[x1e-klog] previous boot: last write while %s, seq=%u bytes=%u sleeps=%u time=%llu kept=%d\n",
-          h.state < 3u ? names[h.state] : "?", h.seq, h.pos, h.sleeps, static_cast<unsigned long long>(h.wallSecs), kept ? 1 : 0);
+          h.state < 4u ? names[h.state] : "?", h.seq, h.pos, h.sleeps, static_cast<unsigned long long>(h.wallSecs), kept ? 1 : 0);
 }
 
 // debug.x1e_klog_prev: the previous boot's log. debug.x1e_klog_kept: the last one that ended around a sleep. Plain text, for administrators
@@ -704,10 +708,16 @@ X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
     }
     uint32_t next = 3000;
     if (self->klog_state_ == x1eklog::kResumed) {
-        const uint64_t since = nvmeNowMs() - self->klog_resumed_ms_;
+        const uint64_t since = nvmeNowMs() - self->klog_since_ms_;
         if (since < kLogResumeFastMs) {
             next = 250;
         } else if (since >= kLogResumeMs) {
+            self->set_klog_state(x1eklog::kRunning);
+        }
+    } else if (self->klog_state_ == x1eklog::kEntering) {
+        if (nvmeNowMs() - self->klog_since_ms_ < kLogEntryMs) {
+            next = 250;
+        } else {
             self->set_klog_state(x1eklog::kRunning);
         }
     }
@@ -721,6 +731,33 @@ x1e_klog_flush_now(void)
 {
     if (X1ENVMeBlock::s_instance_) {
         X1ENVMeBlock::s_instance_->flush_klog(false);
+    }
+}
+
+void
+X1ENVMeBlock::note_sleep_entry(bool entering)
+{
+    if (!klog_ready_ || __atomic_load_n(&suspended_, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (entering) {
+        klog_since_ms_ = nvmeNowMs();
+        set_klog_state(x1eklog::kEntering);
+        flush_klog(false);
+        if (log_timer_) {
+            log_timer_->setTimeoutMS(250);
+        }
+    } else if (klog_state_ == x1eklog::kEntering) {
+        set_klog_state(x1eklog::kRunning); // the sleep was called off
+    }
+}
+
+// Called by the display driver when the screen goes dark and around its sleep steps.
+extern "C" void
+x1e_klog_sleep_entry(bool entering)
+{
+    if (X1ENVMeBlock::s_instance_) {
+        X1ENVMeBlock::s_instance_->note_sleep_entry(entering);
     }
 }
 
@@ -1405,7 +1442,7 @@ X1ENVMeBlock::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevi
     IOLog("[x1e-nvme] setPowerState(kOn): done in %llu ms (wake_st=%d cur_ps=%u)\n",
           static_cast<unsigned long long>(__atomic_load_n(&last_wake_ms_, __ATOMIC_RELAXED)),
           wakeSt, cur_ps_);
-    klog_resumed_ms_ = nvmeNowMs();
+    klog_since_ms_ = nvmeNowMs();
     set_klog_state(x1eklog::kResumed);
     if (wakeSt == 0) {
         flush_klog(false); // the rest of the wake may not get far enough for the timer

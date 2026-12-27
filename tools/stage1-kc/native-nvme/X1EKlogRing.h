@@ -14,6 +14,7 @@ enum State : uint32_t {
     kRunning = 0, // also what older kernels leave here
     kSleeping = 1,
     kResumed = 2,
+    kEntering = 3, // the display went dark and the drivers may be going to sleep
 };
 
 struct Header {
@@ -61,7 +62,7 @@ static inline bool decode(const uint8_t *raw, uint32_t total, Header *h)
     return h->cap != 0u && h->cap <= total - kHdrBytes;
 }
 
-static inline bool worthKeeping(const Header &h) { return h.state == kSleeping || h.state == kResumed; }
+static inline bool worthKeeping(const Header &h) { return h.state != kRunning; }
 
 struct Span {
     uint32_t first;

@@ -30,6 +30,7 @@
 #include "X1ESpeakerRecovery.h"
 #include "X1EWsaSupply.h"
 #include "../native-display/X1EPlatformShared.h"
+#include "../native-display/X1ESleepTrace.h"
 
 extern "C" {
 #include "X1EGpr.h"
@@ -2188,13 +2189,17 @@ static inline void prepareForSystemSleep()
             break;
         IOSleep(5);
     }
+    x1eSleepStep("audio: worker parked=%u after %llu ms, clocks=%#x", __atomic_load_n(&gEng.workerParked, __ATOMIC_ACQUIRE),
+                 static_cast<unsigned long long>(nowMs() - t0), gEng.prmMask);
     /* 先停止 SoundWire 总线主控时钟，避免外部 LDO 断电后总线持续轮询报错 */
     if (gEng.swr0.mmio.va) wr32(gEng.swr0.mmio.va, 0x5060u, 0u);
     if (gEng.swr2.mmio.va) wr32(gEng.swr2.mmio.va, 0x5060u, 0u);
+    x1eSleepStep("audio: soundwire stopped");
     if (gEng.railMask != 0u) {
         gEng.ampsReady = false; // set again once the chips are initialised after wake
         setWsaRailsPower(false);
     }
+    x1eSleepStep("audio: amplifiers off");
     uint32_t relMask = 0u;
     if (mode >= 2u && gEng.prmMask != 0u && x1eAudioGlinkIsUp()) {
         /* 关闭 WSA Macro 内部 SWR/MCLK 门控后再释放 ADSP PRM 全部 13 路投票 */
@@ -2206,6 +2211,7 @@ static inline void prepareForSystemSleep()
             wr32(gEng.wsa2Map.va, 0x008u, rd32(gEng.wsa2Map.va, 0x008u) & ~1u);
             wr32(gEng.wsa2Map.va, 0x000u, rd32(gEng.wsa2Map.va, 0x000u) & ~1u);
         }
+        x1eSleepStep("audio: macros gated");
         relMask = releasePrm();
         if (relMask != 0u) {
             __atomic_store_n(&gEng.prmReleased, 1u, __ATOMIC_RELEASE);

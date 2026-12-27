@@ -7,6 +7,7 @@
 // ARM SMMUv2 native-4K context encoding inspired by MIT ArmSmmu4K and BSD-2-Clause-Patent UniXNU.
 
 #include "X1EAdrenoGmu.h"
+#include "../native-display/X1ESleepTrace.h"
 #include "X1EAdrenoCp.h"
 #include "X1EAdrenoService.h"
 #include "X1EGpuDcvsPolicy.h"
@@ -1807,6 +1808,7 @@ bool x1eGmuSystemSleepGateClocks(bool sleep)
                 IOLog("[x1e-gpu] RSCC PDC sleep timeout (status0=%#x)\n", st0);
             }
         }
+        x1eSleepStep("gpu: power votes withdrawn");
         (void)gGmu.gccGpu.open(kGccGpuPhys, kGccGpuBytes);
         auto clrBit0 = [](volatile uint32_t *base, uint32_t off) {
             if (!base) return;
