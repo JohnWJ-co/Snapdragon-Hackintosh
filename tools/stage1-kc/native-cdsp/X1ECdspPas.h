@@ -156,6 +156,12 @@ struct ScmRet {
     uint32_t resumes;
 };
 
+// On the heap: the kernel collection has little room for a native kext's __DATA.
+struct GlinkMemory {
+    QcomGlink glink;
+    uint8_t rxStorage[1024 * 16] __attribute__((aligned(8))); // intent size * intents
+};
+
 struct PasState {
     volatile int32_t running = 0;
     volatile int32_t stage = StIdle;
@@ -182,9 +188,8 @@ struct PasState {
     int64_t  pasSupX0[2] = {}; // {18, 37}
     uint64_t pasSupX1[2] = {};
 
-    QcomGlink glink{};
+    GlinkMemory *link = nullptr; // taken once at bring-up and kept; set before glinkChanUp
     QcomGlinkChannel *frpcChan = nullptr;
-    uint8_t rxStorage[16384] __attribute__((aligned(8)));
     volatile bool glinkChanUp = false;
     volatile uint32_t nspBoostRefs = 0;
 };
@@ -871,9 +876,14 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     volatile uint32_t *desc = reinterpret_cast<volatile uint32_t *>(gDesc);
     QcomGlinkFifo txFifo = { &desc[1], &desc[0], gTx, txSz };
     QcomGlinkFifo rxFifo = { &desc[3], &desc[2], gRx, gRx ? rxSz : 0u };
-    qcom_glink_init(&gPas.glink, txFifo, rxFifo, kickCdspGlink, nullptr);
-    gPas.frpcChan = qcom_glink_channel(&gPas.glink, "fastrpcglink-apps-dsp", 1024u, 16u,
-                                       gPas.rxStorage, glinkClient, clientCtx, 1);
+    if (!gPas.link) gPas.link = static_cast<GlinkMemory *>(IOMallocZero(sizeof(GlinkMemory)));
+    if (!gPas.link) {
+        setFail(StGlinkUp, -12, "GLINK_NO_MEM", "link state");
+        return ENOMEM;
+    }
+    qcom_glink_init(&gPas.link->glink, txFifo, rxFifo, kickCdspGlink, nullptr);
+    gPas.frpcChan = qcom_glink_channel(&gPas.link->glink, "fastrpcglink-apps-dsp", 1024u, 16u,
+                                       gPas.link->rxStorage, glinkClient, clientCtx, 1);
     if (!gPas.frpcChan) {
         setFail(StGlinkUp, -12, "GLINK_CHAN_FAIL", "fastrpcglink-apps-dsp");
         return ENOMEM;
@@ -882,9 +892,9 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     for (unsigned t = 0; t < 300u; ++t) {
         if (!gRx) {
             gRx = findSmemItem(&smem, &part, kItemGlinkRx, &rxSz);
-            if (gRx) qcom_glink_set_rx(&gPas.glink, gRx, rxSz);
+            if (gRx) qcom_glink_set_rx(&gPas.link->glink, gRx, rxSz);
         }
-        while (qcom_glink_poll(&gPas.glink) > 0) {}
+        while (qcom_glink_poll(&gPas.link->glink) > 0) {}
         if (gPas.glinkChanUp) break;
         IOSleep(10);
     }

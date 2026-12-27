@@ -56,3 +56,6 @@ com.apple.driver.AppleHIDMouse
 com.apple.driver.AppleUSBHIDMouse
 com.apple.driver.AppleHIDKeyboard
 com.apple.driver.FairPlayIOKit
+# SMB and NFS shares (Finder to a NAS or another computer); their dependencies come in through the closure
+com.apple.filesystems.smbfs
+com.apple.filesystems.nfs
