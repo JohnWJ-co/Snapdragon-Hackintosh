@@ -74,6 +74,8 @@ struct EspressoCpuApi {
     int (*bind_buffer)(EspressoNetHandle, const char *, EspressoBuffer *, int, int, int) = nullptr;
     void *shared_cpu_ctx = nullptr;
     std::mutex ctx_mu;
+    // Includes plans still owned by handles after a cache invalidation.
+    size_t live_plans = 0;
     bool loaded = false;
 
     static BOOL swizzled_hasANE(id, SEL) { return NO; }
@@ -136,7 +138,7 @@ struct EspressoCpuApi {
 
     bool reclaim_idle_context() {
         std::lock_guard<std::mutex> lk(ctx_mu);
-        if (shared_cpu_ctx && context_destroy) {
+        if (!live_plans && shared_cpu_ctx && context_destroy) {
             context_destroy(shared_cpu_ctx);
             shared_cpu_ctx = nullptr;
             return true;
@@ -197,12 +199,14 @@ struct EspressoCpuPlan {
             if (sp && sp->plan) {
                 if (sp->plan == plan) plan_in_cache = true;
                 api.plan_destroy(sp->plan);
+                --api.live_plans;
                 sp->plan = nullptr;
             }
         }
         shape_cache.clear();
         if (plan && !plan_in_cache) {
             api.plan_destroy(plan);
+            --api.live_plans;
         }
         plan = nullptr;
     }
@@ -369,6 +373,7 @@ struct EspressoCpuPlan {
             if (shape_cache[0] && shape_cache[0]->plan) {
                 if (plan == shape_cache[0]->plan) plan = nullptr;
                 api.plan_destroy(shape_cache[0]->plan);
+                --api.live_plans;
             }
             shape_cache.erase(shape_cache.begin());
         }
@@ -391,6 +396,7 @@ struct EspressoCpuPlan {
         plan = sp->plan;
         net = sp->net;
         shape_cache.push_back(std::move(sp));
+        ++api.live_plans;
         ready = true;
         return true;
     }
@@ -550,7 +556,7 @@ static inline NSString *maybe_materialize_espresso_subnetwork(NSString *origNetP
     for (bool f : needed) {
         if (f) ++keptCount;
     }
-    if (keptCount == 0u || keptCount >= layers.count) return nil;
+    if (keptCount == 0u) return nil;
 
     /* Verify topological completeness: all bottoms in kept layers are either in inSet or produced by an earlier kept layer. */
     std::unordered_set<std::string> produced = inSet;
@@ -597,6 +603,7 @@ static inline NSString *maybe_materialize_espresso_subnetwork(NSString *origNetP
         if (!produced.count(oname)) return nil;
     }
 
+    if (keptCount == layers.count) return origNetPath;
     std::string sig = std::string([origNetPath UTF8String]) + "|seg=" + std::to_string(seg->segment) + "|in=";
     for (const auto &s : seg->inputs) sig += s + ",";
     sig += "|out=";
@@ -669,6 +676,22 @@ static inline std::shared_ptr<EspressoCpuPlan> compile_espresso_cpu_from_url(NSU
     if (seg) ep->segment = seg->segment;
     NSString *slicedPath = maybe_materialize_espresso_subnetwork(netPath, seg, ep->config_names);
     ep->orig_net_path = [netPath UTF8String];
+    if (seg && !slicedPath) {
+        // Opaque Espresso files can still expose the entire requested boundary.
+        // Accept only a name-for-name match, never silently run a larger graph.
+        auto whole = compile_espresso_cpu_from_url(url);
+        auto matches = [](const auto &blobs, const auto &names) {
+            if (blobs.size() != names.size()) return false;
+            for (const auto &b : blobs) {
+                if (std::find(names.begin(), names.end(), b.name) == names.end()) return false;
+            }
+            return true;
+        };
+        if (!whole || !whole->ready || !matches(whole->inputs, seg->inputs) || !matches(whole->outputs, seg->outputs)) {
+            ep->fail_reason = "cannot resolve Espresso segment boundary";
+            return ep;
+        }
+    }
     ep->net_path = slicedPath ? [slicedPath UTF8String] : ep->orig_net_path;
     if (seg && !seg->inputs.empty() && !seg->outputs.empty()) {
         for (const auto &n : seg->inputs) {

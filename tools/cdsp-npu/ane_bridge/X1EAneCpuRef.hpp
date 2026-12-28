@@ -78,16 +78,18 @@ struct CpuProcAst {
 
     void clear_bnns_cache() const;
 
-    void release_resources() {
+    void release_resources(bool keep_metadata = false) {
         clear_bnns_cache();
         consts.clear();
         consts.rehash(0);
         calls.clear();
         calls.shrink_to_fit();
-        inputs.clear();
-        inputs.shrink_to_fit();
-        return_names.clear();
-        return_names.shrink_to_fit();
+        if (!keep_metadata) {
+            inputs.clear();
+            inputs.shrink_to_fit();
+            return_names.clear();
+            return_names.shrink_to_fit();
+        }
         loaded = false;
     }
 };
@@ -914,7 +916,8 @@ inline void CpuProcAst::clear_bnns_cache() const {
 }
 
 static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
-        NSURL *url, const std::string *only_proc_name = nullptr, int32_t only_proc_idx = -1) {
+        NSURL *url, const std::string *only_proc_name = nullptr, int32_t only_proc_idx = -1,
+        bool defer_extra_procs = false) {
     auto prog = std::make_shared<CpuMilProgram>();
     if (!url || !url.path) {
         prog->fail_reason = "cpu ref: nil modelURL";
@@ -1041,6 +1044,9 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
                 return prog;
             }
             ast.loaded = true;
+            // Validate every procedure, keeping only one set of expanded FP32
+            // weights resident until the other shapes are actually requested.
+            if (defer_extra_procs && ji > 0u) ast.release_resources(true);
             any_loaded = true;
         }
         prog->procs.push_back(std::move(ast));
