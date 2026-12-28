@@ -393,6 +393,7 @@ static bool report(NSString *name, Results &out, NSString *save, NSString *compa
         return false;
     }
     auto data = [NSMutableDictionary dictionary];
+    bool same = true;
     for (auto &[label, v] : out) {
         NSString *key = @(label.c_str());
         NSData *r = ref[key];
@@ -411,10 +412,14 @@ static bool report(NSString *name, Results &out, NSString *save, NSString *compa
             delta = std::max(delta, std::abs(a - b));
         }
         printf(" %s n=%zu first=%.7g norm=%.7g", label.c_str(), v.size(), v.front(), sqrt(aa));
-        if (compare) printf(" cos=%.9f max_abs=%.7g", aa && bb ? ab / sqrt(aa * bb) : double(aa == bb), delta);
+        if (compare) {
+            const double cos = aa && bb ? ab / sqrt(aa * bb) : double(aa == bb);
+            printf(" cos=%.9f max_abs=%.7g", cos, delta);
+            same &= cos >= 0.99; // half precision and the resize of another GPU stay far above this
+        }
         if (save) data[key] = [NSData dataWithBytes:v.data() length:v.size() * sizeof(float)];
     }
-    return !out.empty() && (!save || [data writeToFile:[save stringByAppendingPathComponent:file] atomically:YES]);
+    return same && !out.empty() && (!save || [data writeToFile:[save stringByAppendingPathComponent:file] atomically:YES]);
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
