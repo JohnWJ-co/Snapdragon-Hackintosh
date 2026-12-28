@@ -1993,9 +1993,10 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 return x1e_ane::ensure_cpu_mil_proc_loaded(u, prog->cpu_plan, targetIdx, targetName);
             };
 
+            std::vector<size_t> bnnsPitches;
             auto run_mil = [&](uint32_t index) {
                 if (prog->bnns) {
-                    errMsg = x1e_ane::bnns_mil::run(*prog->bnns, index, orderedIn, numInputs, orderedOut, numOutputs);
+                    errMsg = x1e_ane::bnns_mil::run(*prog->bnns, index, orderedIn, numInputs, orderedOut, numOutputs, &bnnsPitches);
                     return errMsg == nullptr;
                 }
                 return x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, index, orderedIn, numInputs,
@@ -2202,7 +2203,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                 cmp.ok = false;
                                 cmp.note = "cpu output snapshot failed";
                             } else if (prog->bnns) {
-                                cmp = x1e_ane::bnns_mil::compare(prog->bnns->procedures[cpuProcIdx], npuRaw, cpuRaw);
+                                cmp = x1e_ane::bnns_mil::compare(prog->bnns->procedures[cpuProcIdx], npuRaw, cpuRaw, bnnsPitches);
                             } else {
                                 const auto &outDescs = (!prog->npu_plan->procs.empty() && npuProcIdx < prog->npu_plan->procs.size())
                                                            ? prog->npu_plan->procs[npuProcIdx].outputs

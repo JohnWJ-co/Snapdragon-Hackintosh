@@ -12,11 +12,18 @@ cp tests/test_aned_cache.mm "$scratch/tools/cdsp-npu/tests/"
 export ANED_TEST_ROOT=$scratch/cache
 for src in ane_system/x1e_aned.mm ane_bridge/*.hpp ane_bridge/x1e_ane_stats.h; do
     perl -pe 's{/(?:private/)?var/(?:db/x1e-ane|run|firmware)|/usr/local}{$ENV{ANED_TEST_ROOT}}g;
+              if ($ENV{ANED_CROSS} && $ARGV =~ /X1EAneBnnsMil/) {
+                  s/IOSurfaceLookup/offline_lookup/g;
+                  s/dsp_query_iosurface_size/offline_query/g;
+                  s/dsp_read_iosurface_bytes/offline_read/g;
+                  s/dsp_write_iosurface_bytes/offline_write/g;
+              }
               s/x1e_ane::prepare_plan_on_dsp\(prog->npu_plan\)/false/g' "$src" > "$scratch/tools/cdsp-npu/$src"
 done
 cd "$scratch/tools/cdsp-npu"
 flags=()
 if [[ ${TSAN:-0} == 1 ]]; then flags=(-fsanitize=thread -g); fi
+if [[ ${ANED_CROSS:-0} == 1 ]]; then flags+=(-DX1E_ANED_MOCK_SURFACES); fi
 clang++ -arch arm64 -std=c++17 -O1 -DACCELERATE_NEW_LAPACK -DX1E_ANED_OFFLINE -fobjc-arc \
     ${flags[@]+"${flags[@]}"} tests/test_aned_cache.mm -framework Foundation -framework IOSurface \
     -framework IOKit -framework CoreFoundation -framework Accelerate -o probe

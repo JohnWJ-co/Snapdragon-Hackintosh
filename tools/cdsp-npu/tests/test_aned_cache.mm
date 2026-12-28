@@ -3,6 +3,42 @@
 #ifndef X1E_ANED_OFFLINE
 #error Use run-aned-cache.sh
 #endif
+#ifdef X1E_ANED_MOCK_SURFACES
+#import <IOSurface/IOSurface.h>
+#include <vector>
+#include <cassert>
+
+// Only the byte-transfer stubs can look up the test surfaces. The BNNS
+// adapter sees exactly the capacity and raw bytes exposed by the DSP API.
+static IOSurfaceRef offline_lookup(uint32_t) { return nullptr; }
+static bool offline_query(uint32_t id, size_t &capacity) {
+    auto s = IOSurfaceLookup(id);
+    if (!s) return false;
+    capacity = IOSurfaceGetAllocSize(s);
+    CFRelease(s);
+    return true;
+}
+static bool offline_read(uint32_t id, std::vector<uint8_t> &bytes) {
+    auto s = IOSurfaceLookup(id);
+    if (!s) return false;
+    assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr));
+    auto base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(s));
+    bytes.assign(base, base + IOSurfaceGetAllocSize(s));
+    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
+    CFRelease(s);
+    return true;
+}
+static bool offline_write(uint32_t id, const uint8_t *bytes, size_t n, size_t *capacity) {
+    auto s = IOSurfaceLookup(id);
+    if (!s) return false;
+    *capacity = IOSurfaceGetAllocSize(s);
+    assert(n <= *capacity && !IOSurfaceLock(s, 0, nullptr));
+    memcpy(IOSurfaceGetBaseAddress(s), bytes, n);
+    IOSurfaceUnlock(s, 0, nullptr);
+    CFRelease(s);
+    return true;
+}
+#endif
 #define main aned_main
 #include "../ane_system/x1e_aned.mm"
 #undef main
@@ -335,9 +371,13 @@ static std::vector<Bytes> bnns_request(TestModel *model, const x1e_ane::bnns_mil
         assert(s && IOSurfaceGetAllocSize(s) >= arg.bytes);
         surfaces[pos] = s;
         IOSurfaceLock(s, 0, nullptr);
-        auto data = static_cast<__fp16 *>(IOSurfaceGetBaseAddress(s));
-        for (size_t j = 0; j < arg.bytes / 2; j++) {
-            data[j] = input ? float(int((37 * j + 19 + slot * 23) % 251) - 125) / 128.f : NAN;
+        void *data = IOSurfaceGetBaseAddress(s);
+        size_t width = x1e_ane::bnns_mil::element_bytes(arg.tensor.data_type);
+        assert(width == 2 || width == 4);
+        for (size_t j = 0; j < arg.bytes / width; j++) {
+            float value = input ? float(int((37 * j + 19 + slot * 23) % 251) - 125) / 128.f : NAN;
+            if (width == 4) static_cast<float *>(data)[j] = value;
+            else static_cast<__fp16 *>(data)[j] = value;
         }
         IOSurfaceUnlock(s, 0, nullptr);
         uint32_t sid = IOSurfaceGetID(s);
@@ -357,6 +397,101 @@ static std::vector<Bytes> bnns_request(TestModel *model, const x1e_ane::bnns_mil
     }
     for (auto s : surfaces) CFRelease(s);
     return output;
+}
+
+static void test_bnns_layouts() {
+    using namespace x1e_ane::bnns_mil;
+    NSString *path = [@(kCacheDirPath) stringByAppendingPathComponent:@"square.mil"];
+    NSString *mil = @"program(1.3) { func main<ios18>(tensor<fp16, [128, 33]> x) { "
+                     "tensor<fp16, [128, 33]> y = square(x = x)[name = string(\"y\")]; } -> (y); }";
+    assert([mil writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    auto p = compile_source([NSURL fileURLWithPath:path], "");
+    assert(p->bnns);
+    const auto &source = *p->bnns->source;
+    const char *error = nullptr;
+    auto graph = graphs().acquire(source, error);
+    assert(graph);
+    size_t bytes = graph->value.size;
+    GraphCache one(bytes);
+    auto pinned = one.acquire(source, error);
+    auto other = source;
+    other.digest += "-second";
+    auto spill = one.acquire(other, error);
+    assert(pinned && spill && !one.reclaim(std::chrono::seconds(0)));
+    std::weak_ptr<Graph> weak = spill;
+    spill.reset();
+    assert(weak.expired() && one.acquire(source, error) == pinned);
+    pinned.reset();
+    assert(one.reclaim(std::chrono::seconds(0)) == bytes);
+    GraphCache small(bytes - 1);
+    spill = small.acquire(source, error);
+    assert(spill);
+    weak = spill;
+    spill.reset();
+    assert(weak.expired());
+    graph.reset();
+    graphs().reclaim(std::chrono::seconds(0));
+    puts("BNNS busy cache and oversized transient graph passed");
+
+#ifdef X1E_ANED_MOCK_SURFACES
+    constexpr size_t pitch = 128;
+#else
+    constexpr size_t pitch = 192;
+#endif
+    NSDictionary *attrs = @{(id)kIOSurfaceWidth:@33, (id)kIOSurfaceHeight:@128,
+                            (id)kIOSurfaceBytesPerElement:@2, (id)kIOSurfaceBytesPerRow:@(pitch)};
+    auto input = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
+    auto output = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
+    assert(input && output);
+    uint32_t in = IOSurfaceGetID(input), out = IOSurfaceGetID(output);
+    IOSurfaceLock(input, 0, nullptr);
+    auto src = static_cast<__fp16 *>(IOSurfaceGetBaseAddress(input));
+    for (size_t y = 0; y < 128; ++y) {
+        for (size_t x = 0; x < 33; ++x) src[y * pitch / 2 + x] = (x + y) % 17;
+    }
+    IOSurfaceUnlock(input, 0, nullptr);
+    std::vector<size_t> pitches;
+    error = run(*p->bnns, 0, &in, 1, &out, 1, &pitches);
+    if (error) puts(error);
+    assert(!error && pitches.at(0) == pitch);
+    IOSurfaceLock(output, kIOSurfaceLockReadOnly, nullptr);
+    auto dst = static_cast<const __fp16 *>(IOSurfaceGetBaseAddress(output));
+    for (size_t y = 0; y < 128; ++y) {
+        for (size_t x = 0; x < 33; ++x) {
+            float v = (x + y) % 17;
+            assert(dst[y * pitch / 2 + x] == v * v);
+        }
+    }
+    IOSurfaceUnlock(output, kIOSurfaceLockReadOnly, nullptr);
+    CFRelease(input);
+    CFRelease(output);
+    printf("BNNS square 128x33 row=66 pitch=%zu passed\n", pitch);
+
+    attrs = @{(id)kIOSurfaceWidth:@17, (id)kIOSurfaceHeight:@128, (id)kIOSurfacePixelFormat:@(0x42475241u),
+              (id)kIOSurfaceBytesPerElement:@4, (id)kIOSurfaceBytesPerRow:@128};
+    auto pixel = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
+    assert(pixel);
+    IOSurfaceLock(pixel, 0, nullptr);
+    auto base = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(pixel));
+    for (size_t y = 0; y < 128; ++y) {
+        for (size_t i = 0; i < 68; ++i) base[y * 128 + i] = y + i;
+    }
+    IOSurfaceUnlock(pixel, 0, nullptr);
+    Surface surface;
+    Argument arg;
+    arg.bgra = true;
+    arg.tensor.shape[1] = 128;
+    arg.tensor.shape[2] = 17;
+    arg.bytes = 128 * 68;
+    assert(surface.prepare(IOSurfaceGetID(pixel), arg, true));
+    for (size_t c = 0; c < 4; ++c)
+        for (size_t y = 0; y < 128; ++y)
+            for (size_t x = 0; x < 17; ++x)
+                assert(surface.data[(c * 128 + y) * 17 + x] == y + 4 * x + c);
+    assert(!bgra_pitch(4, 17, 4096));
+    CFRelease(pixel);
+    graphs().reclaim(std::chrono::seconds(0));
+    puts("BNNS BGRA pitch, channel planes and ambiguous rejection passed");
 }
 
 static void test_bnns(const char *source) {
@@ -421,6 +556,7 @@ int main(int argc, char **argv) {
     assert(argc > 1);
     @autoreleasepool {
         if (getenv("ANED_BNNS")) {
+            test_bnns_layouts();
             test_bnns(argv[1]);
         } else if (getenv("ANED_STRESS")) {
             test_legacy(argv[1]);

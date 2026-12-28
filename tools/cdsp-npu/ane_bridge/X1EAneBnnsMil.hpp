@@ -66,11 +66,15 @@ public:
             error = "BNNS Graph compilation failed";
             return {};
         }
-        if (size <= limit) trim(limit - size, Clock::time_point::max());
-        if (size > limit - resident) {
-            error = "BNNS graph exceeds available cache budget";
+        // A single graph may use up to 1/16 of the target machine's 32 GiB.
+        // Pressure from active leases only affects admission, never execution.
+        if (size > (2ULL << 30)) {
+            error = "BNNS graph exceeds 2 GiB single-graph limit";
             return {};
         }
+        if (size > limit) return graph;
+        trim(limit - size, Clock::time_point::max());
+        if (size > limit - resident) return graph;
         entries.push_back({source.digest, graph, Clock::now()});
         resident += size;
         return graph;
@@ -78,7 +82,7 @@ public:
 };
 
 inline GraphCache &graphs() {
-    static GraphCache cache(512ULL << 20);
+    static GraphCache cache(1ULL << 30);
     return cache;
 }
 
@@ -93,6 +97,7 @@ struct Argument {
     BNNSTensor tensor{};
     size_t bytes = 0;
     bool bgra = false;
+    bool tensor_buffer = false;
 };
 
 struct Procedure {
@@ -170,6 +175,14 @@ inline const char *describe(bnns_graph_t graph, const ParsedMilFunc &fn, const M
         return "BNNS argument metadata unavailable";
     Context ctx(graph);
     if (!ctx.value.data) return "BNNS context allocation failed";
+    std::set<std::string> explicit_outputs;
+    for (auto &stmt : split_top_level(fn.body, ';')) {
+        auto type = trim(stmt);
+        if (type.rfind("tensor_buffer<", 0) != 0) continue;
+        auto end = type.find('>');
+        auto eq = type.find('=', end);
+        if (eq != std::string::npos) explicit_outputs.insert(trim(type.substr(end + 1, eq - end - 1)));
+    }
     auto params = split_top_level(fn.sig_params, ',');
     if (params.size() != proc.inputs) return "BNNS input count mismatch";
     proc.args.resize(count);
@@ -188,12 +201,14 @@ inline const char *describe(bnns_graph_t graph, const ParsedMilFunc &fn, const M
             !std::all_of(factors[i], factors[i] + lengths[i], [](uint16_t f) { return f == 1; })))
             return "BNNS unsupported interleaved layout";
         if (i < proc.outputs) {
+            arg.tensor_buffer = explicit_outputs.count(arg.name);
             if (arg.name != fn.return_names[i]) return "BNNS output symbol mismatch";
             continue;
         }
         CpuProcAst::ParamSpec input;
         auto param = trim(params[i - proc.outputs]);
         input.name = trim(param.substr(param.find_last_of(" \t\n") + 1));
+        arg.tensor_buffer = param.rfind("tensor_buffer<", 0) == 0;
         arg.bgra = param.rfind("pixel_buffer<", 0) == 0;
         if (!arg.bgra && input.name != arg.name) return "BNNS input symbol mismatch";
         auto shape = job.fmap.find(arg.name);
@@ -277,62 +292,111 @@ inline const char *compile(NSURL *url, MilSourceStore &store, Plan &plan, CpuMil
 }
 
 using Bytes = std::vector<uint8_t>;
+// The DSP byte API exposes the allocation, not IOSurface row metadata.
+// Accept an inferred BGRA pitch only when exactly one candidate fits.
+inline size_t bgra_pitch(size_t height, size_t width, size_t capacity) {
+    const size_t row = width * 4;
+    size_t pitch = cpu_io_detail::infer_bgra8_bpr(height, width, capacity);
+    if (height == 1) return row;
+    std::set<size_t> matches;
+    for (size_t alignment : {1, 64, 128, 256}) {
+        size_t candidate = (row + alignment - 1) & ~(alignment - 1);
+        size_t bytes = candidate * height;
+        if (bytes == capacity || cpu_io_detail::align_up_4k(bytes) == capacity) matches.insert(candidate);
+    }
+    if (matches.size() != 1) return 0;
+    return matches.count(pitch) ? pitch : *matches.begin();
+}
+
 struct Surface {
     IOSurfaceRef ref = nullptr;
     uint32_t sid = 0;
+    size_t pitch = 0;
+    size_t row = 0;
+    size_t rows = 1;
     Bytes data;
     ~Surface() { if (ref) CFRelease(ref); }
 
     bool prepare(uint32_t id, const Argument &arg, bool input) {
-        const size_t needed = arg.bytes;
         sid = id;
         ref = IOSurfaceLookup(id);
         size_t capacity = 0;
         if (ref) capacity = IOSurfaceGetAllocSize(ref);
         else if (!dsp_query_iosurface_size(id, capacity)) return false;
-        if (capacity < needed || capacity > maxScratch) return false;
+        if (capacity < arg.bytes || capacity > maxScratch) return false;
+        const auto &t = arg.tensor;
+        row = pitch = arg.bytes;
         if (arg.bgra) {
-            const size_t height = arg.tensor.shape[1], width = arg.tensor.shape[2];
-            // The cross-process byte API supplies no pixel format or row pitch.
-            if (!ref || !input || IOSurfaceGetPixelFormat(ref) != 'BGRA' || IOSurfaceGetPlaneCount(ref) ||
-                IOSurfaceGetWidth(ref) != width || IOSurfaceGetHeight(ref) != height ||
-                IOSurfaceGetBytesPerElement(ref) != 4) return false;
-            size_t pitch = IOSurfaceGetBytesPerRow(ref);
-            if (pitch < 4 * width || pitch > capacity / height) return false;
-            data.resize(needed);
-            if (IOSurfaceLock(ref, kIOSurfaceLockReadOnly, nullptr)) return false;
-            auto base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(ref));
-            if (base) {
-                for (size_t c = 0; c < 4; c++)
-                    for (size_t y = 0; y < height; y++)
-                        for (size_t x = 0; x < width; x++)
-                            data[(c * height + y) * width + x] = base[y * pitch + 4 * x + c];
+            if (!input) return false;
+            rows = t.shape[1];
+            row = t.shape[2] * 4;
+            if (ref && (IOSurfaceGetPixelFormat(ref) != 'BGRA' || IOSurfaceGetPlaneCount(ref) ||
+                IOSurfaceGetWidth(ref) != row / 4 || IOSurfaceGetHeight(ref) != rows ||
+                IOSurfaceGetBytesPerElement(ref) != 4)) return false;
+            pitch = ref ? IOSurfaceGetBytesPerRow(ref) : bgra_pitch(rows, row / 4, capacity);
+        } else if (!arg.tensor_buffer && t.rank >= 2) {
+            size_t width = t.shape[t.rank - 1];
+            size_t esz = element_bytes(t.data_type);
+            row = width * esz;
+            pitch = row;
+            rows = arg.bytes / row;
+            if (ref && IOSurfaceGetHeight(ref) > 1) {
+                if (IOSurfaceGetWidth(ref) != width || IOSurfaceGetHeight(ref) < rows ||
+                    IOSurfaceGetBytesPerElement(ref) != esz) return false;
+                pitch = IOSurfaceGetBytesPerRow(ref);
+            } else if (!ref) {
+                size_t w, h, aligned;
+                if (cpu_io_detail::use_bpr64_for_raw({uint32_t(width)}, rows * width, capacity,
+                                                      esz, w, h, aligned, true)) pitch = aligned;
             }
-            return !IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, nullptr) && base;
         }
-        if (!ref && input) return dsp_read_iosurface_bytes(id, data) && data.size() >= needed;
-        data.resize(needed);
-        return !input || transfer(true);
+        if (pitch < row || pitch > capacity / rows) return false;
+        data.resize(arg.bytes);
+        if (!input) return true;
+        Bytes raw;
+        const uint8_t *base = nullptr;
+        if (ref) {
+            if (IOSurfaceLock(ref, kIOSurfaceLockReadOnly, nullptr)) return false;
+            base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(ref));
+        } else {
+            if (!dsp_read_iosurface_bytes(id, raw) || raw.size() < pitch * rows) return false;
+            base = raw.data();
+        }
+        if (base && arg.bgra) {
+            const size_t width = row / 4;
+            for (size_t c = 0; c < 4; c++)
+                for (size_t y = 0; y < rows; y++)
+                    for (size_t x = 0; x < width; x++)
+                        data[(c * rows + y) * width + x] = base[y * pitch + 4 * x + c];
+        } else if (base) {
+            for (size_t y = 0; y < rows; y++) memcpy(data.data() + y * row, base + y * pitch, row);
+        }
+        if (ref && IOSurfaceUnlock(ref, kIOSurfaceLockReadOnly, nullptr)) return false;
+        return base != nullptr;
     }
 
-    bool transfer(bool input) {
+    bool write() {
         if (!ref) {
+            Bytes padded;
+            if (pitch != row) {
+                padded.resize(pitch * rows);
+                for (size_t y = 0; y < rows; ++y) memcpy(padded.data() + y * pitch, data.data() + y * row, row);
+            }
+            auto &raw = padded.empty() ? data : padded;
             size_t capacity = 0;
-            return dsp_write_iosurface_bytes(sid, data.data(), data.size(), &capacity) && capacity >= data.size();
+            return dsp_write_iosurface_bytes(sid, raw.data(), raw.size(), &capacity) && capacity >= raw.size();
         }
-        uint32_t flags = input ? kIOSurfaceLockReadOnly : 0;
-        if (IOSurfaceLock(ref, flags, nullptr)) return false;
-        void *ptr = IOSurfaceGetBaseAddress(ref);
+        if (IOSurfaceLock(ref, 0, nullptr)) return false;
+        auto ptr = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(ref));
         if (ptr) {
-            if (input) memcpy(data.data(), ptr, data.size());
-            else memcpy(ptr, data.data(), data.size());
+            for (size_t y = 0; y < rows; ++y) memcpy(ptr + y * pitch, data.data() + y * row, row);
         }
-        return !IOSurfaceUnlock(ref, flags, nullptr) && ptr;
+        return !IOSurfaceUnlock(ref, 0, nullptr) && ptr;
     }
 };
 
 inline const char *run(const Plan &plan, unsigned index, const uint32_t *in, size_t ni,
-                       const uint32_t *out, size_t no) {
+                       const uint32_t *out, size_t no, std::vector<size_t> *pitches = nullptr) {
     if (index >= plan.procedures.size()) return "BNNS invalid procedure";
     auto &proc = plan.procedures[index];
     if (ni != proc.inputs || no != proc.outputs) return "BNNS IO count mismatch";
@@ -371,13 +435,15 @@ inline const char *run(const Plan &plan, unsigned index, const uint32_t *in, siz
             return "BNNS output descriptor changed";
     }
     for (size_t i = 0; i < no; ++i) {
-        if (!buffers[i].transfer(false)) return "BNNS IOSurface write failed";
+        if (pitches) pitches->push_back(buffers[i].pitch);
+        if (!buffers[i].write()) return "BNNS IOSurface write failed";
     }
     return nullptr;
 }
 
 // Compare logical elements only, including for non-contiguous outputs.
-inline CompareSummary compare(const Procedure &proc, std::vector<Bytes> &npu, std::vector<Bytes> &cpu) {
+inline CompareSummary compare(const Procedure &proc, std::vector<Bytes> &npu, std::vector<Bytes> &cpu,
+                              const std::vector<size_t> &pitches = {}) {
     std::vector<CompareTensorSpec> specs;
     for (size_t i = 0; i < proc.outputs; ++i) {
         const auto &arg = proc.args[i];
@@ -391,6 +457,13 @@ inline CompareSummary compare(const Procedure &proc, std::vector<Bytes> &npu, st
         }
         size_t count = 1;
         for (unsigned d = 0; d < t.rank; ++d) count *= t.shape[d];
+        const size_t row = t.rank ? t.shape[t.rank - 1] * width : width;
+        const size_t pitch = !arg.tensor_buffer && i < pitches.size() ? pitches[i] : row;
+        if (pitch < row || pitch > std::min(npu[i].size(), cpu[i].size()) / (count * width / row)) {
+            CompareSummary failure;
+            failure.note = "BNNS truncated probe rows";
+            return failure;
+        }
         for (auto data : {&npu[i], &cpu[i]}) {
             Bytes dense(count * width);
             for (size_t j = 0; j < count; ++j) {
@@ -399,7 +472,9 @@ inline CompareSummary compare(const Procedure &proc, std::vector<Bytes> &npu, st
                     pos += (k % t.shape[d]) * t.stride[d];
                     k /= t.shape[d];
                 }
-                memcpy(dense.data() + j * width, data->data() + pos * width, width);
+                size_t byte = pos * width;
+                if (pitch != row) byte = byte / row * pitch + byte % row;
+                memcpy(dense.data() + j * width, data->data() + byte, width);
             }
             data->swap(dense);
         }
