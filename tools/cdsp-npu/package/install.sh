@@ -10,22 +10,23 @@ check_idle
 check_pas
 if exists "$db/x1e-npu-runtime.previous"; then fail '已有运行库备份，请先核查。'; fi
 
-# npu2 与本包只有本脚本和模块不同。用已校验的新清单还原旧清单，
+# npu3 与本包只有安装校验脚本和 x1e-aned 不同。用已校验的新清单还原旧清单，
 # 逐项确认固件、主机组件和其余脚本均来自同一套包。
-check_npu2() {
+check_npu3() {
     local file
     for file in manifest backup.sha256 dsp runtime/complete; do
         [[ -f $state/$file && ! -L $state/$file ]] || fail "安装记录不完整 $file"
     done
     [[ ! -L $state/runtime ]] || fail '备份目录异常。'
     if exists "$state/restoring"; then fail '撤销尚未完成。'; fi
-    awk -v old="$old_module" '
-        $2 == "build/cdsp-npu/libx1e_npu_skel.so" { sub($1, old) }
-        $2 == "install.sh" { sub($1, "a80614d6c6d7701c725b0406d337a88560ace2a0377ad3b8d86175a673e263b9") }
+    awk -v old="$old_aned" '
+        $2 == "build/cdsp-npu/x1e-aned" { sub($1, old) }
+        $2 == "common.sh" { sub($1, "4b69f8dfa2f1c3a752f7e3cb40df70d4f5add73a0514763cfcad9a57518cfedc") }
+        $2 == "install.sh" { sub($1, "df68c88c74efd18534f0cd07f7bd77c60e2ca8b96890692075875fc89a073f8e") }
         { print }
-    ' SHA256SUMS | cmp -s - "$state/manifest" || fail '需要完整的 npu2 安装记录。'
+    ' SHA256SUMS | cmp -s - "$state/manifest" || fail '需要完整的 npu3 安装记录。'
     backup_sums | cmp -s - "$state/backup.sha256" || fail '原始备份校验失败。'
-    verify_installed "$old_module"
+    verify_installed "$old_aned"
     check_dsp_files
 }
 
@@ -36,7 +37,7 @@ finish_upgrade() {
     trap - EXIT
     trap '' HUP INT TERM
     if [[ $rc != 0 ]]; then
-        echo '升级中断，正在还原 npu2。' >&2
+        echo '升级中断，正在还原 npu3。' >&2
         for ((i=staged-1; i>=0; --i)); do
             if [[ ! -e ${stage[i]}/new ]]; then
                 mv -f "${stage[i]}/old" "${dest[i]}" || fail '回滚失败，保留暂存目录和锁。'
@@ -52,9 +53,9 @@ finish_upgrade() {
 }
 
 if exists "$state"; then
-    old_module=3704da63ffbc862ea1d1e83acb85770aaf4963239ff2e48f648c9473aaa65138
-    check_npu2
-    dest=("${targets[4]}" "${targets[5]}" "$state/manifest")
+    old_aned=4016db77e84196890259f6bec13c4daefcd20f5222a626ab3f857385df546077
+    check_npu3
+    dest=("${targets[3]}" "$state/manifest")
     stage=()
     staged=0
     trap finish_upgrade EXIT
@@ -66,7 +67,7 @@ if exists "$state"; then
         if [[ $dst == "$state/manifest" ]]; then
             install -m 644 SHA256SUMS "${stage[i]}/new"
         else
-            install -m 755 "$out/libx1e_npu_skel.so" "${stage[i]}/new"
+            install -m 755 "$out/x1e-aned" "${stage[i]}/new"
         fi
         staged=$((staged + 1))
     done
@@ -76,7 +77,7 @@ if exists "$state"; then
         mv -f "${stage[i]}/new" "${dest[i]}"
     done
     verify_installed
-    echo '已从 npu2 升级到 npu3，保留首次安装前的备份。'
+    echo '已从 npu3 升级到 npu4，保留首次安装前的备份。'
     exit 0
 fi
 if exists "$fw/dsp"; then fail '目标 dsp/ 已存在，拒绝覆盖。'; fi

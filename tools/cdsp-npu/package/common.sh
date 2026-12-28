@@ -108,14 +108,14 @@ check_dsp_files() (
 )
 
 verify_installed() {
-    local file dst old_module=${1-}
-    if [[ -z $old_module ]]; then
+    local file dst old_aned=${1-}
+    if [[ -z $old_aned ]]; then
         cmp -s SHA256SUMS "$state/manifest" || fail '找不到本包的安装记录。'
     fi
     for dst in "${targets[@]}"; do
         [[ -f $dst && ! -L $dst ]] || fail "目标异常 $dst"
-        if [[ -n $old_module && ${dst##*/} == libx1e_npu_skel.so ]]; then
-            [[ $(shasum -a 256 "$dst") == "$old_module  $dst" ]] || fail "原模块已变动 $dst"
+        if [[ -n $old_aned && ${dst##*/} == x1e-aned ]]; then
+            [[ $(shasum -a 256 "$dst") == "$old_aned  $dst" ]] || fail "原 x1e-aned 已变动 $dst"
         else
             cmp -s "$out/${dst##*/}" "$dst" || fail "运行库或程序已变动 $dst"
         fi
