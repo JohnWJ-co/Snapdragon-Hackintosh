@@ -1310,6 +1310,10 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         fail_reason = "invalid espresso plan";
         return false;
     }
+    if (!graph_io_fits(ep->inputs.size(), ep->outputs.size())) {
+        fail_reason = "EXEC_GRAPH exceeds 16 arguments";
+        return false;
+    }
     if (getenv("X1E_ESP_EXPERIMENTAL_VISION") == nullptr &&
         ep->net_path.find("anodv4") != std::string::npos) {
         fail_reason = "deferred to EspressoCpu (faster/stricter than NPU; see IMPOSSIBLE.md S3B-3A)";

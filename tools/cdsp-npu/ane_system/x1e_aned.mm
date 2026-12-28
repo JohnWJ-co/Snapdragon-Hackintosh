@@ -1796,6 +1796,18 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
 
 /* ==================== ANEDriver / H11ANEIn IOKit Tunnel Worker ==================== */
 
+// make_proc_dict publishes independent, zero-based input and output indices.
+// Older clients may omit the index array (all zero), meaning positional I/O.
+static bool order_surfaces(const uint32_t *ids, const uint32_t *symbols, uint32_t count, uint32_t *ordered) {
+    const bool positional = std::all_of(symbols, symbols + count, [](uint32_t idx) { return idx == 0; });
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = positional ? i : symbols[i];
+        if (!ids[i] || slot >= count || ordered[slot]) return false;
+        ordered[slot] = ids[i];
+    }
+    return true;
+}
+
 static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &resp) {
     /*
      * ANEProgramRequestArgs (3152 B) layout verified on macOS 27.3 (553d):
@@ -1842,7 +1854,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
     const char *errMsg = nullptr;
     uint64_t copyBytes = 0ULL;
 
-    if (numInputs > 0u && numOutputs > 0u && numInputs + numOutputs <= 255u) {
+    if (numInputs > 0u && numOutputs > 0u && numInputs < 255u && numOutputs <= 255u - numInputs) {
         std::shared_ptr<DaemonProgram> prog;
         {
             std::lock_guard<std::mutex> lk(g_programs().mu);
@@ -1864,16 +1876,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
             uint32_t *orderedOut = orderedOutBuf;
             if (numInputs > 16u) { orderedInVec.assign(numInputs, 0u); orderedIn = orderedInVec.data(); }
             if (numOutputs > 16u) { orderedOutVec.assign(numOutputs, 0u); orderedOut = orderedOutVec.data(); }
-            for (uint32_t i = 0u; i < numInputs; ++i) {
-                uint32_t idx = symIds[i];
-                uint32_t slot = (idx < numInputs && orderedIn[idx] == 0u) ? idx : i;
-                orderedIn[slot] = surfIds[i];
-            }
-            for (uint32_t j = 0u; j < numOutputs; ++j) {
-                uint32_t idx = symIds[numInputs + j];
-                uint32_t slot = (idx < numOutputs && orderedOut[idx] == 0u) ? idx : j;
-                orderedOut[slot] = surfIds[numInputs + j];
-            }
+            const bool validOrder = order_surfaces(surfIds, symIds, numInputs, orderedIn) &&
+                                    order_surfaces(surfIds + numInputs, symIds + numInputs, numOutputs, orderedOut);
 
             const bool isEsp = (prog->esp_plan && prog->esp_plan->ready && (!prog->cpu_plan || !prog->cpu_plan->valid));
             const bool isMulti = !isEsp && is_multiproc_npu(*prog);
@@ -1893,7 +1897,11 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 return x1e_ane::ensure_cpu_mil_proc_loaded(u, prog->cpu_plan, targetIdx, targetName);
             };
 
-            if (prog->mode == BackendMode::EspressoCpu ||
+            if (!validOrder) {
+                errMsg = "invalid surface or symbol index";
+            } else if (isEsp && (numInputs != prog->esp_plan->inputs.size() || numOutputs != prog->esp_plan->outputs.size())) {
+                errMsg = "Espresso request IO count mismatch";
+            } else if (prog->mode == BackendMode::EspressoCpu ||
                 (isEsp && (!prog->npu_plan || !prog->npu_plan->supported))) {
                 reqMode = "EspressoCpu";
                 if (daemon_verbose_log()) {
