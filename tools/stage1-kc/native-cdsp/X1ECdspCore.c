@@ -57,20 +57,36 @@ int x1e_cdsp_pack_invoke(uint8_t *ctrl_va, uint64_t ctrl_iova, uint32_t ctrl_cap
                              + X1E_CDSP_MAX_CRCLIST * 4u
                              + 4u;
 
+    /* Validate before touching the shared DMA packet. Handles carry their
+     * own u32 offset, so keep their page descriptor relative to the fd. */
+    for (uint32_t i = 0; i < n; ++i) {
+        const X1ECdspPackArg *a = &args[i];
+        if (i >= nbufs && (a->offset > UINT32_MAX || a->len > UINT32_MAX)) return -22;
+        if (!a->is_mapped) continue;
+        const uint64_t size = a->mapped_page_size;
+        if (size > UINT64_MAX - a->mapped_iova || a->offset > size ||
+            a->len > size - a->offset) return -22;
+        /* The exclusive end must also be representable after page rounding. */
+        if (a->len && a->mapped_iova + a->offset + a->len > UINT64_MAX - 4095ULL)
+            return -22;
+    }
+
     uint32_t cur = align_up32(metalen, X1E_CDSP_ALIGN);
     for (uint32_t i = 0; i < nbufs; ++i) {
         out_layout->arg_len[i]   = args[i].len;
         out_layout->is_mapped[i] = args[i].is_mapped;
         if (!args[i].is_mapped && args[i].len > 0u) {
-            if (args[i].len > ctrl_cap) return -12;
+            if (args[i].len > ctrl_cap || cur > UINT32_MAX - (X1E_CDSP_ALIGN - 1u)) return -12;
             cur = align_up32(cur, X1E_CDSP_ALIGN);
             if (cur > ctrl_cap - (uint32_t)args[i].len) return -12;
             out_layout->arg_off[i] = cur;
             cur += (uint32_t)args[i].len;
         }
     }
+    if (cur > UINT32_MAX - 4095u) return -12;
     const uint32_t aligned_sz = align_up32(cur, 4096u);
     if (aligned_sz > ctrl_cap) return -12;
+    if (ctrl_iova > UINT64_MAX - aligned_sz) return -22;
 
     memset(ctrl_va, 0, aligned_sz);
     out_layout->pkt_size     = cur;
@@ -86,31 +102,17 @@ int x1e_cdsp_pack_invoke(uint8_t *ctrl_va, uint64_t ctrl_iova, uint32_t ctrl_cap
         wr32(list_p + 0u, len ? 1u : 0u);
         wr32(list_p + 4u, i);
 
-        if (len > 0u) {
-            if (args[i].is_mapped) {
-                const uint64_t arg_iova = args[i].mapped_iova + args[i].offset;
-                const uint64_t pg_start = arg_iova & ~4095ULL;
-                const uint64_t pg_end   = (arg_iova + len - 1ULL) & ~4095ULL;
-                const uint64_t pg_size  = (args[i].mapped_page_size > 0ULL)
-                                        ? args[i].mapped_page_size
-                                        : ((pg_end - pg_start) + 4096ULL);
-                wr64(rpra_p + 0u, arg_iova);
-                wr64(page_p + 0u, args[i].mapped_iova & ~4095ULL);
-                wr64(page_p + 8u, pg_size);
-            } else {
-                const uint32_t off = out_layout->arg_off[i];
-                const uint64_t arg_iova = ctrl_iova + off;
-                const uint64_t pg_start = arg_iova & ~4095ULL;
-                const uint64_t pg_end   = (arg_iova + len - 1ULL) & ~4095ULL;
-                const uint64_t pg_size  = (pg_end - pg_start) + 4096ULL;
-                wr64(rpra_p + 0u, arg_iova);
-                wr64(page_p + 0u, pg_start);
-                wr64(page_p + 8u, pg_size);
-                if (i < in_bufs && args[i].ptr) {
-                    memcpy(ctrl_va + off, args[i].ptr, (size_t)len);
-                }
-            }
-        }
+        if (!len) continue;
+        const uint32_t off = out_layout->arg_off[i];
+        const uint64_t arg_iova = args[i].is_mapped
+                                ? args[i].mapped_iova + args[i].offset : ctrl_iova + off;
+        const uint64_t pg_start = arg_iova & ~4095ULL;
+        const uint64_t pg_last = (arg_iova + len - 1ULL) & ~4095ULL;
+        wr64(rpra_p, arg_iova);
+        wr64(page_p, pg_start);
+        wr64(page_p + 8u, pg_last - pg_start + 4096ULL);
+        if (!args[i].is_mapped && i < in_bufs && args[i].ptr)
+            memcpy(ctrl_va + off, args[i].ptr, (size_t)len);
     }
 
     for (uint32_t i = nbufs; i < n; ++i) {

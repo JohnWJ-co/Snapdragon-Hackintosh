@@ -2137,7 +2137,7 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
         const X1ECdspInvokeArg &a = in->args[i];
         if (a.bufId != 0u) {
             ClientBuf *cb = findBufLocked(a.bufId);
-            if (!cb || a.ptr > cb->alignedBytes || a.length > cb->alignedBytes - a.ptr) {
+            if (!cb || a.ptr > cb->reqBytes || a.length > cb->reqBytes - a.ptr) {
                 IOLockUnlock(fLock);
                 releaseZcMds();
                 if (bounce) IOFree(bounce, inlineNeed);

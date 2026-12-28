@@ -104,7 +104,7 @@ static void test_pack_invoke() {
     args[1].len = 1048576u;
     args[1].is_mapped = 1u;
     args[1].mapped_iova = (1ULL << 32) | 0x20000000ULL;
-    args[1].mapped_page_size = 1048576u;
+    args[1].mapped_page_size = 1048576u + 4096u;
     args[1].offset = 4096u;
     // arg[2]: inline out
     args[2].ptr = out_scalar;
@@ -138,7 +138,79 @@ static void test_pack_invoke() {
     printf("[OK] test_pack_invoke\n");
 }
 
+static void test_mapped_ranges() {
+    uint8_t ctrl[4096];
+    X1ECdspPackLayout layout{};
+    X1ECdspMsg msg{};
+    X1ECdspPackArg arg{};
+    const uint64_t base = 0x120000000ULL;
+    const uint32_t input = x1e_cdsp_scalars(0, 0, 1, 0, 0, 0);
+    const uint32_t output = x1e_cdsp_scalars(0, 0, 0, 1, 0, 0);
+    const uint32_t handle = x1e_cdsp_scalars(0, 0, 0, 0, 1, 0);
+    auto pack = [&](uint32_t sc, uint64_t addr = 0x8000, uint32_t cap = 4096) {
+        memset(ctrl, 0xa5, sizeof(ctrl));
+        int rc = x1e_cdsp_pack_invoke(ctrl, addr, cap, 1, 2, 3, 4, sc, &arg, &layout, &msg);
+        if (rc) for (auto b : ctrl) assert(b == 0xa5);
+        return rc;
+    };
+    auto word = [&](unsigned off) {
+        uint64_t value;
+        memcpy(&value, ctrl + off, sizeof(value));
+        return value;
+    };
+    arg.is_mapped = 1;
+    arg.mapped_iova = base;
+    arg.mapped_page_size = 16384;
+    const struct { uint64_t offset, len, first, span; } cases[] = {
+        {0, 4096, 0, 4096}, {1, 4096, 0, 8192}, {4095, 1, 0, 4096},
+        {4095, 2, 0, 8192}, {4096, 1, 4096, 4096}, {4096, 12288, 4096, 12288},
+        {8193, 8191, 8192, 8192}, {16383, 1, 12288, 4096}, {16384, 0, 0, 0},
+    };
+    const uint32_t directions[] = {input, output};
+    for (auto sc : directions) for (auto c : cases) {
+        arg.offset = c.offset;
+        arg.len = c.len;
+        assert(pack(sc) == 0);
+        assert(word(0) == (c.len ? base + c.offset : 0) && word(8) == c.len);
+        assert(word(16) == (c.len ? 1u : 0u));
+        assert(word(24) == (c.len ? base + c.first : 0) && word(32) == c.span);
+    }
+    arg.offset = 4096;
+    arg.len = 1;
+    assert(pack(handle) == 0 && word(0) == (4096ULL << 32));
+    assert(word(24) == base && word(32) == 16384);
+    arg.offset = 16384;
+    assert(pack(input) < 0 && pack(handle) < 0);
+    arg.offset = 8193;
+    arg.len = 8192;
+    assert(pack(output) < 0);
+    arg.offset = UINT64_MAX;
+    arg.len = 0;
+    assert(pack(input) < 0);
+    arg.offset = 1;
+    arg.len = UINT64_MAX;
+    assert(pack(output) < 0);
+    arg.len = 1;
+    arg.mapped_iova = UINT64_MAX - 1;
+    assert(pack(input) < 0);
+    arg.mapped_iova = 0;
+    arg.mapped_page_size = UINT64_MAX;
+    arg.len = UINT64_MAX - 1;
+    assert(pack(input) < 0);
+    arg.len = 1ULL << 32;
+    assert(pack(handle) < 0);
+    arg.offset = arg.len;
+    arg.len = 1;
+    assert(pack(handle) < 0);
+    arg = {};
+    assert(pack(input, UINT64_MAX - 4094) < 0);
+    arg.len = UINT32_MAX - 1024u;
+    assert(pack(input, 0, UINT32_MAX) < 0);
+    puts("[OK] test_mapped_ranges");
+}
+
 int main() {
+    test_mapped_ranges();
     test_iova_and_pt();
     test_pack_invoke();
     printf("ALL CDSP HOST TESTS PASSED!\n");
