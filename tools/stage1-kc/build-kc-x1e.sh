@@ -1020,6 +1020,9 @@ if os.environ.get("X1E_USB4_U1") == "1":
     usb4_flags = [f"-I{usb4_dir}", f"-I{disp_inc}"] + handoff_flags
     if os.environ.get("X1E_USB4_FW_CHECK") == "1":
         usb4_flags.append("-DX1E_USB4_FW_CHECK=1")
+    # Bind both preflight and R1 SMEM reads to the same 83ED profile as the ADT.
+    if os.environ.get("X1E_SOC") == "x1p-64-100-16g":
+        usb4_flags.append("-DX1E_USB4_83ED_X1P64_16G=1")
     if os.environ.get("X1E_USB4_ID_CHECK") == "1":
         usb4_flags.append("-DX1E_USB4_ID_CHECK=1")
     if os.environ.get("X1E_USB4_COLD_CHECK") == "1":

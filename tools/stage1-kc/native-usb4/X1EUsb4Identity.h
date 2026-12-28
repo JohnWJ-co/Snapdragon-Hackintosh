@@ -46,7 +46,13 @@ inline const char *readSocSerial(Read rd, uint32_t &serial)
         if (n-tail < 100) return "short-socinfo";
         const uint32_t fmt = rd(base+start);
         if (fmt < 10 || fmt > 0xffff) return "bad-format";
-        if (rd(base+start+4) != 555) return "wrong-soc";
+        // The 83ED variants share a DT compatible string. Require the matching SMEM ID.
+#if defined(X1E_USB4_83ED_X1P64_16G) && X1E_USB4_83ED_X1P64_16G == 1
+        constexpr uint32_t expectedSoc = 615u;
+#else
+        constexpr uint32_t expectedSoc = 555u;
+#endif
+        if (rd(base+start+4) != expectedSoc) return "wrong-soc";
         value = rd(base+start+96);
         if (!value || value == 0xffffffffu) return "bad-serial";
     }
