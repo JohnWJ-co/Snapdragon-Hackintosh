@@ -8,6 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -17,6 +20,9 @@ static FILE *logfile;
 static volatile sig_atomic_t logfd;
 static char stage[80];
 static double started;
+static size_t pad, tail; /* unused bytes before and after the data of each buffer */
+static unsigned repeats;
+static float tolerance;
 
 static double milliseconds(void) {
     struct timespec t;
@@ -50,9 +56,37 @@ static void record(const char *format, ...) {
     fflush(stdout);
 }
 
+/* Read-only counters. They tell a dead user process from a stuck transport. */
+static void counters(const char *when) {
+    char text[2048];
+#ifdef __APPLE__
+    static const char *const names[] = { "debug.x1e_cdsp_stats", "debug.x1e_cdsp_pas_status" };
+    for (unsigned i = 0; i < 2; ++i) {
+        size_t size = sizeof(text) - 1;
+        if (sysctlbyname(names[i], text, &size, NULL, 0)) continue;
+        text[size] = 0;
+        for (char *p = text; *p; p += strnlen(p, 400)) record("%s %s %.400s", when, names[i], p);
+    }
+#endif
+    FILE *f = fopen("/var/run/x1e-npud.stats", "r");
+    if (!f) return;
+    while (fgets(text, sizeof(text), f)) {
+        text[strcspn(text, "\n")] = 0;
+        record("%s npud %.400s", when, text);
+    }
+    fclose(f);
+}
+
+static void failed(void) {
+    counters("失败时");
+    sleep(2);
+    counters("2 秒后");
+    exit(1);
+}
+
 static void checked(const char *step, int rc) {
     record("%s 结束 rc=%d (0x%08x)", step, rc, (unsigned)rc);
-    if (rc) exit(1);
+    if (rc) failed();
 }
 
 /* On any failure close only the daemon socket. It owns the mappings and
@@ -74,12 +108,13 @@ static test_case prepare(const char *name, unsigned n, unsigned flags,
     record("准备开始");
     test_case t = { .count = count };
     const size_t sizes[] = { a_bytes, b_bytes, width * count };
+    const size_t extra = pad + tail;
     for (unsigned i = 0; i < 3; ++i) {
         x1e_npu_buf_t *buf = &t.buffers[i];
-        record("分配 %u 开始 bytes=%zu", i, sizes[i]);
-        int rc = x1e_npu_alloc(session, sizes[i], 0, buf);
+        record("分配 %u 开始 bytes=%zu offset=%zu", i, sizes[i] + extra, pad);
+        int rc = x1e_npu_alloc(session, sizes[i] + extra, 0, buf);
         checked("分配", rc ? rc : (buf->cpu_ptr && buf->buf_id ? 0 : -EFAULT));
-        t.args[i + 1] = (x1e_npu_arg_t){ NULL, sizes[i], buf->buf_id, 0 };
+        t.args[i + 1] = (x1e_npu_arg_t){ NULL, sizes[i], buf->buf_id, (uint32_t)pad };
     }
     t.reference = calloc(count, sizeof(float));
     if (!t.reference) checked("CPU 分配", -ENOMEM);
@@ -88,20 +123,31 @@ static test_case prepare(const char *name, unsigned n, unsigned flags,
 
 static void execute(test_case *t, uint32_t method, void *params, size_t bytes) {
     t->args[0] = (x1e_npu_arg_t){ params, bytes, 0, 0 };
-    void *out = t->buffers[2].cpu_ptr;
+    uint8_t *base = t->buffers[2].cpu_ptr;
+    const size_t used = t->args[3].len, total = pad + used + tail;
+    void *out = base + pad;
     record("准备结束");
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        const char *step = pass ? "正式" : "预热";
-        memset(out, 0xff, t->args[3].len); /* NaN even if the previous pass succeeded */
+    for (unsigned pass = 0; pass < 2 + repeats; ++pass) {
+        const char *step = pass > 1 ? "连续" : pass ? "正式" : "预热";
+        memset(base, 0xff, total); /* NaN even if the previous pass succeeded */
         record("%s 开始", step);
-        int rc = x1e_npu_invoke(session, module, X1E_NPU_SCALARS_MAKE(method, 3, 1), t->args, 15000);
+        double t0 = milliseconds();
+        int rc = x1e_npu_invoke(session, module, X1E_NPU_SCALARS_MAKE(method, 3, 1), t->args, 5000);
+        record("%s 用时 %.3f ms", step, milliseconds() - t0);
         checked(step, rc);
         record("%s 比对开始", step);
         for (unsigned i = 0; i < t->count; ++i) {
             float got = method == X1E_NPU_SKEL_METHOD_GEMM_Q4_0 ? ((float *)out)[i] : (float)((__fp16 *)out)[i];
-            if (got != t->reference[i]) {
+            float diff = got - t->reference[i];
+            if (!(diff <= tolerance && diff >= -tolerance)) {
                 record("%s 比对失败 index=%u CPU=%g NPU=%g", step, i, t->reference[i], got);
-                exit(1);
+                failed();
+            }
+        }
+        for (size_t i = 0; i < total; ++i) {
+            if ((i < pad || i >= pad + used) && base[i] != 0xff) {
+                record("%s 越界写入 byte=%zu", step, i);
+                failed();
             }
         }
         record("%s 比对通过 count=%u", step, t->count);
@@ -112,10 +158,44 @@ static void execute(test_case *t, uint32_t method, void *params, size_t bytes) {
 }
 
 /* Small integer inputs give exact half-precision sums, including partial
- * sums. Compute every output on CPU before dispatch. The graph adds a skip. */
-static void matrix(unsigned n, unsigned trans, int graph) {
+ * sums. Compute every output on CPU before dispatch. */
+static void gemm(const char *name, unsigned M, unsigned N, unsigned K, unsigned flags) {
+    test_case t = prepare(name, N, flags, (size_t)M * K * 2, (size_t)N * K * 2, M * N, 2);
+    __fp16 *a = (__fp16 *)((uint8_t *)t.buffers[0].cpu_ptr + pad);
+    __fp16 *b = (__fp16 *)((uint8_t *)t.buffers[1].cpu_ptr + pad);
+    float *rows = malloc((size_t)N * K * sizeof(float)); /* K x N, floats, whatever layout B has */
+    if (!rows) checked("CPU 分配", -ENOMEM);
+    uint32_t seed = 13;
+    for (size_t i = 0; i < (size_t)M * K; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        a[i] = (int)((seed >> 16) % 3) - 1;
+    }
+    for (unsigned k = 0; k < K; ++k) {
+        for (unsigned j = 0; j < N; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            int v = (int)((seed >> 24) % 3) - 1;
+            rows[(size_t)k * N + j] = v;
+            b[(flags & X1E_NPU_GEMM_FLAG_TRANSB) ? (size_t)j * K + k : (size_t)k * N + j] = v;
+        }
+    }
+    for (unsigned i = 0; i < M; ++i) {
+        float *ref = t.reference + (size_t)i * N;
+        for (unsigned k = 0; k < K; ++k) {
+            const float x = a[(size_t)i * K + k], *w = rows + (size_t)k * N;
+            if (x == 0) continue;
+            for (unsigned j = 0; j < N; ++j) ref[j] += x * w[j];
+        }
+    }
+    free(rows);
+    uint32_t params[] = { M, N, K, flags };
+    record("M=%u N=%u K=%u", M, N, K);
+    execute(&t, X1E_NPU_SKEL_METHOD_GEMM_FP16, params, sizeof(params));
+}
+
+/* The graph adds a skip. */
+static void graph(unsigned n, unsigned trans) {
     unsigned bytes = n * n * 2;
-    test_case t = prepare(graph ? "EXEC_GRAPH" : "GEMM_FP16", n, trans, bytes, bytes, n * n, 2);
+    test_case t = prepare("EXEC_GRAPH", n, trans, bytes, bytes, n * n, 2);
     __fp16 *a = t.buffers[0].cpu_ptr, *b = t.buffers[1].cpu_ptr;
     uint32_t seed = 13;
     for (unsigned i = 0; i < n * n; ++i) {
@@ -129,11 +209,6 @@ static void matrix(unsigned n, unsigned trans, int graph) {
             for (unsigned j = 0; j < n; ++j)
                 t.reference[i * n + j] += x * (float)b[trans ? j * n + k : k * n + j];
         }
-    }
-    if (!graph) {
-        uint32_t params[] = { n, n, n, trans };
-        execute(&t, X1E_NPU_SKEL_METHOD_GEMM_FP16, params, sizeof(params));
-        return;
     }
     for (unsigned i = 0; i < n * n; ++i) t.reference[i] += (float)a[i];
     struct {
@@ -256,15 +331,38 @@ int main(int argc, char **argv) {
             X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_SYS_INFO, 0, 1), &arg, 5000));
     record("VTCM=%u KiB HMX=0x%x workers=%u", info[4], info[5], (info[3] >> 16) & 255);
     if ((info[5] & 3) != 3) checked("HMX 就绪检查", -ENODEV);
-    const unsigned sizes[] = { 256, 384, 512, 768, 1024 };
+    const unsigned sizes[] = { 256, 384, 512, 768 };
     for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
-        matrix(sizes[i], 0, 0);
-        matrix(sizes[i], 1, 0);
+        gemm("GEMM_FP16", sizes[i], sizes[i], sizes[i], 0);
+        gemm("GEMM_FP16", sizes[i], sizes[i], sizes[i], 1);
     }
+    /* 768 to 1024 changes the 2 MiB mapping path, K and the amount of work
+     * at once. Change them one at a time first. */
+    const size_t mib = 1u << 20;
+    tail = 2 * mib;
+    gemm("大缓冲 数据在头", 256, 256, 256, 0);
+    tail = 0;
+    pad = 2 * mib;
+    gemm("大缓冲 偏移 2 MiB", 256, 256, 256, 0);
+    pad = 4 * mib;
+    gemm("大缓冲 偏移 4 MiB", 256, 256, 256, 0);
+    pad = 0;
+    gemm("长 K", 64, 64, 1024, 0);
+    gemm("长 K", 64, 64, 2048, 0);
+    gemm("大输出", 1024, 1024, 64, 0);
+    tolerance = 0.01f;
+    gemm("仅 HVX", 1024, 1024, 1024, X1E_NPU_GEMM_FLAG_FORCE_HVX);
+    gemm("仅 HVX", 1024, 1024, 1024, X1E_NPU_GEMM_FLAG_FORCE_HVX | 1);
+    tolerance = 0;
+    gemm("GEMM_FP16", 1024, 1024, 1024, 0);
+    gemm("GEMM_FP16", 1024, 1024, 1024, 1);
+    repeats = 50;
+    gemm("GEMM_FP16 连续", 1024, 1024, 1024, 0);
+    repeats = 0;
     q4();
     conv();
     w8a8();
-    matrix(32, 0, 1);
+    graph(32, 0);
     stage[0] = 0;
     record("关闭模块开始");
     checked("关闭模块", x1e_npu_module_close(session, module));
