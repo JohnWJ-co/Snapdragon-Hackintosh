@@ -20,6 +20,7 @@
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 
 #include <atomic>
 #include <cstdint>
@@ -342,6 +343,37 @@ static std::atomic<bool> g_stopTunnel{false};
 static bool daemon_verbose_log() {
     static const char *e = getenv("X1E_ANED_LOG");
     return e && atoi(e) > 0;
+}
+
+// Only model URLs enter the public field. Never log request data or source
+// image names. Collapse variable diagnostics to a bounded set of rate keys.
+static void log_backend_event(const DaemonProgram *prog, const char *mode, const std::string &reason,
+                              bool failed, uint32_t inputs = 0, uint32_t outputs = 0) {
+    static os_log_t log = os_log_create("com.x1e.aned", "model");
+    static std::mutex mu;
+    static std::unordered_map<std::string, uint64_t> last;
+    std::string detail = reason.empty() ? "CPU reference selected" : reason;
+    detail.resize(std::min(detail.size(), detail.find_first_of("\r\n")));
+    auto at = detail.find(" in ");
+    if (at != std::string::npos) detail.resize(at);
+    std::string bucket = (failed ? "failure/" : "fallback/") + detail.substr(0, 80);
+    const uint64_t now = steady_now_ms();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = last.find(bucket);
+        if (it != last.end() && now - it->second < 30000u) return;
+        if (last.size() >= 128u) last.erase(last.begin());
+        last[bucket] = now;
+    }
+    NSString *path = prog ? [NSString stringWithUTF8String:prog->url_str.c_str()] : nil;
+    if (![path hasPrefix:@"/System/Library/"] && ![path hasSuffix:@".espresso.net"] &&
+        ![path hasSuffix:@".mlmodelc"] && ![path hasSuffix:@".mil"]) {
+        path = path.length ? @"<model directory>" : @"<unknown>";
+    }
+    os_log_with_type(log, failed ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT,
+                     "%{public}s model=%{public}@ hash=%{public}s mode=%{public}s reason=%{public}s io=%u+%u",
+                     failed ? "failure" : "fallback", path, prog ? prog->model_hash.c_str() : "-", mode,
+                     detail.c_str(), inputs, outputs);
 }
 
 enum class GateDecision {
@@ -1357,8 +1389,10 @@ static std::shared_ptr<DaemonProgram> load_or_compile_model(id model, id sandbox
     std::lock_guard<std::mutex> plk(prog->mu);
     if (loading && prog->fail_reason.empty()) select_mode_from_gate(prog, true);
     if (!program_is_ready(prog)) {
+        log_backend_event(prog.get(), backend_mode_name(prog->mode), prog->fail_reason, true);
         x1e_ane::record_bridge_stats(0u, 1u, "model-unavailable", 0u, 0u, 0u);
     } else if (prog->mode == BackendMode::CpuMil || prog->mode == BackendMode::EspressoCpu) {
+        log_backend_event(prog.get(), backend_mode_name(prog->mode), prog->fallback_reason, false);
         x1e_ane::record_bridge_stats(0u, 1u, prog->mode == BackendMode::EspressoCpu ? "cpu-espresso" : "cpu-mil-fallback",
                                      0u, 0u, 0u);
     } else {
@@ -1578,9 +1612,6 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
     std::unique_lock<std::mutex> plk(prog->mu);
     if (!program_is_ready(prog)) {
         plk.unlock();
-        NSURL *u = extract_model_url(model);
-        fprintf(stderr, "[x1e-aned] compileModel failed (%s): %s\n",
-                u && u.path ? [u.path UTF8String] : "(nil)", prog->fail_reason.c_str());
         if (reply) reply(NO, nil, nil,
                          make_reject_err_for_reason(prog->fail_reason, @"compileModel:options:qos:error:"));
         return;
@@ -1638,7 +1669,7 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
         }
     }
 
-    if (daemon_verbose_log() || prog->mode == BackendMode::EspressoCpu) {
+    if (daemon_verbose_log()) {
         const auto loadT1 = std::chrono::steady_clock::now();
         const double t1ms = std::chrono::duration<double, std::milli>(loadT1.time_since_epoch()).count();
         const double dms = std::chrono::duration<double, std::milli>(loadT1 - loadT0).count();
@@ -1823,6 +1854,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
      */
     const uint32_t dsz = (req.structInSz < X1E_ANE_MAX_STRUCT) ? req.structInSz : X1E_ANE_MAX_STRUCT;
     if (dsz < 0x820u) {
+        log_backend_event(nullptr, "Unavailable", "short request", true);
         resp.kr = kIOReturnBadArgument;
         return;
     }
@@ -1838,7 +1870,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
     } evalGuard;
 
     const auto reqT0 = std::chrono::steady_clock::now();
-    const char *reqMode = "?";
+    const char *reqMode = "Unavailable";
+    std::string fallback;
     uint32_t reqProc = 0u;
     uint64_t progHandle = 0ULL;
     uint64_t transHandle = 0ULL;
@@ -1854,8 +1887,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
     const char *errMsg = nullptr;
     uint64_t copyBytes = 0ULL;
 
+    std::shared_ptr<DaemonProgram> prog;
     if (numInputs > 0u && numOutputs > 0u && numInputs < 255u && numOutputs <= 255u - numInputs) {
-        std::shared_ptr<DaemonProgram> prog;
         {
             std::lock_guard<std::mutex> lk(g_programs().mu);
             auto it = g_programs().map.find(progHandle);
@@ -1938,8 +1971,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     detectedDynW = x1e_ane::detect_espresso_width_from_sid(
                         orderedIn[0], numOutputs > 0u ? orderedOut[0] : 0u, prog->esp_dyn, 192u, &ambigW);
                     if (ambigW) {
-                        fprintf(stderr, "[x1e-aned] esp ambiguous layout proc=%u -> EspressoCpu hash=%s\n",
-                                procIdx, prog->model_hash.c_str());
+                        fallback = "ambiguous dynamic width";
                         reqMode = "EspressoCpu";
                         ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
                                                                     orderedOut, numOutputs, &errMsg);
@@ -1948,6 +1980,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     std::string derr;
                     int dpIdx = x1e_ane::ensure_espresso_proc_for_width(prog->esp_dyn, *prog->npu_plan, detectedDynW, derr);
                     if (dpIdx < 0) {
+                        fallback = "dynamic width compilation failed";
                         reqMode = "EspressoCpu";
                         ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
                                                                     orderedOut, numOutputs, &errMsg);
@@ -2014,6 +2047,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 if (npuBackoffCpu) reqMode = backend_mode_name(cpuFallbackMode);
 
                 if (npuBackoffCpu || activeMode == BackendMode::CpuMil || activeMode == BackendMode::EspressoCpu) {
+                    fallback = npuBackoffCpu ? "NPU retry backoff" : "accuracy gate";
                     ok = run_cpu_ref();
                 } else if (activeMode == BackendMode::NpuOnly) {
                     if (npu_inject_transient_error()) {
@@ -2029,8 +2063,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                         npu_backoff_clear(gateKey, latest);
                     } else if (cpuValid) {
                         const char *npuFail = errMsg ? errMsg : "npu eval failed";
-                        fprintf(stderr, "[x1e-aned] NPU runtime fallback to CPU key=%s err=%s\n",
-                                gateKey.c_str(), npuFail);
+                        fallback = npuFail;
                         ok = run_cpu_ref();
                         reqMode = backend_mode_name(cpuFallbackMode);
                         if (is_transient_npu_error(npuFail)) {
@@ -2078,10 +2111,6 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
 
                     if (npuOk) npu_backoff_clear(gateKey, latest);
                     ok = run_cpu_ref(isEsp ? cpuLayouts.data() : nullptr);
-                    if (!ok) {
-                        fprintf(stderr, "[x1e-aned] DualProbe CPU ref FAILED key=%s npuOk=%d err=%s\n",
-                                gateKey.c_str(), npuOk ? 1 : 0, errMsg ? errMsg : "(null)");
-                    }
                     if (ok) {
                         x1e_ane::CompareSummary cmp;
                         cmp.min_cos = 0.0;
@@ -2164,14 +2193,18 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                               std::to_string(s[2]) + "x" + std::to_string(s[3]);
                             }
                             fprintf(stderr,
-                                    "[x1e-aned] esp_probe req=%llu seg=%d proc=%u(%s)->npu=%u key=%s dynW=%u in_cap=%zu out_cap=%zu out_shape=%s in_sig=0x%016llx ok=%d cos=%.7f max_abs=%.5f rel_l2=%.5f norm_ratio=%.4f copyB=%llu note=%s\n",
+                                    "[x1e-aned] esp_probe req=%llu seg=%d proc=%u(%s)->npu=%u key=%s dynW=%u in_cap=%zu out_cap=%zu out_shape=%s ok=%d cos=%.7f max_abs=%.5f rel_l2=%.5f norm_ratio=%.4f copyB=%llu note=%s\n",
                                     (unsigned long long)reqId, prog->esp_plan ? prog->esp_plan->segment : -1,
                                     procIdx, cfgName.c_str(), npuProcIdx, gateKey.c_str(), detectedDynW,
-                                    inCap, outCap, npuOutShape.c_str(), (unsigned long long)inSig,
+                                    inCap, outCap, npuOutShape.c_str(),
                                     cmp.ok ? 1 : 0, cmp.min_cos, cmp.worst_max_abs, cmp.worst_rel_l2,
                                     cmp.worst_norm_ratio, (unsigned long long)copyBytes, cmp.note.c_str());
                         }
 
+                        if (!cmp.ok) {
+                            reqMode = backend_mode_name(cpuFallbackMode);
+                            fallback = npuOk ? "accuracy check failed" : cmp.note;
+                        }
                         if (!cmp.ok && is_transient_npu_error(cmp.note)) {
                             /* DSP/npud availability problem, not a numeric verdict:
                              * the CPU result is already in the output surfaces. */
@@ -2187,8 +2220,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                                   ? GateDecision::PROMOTED_NPU
                                                   : GateDecision::PROBING;
                             char noteBuf[256];
-                            snprintf(noteBuf, sizeof(noteBuf), "%s|uniq=%zu|in_sig=0x%016llx",
-                                     prog->url_str.c_str(), uniq, (unsigned long long)inSig);
+                            snprintf(noteBuf, sizeof(noteBuf), "%s|uniq=%zu", prog->url_str.c_str(), uniq);
                             if (nd == GateDecision::PROMOTED_NPU) {
                                 activeMode = BackendMode::NpuOnly;
                                 fprintf(stderr, "[x1e-aned] gate PROMOTED_NPU key=%s pass=%u/%u uniq=%zu min_cos=%.7f (%s)\n",
@@ -2199,29 +2231,19 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                             gate_upsert(ge);
                         } else {
                             activeMode = cpuFallbackMode;
-                            fprintf(stderr, "[x1e-aned] gate DEMOTED_CPU key=%s min_cos=%.7f reason=%s (%s)\n",
-                                    gateKey.c_str(), cmp.min_cos, cmp.note.c_str(), prog->url_str.c_str());
-                            if (const char *dumpPath = getenv("X1E_ANE_DUMP_FAIL_IN")) {
-                                if (*dumpPath && numInputs > 0u) {
-                                    std::vector<uint8_t> inRaw;
-                                    if (x1e_ane::dsp_read_iosurface_bytes(orderedIn[0], inRaw) && !inRaw.empty()) {
-                                        if (FILE *df = fopen(dumpPath, "wb")) {
-                                            size_t wr = std::min<size_t>(inRaw.size(), 921600u);
-                                            fwrite(inRaw.data(), 1, wr, df);
-                                            fclose(df);
-                                            fprintf(stderr, "[x1e-aned] dumped fail_in %zu/%zu bytes to %s\n",
-                                                    wr, inRaw.size(), dumpPath);
-                                        }
-                                    }
-                                }
-                            }
                             GateEntry ge{gateKey, GateDecision::DEMOTED_CPU, 0u, cmp.min_cos, cmp.note, curFp};
                             gate_upsert(ge);
                         }
                     }
                 }
             }
-            req_finish:;
+            req_finish:
+            if (ok && !fallback.empty()) log_backend_event(prog.get(), reqMode, fallback, false, numInputs, numOutputs);
+            if (!ok && errMsg) {
+                // A plan-owned diagnostic may change as soon as we unlock it.
+                fallback = errMsg;
+                errMsg = fallback.c_str();
+            }
         } else {
             errMsg = "unknown programHandle";
         }
@@ -2236,10 +2258,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
         fprintf(stderr, "[x1e-aned] reqdone t=%.1f [%s] handle=0x%llx proc=%u ok=%d ms=%.2f\n",
                 t1ms, reqMode, (unsigned long long)progHandle, reqProc, ok ? 1 : 0, dms);
     }
-    if (!ok && daemon_verbose_log()) {
-        fprintf(stderr, "[x1e-aned] request fail pid=%u handle=0x%llx in=%u out=%u err=%s\n",
-                req.pid, (unsigned long long)progHandle, numInputs, numOutputs, errMsg ? errMsg : "(null)");
-    }
+    if (!ok) log_backend_event(prog.get(), reqMode, errMsg ?: "execution failed", true, numInputs, numOutputs);
 
     /* ANEReqCallbackData (64B): cb[0]=progHandle, cb[1]=transHandle, cb[4]=err, cb[5]=4 (success) */
     uint64_t cb[8] = {0};
