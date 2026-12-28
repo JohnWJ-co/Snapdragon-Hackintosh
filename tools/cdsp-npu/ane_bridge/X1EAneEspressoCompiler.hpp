@@ -610,6 +610,10 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                 if (neg_idx >= 0 && known_prod > 0u && (total % known_prod) == 0u) {
                     od[neg_idx] = (uint32_t)(total / known_prod);
                 }
+                if (uint64_t(od[0]) * od[1] * od[2] * od[3] != total) {
+                    fail_reason = "reshape element count mismatch";
+                    return false;
+                }
                 rp.out_d4 = od;
             }
             shapes[L.tops[0]] = rp.out_d4;
@@ -1326,7 +1330,11 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         return false;
     }
     NSDictionary *netDict = [NSJSONSerialization JSONObjectWithData:netData options:0 error:nil];
-    NSArray *layersArr = [netDict isKindOfClass:[NSDictionary class]] ? netDict[@"layers"] : nil;
+    if (![netDict isKindOfClass:NSDictionary.class]) {
+        fail_reason = "non-JSON Espresso network";
+        return false;
+    }
+    NSArray *layersArr = netDict[@"layers"];
     if (![layersArr isKindOfClass:[NSArray class]] || layersArr.count == 0) {
         fail_reason = "empty espresso layers";
         return false;
@@ -1545,6 +1553,15 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             desc.ew_beta = [ld[@"beta"] isKindOfClass:[NSNumber class]] ? [ld[@"beta"] floatValue] : 0.0f;
             desc.ew_eps = [ld[@"eps"] isKindOfClass:[NSNumber class]] ? [ld[@"eps"] floatValue] : 1e-12f;
             desc.fused_act = esp_detail::json_u32(ld, @"fused_relu", 0u) ? X1E_NPU_ACT_RELU : X1E_NPU_ACT_NONE;
+            // Espresso's one-input op 2 adds a scalar. Its two-input form
+            // subtracts tensors. Normalize only the scalar form to ADD.
+            if (desc.bottoms.size() == 1u && desc.ew_op == 2u) {
+                if (![ld[@"alpha"] isKindOfClass:NSNumber.class] || desc.ew_beta != 0.0f) {
+                    fail_reason = "unsupported scalar offset metadata";
+                    return false;
+                }
+                desc.ew_op = 0u;
+            }
             if (desc.bottoms.size() == 2u && (desc.ew_op == 0u || desc.ew_op == 1u || desc.ew_op == 2u || desc.ew_op == 3u || desc.ew_op == 23u)) {
                 /* 2-input elementwise ignores scalar alpha/beta metadata in Espresso */
             } else if (desc.bottoms.size() == 1u && (desc.ew_op == 0u || desc.ew_op == 1u || desc.ew_op == 25u)) {
@@ -1616,6 +1633,27 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             desc.slice_dim = static_cast<uint32_t>(3 - ax);
             desc.slice_start = esp_detail::json_u32(ld, @"start", 0u);
             desc.slice_end = esp_detail::json_u32(ld, @"end", 0u);
+        } else if (tp == "squeeze") {
+            // A fixed squeeze preserves the order of all non-unit dimensions.
+            // Espresso may re-embed them on different axes of the NCHW buffer.
+            if (dp->has_dynamic_width || desc.bottoms.size() != 1 || desc.tops.size() != 1 ||
+                !shapeMap.count(desc.bottoms[0]) || !shapeMap.count(desc.tops[0])) {
+                fail_reason = "squeeze requires fixed input and output shapes";
+                return false;
+            }
+            const auto &from = shapeMap.at(desc.bottoms[0]);
+            const auto &to = shapeMap.at(desc.tops[0]);
+            auto nonUnit = [](const auto &shape) {
+                std::vector<uint32_t> dims;
+                for (uint32_t d : shape) if (d != 1u) dims.push_back(d);
+                return dims;
+            };
+            if (nonUnit(from) != nonUnit(to)) {
+                fail_reason = "inconsistent squeeze dimensions";
+                return false;
+            }
+            desc.op = EspOpType::Reshape;
+            for (int i = 0; i < 4; ++i) desc.reshape_dst[i] = to[i];
         } else if (tp == "reshape") {
             desc.op = EspOpType::Reshape;
             desc.reshape_dst[0] = esp_detail::json_i32(ld, @"dst_n", 0);
