@@ -185,6 +185,70 @@ struct AneEvents {
     }
 };
 
+static uint64_t gAneGpuWaits = 0, gAneGpuWaitUs = 0, gAneGpuLate = 0;
+
+static OSObject *retainKernelIOSurfaceById(uint32_t surfaceId);
+
+// A client queues its next ANE request while the GPU is still drawing that request's inputs, and says so nowhere in the
+// request: with Apple's drivers the surface itself makes the ANE wait. Without this the service reads a half-written or
+// empty input. The wait happens on the caller's thread, before the service sees the request.
+static IOReturn waitForGpuInputs(const uint8_t *request, uint64_t deadline)
+{
+    static IOService *gpu = nullptr;
+    uint32_t inputs = 0;
+    memcpy(&inputs, request + 0x20u, sizeof(inputs));
+    if (inputs > 255u)
+        return kIOReturnSuccess;   // the service rejects it
+    IOService *svc = __atomic_load_n(&gpu, __ATOMIC_ACQUIRE);
+    if (!svc) {
+        OSDictionary *match = IOService::serviceMatching("NativeAdrenoGpuPublished");
+        svc = match ? IOService::copyMatchingService(match) : nullptr;
+        OSSafeReleaseNULL(match);
+        if (!svc)
+            return kIOReturnSuccess;   // nothing can be drawing
+        IOService *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&gpu, &expected, svc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            svc->release();
+            svc = expected;
+        }
+    }
+    const uint64_t begin = mach_absolute_time();
+    IOReturn ret = kIOReturnSuccess;
+    for (uint32_t i = 0; i < inputs && ret == kIOReturnSuccess; ++i) {
+        uint32_t id = 0;
+        memcpy(&id, request + 0x24u + i * 4u, sizeof(id));
+        OSObject *object = retainKernelIOSurfaceById(id);
+        if (!object)
+            continue;   // the service reports it
+        const auto *surface = reinterpret_cast<const IOSurface *>(object);
+        IOMemoryDescriptor *md = x1eCdspSurfMemory(surface);
+        const uint64_t base = x1eCdspSurfBaseOffset(surface);
+        const uint64_t bytes = x1eCdspSurfAllocSize(surface);
+        const uint64_t now = mach_absolute_time();
+        uint64_t left = 0;
+        if (now < deadline)
+            absolutetime_to_nanoseconds(deadline - now, &left);
+        if (md && base < md->getLength()) {
+            const uint64_t room = md->getLength() - base;
+            ret = svc->callPlatformFunction("X1EGpuWaitMemoryWrites", false, md, reinterpret_cast<void *>(base),
+                                            reinterpret_cast<void *>(bytes < room ? bytes : room),
+                                            reinterpret_cast<void *>(left));
+            if (ret != kIOReturnTimeout)
+                ret = kIOReturnSuccess;   // the GPU is not running, so it owes nothing
+        }
+        object->release();
+    }
+    uint64_t took = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
+    if (took > 100000ULL) {
+        __atomic_fetch_add(&gAneGpuWaits, 1ULL, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&gAneGpuWaitUs, took / 1000u, __ATOMIC_RELAXED);
+    }
+    if (ret != kIOReturnSuccess)
+        __atomic_fetch_add(&gAneGpuLate, 1ULL, __ATOMIC_RELAXED);
+    return ret;
+}
+
 struct AneBridgeSlot {
     uint32_t       state;
     uint8_t        doneEvt;
@@ -1343,7 +1407,8 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
         "rootPdStage=%d calls=%u opensOk=%u opensMiss=%u activeNpu=%u cbMask=0x%x last=\"%s\" miss=\"%s\" "
         "iosurfImports=%llu aneOpens=%u aneCalls=%u "
         "planCleanNs=%llu planCount=%llu wtCleanNs=%llu wtCount=%llu scratchCleanNs=%llu scratchCount=%llu "
-        "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqOk=%llu irqOther=%llu irqStray=%llu",
+        "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqOk=%llu irqOther=%llu irqStray=%llu "
+        "gpuWaits=%llu gpuWaitUs=%llu gpuLate=%llu",
         static_cast<int>(__atomic_load_n(&x1e_cdsp_pas::gPas.stage, __ATOMIC_ACQUIRE)),
         x1e_cdsp_pas::channelUp() ? 1 : 0,
         __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE) ? 1 : 0,
@@ -1373,7 +1438,9 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
         static_cast<int>(__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE)),
         static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOk, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOther, __ATOMIC_RELAXED)),
-        static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqStray, __ATOMIC_RELAXED)));
+        static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqStray, __ATOMIC_RELAXED)),
+        __atomic_load_n(&gAneGpuWaits, __ATOMIC_RELAXED), __atomic_load_n(&gAneGpuWaitUs, __ATOMIC_RELAXED),
+        __atomic_load_n(&gAneGpuLate, __ATOMIC_RELAXED));
     if (n < 0) n = 0;
     if (static_cast<size_t>(n) >= sizeof(buf)) n = static_cast<int>(sizeof(buf)) - 1;
     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1u);
@@ -3157,6 +3224,7 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
         memcpy(&addr, slot.req.structIn + 0xc30u, sizeof(addr));
         if (addr && current_task() != fTask) return discard(kIOReturnNotPrivileged);
         IOReturn status = events.prepare(addr, fTask, endAbs);
+        if (status == kIOReturnSuccess) status = waitForGpuInputs(slot.req.structIn, endAbs);
         if (status != kIOReturnSuccess) return discard(status);
     }
 

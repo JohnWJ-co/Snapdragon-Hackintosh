@@ -168,9 +168,47 @@ static void checkSwapWait()
     assert(presentLatchExpired(kLatchFlushTicks, 0));
 }
 
+// The exact form used before the NPU reads a surface: never less than the last write, and nothing for untouched pages.
+static void checkPendingWrites()
+{
+    SurfaceFenceTable table;
+    uint64_t last[1024][2]{};
+    uint32_t random = 7;
+    uint64_t fence = 0;
+    auto pending = [&](uint64_t page, uint64_t (&out)[2]) { out[0] = out[1] = 0; table.raiseToPendingWrite(page, out); };
+    uint64_t got[2];
+    const uint64_t one = 5ULL << 12;
+    table.recordSubmit(&one, 1, true, ++fence, 1);
+    pending(one, got);
+    assert(!got[0] && got[1] == 1);
+    pending(6ULL << 12, got);
+    assert(!got[0] && !got[1]);
+    got[0] = 9;                                      // only ever raises
+    table.raiseToPendingWrite(one, got);
+    assert(got[0] == 9 && got[1] == 1);
+    for (int step = 0; step < 50000; ++step) {
+        random = 1664525u * random + 1013904223u;
+        const uint32_t index = random >> 22, ring = (random >> 9) & 1u;
+        const uint64_t page = (index + 100ULL) << 12;
+        last[index][ring] = ++fence;
+        table.recordSubmit(&page, 1, true, fence, ring);
+        const uint32_t probe = (random >> 11) & 1023u;
+        pending((probe + 100ULL) << 12, got);
+        assert(got[0] >= last[probe][0] && got[1] >= last[probe][1]);
+        assert(got[0] <= fence && got[1] <= fence);
+    }
+    table.recordSubmit(nullptr, 0, false, ++fence, 0);   // a list cut short may have written anything
+    pending(77ULL << 30, got);
+    assert(got[0] == fence);
+    table.recordRecovery(1);
+    pending(77ULL << 30, got);
+    assert(got[0] == fence && got[1]);
+}
+
 int main()
 {
     checkTable();
+    checkPendingWrites();
     checkIncompleteManifest();
     checkDeadlines();
     checkSwapWait();

@@ -196,6 +196,24 @@ public:
         }
     }
 
+    // Raise `fence` to the newest write each ring may still owe to this page. Unlike query(), which has to be right for a page
+    // the table forgot and so waits for everything, a page no submission named costs nothing: writes that were forgotten are
+    // bounded by the evicted fence of their set, and lists that were cut short by the unmanifested one.
+    void raiseToPendingWrite(uint64_t page, uint64_t (&fence)[kRings]) const
+    {
+        const uint32_t set = setFor(page);
+        const Slot *slot = nullptr;
+        for (uint32_t way = 0; way < kWays; ++way)
+            if (page && fSlots[set * kWays + way].pa == page)
+                slot = &fSlots[set * kWays + way];
+        for (uint32_t r = 0; r < kRings; ++r) {
+            const uint64_t named = slot ? slot->fence[r] : fEvicted[set][r];
+            const uint64_t target = named > fLastUnmanifestedFence[r] ? named : fLastUnmanifestedFence[r];
+            if (target > fence[r])
+                fence[r] = target;
+        }
+    }
+
     uint64_t overflowFence(uint32_t ringIdx = 0u) const
     {
         uint64_t latest = 0;

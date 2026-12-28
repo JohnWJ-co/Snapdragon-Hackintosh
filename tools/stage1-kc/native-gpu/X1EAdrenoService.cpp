@@ -348,6 +348,58 @@ void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool co
     IOSimpleLockUnlock(gScanLock);
 }
 
+// Wait until the GPU has finished every write to part of `md` that was handed to it before this call.
+static IOReturn waitForMemoryWrites(IOMemoryDescriptor *md, uint64_t offset, uint64_t length, uint64_t timeoutNs)
+{
+    if (!md || !length || offset >= md->getLength() || length > md->getLength() - offset)
+        return kIOReturnBadArgument;
+    if (!gScanLock)
+        return kIOReturnNotReady;
+    IOReturn ret = md->prepare();
+    if (ret != kIOReturnSuccess)
+        return ret;
+    uint64_t fences[x1e_gpu::SurfaceFenceTable::kRings] = {};
+    const uint64_t end = offset + length;
+    for (uint64_t at = offset & ~4095ULL; at < end;) {
+        uint64_t pages[64];
+        uint32_t count = 0;
+        while (count < 64u && at < end) {
+            const uint64_t page = md->getPhysicalSegment(at, nullptr, kIOMemoryMapperNone);
+            if (!page) {
+                md->complete();
+                return kIOReturnVMError;
+            }
+            pages[count++] = page & ~4095ULL;
+            at += 4096u;
+        }
+        IOSimpleLockLock(gScanLock);
+        X1EGpuRecoveryStats rec{};
+        x1eGpuGetRecoveryStats(&rec);
+        if (rec.recoveryEpoch)
+            gSurfFence.recordRecovery(rec.recoveryEpoch);
+        for (uint32_t i = 0; i < count; ++i)
+            gSurfFence.raiseToPendingWrite(pages[i], fences);
+        IOSimpleLockUnlock(gScanLock);
+    }
+    md->complete();
+
+    uint64_t limit = 0;
+    nanoseconds_to_absolutetime(timeoutNs, &limit);
+    limit += mach_absolute_time();
+    for (const uint64_t fence : fences) {
+        if (!fence)
+            continue;
+        const uint64_t now = mach_absolute_time();
+        uint64_t left = 0;
+        if (now < limit)
+            absolutetime_to_nanoseconds(limit - now, &left);
+        ret = x1eGpuWaitFence(fence, left);
+        if (ret != kIOReturnSuccess)
+            return ret;
+    }
+    return kIOReturnSuccess;
+}
+
 class NativeAdrenoGpuPublished : public IOService {
     OSDeclareDefaultStructors(NativeAdrenoGpuPublished)
 public:
@@ -554,6 +606,10 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
                 return kIOReturnNotReady;
             }
             return kIOReturnSuccess;
+        }
+        if (functionName->isEqualTo("X1EGpuWaitMemoryWrites")) {   // IOMemoryDescriptor *, offset, length, timeout in ns
+            return waitForMemoryWrites(static_cast<IOMemoryDescriptor *>(param1), reinterpret_cast<uintptr_t>(param2),
+                                       reinterpret_cast<uintptr_t>(param3), reinterpret_cast<uintptr_t>(param4));
         }
         if (functionName->isEqualTo("X1EGpuFreqMHz")) {
             if (!param1) return kIOReturnBadArgument;
