@@ -2243,6 +2243,20 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                     specs.reserve(numOutputs);
                                     for (uint32_t j = 0u; j < numOutputs; ++j) {
                                         const auto &od = outDescs[j];
+                                        if (!od.layout.plain()) {
+                                            const size_t need = od.surface_rows() * od.surface_row();
+                                            if (npuRaw[j].size() < need || cpuRaw[j].size() < need) {
+                                                cmp.note = "raw output layout mismatch out=" + std::to_string(j);
+                                                break;
+                                            }
+                                            for (auto *raw : {&npuRaw[j], &cpuRaw[j]}) {
+                                                std::vector<uint8_t> half(size_t(od.elms) * 2u);
+                                                od.convert<false>(raw->data(), half.data());
+                                                raw->swap(half);
+                                            }
+                                            specs.push_back({od.elms, od.shape[3], od.elms / od.shape[3], false, od.shape[3] * 2u});
+                                            continue;
+                                        }
                                         uint32_t lw = (od.shape.size() >= 2u) ? od.shape.back() : 0u;
                                         uint32_t lrows = (lw > 0u) ? (od.elms / lw) : 0u;
                                         bool isF32 = (od.dtype == "fp32" || od.dtype == "float32");
@@ -2255,7 +2269,9 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                                 if (isF32 || npu.width != lw || cpu.width != lw || npu.rows != lrows ||
                                                     cpu.rows != lrows || npu.bytes != cpu.bytes || npu.bytes % lrows ||
                                                     npu.bytes / lrows > UINT32_MAX) {
-                                                    cmp.note = "raw output layout mismatch out=" + std::to_string(j);
+                                                    cmp.note = "raw output layout mismatch out=" + std::to_string(j) +
+                                                               " npu=" + std::to_string(npu.width) + "x" + std::to_string(npu.rows) + "/" + std::to_string(npu.bytes) +
+                                                               " cpu=" + std::to_string(cpu.width) + "x" + std::to_string(cpu.rows) + "/" + std::to_string(cpu.bytes);
                                                     break;
                                                 }
                                                 rowStride = static_cast<uint32_t>(npu.bytes / lrows);

@@ -3,6 +3,10 @@
 #ifndef X1E_ANED_OFFLINE
 #error Use run-aned-cache.sh
 #endif
+#ifdef X1E_ANED_DEVICE
+#import <IOSurface/IOSurface.h>
+static IOSurfaceRef device_lookup(uint32_t) { return nullptr; }
+#endif
 #ifdef X1E_ANED_MOCK_SURFACES
 #include <dlfcn.h>
 #import <IOSurface/IOSurface.h>
@@ -753,7 +757,7 @@ static TestModel *synthetic(NSString *dir, NSString *name, bool container, const
 }
 
 static void test_surfaces() {
-    using S = x1e_ane::EspressoSurface;
+    using S = x1e_ane::SurfaceLayout;
     NSDictionary *image = @{@"use_direct_cvpixelbuffer":@1, @"scale":@2, @"bias_r":@10, @"bias_g":@20, @"bias_b":@30};
     NSDictionary *net = @{@"transform_params":@{@"image":image, @"mask":@{@"use_direct_cvpixelbuffer":@1}},
         @"numerical_parameters":@{@"flow":@{@"interleave_factor":@2}, @"logits":@{@"qspec.compute_path":@2, @"qspec.is_signed":@1,
@@ -953,7 +957,7 @@ static int run_client(const char *path, const char *configuration, std::vector<s
         if (!x1e_ane::EspressoCpuPlan::bind_blob(api, net, name, false, b)) return -102;
         // Images are bytes; everything else is close to one.
         const auto layout = x1e_ane::espresso_surface(x1e_ane::read_espresso_json(@(path)), name, b.channels, b.channels, false);
-        const float scale = layout.type == x1e_ane::EspressoSurface::Half ? 1 / 256.f : 1;
+        const float scale = layout.type == x1e_ane::SurfaceLayout::Half ? 1 / 256.f : 1;
         if (getenv("ANED_TRACE")) printf("%s type=%d channels=%zu/%zu interleave=%zu scale=%g bias=%g swap=%d\n", name, layout.type,
             b.channels, layout.channels, layout.interleave, layout.scale, layout.bias[0], layout.swap);
         each(b, [scale](float &v, size_t k) { v = float((37 * k + 19) % 251) * scale; });

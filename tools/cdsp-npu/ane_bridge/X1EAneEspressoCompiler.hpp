@@ -146,6 +146,11 @@ enum class EspOpType {
     Reshape,
     Reduce,
     BatchNorm,
+    InnerProduct,
+    Softmax,
+    Pad,
+    MatMul,
+    ZeroInsert, /* spreads the rows and columns sy and sx apart, for a deconvolution */
 };
 
 struct EspLayerDesc {
@@ -171,6 +176,10 @@ struct EspLayerDesc {
     std::vector<float> raw_wvals; /* kept temporarily for optional A_PREPACKED on static shapes */
     std::vector<float> raw_bvals; /* kept temporarily for batchnorm fusion */
 
+    /* Pad fields; pl/pr/pt/pb above */
+    uint32_t pad_kind = X1E_NPU_PAD_CONST;
+    float pad_value = 0.0f;
+
     /* Pool fields */
     uint32_t avg_or_max = 1u;
     uint32_t top_shape_style = 0u;
@@ -180,11 +189,13 @@ struct EspLayerDesc {
     uint32_t perm[4] = {0u, 1u, 2u, 3u};
 
     /* Elementwise / Activation / Upsample fields */
-    uint32_t ew_op = 0u;      /* 0=ADD, 1=MUL, 2=SUB, 3=DIV, 12=RSQRT, 23=MAX, 25=MAX_SCALAR, 119=CLIP */
+    /* Ours: 0=ADD, 1=MUL, 2=SUB, 3=DIV, 22=MIN, 23=MAX of two tensors; with one input 0, 1 and 25=MAX take ew_alpha,
+     * 12=RSQRT, 106=GE 0, 119=CLIP. Espresso's own numbers are mapped to these while parsing. */
+    uint32_t ew_op = 0u;
     float ew_alpha = 1.0f;
     float ew_beta = 0.0f;
-    float ew_eps = 1e-12f;
-    uint32_t act_mode = 0u;   /* Espresso mode: 0=RELU, 3=SIGMOID, 6=LINEAR; internal 99=SILU */
+    float ew_eps = 1e-6f;
+    uint32_t act_mode = 0u;   /* Espresso mode: 0=RELU, 3=SIGMOID, 6=LINEAR; internal 99=SILU, 100+X1E_NPU_ACT_* */
     float act_alpha = 1.0f;
     float act_beta = 0.0f;
     uint32_t ups_mode = 1u;   /* Espresso mode: 1=bilinear, 0=nearest */
@@ -197,10 +208,17 @@ struct EspLayerDesc {
     uint32_t lc_shape[4] = {1u, 1u, 1u, 1u};
     uint32_t slice_dim = 1u;
     uint32_t slice_start = 0u, slice_end = 0u;
+    uint32_t slice_part = 0u, slice_parts = 0u; /* the slice_part-th of slice_parts equal pieces, instead of start and end */
+    uint32_t slice_trim = 0u; /* or everything between slice_start and this many before the end */
     int32_t reshape_dst[4] = {0, 0, 0, 0};
+    enum class Nd { None, Expand, Squeeze, Flatten } nd = Nd::None; /* a reshape given by axes, for any input shape */
+    uint32_t nd_rank = 4u;
+    std::vector<int32_t> nd_axes; /* empty: squeeze every unit dimension */
     uint32_t concat_dim = 1u;
-    uint32_t red_mode = 0u;   /* 0=SUM */
-    uint32_t red_dim = 1u;
+    uint32_t red_mode = X1E_NPU_RED_SUM;
+    uint32_t red_dim = 1u, red_dims = 1u; /* first reduced dimension and how many follow it */
+    uint32_t sm_dim = 1u;
+    bool trans_x = false, trans_y = false;
     uint32_t bn_C = 0u;
     uint32_t bn_scale_off = 0u, bn_scale_bytes = 0u;
     uint32_t bn_shift_off = 0u, bn_shift_bytes = 0u;
@@ -209,9 +227,9 @@ struct EspLayerDesc {
     bool eliminated = false;
 };
 
-static constexpr uint32_t kX1eEspCompilerVer = 9u;
+static constexpr uint32_t kX1eEspCompilerVer = 10u;
 static constexpr uint32_t kX1eEspDequantVer  = 1u;
-static constexpr uint32_t kX1eEspLayoutVer   = 10u;
+static constexpr uint32_t kX1eEspLayoutVer   = 11u;
 
 struct EspressoDynamicPlan {
     std::mutex mu;
@@ -221,6 +239,7 @@ struct EspressoDynamicPlan {
     std::vector<EspLayerDesc> layers;
     std::vector<std::string> in_names;
     std::vector<std::string> out_names;
+    std::vector<SurfaceLayout> in_layouts, out_layouts;
     std::vector<std::array<uint32_t, 4>> default_in_shapes;
     using Shapes = std::vector<std::array<uint32_t, 4>>;
     std::vector<Shapes> configuration_shapes;
@@ -244,9 +263,10 @@ static inline bool read_inline_or_blob_f32(NSDictionary *layer,
             err = std::string("missing blob ") + [blobKey UTF8String] + "=" + std::to_string(bid);
             return false;
         }
-        if (bsz == (uint64_t)expect_elms * 4ULL) {
+        /* Some layers leave room for three times as many values behind the real ones. */
+        if (bsz == (uint64_t)expect_elms * 4ULL || bsz == (uint64_t)expect_elms * 16ULL) {
             out.resize(expect_elms);
-            memcpy(out.data(), ptr, (size_t)bsz);
+            memcpy(out.data(), ptr, (size_t)expect_elms * 4u);
             return true;
         }
         if (bsz == (uint64_t)expect_elms * 2ULL) {
@@ -262,7 +282,8 @@ static inline bool read_inline_or_blob_f32(NSDictionary *layer,
     return false;
 }
 
-static inline bool extract_conv_weights_and_bias(NSDictionary *layer,
+// `deconv`: Espresso stores a deconvolution as [in][out/groups][y][x]; turn it into the convolution that gives the same result.
+static inline bool extract_conv_weights_and_bias(NSDictionary *own, NSDictionary *layer, bool deconv, uint32_t dy, uint32_t dx,
                                                  const EspWeightsArchive &wtArch,
                                                  WtDedupState &wt_dedup,
                                                  EspLayerDesc &desc,
@@ -300,77 +321,93 @@ static inline bool extract_conv_weights_and_bias(NSDictionary *layer,
                 dst[k] = lo + (float)src[k] * scale;
             }
         }
-    } else if (wdict && wdict[@"W_U8"] && wdict[@"per_ch_qscale"] && wdict[@"per_ch_qbias"]) {
-        id wu8Obj = wdict[@"W_U8"];
-        id qsObj = wdict[@"per_ch_qscale"];
-        id qbObj = wdict[@"per_ch_qbias"];
-        if ([wu8Obj isKindOfClass:[NSNumber class]] &&
-            [qsObj isKindOfClass:[NSNumber class]] &&
-            [qbObj isKindOfClass:[NSNumber class]]) {
-            uint64_t wu8_sz = 0u, qs_sz = 0u, qb_sz = 0u;
-            const uint8_t *wu8_ptr = wtArch.get_blob([wu8Obj unsignedIntValue], wu8_sz);
-            const uint8_t *qs_ptr = wtArch.get_blob([qsObj unsignedIntValue], qs_sz);
-            const uint8_t *qb_ptr = wtArch.get_blob([qbObj unsignedIntValue], qb_sz);
-            if (!wu8_ptr || !qs_ptr || !qb_ptr || wu8_sz != expect_w) {
-                err = "W_U8 blob weight size mismatch";
-                return false;
-            }
-            std::vector<float> qscale(Co), qbias(Co);
-            auto load_ch_vec = [&](const uint8_t *p, uint64_t sz, std::vector<float> &dst) -> bool {
-                if (sz == (uint64_t)Co * 4ULL) {
-                    memcpy(dst.data(), p, (size_t)sz);
-                    return true;
-                }
-                if (sz == (uint64_t)Co * 2ULL) {
-                    const uint16_t *u16 = reinterpret_cast<const uint16_t *>(p);
-                    for (uint32_t i = 0u; i < Co; ++i) dst[i] = f16_bits_to_f32(u16[i]);
-                    return true;
-                }
-                return false;
-            };
-            if (!load_ch_vec(qs_ptr, qs_sz, qscale) || !load_ch_vec(qb_ptr, qb_sz, qbias)) {
-                err = "W_U8 blob qscale/qbias size mismatch";
-                return false;
-            }
-            wvals.resize((size_t)expect_w);
-            const uint64_t per_oc = expect_w / Co;
-            for (uint32_t oc = 0u; oc < Co; ++oc) {
-                const float sc = qscale[oc];
-                const float zr = qbias[oc];
-                const uint8_t *src = wu8_ptr + (size_t)oc * per_oc;
-                float *dst = wvals.data() + (size_t)oc * per_oc;
-                for (uint64_t k = 0u; k < per_oc; ++k) {
-                    dst[k] = sc * (float)src[k] + zr;
-                }
-            }
-        } else {
-            NSArray *wu8 = wu8Obj;
-            NSArray *qs = qsObj;
-            NSArray *qb = qbObj;
-            if (![wu8 isKindOfClass:[NSArray class]] || wu8.count != expect_w ||
-                ![qs isKindOfClass:[NSArray class]] || qs.count != Co ||
-                ![qb isKindOfClass:[NSArray class]] || qb.count != Co) {
-                err = "W_U8 inline weight size mismatch";
-                return false;
-            }
-            wvals.resize((size_t)expect_w);
-            const uint64_t per_oc = expect_w / Co;
-            for (uint32_t oc = 0u; oc < Co; ++oc) {
-                const float sc = [qs[oc] floatValue];
-                const float zr = [qb[oc] floatValue];
-                float *dst = wvals.data() + (size_t)oc * per_oc;
-                for (uint64_t k = 0u; k < per_oc; ++k) {
-                    dst[k] = sc * [wu8[(NSUInteger)((uint64_t)oc * per_oc + k)] floatValue] + zr;
-                }
+    } else if ([wdict[@"W_U8"] isKindOfClass:NSArray.class]) {
+        NSArray *wu8 = wdict[@"W_U8"];
+        NSArray *qs = wdict[@"per_ch_qscale"];
+        NSArray *qb = wdict[@"per_ch_qbias"];
+        if (![wu8 isKindOfClass:[NSArray class]] || wu8.count != expect_w ||
+            ![qs isKindOfClass:[NSArray class]] || qs.count != Co ||
+            ![qb isKindOfClass:[NSArray class]] || qb.count != Co) {
+            err = "W_U8 inline weight size mismatch";
+            return false;
+        }
+        wvals.resize((size_t)expect_w);
+        const uint64_t per_oc = expect_w / Co;
+        for (uint32_t oc = 0u; oc < Co; ++oc) {
+            const float sc = [qs[oc] floatValue];
+            const float zr = [qb[oc] floatValue];
+            float *dst = wvals.data() + (size_t)oc * per_oc;
+            for (uint64_t k = 0u; k < per_oc; ++k) {
+                dst[k] = sc * [wu8[(NSUInteger)((uint64_t)oc * per_oc + k)] floatValue] + zr;
             }
         }
     } else if (layer[@"blob_weights_f16"]) {
         if (!read_inline_or_blob_f32(layer, @"blob_weights_f16", wtArch, (uint32_t)expect_w, wvals, err)) return false;
     } else if (layer[@"blob_weights"]) {
         if (!read_inline_or_blob_f32(layer, @"blob_weights", wtArch, (uint32_t)expect_w, wvals, err)) return false;
+    } else if (wdict[@"W_f32_compressed_f16"]) {
+        if (!read_inline_or_blob_f32(wdict, @"W_f32_compressed_f16", wtArch, (uint32_t)expect_w, wvals, err)) return false;
+    } else if (NSString *key = wdict[@"W_S8"] ? @"W_S8" : wdict[@"W_U6"] ? @"W_U6" : @"W_U8"; [wdict[key] isKindOfClass:NSNumber.class]) {
+        uint64_t size = 0u, lut_size = 0u;
+        const uint8_t *codes = wtArch.get_blob([wdict[key] unsignedIntValue], size);
+        const uint8_t *lut = [wdict[@"lut_to_float32"] isKindOfClass:NSNumber.class]
+            ? wtArch.get_blob([wdict[@"lut_to_float32"] unsignedIntValue], lut_size) : nullptr;
+        std::vector<float> qscale, qbias;
+        const bool six = wdict[@"W_U6"] && !wdict[@"W_S8"];
+        if (!codes || (six ? size * 8u < expect_w * 6u : size != expect_w) || (deconv && groups != 1u)) {
+            err = "weight size mismatch in " + desc.name;
+            return false;
+        }
+        std::vector<uint8_t> unpacked;
+        if (six) { // four codes in three bytes, the first in the highest bits
+            unpacked.resize((size_t)expect_w);
+            for (uint64_t k = 0u; k < expect_w; ++k) {
+                const uint64_t bit = k * 6u, at = bit / 8u;
+                const uint32_t two = uint32_t(codes[at]) << 8 | (at + 1u < size ? codes[at + 1u] : 0u);
+                unpacked[k] = two >> (10u - bit % 8u) & 63u;
+            }
+            codes = unpacked.data();
+        }
+        wvals.resize((size_t)expect_w);
+        const uint64_t kernel = uint64_t(desc.Ny) * desc.Nx, per_oc = expect_w / Co;
+        auto channel = [&](uint64_t k) { return deconv ? k / kernel % Co : k / per_oc; };
+        if (lut && lut_size == (six ? 256u : 1024u)) {
+            for (uint64_t k = 0u; k < expect_w; ++k) memcpy(&wvals[k], lut + codes[k] * 4u, 4u);
+        } else if (!six && read_inline_or_blob_f32(wdict, @"per_ch_qscale", wtArch, Co, qscale, err) &&
+                   read_inline_or_blob_f32(wdict, @"per_ch_qbias", wtArch, Co, qbias, err)) {
+            for (uint64_t k = 0u; k < expect_w; ++k) {
+                const float code = wdict[@"W_S8"] ? float(int8_t(codes[k])) : float(codes[k]);
+                wvals[k] = qscale[channel(k)] * code + qbias[channel(k)];
+            }
+        } else {
+            err = "unsupported conv weight encoding in " + desc.name;
+            return false;
+        }
     } else {
         err = "unsupported conv weight encoding in " + desc.name;
         return false;
+    }
+    if (deconv) {
+        const uint32_t Co_g = Co / groups, ky = desc.Ny, kx = desc.Nx;
+        std::vector<float> turned(wvals.size());
+        for (uint32_t oc = 0u; oc < Co; ++oc)
+            for (uint32_t i = 0u; i < Ci_g; ++i)
+                for (uint32_t k = 0u; k < ky * kx; ++k)
+                    turned[(size_t(oc) * Ci_g + i) * ky * kx + k] =
+                        wvals[(size_t(oc / Co_g * Ci_g + i) * Co_g + oc % Co_g) * ky * kx + (ky * kx - 1u - k)];
+        wvals.swap(turned);
+    }
+    if (dy > 1u || dx > 1u) {
+        const uint32_t ky = (desc.Ny - 1u) * dy + 1u, kx = (desc.Nx - 1u) * dx + 1u;
+        const size_t planes = size_t(Co) * Ci_g;
+        std::vector<float> spread(planes * ky * kx, 0.0f);
+        for (size_t p = 0u; p < planes; ++p)
+            for (uint32_t y = 0u; y < desc.Ny; ++y)
+                for (uint32_t x = 0u; x < desc.Nx; ++x)
+                    spread[(p * ky + y * dy) * kx + x * dx] = wvals[(p * desc.Ny + y) * desc.Nx + x];
+        wvals.swap(spread);
+        desc.Ny = ky;
+        desc.Nx = kx;
     }
 
     const uint32_t co_g = Co / groups;
@@ -404,10 +441,12 @@ static inline bool extract_conv_weights_and_bias(NSDictionary *layer,
     desc.wd4[3] = eff_kw;
 
     desc.has_bias = false;
-    if (json_u32(layer, @"has_biases", 0u) != 0u || layer[@"blob_biases"]) {
+    wdict = [own[@"weights"] isKindOfClass:[NSDictionary class]] ? own[@"weights"] : nil;
+    NSString *bias_key = own[@"blob_biases"] ? @"blob_biases" : @"blob_biases_f16";
+    if (json_u32(own, @"has_biases", 0u) != 0u || own[bias_key]) {
         std::vector<float> bvals;
-        if (layer[@"blob_biases"]) {
-            if (!read_inline_or_blob_f32(layer, @"blob_biases", wtArch, Co, bvals, err)) return false;
+        if (own[bias_key]) {
+            if (!read_inline_or_blob_f32(own, bias_key, wtArch, Co, bvals, err)) return false;
         } else if (wdict && [wdict[@"bias"] isKindOfClass:[NSArray class]] && [wdict[@"bias"] count] == Co) {
             bvals.resize(Co);
             NSArray *ba = wdict[@"bias"];
@@ -420,61 +459,76 @@ static inline bool extract_conv_weights_and_bias(NSDictionary *layer,
             desc.bias_off = wt_dedup.intern_raw(b16.data(), desc.bias_bytes);
             desc.raw_bvals = std::move(bvals);
             desc.has_bias = true;
+        } else {
+            err = "missing biases in " + desc.name;
+            return false;
         }
     }
     return true;
 }
 
-static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
-                                              const std::vector<std::array<uint32_t, 4>> &in_shapes,
-                                              SubProc &out_proc,
-                                              std::string &fail_reason) {
-    if (in_shapes.size() != dp.in_names.size() || dp.in_names.empty() || dp.out_names.empty()) {
-        fail_reason = "espresso input shape count mismatch";
-        return false;
-    }
-    out_proc = SubProc{};
-    out_proc.total_ext_scratch_bytes = 4096u;
+struct ResolvedLayer {
+    uint32_t pt = 0u, pb = 0u, pl = 0u, pr = 0u;
+    std::array<uint32_t, 4> in_d4 = {};
+    std::array<uint32_t, 4> out_d4 = {};
+};
+using ShapeMap = std::unordered_map<std::string, std::array<uint32_t, 4>>;
 
-    /* Pass 1: shape inference + last-use liveness */
-    std::unordered_map<std::string, std::array<uint32_t, 4>> shapes;
-    std::unordered_map<std::string, int> last_use;
-    for (size_t i = 0u; i < dp.in_names.size(); ++i) {
-        shapes[dp.in_names[i]] = in_shapes[i];
+// The last `rank` of the four NCHW dimensions hold a tensor of that rank.
+static inline bool reshape_by_axes(const EspLayerDesc &L, const std::array<uint32_t, 4> &in, std::array<uint32_t, 4> &out) {
+    if (L.nd == EspLayerDesc::Nd::Flatten) {
+        out = {in[0], in[1] * in[2] * in[3], 1u, 1u};
+        return true;
     }
-    for (const auto &on : dp.out_names) {
-        last_use[on] = INT_MAX;
+    std::vector<uint32_t> dims(in.end() - L.nd_rank, in.end());
+    const bool expand = L.nd == EspLayerDesc::Nd::Expand;
+    const int rank = int(L.nd_rank) + (expand ? int(L.nd_axes.size()) : 0);
+    std::vector<int> axes;
+    for (int32_t a : L.nd_axes) {
+        if (a < 0) a += rank;
+        if (a < 0 || a >= rank) return false;
+        axes.push_back(a);
     }
+    std::sort(axes.begin(), axes.end());
+    if (expand) {
+        for (int a : axes) dims.insert(dims.begin() + std::min<size_t>(size_t(a), dims.size()), 1u);
+    } else if (axes.empty()) {
+        dims.erase(std::remove(dims.begin(), dims.end(), 1u), dims.end());
+    } else {
+        for (size_t i = axes.size(); i-- > 0u;) {
+            if (dims[size_t(axes[i])] != 1u) return false;
+            dims.erase(dims.begin() + axes[i]);
+        }
+    }
+    if (dims.size() > 4u) return false;
+    out = {1u, 1u, 1u, 1u};
+    std::copy(dims.begin(), dims.end(), out.end() - dims.size());
+    return true;
+}
 
-    struct ResolvedPad {
-        uint32_t pt = 0u, pb = 0u, pl = 0u, pr = 0u;
-        std::array<uint32_t, 4> in_d4 = {};
-        std::array<uint32_t, 4> out_d4 = {};
-    };
-    std::vector<ResolvedPad> resolved(dp.layers.size());
-
+// The one place that knows the output shape of a layer. `shapes` starts with the network inputs.
+static inline bool infer_shapes(const EspressoDynamicPlan &dp, ShapeMap &shapes, std::vector<ResolvedLayer> &resolved,
+                                std::string &fail_reason) {
+    resolved.assign(dp.layers.size(), {});
     for (size_t li = 0u; li < dp.layers.size(); ++li) {
         const auto &L = dp.layers[li];
-        for (const auto &bn : L.bottoms) {
-            auto itlu = last_use.find(bn);
-            if (itlu == last_use.end() || itlu->second < (int)li) last_use[bn] = (int)li;
-        }
         auto &rp = resolved[li];
+        if (L.tops.empty()) { fail_reason = "missing top for layer " + L.name; return false; }
         if (L.op == EspOpType::LoadConst) {
-            if (L.tops.empty()) { fail_reason = "load_constant missing top"; return false; }
             rp.out_d4 = {L.lc_shape[0], L.lc_shape[1], L.lc_shape[2], L.lc_shape[3]};
             shapes[L.tops[0]] = rp.out_d4;
             continue;
         }
-        if (L.bottoms.empty() || L.tops.empty() || !shapes.count(L.bottoms[0])) {
-            fail_reason = "missing bottom shape for layer " + L.name;
-            return false;
+        if (L.bottoms.empty()) { fail_reason = "missing bottom for layer " + L.name; return false; }
+        for (const auto &bn : L.bottoms) {
+            if (!shapes.count(bn)) { fail_reason = "missing bottom shape for layer " + L.name; return false; }
         }
         const auto xd4 = shapes[L.bottoms[0]];
         rp.in_d4 = xd4;
+        rp.out_d4 = xd4;
+        const uint32_t Hi = xd4[2], Wi = xd4[3];
 
         if (L.op == EspOpType::Conv) {
-            uint32_t Hi = xd4[2], Wi = xd4[3];
             uint32_t Ho = 0u, Wo = 0u;
             uint32_t pt = L.pt, pb = L.pb, pl = L.pl, pr = L.pr;
             if (L.pad_mode == 1u) {
@@ -490,9 +544,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
             }
             rp.pt = pt; rp.pb = pb; rp.pl = pl; rp.pr = pr;
             rp.out_d4 = {xd4[0], L.Co, Ho, Wo};
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Pool) {
-            uint32_t Hi = xd4[2], Wi = xd4[3];
             uint32_t kh = L.global_pooling ? Hi : L.Ny;
             uint32_t kw = L.global_pooling ? Wi : L.Nx;
             uint32_t sh = L.global_pooling ? 1u : (L.sy ? L.sy : 1u);
@@ -521,13 +573,8 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
             }
             rp.pt = pt; rp.pb = pb; rp.pl = pl; rp.pr = pr;
             rp.out_d4 = {xd4[0], xd4[1], Ho, Wo};
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Transpose) {
             rp.out_d4 = {xd4[L.perm[0]], xd4[L.perm[1]], xd4[L.perm[2]], xd4[L.perm[3]]};
-            shapes[L.tops[0]] = rp.out_d4;
-        } else if (L.op == EspOpType::Activation || L.op == EspOpType::BatchNorm) {
-            rp.out_d4 = xd4;
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Upsample) {
             uint32_t Ho = L.ups_use_frac
                 ? std::max<uint32_t>(1u, static_cast<uint32_t>(llroundf(static_cast<float>(xd4[2]) * L.ups_frac_sy)))
@@ -536,46 +583,45 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                 ? std::max<uint32_t>(1u, static_cast<uint32_t>(llroundf(static_cast<float>(xd4[3]) * L.ups_frac_sx)))
                 : (xd4[3] * L.ups_sx);
             rp.out_d4 = {xd4[0], xd4[1], Ho, Wo};
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Elementwise) {
             if (L.bottoms.size() == 1u) {
                 rp.out_d4 = xd4;
             } else {
-                if (!shapes.count(L.bottoms[1])) {
-                    fail_reason = "missing second bottom for elementwise " + L.name;
-                    return false;
-                }
                 const auto bd4 = shapes[L.bottoms[1]];
                 rp.out_d4 = {
                     std::max(xd4[0], bd4[0]), std::max(xd4[1], bd4[1]),
                     std::max(xd4[2], bd4[2]), std::max(xd4[3], bd4[3])
                 };
             }
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Concat) {
             uint32_t sum_d = 0u;
             for (const auto &bn : L.bottoms) {
-                if (!shapes.count(bn)) {
-                    fail_reason = "missing concat bottom " + bn;
-                    return false;
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    if (k != L.concat_dim && shapes[bn][k] != xd4[k]) { fail_reason = "concat shape mismatch in " + L.name; return false; }
                 }
                 sum_d += shapes[bn][L.concat_dim];
             }
             rp.out_d4 = xd4;
             rp.out_d4[L.concat_dim] = sum_d;
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Slice) {
-            rp.out_d4 = xd4;
-            if (L.slice_dim < 4u && L.slice_end > L.slice_start && L.slice_end <= xd4[L.slice_dim]) {
+            if (L.slice_parts && xd4[L.slice_dim] % L.slice_parts == 0u) {
+                rp.out_d4[L.slice_dim] = xd4[L.slice_dim] / L.slice_parts;
+            } else if (L.slice_trim + L.slice_start && !L.slice_end && xd4[L.slice_dim] > L.slice_trim + L.slice_start) {
+                rp.out_d4[L.slice_dim] = xd4[L.slice_dim] - L.slice_trim - L.slice_start;
+            } else if (!L.slice_parts && L.slice_dim < 4u && L.slice_end > L.slice_start && L.slice_end <= xd4[L.slice_dim]) {
                 rp.out_d4[L.slice_dim] = L.slice_end - L.slice_start;
             } else {
                 fail_reason = "invalid slice range in " + L.name;
                 return false;
             }
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Reshape) {
             uint64_t total = (uint64_t)xd4[0] * xd4[1] * xd4[2] * xd4[3];
-            if (L.reshape_dst[0] == 0 && L.reshape_dst[1] == 0 &&
+            if (L.nd != EspLayerDesc::Nd::None) {
+                if (!reshape_by_axes(L, xd4, rp.out_d4)) {
+                    fail_reason = "invalid axes in " + L.name;
+                    return false;
+                }
+            } else if (L.reshape_dst[0] == 0 && L.reshape_dst[1] == 0 &&
                 L.reshape_dst[2] == 0 && L.reshape_dst[3] == 0) {
                 rp.out_d4 = xd4;
             } else {
@@ -600,13 +646,55 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                 }
                 rp.out_d4 = od;
             }
-            shapes[L.tops[0]] = rp.out_d4;
         } else if (L.op == EspOpType::Reduce) {
             rp.out_d4 = xd4;
-            if (L.red_dim < 4u) rp.out_d4[L.red_dim] = 1u;
-            shapes[L.tops[0]] = rp.out_d4;
+            for (uint32_t k = 0u; k < L.red_dims; ++k) rp.out_d4[L.red_dim + k] = 1u;
+        } else if (L.op == EspOpType::InnerProduct) {
+            /* Rank 4 flattens everything but the batch; a lower rank multiplies the last dimension. */
+            const bool flat = L.nd_rank == 4u;
+            if ((flat ? xd4[1] * Hi * Wi : Wi) != L.Ci) { fail_reason = "inner product size mismatch in " + L.name; return false; }
+            if (flat) rp.out_d4 = {xd4[0], L.Co, 1u, 1u};
+            else rp.out_d4[3] = L.Co;
+        } else if (L.op == EspOpType::Pad) {
+            rp.out_d4 = {xd4[0], xd4[1], Hi + L.pt + L.pb, Wi + L.pl + L.pr};
+        } else if (L.op == EspOpType::ZeroInsert) {
+            rp.out_d4 = {xd4[0], xd4[1], Hi * L.sy, Wi * L.sx};
+        } else if (L.op == EspOpType::MatMul) {
+            const auto yd4 = shapes[L.bottoms[1]];
+            const uint32_t bx = xd4[0] * xd4[1], by = yd4[0] * yd4[1];
+            if (xd4[L.trans_x ? 2 : 3] != yd4[L.trans_y ? 3 : 2] || (by != 1u && (xd4[0] != yd4[0] || xd4[1] != yd4[1])) || !bx) {
+                fail_reason = "unsupported matmul shapes in " + L.name;
+                return false;
+            }
+            rp.out_d4 = {xd4[0], xd4[1], xd4[L.trans_x ? 3 : 2], yd4[L.trans_y ? 2 : 3]};
         }
+        shapes[L.tops[0]] = rp.out_d4;
     }
+    return true;
+}
+
+
+static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
+                                              const std::vector<std::array<uint32_t, 4>> &in_shapes,
+                                              SubProc &out_proc,
+                                              std::string &fail_reason) {
+    if (in_shapes.size() != dp.in_names.size() || dp.in_names.empty() || dp.out_names.empty()) {
+        fail_reason = "espresso input shape count mismatch";
+        return false;
+    }
+    out_proc = SubProc{};
+    out_proc.total_ext_scratch_bytes = 4096u;
+
+    /* Pass 1: shape inference + last-use liveness */
+    ShapeMap shapes;
+    std::unordered_map<std::string, int> last_use;
+    for (size_t i = 0u; i < dp.in_names.size(); ++i) shapes[dp.in_names[i]] = in_shapes[i];
+    std::vector<ResolvedLayer> resolved;
+    if (!infer_shapes(dp, shapes, resolved, fail_reason)) return false;
+    for (size_t li = 0u; li < dp.layers.size(); ++li) {
+        for (const auto &bn : dp.layers[li].bottoms) last_use[bn] = (int)li;
+    }
+    for (const auto &on : dp.out_names) last_use[on] = INT_MAX;
 
     /* Pass 2: Graph emission + VTCM/ext_scratch liveness allocator */
     std::vector<x1e_npu_graph_tensor_t> g_tensors;
@@ -729,7 +817,12 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
         rd.byte_size = rd.elms * 2u;
         const uint32_t in_lw = d4[3];
         const uint32_t in_rows = (in_lw > 0u) ? (rd.elms / in_lw) : 0u;
-        if (in_rows > 1u && in_lw > 0u && ((in_lw * 2u) % 64u) != 0u) {
+        rd.layout = dp.in_layouts[i];
+        if (!rd.layout.plain() && rd.shape[1] > rd.layout.channels) {
+            fail_reason = "more channels than the surface of " + rd.name;
+            return false;
+        }
+        if (rd.layout.plain() && in_rows > 1u && in_lw > 0u && ((in_lw * 2u) % 64u) != 0u) {
             rd.dsp_handles_bpr64 = true;
         }
         out_proc.total_in_bytes += (rd.byte_size + 127u) & ~127u;
@@ -838,8 +931,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
             reclaim_interms_at((int)li);
         } else if (L.op == EspOpType::Pool) {
             uint32_t ph = rp.pt, pw = rp.pl;
-            uint32_t ptype = L.global_pooling ? X1E_NPU_POOL_GLOBAL_AVG
-                                              : (L.avg_or_max ? X1E_NPU_POOL_MAX : X1E_NPU_POOL_AVG);
+            uint32_t ptype = L.avg_or_max ? X1E_NPU_POOL_MAX : L.global_pooling ? X1E_NPU_POOL_GLOBAL_AVG : X1E_NPU_POOL_AVG;
             uint32_t kh = L.global_pooling ? cur_in_d4[2] : L.Ny;
             uint32_t kw = L.global_pooling ? cur_in_d4[3] : L.Nx;
             uint32_t sh = L.global_pooling ? 1u : (L.sy ? L.sy : 1u);
@@ -923,6 +1015,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                 if (L.act_mode == 0u) uact = X1E_NPU_ACT_RELU;
                 else if (L.act_mode == 3u) uact = X1E_NPU_ACT_SIGMOID;
                 else if (L.act_mode == 99u) uact = X1E_NPU_ACT_SILU;
+                else if (L.act_mode > 100u) uact = uint8_t(L.act_mode - 100u);
                 uint16_t oid = alloc_interm(L.tops[0], rp.out_d4);
                 x1e_npu_graph_op_t op = {};
                 op.opcode = X1E_NPU_GOP_UNARY_ACT;
@@ -982,6 +1075,15 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                 op.act = X1E_NPU_ACT_RSQRT;
                 op.n_inputs = 1u; op.in[0] = cur_tid; op.out = oid; op.p[0] = X1E_NPU_ACT_RSQRT;
                 g_ops.push_back(op);
+            } else if (L.ew_op == 106u) {
+                uint32_t sc_d4[4] = {1u, 1u, 1u, 1u};
+                uint16_t zero = append_ext_wt(L.wt_off, 2u, sc_d4);
+                x1e_npu_graph_op_t op = {};
+                op.opcode = X1E_NPU_GOP_CMP_SELECT;
+                op.n_inputs = 2u; op.in[0] = x_tid; op.in[1] = zero;
+                op.out = alloc_interm(L.tops[0], rp.out_d4);
+                op.p[0] = X1E_NPU_CMP_GE;
+                g_ops.push_back(op);
             } else if (L.bottoms.size() == 1u) {
                 uint32_t sc_d4[4] = {1u, 1u, 1u, 1u};
                 uint16_t s_id = append_ext_wt(L.wt_off, 2u, sc_d4);
@@ -999,7 +1101,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                 auto bd4 = shapes[L.bottoms[1]];
                 const uint32_t elms_a = ad4[0] * ad4[1] * ad4[2] * ad4[3];
                 const uint32_t elms_b = bd4[0] * bd4[1] * bd4[2] * bd4[3];
-                const bool commutative = (L.ew_op == 0u || L.ew_op == 1u || L.ew_op == 23u);
+                const bool commutative = (L.ew_op == 0u || L.ew_op == 1u || L.ew_op == 22u || L.ew_op == 23u);
                 if (commutative && elms_a < elms_b) {
                     std::swap(x_tid, b_tid);
                     std::swap(ad4, bd4);
@@ -1028,6 +1130,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                 op.p[0] = (L.ew_op == 1u) ? X1E_NPU_BIN_MUL
                         : (L.ew_op == 2u) ? X1E_NPU_BIN_SUB
                         : (L.ew_op == 3u) ? X1E_NPU_BIN_DIV
+                        : (L.ew_op == 22u) ? X1E_NPU_BIN_MIN
                         : (L.ew_op == 23u) ? X1E_NPU_BIN_MAX : X1E_NPU_BIN_ADD;
                 op.p[1] = bmode;
                 op.p[2] = ewC;
@@ -1079,7 +1182,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
             op.n_inputs = 1u; op.in[0] = x_tid; op.out = oid;
             for (int k = 0; k < 4; ++k) {
                 op.p[k] = cur_in_d4[k];
-                op.p[4 + k] = ((uint32_t)k == L.slice_dim) ? L.slice_start : 0u;
+                op.p[4 + k] = ((uint32_t)k == L.slice_dim) ? L.slice_start + L.slice_part * rp.out_d4[k] : 0u;
                 op.p[8 + k] = 1u;
             }
             g_ops.push_back(op);
@@ -1092,17 +1195,111 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
             g_ops.push_back(op);
             reclaim_interms_at((int)li);
         } else if (L.op == EspOpType::Reduce) {
-            uint32_t outer = 1u, inner = 1u;
-            for (uint32_t k = 0u; k < L.red_dim; ++k) outer *= cur_in_d4[k];
-            for (uint32_t k = L.red_dim + 1u; k < 4u; ++k) inner *= cur_in_d4[k];
+            uint32_t outer = 1u, count = 1u, inner = 1u;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                (k < L.red_dim ? outer : k < L.red_dim + L.red_dims ? count : inner) *= cur_in_d4[k];
+            }
+            uint16_t src = x_tid;
+            if (inner > 1u && count >= 64u && L.red_mode != X1E_NPU_RED_MAX) {
+                /* The DSP adds up along a row with vectors, but across rows one value at a time. */
+                x1e_npu_graph_op_t turn = {};
+                turn.opcode = X1E_NPU_GOP_TRANSPOSE;
+                turn.n_inputs = 1u; turn.in[0] = x_tid;
+                turn.out = src = alloc_interm("", {outer, 1u, inner, count}, (int)li);
+                turn.p[0] = outer; turn.p[1] = 1u; turn.p[2] = count; turn.p[3] = inner;
+                turn.p[4] = 0u; turn.p[5] = 1u; turn.p[6] = 3u; turn.p[7] = 2u;
+                g_ops.push_back(turn);
+                outer *= inner;
+                inner = 1u;
+            }
             uint16_t oid = alloc_interm(L.tops[0], rp.out_d4);
             x1e_npu_graph_op_t op = {};
             op.opcode = X1E_NPU_GOP_REDUCE;
-            op.n_inputs = 1u; op.in[0] = x_tid; op.out = oid;
-            op.p[0] = X1E_NPU_RED_SUM;
+            op.n_inputs = 1u; op.in[0] = src; op.out = oid;
+            op.p[0] = L.red_mode;
             op.p[1] = outer;
-            op.p[2] = cur_in_d4[L.red_dim];
+            op.p[2] = count;
             op.p[3] = inner;
+            g_ops.push_back(op);
+            reclaim_interms_at((int)li);
+        } else if (L.op == EspOpType::InnerProduct) {
+            x1e_npu_graph_op_t op = {};
+            op.opcode = X1E_NPU_GOP_GEMM_F16;
+            op.flags = X1E_NPU_GEMM_FLAG_TRANSB | (L.has_bias ? X1E_NPU_GEMM_FLAG_HAS_BIAS : 0u);
+            op.act = L.fused_act;
+            op.n_inputs = L.has_bias ? 3u : 2u;
+            op.in[0] = x_tid;
+            uint32_t wd4[4] = {1u, 1u, L.Co, L.Ci}, bd4[4] = {1u, 1u, 1u, L.Co};
+            op.in[1] = append_ext_wt(L.wt_off, L.wt_bytes, wd4);
+            if (L.has_bias) op.in[2] = append_ext_wt(L.bias_off, L.bias_bytes, bd4);
+            op.out = alloc_interm(L.tops[0], rp.out_d4);
+            op.p[0] = cur_in_d4[0] * cur_in_d4[1] * cur_in_d4[2] * cur_in_d4[3] / L.Ci;
+            op.p[1] = L.Co;
+            op.p[2] = L.Ci;
+            g_ops.push_back(op);
+            reclaim_interms_at((int)li);
+        } else if (L.op == EspOpType::Softmax) {
+            x1e_npu_graph_op_t op = {};
+            op.opcode = X1E_NPU_GOP_SOFTMAX;
+            op.n_inputs = 1u; op.in[0] = x_tid;
+            op.out = alloc_interm(L.tops[0], rp.out_d4);
+            op.p[0] = cur_in_d4[L.sm_dim];
+            op.p[1] = op.p[2] = 1u;
+            for (uint32_t k = 0u; k < 4u; ++k) if (k != L.sm_dim) op.p[k < L.sm_dim ? 1u : 2u] *= cur_in_d4[k];
+            g_ops.push_back(op);
+            reclaim_interms_at((int)li);
+        } else if (L.op == EspOpType::Pad) {
+            x1e_npu_graph_op_t op = {};
+            op.opcode = X1E_NPU_GOP_PAD;
+            op.n_inputs = 1u; op.in[0] = x_tid;
+            op.out = alloc_interm(L.tops[0], rp.out_d4);
+            op.p[0] = L.pad_kind;
+            memcpy(&op.p[1], &L.pad_value, 4u);
+            for (int k = 0; k < 4; ++k) op.p[2 + k] = cur_in_d4[k];
+            op.p[8] = L.pt; op.p[9] = L.pl;
+            g_ops.push_back(op);
+            reclaim_interms_at((int)li);
+        } else if (L.op == EspOpType::ZeroInsert) {
+            /* Pad a unit dimension behind each pixel, then one behind each row. */
+            const uint32_t planes = cur_in_d4[0] * cur_in_d4[1], H = cur_in_d4[2], W = cur_in_d4[3];
+            auto spread = [&](const std::array<uint32_t, 4> &from, const std::array<uint32_t, 4> &to, const std::string &name) {
+                x1e_npu_graph_op_t op = {};
+                op.opcode = X1E_NPU_GOP_PAD;
+                op.n_inputs = 1u; op.in[0] = x_tid;
+                op.out = name.empty() ? alloc_interm("", to, (int)li) : alloc_interm(name, to);
+                op.p[0] = X1E_NPU_PAD_CONST;
+                for (int k = 0; k < 4; ++k) op.p[2 + k] = from[k];
+                g_ops.push_back(op);
+                x_tid = op.out;
+            };
+            if (L.sx > 1u) spread({planes, H, W, 1u}, {planes, H, W, L.sx}, L.sy > 1u ? "" : L.tops[0]);
+            if (L.sy > 1u) spread({planes, H, 1u, W * L.sx}, {planes, H, L.sy, W * L.sx}, L.tops[0]);
+            reclaim_interms_at((int)li);
+        } else if (L.op == EspOpType::MatMul) {
+            uint16_t y_tid = tid_map[L.bottoms[1]];
+            const auto yd4 = shapes[L.bottoms[1]];
+            const uint32_t M = rp.out_d4[2], N = rp.out_d4[3], K = cur_in_d4[L.trans_x ? 2 : 3];
+            const uint32_t bx = cur_in_d4[0] * cur_in_d4[1], by = yd4[0] * yd4[1];
+            if (L.trans_x) {
+                x1e_npu_graph_op_t turn = {};
+                turn.opcode = X1E_NPU_GOP_TRANSPOSE;
+                turn.n_inputs = 1u; turn.in[0] = x_tid;
+                turn.out = x_tid = alloc_interm("", {1u, bx, M, K}, (int)li);
+                turn.p[0] = 1u; turn.p[1] = bx; turn.p[2] = K; turn.p[3] = M;
+                turn.p[4] = 0u; turn.p[5] = 1u; turn.p[6] = 3u; turn.p[7] = 2u;
+                g_ops.push_back(turn);
+            }
+            x1e_npu_graph_op_t op = {};
+            op.flags = L.trans_y ? X1E_NPU_GEMM_FLAG_TRANSB : 0u;
+            op.n_inputs = 2u; op.in[0] = x_tid; op.in[1] = y_tid;
+            op.out = alloc_interm(L.tops[0], rp.out_d4);
+            if (by == 1u) {
+                op.opcode = X1E_NPU_GOP_GEMM_F16;
+                op.p[0] = bx * M; op.p[1] = N; op.p[2] = K;
+            } else {
+                op.opcode = X1E_NPU_GOP_MATMUL_BATCH;
+                op.p[0] = bx; op.p[1] = M; op.p[2] = N; op.p[3] = K;
+            }
             g_ops.push_back(op);
             reclaim_interms_at((int)li);
         } else if (L.op == EspOpType::BatchNorm) {
@@ -1144,13 +1341,23 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
         rd.byte_size = rd.elms * 2u;
         const uint32_t out_lw = gt.dims[3];
         const uint32_t out_rows = (out_lw > 0u) ? (rd.elms / out_lw) : 0u;
-        if (out_rows > 1u && out_lw > 0u && ((out_lw * 2u) % 64u) != 0u) {
+        rd.layout = dp.out_layouts[j];
+        if (!rd.layout.plain() && rd.shape[1] > rd.layout.channels) {
+            fail_reason = "more channels than the surface of " + rd.name;
+            return false;
+        }
+        if (rd.layout.plain() && out_rows > 1u && out_lw > 0u && ((out_lw * 2u) % 64u) != 0u) {
             rd.dsp_handles_bpr64 = true;
+        }
+        const bool packed = graph_packs_outputs(n_in, dp.out_names.size());
+        if (packed) {
+            rd.dsp_handles_bpr64 = false;
+            rd.byte_off = out_proc.total_out_bytes;
         }
         out_proc.total_out_bytes += (rd.byte_size + 127u) & ~127u;
         out_proc.outputs.push_back(rd);
 
-        uint32_t out_ext = (uint32_t)(3u + n_in + j);
+        uint32_t out_ext = (uint32_t)(3u + n_in + (packed ? 0u : j));
         bool rewrote = false;
         bool can_rw = !rd.dsp_handles_bpr64 &&
                       ((gt.loc == X1E_NPU_TLOC_VTCM_ARENA) ||
@@ -1167,7 +1374,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
                     if (!used_later) {
                         g_tensors[src_tid].loc = X1E_NPU_TLOC_EXT_BUF;
                         g_tensors[src_tid].ext_idx = out_ext;
-                        g_tensors[src_tid].byte_offset = 0u;
+                        g_tensors[src_tid].byte_offset = rd.byte_off;
                         rewrote = true;
                     }
                     break;
@@ -1178,7 +1385,7 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
             x1e_npu_graph_tensor_t ot = gt;
             ot.loc = X1E_NPU_TLOC_EXT_BUF;
             ot.ext_idx = out_ext;
-            ot.byte_offset = 0u;
+            ot.byte_offset = rd.byte_off;
             ot.byte_size = rd.byte_size;
             uint16_t new_out = (uint16_t)g_tensors.size();
             g_tensors.push_back(ot);
@@ -1255,18 +1462,8 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         fail_reason = "invalid espresso plan";
         return false;
     }
-    for (const auto *list : {&ep->input_surfaces, &ep->output_surfaces}) {
-        if (std::all_of(list->begin(), list->end(), [](const EspressoSurface &s) { return s.plain(); })) continue;
-        fail_reason = "surface with integers or interleaved channels";
-        return false;
-    }
-    if (!graph_io_fits(ep->inputs.size(), ep->outputs.size())) {
+    if (!graph_io_fits(ep->inputs.size(), ep->outputs.size()) && !graph_packs_outputs(ep->inputs.size(), ep->outputs.size())) {
         fail_reason = "EXEC_GRAPH exceeds 16 arguments";
-        return false;
-    }
-    if (getenv("X1E_ESP_EXPERIMENTAL_VISION") == nullptr &&
-        ep->net_path.find("anodv4") != std::string::npos) {
-        fail_reason = "deferred to EspressoCpu (faster/stricter than NPU; see IMPOSSIBLE.md S3B-3A)";
         return false;
     }
     NSString *netPath = [NSString stringWithUTF8String:ep->net_path.c_str()];
@@ -1320,7 +1517,8 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
     }
 
     /* Load default input shapes from .espresso.shape + ep->inputs */
-    std::unordered_map<std::string, std::array<uint32_t, 4>> shapeMap;
+    esp_detail::ShapeMap shapeMap;
+    std::unordered_map<std::string, uint32_t> ranks;
     if (ep->net_path.size() > 13 &&
         ep->net_path.compare(ep->net_path.size() - 13, 13, ".espresso.net") == 0) {
         std::string shpStr = ep->net_path.substr(0, ep->net_path.size() - 13) + ".espresso.shape";
@@ -1332,6 +1530,7 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
                 for (NSString *k in ls) {
                     if ([ls[k] isKindOfClass:[NSDictionary class]]) {
                         shapeMap[[k UTF8String]] = esp_detail::shape_dict_to_nchw(ls[k]);
+                        ranks[[k UTF8String]] = esp_detail::json_u32(ls[k], @"_rank", 4u);
                     }
                 }
             }
@@ -1355,6 +1554,8 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
     for (const auto &bs : ep->outputs) {
         dp->out_names.push_back(bs.name);
     }
+    dp->in_layouts = ep->input_surfaces;
+    dp->out_layouts = ep->output_surfaces;
 
     NSDictionary *confs = [netDict[@"configurations"] isKindOfClass:[NSDictionary class]] ? netDict[@"configurations"] : nil;
     dp->has_configurations = ep->config_names.size() > 1;
@@ -1379,6 +1580,7 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
 
     /* Backward reachability pruning from dp->out_names (skips post-NMS / unused branches) */
     std::vector<uint8_t> keep_layer(layersArr.count, 1u);
+    std::unordered_set<std::string> vis; // blobs that a kept layer or the client reads
     if (!dp->out_names.empty()) {
         std::unordered_map<std::string, NSUInteger> prod_layer;
         for (NSUInteger li = 0u; li < layersArr.count; ++li) {
@@ -1390,7 +1592,6 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         }
         std::fill(keep_layer.begin(), keep_layer.end(), 0u);
         std::deque<std::string> q;
-        std::unordered_set<std::string> vis;
         for (const auto &on : dp->out_names) { q.push_back(on); vis.insert(on); }
         while (!q.empty()) {
             std::string cur = std::move(q.front()); q.pop_front();
@@ -1411,6 +1612,24 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         uint16_t h = f32_to_f16_bits(v);
         return wt_dedup.intern_raw(&h, 2u);
     };
+    NSMutableDictionary *byName = [NSMutableDictionary dictionary]; // for share_weights_from_layer_named
+    for (NSDictionary *ld in layersArr) {
+        if ([ld isKindOfClass:NSDictionary.class] && [ld[@"name"] isKindOfClass:NSString.class]) byName[ld[@"name"]] = ld;
+    }
+    auto rank_of = [&](const std::string &blob) {
+        auto it = ranks.find(blob);
+        return it == ranks.end() ? 4u : it->second;
+    };
+    /* An nd_axis counts from the first dimension of the tensor, whose dimensions are the last ones of NCHW. */
+    auto nd_dim = [](int32_t axis, uint32_t rank, uint32_t &dim) {
+        if (axis < 0) axis += int32_t(rank);
+        if (rank > 4u || axis < 0 || axis >= int32_t(rank)) return false;
+        dim = 4u - rank + uint32_t(axis);
+        return true;
+    };
+    auto number = [](NSDictionary *d, NSString *k, float def) {
+        return [d[k] isKindOfClass:NSNumber.class] ? [d[k] floatValue] : def;
+    };
     for (NSUInteger li = 0u; li < layersArr.count; ++li) {
         if (!keep_layer[li]) continue;
         NSDictionary *ld = layersArr[li];
@@ -1429,6 +1648,53 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             fail_reason = "missing bottom/top in layer " + desc.name;
             return false;
         }
+        /* One Espresso layer may need several of ours. `before` runs a step on the first input of `desc`,
+         * and the steps in `after` follow it; the last of them owns the name of the output. */
+        std::vector<EspLayerDesc> after;
+        unsigned steps = 0u;
+        const std::string final_top = desc.tops[0];
+        auto step_name = [&] { return final_top + "~" + std::to_string(++steps); };
+        auto before = [&](EspLayerDesc d) {
+            d.name = desc.name;
+            d.bottoms = {desc.bottoms[0]};
+            d.tops = {step_name()};
+            desc.bottoms[0] = d.tops[0];
+            dp->layers.push_back(std::move(d));
+        };
+        auto then = [&](EspLayerDesc d) {
+            d.name = desc.name;
+            auto &last = after.empty() ? desc : after.back();
+            last.tops[0] = step_name();
+            d.bottoms = {last.tops[0]};
+            d.tops = {final_top};
+            after.push_back(std::move(d));
+        };
+        auto unary = [](uint32_t act) {
+            EspLayerDesc d;
+            d.op = EspOpType::Activation;
+            d.act_mode = act == X1E_NPU_ACT_RELU ? 0u : 100u + act;
+            return d;
+        };
+        auto linear = [&](float a, float b) {
+            EspLayerDesc d;
+            d.op = EspOpType::Activation;
+            d.act_mode = 6u; d.act_alpha = a; d.act_beta = b;
+            d.wt_bytes = d.bias_bytes = 2u;
+            d.wt_off = intern_scalar_f16(a);
+            d.bias_off = intern_scalar_f16(b);
+            return d;
+        };
+        auto clip = [&](EspLayerDesc &d, float lo, float hi) {
+            d.op = EspOpType::Elementwise;
+            d.ew_op = 119u; d.ew_alpha = lo; d.ew_beta = hi;
+            d.wt_bytes = d.bias_bytes = 2u;
+            d.wt_off = intern_scalar_f16(lo);
+            d.bias_off = intern_scalar_f16(hi);
+        };
+        auto become = [&](EspLayerDesc d) { // `desc` with the operation of `d`
+            d.name = desc.name; d.bottoms = desc.bottoms; d.tops = desc.tops;
+            desc = std::move(d);
+        };
 
         if (tp == "load_constant") {
             desc.op = EspOpType::LoadConst;
@@ -1445,7 +1711,7 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             for (uint32_t k = 0u; k < elms; ++k) c16[k] = f32_to_f16_bits(cvals[k]);
             desc.wt_bytes = elms * 2u;
             desc.wt_off = wt_dedup.intern_raw(c16.data(), desc.wt_bytes);
-        } else if (tp == "convolution") {
+        } else if (tp == "convolution" || tp == "deconvolution") {
             desc.op = EspOpType::Conv;
             desc.Ci = esp_detail::json_u32(ld, @"K", 0u);
             desc.Co = esp_detail::json_u32(ld, @"C", 0u);
@@ -1460,13 +1726,161 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             desc.pad_mode = esp_detail::json_u32(ld, @"pad_mode", 0u);
             desc.groups = std::max<uint32_t>(1u, esp_detail::json_u32(ld, @"n_groups", 1u));
             desc.fused_act = esp_detail::json_u32(ld, @"fused_relu", 0u) ? X1E_NPU_ACT_RELU : X1E_NPU_ACT_NONE;
-            if (esp_detail::json_u32(ld, @"fused_tanh", 0u) != 0u) {
-                fail_reason = "conv fused_tanh unsupported in " + desc.name;
+            const bool deconv = tp == "deconvolution";
+            const uint32_t dx = std::max(1u, esp_detail::json_u32(ld, @"dilation_x", 1u));
+            const uint32_t dy = std::max(1u, esp_detail::json_u32(ld, @"dilation_y", 1u));
+            NSDictionary *weights = ld;
+            if (NSString *shared = ld[@"share_weights_from_layer_named"]) weights = byName[shared];
+            if (![weights isKindOfClass:NSDictionary.class] || esp_detail::json_u32(ld, @"has_batch_norm", 0u) ||
+                esp_detail::json_u32(ld, @"fused_elu", 0u) || esp_detail::json_u32(ld, @"fused_leaky_relu", 0u) ||
+                (deconv && (dx > 1u || dy > 1u || !desc.Nx || !desc.Ny || !desc.sx || !desc.sy ||
+                            weights[@"quantization_lut_weights_blob"]))) {
+                fail_reason = "unsupported " + tp + " options in " + desc.name;
                 return false;
             }
-            if (!esp_detail::extract_conv_weights_and_bias(ld, wtArch, wt_dedup, desc, fail_reason)) {
+            if (deconv) {
+                /* Put sy-1 rows and sx-1 columns of zeros behind each input pixel, then convolve with the turned kernel. */
+                auto along = [&](uint32_t k, uint32_t stride, uint32_t &lo, uint32_t &hi) {
+                    if (desc.pad_mode == 1u) { // the output has `stride` times the size
+                        if (k < stride) return false;
+                        lo = (k - stride) / 2u;
+                        hi = k - stride - lo;
+                    }
+                    if (lo > k - 1u || hi + stride > k) return false;
+                    lo = k - 1u - lo;
+                    hi = k - stride - hi;
+                    return true;
+                };
+                if (!along(desc.Nx, desc.sx, desc.pl, desc.pr) || !along(desc.Ny, desc.sy, desc.pt, desc.pb)) {
+                    fail_reason = "unsupported deconvolution padding in " + desc.name;
+                    return false;
+                }
+                if (desc.sx > 1u || desc.sy > 1u) {
+                    EspLayerDesc zeros;
+                    zeros.op = EspOpType::ZeroInsert;
+                    zeros.sx = desc.sx; zeros.sy = desc.sy;
+                    before(std::move(zeros));
+                }
+                desc.pad_mode = 0u;
+                desc.sx = desc.sy = 1u;
+            } else if (const uint32_t fill = esp_detail::json_u32(ld, @"pad_fill_mode", 0u); fill && (desc.pl | desc.pr | desc.pt | desc.pb)) {
+                EspLayerDesc border;
+                border.op = EspOpType::Pad;
+                border.pad_kind = fill == 1u ? X1E_NPU_PAD_REPLICATE : X1E_NPU_PAD_REFLECT;
+                border.pl = desc.pl; border.pr = desc.pr; border.pt = desc.pt; border.pb = desc.pb;
+                if (fill > 2u || desc.pad_mode == 1u) {
+                    fail_reason = "unsupported convolution padding in " + desc.name;
+                    return false;
+                }
+                before(std::move(border));
+                desc.pl = desc.pr = desc.pt = desc.pb = 0u;
+            }
+            if (!esp_detail::extract_conv_weights_and_bias(ld, weights, deconv, dy, dx, wtArch, wt_dedup, desc, fail_reason)) {
                 return false;
             }
+            if (esp_detail::json_u32(ld, @"fused_tanh", 0u)) then(unary(X1E_NPU_ACT_TANH));
+        } else if (tp == "inner_product") {
+            desc.op = EspOpType::InnerProduct;
+            desc.Ci = esp_detail::json_u32(ld, @"nB", 0u);
+            desc.Co = esp_detail::json_u32(ld, @"nC", 0u);
+            desc.nd_rank = std::min(4u, rank_of(desc.bottoms[0]));
+            desc.fused_act = esp_detail::json_u32(ld, @"has_relu", 0u) ? X1E_NPU_ACT_RELU : X1E_NPU_ACT_NONE;
+            if (esp_detail::json_u32(ld, @"has_prelu", 0u)) {
+                fail_reason = "inner product with prelu in " + desc.name;
+                return false;
+            }
+            if (!esp_detail::extract_conv_weights_and_bias(ld, ld, false, 1u, 1u, wtArch, wt_dedup, desc, fail_reason)) return false;
+            if (esp_detail::json_u32(ld, @"has_tanh", 0u)) then(unary(X1E_NPU_ACT_TANH));
+        } else if (tp == "softmax" || tp == "softmax_nd") {
+            desc.op = EspOpType::Softmax;
+            const uint32_t rank = rank_of(desc.bottoms[0]);
+            desc.sm_dim = rank >= 4u ? 1u : 3u;
+            if (tp == "softmax_nd" && !nd_dim(esp_detail::json_i32(ld, @"nd_axis", -1), rank, desc.sm_dim)) {
+                fail_reason = "invalid softmax axis in " + desc.name;
+                return false;
+            }
+        } else if (tp == "batch_matmul") {
+            desc.op = EspOpType::MatMul;
+            desc.trans_x = esp_detail::json_u32(ld, @"transpose_x", 0u) != 0u;
+            desc.trans_y = esp_detail::json_u32(ld, @"transpose_y", 0u) != 0u;
+            bool ok = desc.bottoms.size() == 2u && !esp_detail::json_u32(ld, @"channel_mode", 0u);
+            for (const auto &b : desc.bottoms) ok = ok && rank_of(b) >= 2u && rank_of(b) <= 4u;
+            if (!ok) {
+                fail_reason = "unsupported matmul in " + desc.name;
+                return false;
+            }
+        } else if (tp == "general_padding") {
+            desc.op = EspOpType::Pad;
+            const uint32_t fill = esp_detail::json_u32(ld, @"pad_fill_mode", 0u);
+            desc.pad_kind = fill == 0u ? X1E_NPU_PAD_CONST : fill == 1u ? X1E_NPU_PAD_REPLICATE : X1E_NPU_PAD_REFLECT;
+            desc.pad_value = number(ld, @"pad_value", 0.0f);
+            desc.pl = esp_detail::json_u32(ld, @"pad_l", 0u);
+            desc.pr = esp_detail::json_u32(ld, @"pad_r", 0u);
+            desc.pt = esp_detail::json_u32(ld, @"pad_t", 0u);
+            desc.pb = esp_detail::json_u32(ld, @"pad_b", 0u);
+            if (fill > 2u || esp_detail::json_u32(ld, @"pad_pad_mode", 0u) || rank_of(desc.bottoms[0]) > 4u) {
+                fail_reason = "unsupported padding in " + desc.name;
+                return false;
+            }
+        } else if (tp == "copy" || tp == "cast") {
+            desc.op = EspOpType::Reshape; // everything is fp16 here
+        } else if (tp == "expand_dims" || tp == "squeeze" || tp == "flatten") {
+            desc.op = EspOpType::Reshape;
+            desc.nd_rank = rank_of(desc.bottoms[0]);
+            desc.nd = tp == "flatten" ? EspLayerDesc::Nd::Flatten : tp == "squeeze" ? EspLayerDesc::Nd::Squeeze : EspLayerDesc::Nd::Expand;
+            if (desc.nd != EspLayerDesc::Nd::Flatten && !esp_detail::json_u32(ld, @"squeeze_all", 0u)) {
+                const uint32_t n = esp_detail::json_u32(ld, @"size_of_axes", 0u);
+                for (uint32_t i = 0u; i < n && i < 5u; ++i) {
+                    desc.nd_axes.push_back(esp_detail::json_i32(ld, [NSString stringWithFormat:@"axes_%u", i], INT_MAX));
+                }
+            }
+            if (desc.nd != EspLayerDesc::Nd::Flatten && desc.nd_rank > 4u) {
+                fail_reason = tp + " of a five-dimensional tensor in " + desc.name;
+                return false;
+            }
+            if (tp == "flatten" && esp_detail::json_u32(ld, @"mode", 0u)) {
+                EspLayerDesc last; // channels vary fastest
+                last.op = EspOpType::Transpose;
+                last.perm[0] = 0u; last.perm[1] = 2u; last.perm[2] = 3u; last.perm[3] = 1u;
+                before(std::move(last));
+            }
+        } else if (tp == "crop") {
+            const uint32_t l = esp_detail::json_u32(ld, @"l", 0u), r = esp_detail::json_u32(ld, @"r", 0u);
+            const uint32_t t = esp_detail::json_u32(ld, @"t", 0u), b = esp_detail::json_u32(ld, @"b", 0u);
+            auto trim = [&](uint32_t dim, uint32_t from, uint32_t end) {
+                EspLayerDesc d;
+                d.op = EspOpType::Slice;
+                d.slice_dim = dim; d.slice_start = from; d.slice_trim = end;
+                return d;
+            };
+            desc.op = EspOpType::Reshape;
+            if (t || b) before(trim(2u, t, b));
+            if (l || r) become(trim(3u, l, r));
+        } else if (tp == "split_nd" || tp == "split") {
+            const uint32_t parts = uint32_t(desc.tops.size());
+            uint32_t dim = 1u;
+            if (tp == "split_nd" && !nd_dim(esp_detail::json_i32(ld, @"nd_axis", 0), rank_of(desc.bottoms[0]), dim)) {
+                fail_reason = "invalid split axis in " + desc.name;
+                return false;
+            }
+            bool sizes = false; // begin_<i> holds the size of piece i when they differ
+            for (uint32_t i = 0u; i < parts; ++i) sizes |= esp_detail::json_u32(ld, [NSString stringWithFormat:@"begin_%u", i], 0u) != 0u;
+            sizes = sizes && !ld[@"num_splits"] && tp == "split_nd";
+            uint32_t start = 0u;
+            for (uint32_t i = 0u; i < parts; ++i) {
+                EspLayerDesc piece;
+                piece.op = EspOpType::Slice;
+                piece.name = desc.name; piece.bottoms = desc.bottoms; piece.tops = {desc.tops[i]};
+                piece.slice_dim = dim;
+                if (sizes) {
+                    piece.slice_start = start;
+                    piece.slice_end = start += esp_detail::json_u32(ld, [NSString stringWithFormat:@"begin_%u", i], 0u);
+                } else {
+                    piece.slice_part = i; piece.slice_parts = parts;
+                }
+                if (vis.count(piece.tops[0])) dp->layers.push_back(std::move(piece));
+            }
+            continue;
         } else if (tp == "pool") {
             desc.op = EspOpType::Pool;
             desc.avg_or_max = esp_detail::json_u32(ld, @"avg_or_max", 1u);
@@ -1499,46 +1913,102 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         } else if (tp == "elementwise") {
             desc.op = EspOpType::Elementwise;
             desc.ew_op = esp_detail::json_u32(ld, @"operation", 0u);
-            desc.ew_alpha = [ld[@"alpha"] isKindOfClass:[NSNumber class]] ? [ld[@"alpha"] floatValue] : 1.0f;
-            desc.ew_beta = [ld[@"beta"] isKindOfClass:[NSNumber class]] ? [ld[@"beta"] floatValue] : 0.0f;
-            desc.ew_eps = [ld[@"eps"] isKindOfClass:[NSNumber class]] ? [ld[@"eps"] floatValue] : 1e-12f;
-            desc.fused_act = esp_detail::json_u32(ld, @"fused_relu", 0u) ? X1E_NPU_ACT_RELU : X1E_NPU_ACT_NONE;
-            // Espresso's one-input op 2 adds a scalar. Its two-input form
-            // subtracts tensors. Normalize only the scalar form to ADD.
-            if (desc.bottoms.size() == 1u && desc.ew_op == 2u) {
-                if (![ld[@"alpha"] isKindOfClass:NSNumber.class] || desc.ew_beta != 0.0f) {
-                    fail_reason = "unsupported scalar offset metadata";
-                    return false;
+            const float alpha = number(ld, @"alpha", 1.0f), beta = number(ld, @"beta", 0.0f), eps = number(ld, @"eps", 1e-6f);
+            desc.ew_alpha = alpha;
+            const uint32_t espresso_op = desc.ew_op;
+            const size_t n = desc.bottoms.size();
+            bool relu = esp_detail::json_u32(ld, @"fused_relu", 0u) != 0u, known = n == 1u || n == 2u;
+            /* Measured on Espresso's processor engine, one layer at a time:
+             *   two inputs: 0 a(x+y)+b, 1 axy+b, 22 a min(x,y)+b, 23 a max(x,y)+b, 33 x-y, 102 x/y; 2 and 3 ignore y
+             *   one input:  0,2 x+a; 1,3 ax; 10 1/x; 11 sqrt; 12 1/sqrt(x+eps); 13 x^a; 22,23 ax+b; 24 |x|; 25 max(x,a);
+             *               27 e^x; 119 min(max(x,a),b) */
+            if (n == 2u && (espresso_op == 2u || espresso_op == 3u)) desc.bottoms.resize(1u);
+            if (desc.bottoms.size() == 2u) {
+                if (espresso_op == 33u || espresso_op == 102u) {
+                    desc.ew_op = espresso_op == 33u ? 2u : 3u;
+                } else if (espresso_op == 0u || espresso_op == 1u || espresso_op == 22u || espresso_op == 23u) {
+                    if (alpha != 1.0f || beta != 0.0f) then(linear(alpha, beta));
+                } else {
+                    known = false;
                 }
-                desc.ew_op = 0u;
+                if (relu && after.empty()) { desc.fused_act = X1E_NPU_ACT_RELU; relu = false; }
+            } else if (known) {
+                switch (espresso_op) {
+                case 0u: case 2u: case 1u: case 3u: case 25u:
+                    desc.ew_op = espresso_op == 25u ? 25u : espresso_op & 1u;
+                    desc.wt_bytes = 2u;
+                    desc.wt_off = intern_scalar_f16(alpha);
+                    if (relu) { desc.fused_act = X1E_NPU_ACT_RELU; relu = false; }
+                    break;
+                case 12u:
+                    desc.ew_eps = eps;
+                    desc.wt_bytes = 2u;
+                    desc.wt_off = intern_scalar_f16(eps);
+                    break;
+                case 13u:
+                    if (alpha == 2.0f) { desc.ew_op = 1u; desc.bottoms.push_back(desc.bottoms[0]); }
+                    else if (alpha == 0.5f) become(unary(X1E_NPU_ACT_SQRT));
+                    else known = false;
+                    break;
+                case 10u: {
+                    EspLayerDesc one;
+                    one.op = EspOpType::LoadConst;
+                    one.name = desc.name; one.tops = {step_name()};
+                    one.wt_bytes = 2u; one.wt_off = intern_scalar_f16(1.0f);
+                    desc.ew_op = 3u;
+                    desc.bottoms.insert(desc.bottoms.begin(), one.tops[0]);
+                    dp->layers.push_back(std::move(one));
+                    break;
+                }
+                case 11u: become(unary(X1E_NPU_ACT_SQRT)); break;
+                case 22u: case 23u: become(linear(alpha, beta)); break;
+                case 24u: become(unary(X1E_NPU_ACT_ABS)); break;
+                case 27u: become(unary(X1E_NPU_ACT_EXP)); break;
+                case 119u: clip(desc, alpha, beta); break;
+                default: known = false;
+                }
             }
-            if (desc.bottoms.size() == 2u && (desc.ew_op == 0u || desc.ew_op == 1u || desc.ew_op == 2u || desc.ew_op == 3u || desc.ew_op == 23u)) {
-                /* 2-input elementwise ignores scalar alpha/beta metadata in Espresso */
-            } else if (desc.bottoms.size() == 1u && (desc.ew_op == 0u || desc.ew_op == 1u || desc.ew_op == 25u)) {
-                desc.wt_bytes = 2u;
-                desc.wt_off = intern_scalar_f16(desc.ew_alpha);
-            } else if (desc.bottoms.size() == 1u && desc.ew_op == 12u) {
-                desc.wt_bytes = 2u;
-                desc.wt_off = intern_scalar_f16(desc.ew_eps);
-            } else if (desc.bottoms.size() == 1u && desc.ew_op == 119u) {
-                desc.wt_bytes = 2u;
-                desc.wt_off = intern_scalar_f16(desc.ew_alpha);
-                desc.bias_bytes = 2u;
-                desc.bias_off = intern_scalar_f16(desc.ew_beta);
-            } else {
-                fail_reason = "unsupported elementwise operation=" + std::to_string(desc.ew_op) +
-                              " n_in=" + std::to_string(desc.bottoms.size()) + " in " + desc.name;
+            if (!known) {
+                fail_reason = "unsupported elementwise operation=" + std::to_string(espresso_op) +
+                              " n_in=" + std::to_string(n) + " in " + desc.name;
                 return false;
             }
+            if (relu) then(unary(X1E_NPU_ACT_RELU));
         } else if (tp == "activation") {
             desc.op = EspOpType::Activation;
             desc.act_mode = esp_detail::json_u32(ld, @"mode", 0u);
             desc.act_alpha = [ld[@"alpha"] isKindOfClass:[NSNumber class]] ? [ld[@"alpha"] floatValue] : 1.0f;
             desc.act_beta = [ld[@"beta"] isKindOfClass:[NSNumber class]] ? [ld[@"beta"] floatValue] : 0.0f;
-            if (desc.act_mode == 6u) {
-                desc.wt_bytes = 2u; desc.wt_off = intern_scalar_f16(desc.act_alpha);
-                desc.bias_bytes = 2u; desc.bias_off = intern_scalar_f16(desc.act_beta);
-            } else if (desc.act_mode != 0u && desc.act_mode != 3u) {
+            const float a = desc.act_alpha, b = desc.act_beta;
+            switch (desc.act_mode) {
+            case 0u: case 3u: break;
+            case 1u: become(unary(X1E_NPU_ACT_TANH)); break;
+            case 2u: { // x below 0 becomes a*x, which is the larger of the two for any a up to 1
+                if (a > 1.0f) { fail_reason = "leaky relu that grows in " + desc.name; return false; }
+                EspLayerDesc part = linear(a, 0.0f);
+                part.name = desc.name; part.bottoms = desc.bottoms; part.tops = {step_name()};
+                desc.op = EspOpType::Elementwise;
+                desc.ew_op = 23u;
+                desc.bottoms.push_back(part.tops[0]);
+                dp->layers.push_back(std::move(part));
+                break;
+            }
+            case 5u: // a*tanh(b*x)
+                if (b != 1.0f) before(linear(b, 0.0f));
+                become(unary(X1E_NPU_ACT_TANH));
+                if (a != 1.0f) then(linear(a, 0.0f));
+                break;
+            case 6u: become(linear(a, b)); break;
+            case 7u: before(linear(a, b)); clip(desc, 0.0f, 1.0f); break;
+            case 14u: clip(desc, a, b); break;
+            case 23u: // 1 from 0 upwards
+                desc.op = EspOpType::Elementwise;
+                desc.ew_op = 106u;
+                desc.wt_bytes = 2u;
+                desc.wt_off = intern_scalar_f16(0.0f);
+                break;
+            case 26u: become(unary(X1E_NPU_ACT_HARDSWISH)); break;
+            default:
                 fail_reason = "unsupported activation mode=" + std::to_string(desc.act_mode) + " in " + desc.name;
                 return false;
             }
@@ -1553,25 +2023,38 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
                 ? [ld[@"fractional_scaling_factor_x"] floatValue] : static_cast<float>(desc.ups_sx);
             desc.ups_frac_sy = [ld[@"fractional_scaling_factor_y"] isKindOfClass:[NSNumber class]]
                 ? [ld[@"fractional_scaling_factor_y"] floatValue] : static_cast<float>(desc.ups_sy);
-            if ((!desc.ups_use_frac && (desc.ups_sx != 2u || desc.ups_sy != 2u)) ||
+            if ((!desc.ups_use_frac && (!desc.ups_sx || !desc.ups_sy)) ||
                 (desc.ups_use_frac && (desc.ups_frac_sx <= 0.0f || desc.ups_frac_sy <= 0.0f)) ||
                 (desc.ups_mode != 0u && desc.ups_mode != 1u)) {
                 fail_reason = "unsupported upsample params in " + desc.name;
                 return false;
             }
-        } else if (tp == "concat") {
+        } else if (tp == "concat" || tp == "general_concat") {
             desc.op = EspOpType::Concat;
-            if (desc.bottoms.size() < 2u || desc.bottoms.size() > 4u) {
-                fail_reason = "unsupported concat input count in " + desc.name;
-                return false;
-            }
-            if (ld[@"axis"]) {
+            if (tp == "general_concat" && esp_detail::json_u32(ld, @"nd_mode", 0u)) {
+                /* A scalar may join a vector, so the output tells the rank. */
+                if (!nd_dim(esp_detail::json_i32(ld, @"axis", 0), rank_of(desc.tops[0]), desc.concat_dim)) {
+                    fail_reason = "unsupported concat axis in " + desc.name;
+                    return false;
+                }
+            } else if (ld[@"axis"]) {
                 int32_t ax = esp_detail::json_i32(ld, @"axis", 2);
                 desc.concat_dim = (ax >= 0 && ax <= 3) ? static_cast<uint32_t>(3 - ax) : 1u;
             } else if ([ld[@"nd_mode"] isKindOfClass:[NSNumber class]] && [ld[@"nd_mode"] boolValue]) {
                 desc.concat_dim = 3u;
             } else {
                 desc.concat_dim = 1u;
+            }
+            if (desc.bottoms.size() == 1u) become([] { EspLayerDesc same; same.op = EspOpType::Reshape; return same; }());
+            while (desc.bottoms.size() > 4u) { // an operation of the graph takes four inputs
+                EspLayerDesc part;
+                part.op = EspOpType::Concat;
+                part.name = desc.name; part.tops = {step_name()};
+                part.concat_dim = desc.concat_dim;
+                part.bottoms.assign(desc.bottoms.begin(), desc.bottoms.begin() + 4);
+                desc.bottoms.erase(desc.bottoms.begin(), desc.bottoms.begin() + 3);
+                desc.bottoms[0] = part.tops[0];
+                dp->layers.push_back(std::move(part));
             }
         } else if (tp == "slice") {
             desc.op = EspOpType::Slice;
@@ -1583,27 +2066,6 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             desc.slice_dim = static_cast<uint32_t>(3 - ax);
             desc.slice_start = esp_detail::json_u32(ld, @"start", 0u);
             desc.slice_end = esp_detail::json_u32(ld, @"end", 0u);
-        } else if (tp == "squeeze") {
-            // A fixed squeeze preserves the order of all non-unit dimensions.
-            // Espresso may re-embed them on different axes of the NCHW buffer.
-            if (dp->has_configurations || desc.bottoms.size() != 1 || desc.tops.size() != 1 ||
-                !shapeMap.count(desc.bottoms[0]) || !shapeMap.count(desc.tops[0])) {
-                fail_reason = "squeeze requires fixed input and output shapes";
-                return false;
-            }
-            const auto &from = shapeMap.at(desc.bottoms[0]);
-            const auto &to = shapeMap.at(desc.tops[0]);
-            auto nonUnit = [](const auto &shape) {
-                std::vector<uint32_t> dims;
-                for (uint32_t d : shape) if (d != 1u) dims.push_back(d);
-                return dims;
-            };
-            if (nonUnit(from) != nonUnit(to)) {
-                fail_reason = "inconsistent squeeze dimensions";
-                return false;
-            }
-            desc.op = EspOpType::Reshape;
-            for (int i = 0; i < 4; ++i) desc.reshape_dst[i] = to[i];
         } else if (tp == "reshape") {
             desc.op = EspOpType::Reshape;
             desc.reshape_dst[0] = esp_detail::json_i32(ld, @"dst_n", 0);
@@ -1612,18 +2074,42 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             desc.reshape_dst[3] = esp_detail::json_i32(ld, @"dst_w", 0);
         } else if (tp == "reduce") {
             desc.op = EspOpType::Reduce;
-            desc.red_mode = esp_detail::json_u32(ld, @"mode", 0u);
-            int32_t ax = ld[@"nd_axis"] ? esp_detail::json_i32(ld, @"nd_axis", 1) : esp_detail::json_i32(ld, @"axis", 2);
-            if (desc.red_mode != 0u || ax < 0 || ax > 3) {
+            const uint32_t mode = esp_detail::json_u32(ld, @"mode", 0u);
+            desc.red_mode = mode == 0u ? X1E_NPU_RED_SUM : mode == 1u ? X1E_NPU_RED_MEAN : X1E_NPU_RED_MAX;
+            bool ok = mode <= 1u || mode == 9u;
+            if (ld[@"nd_axis"]) {
+                ok = ok && nd_dim(esp_detail::json_i32(ld, @"nd_axis", 1), rank_of(desc.bottoms[0]), desc.red_dim);
+            } else if (ld[@"axis_mode"]) { // a bit for each of w, h, k, n and the sequence
+                switch (esp_detail::json_u32(ld, @"axis_mode", 0u)) {
+                case 1u: desc.red_dim = 3u; break;
+                case 2u: desc.red_dim = 2u; break;
+                case 3u: desc.red_dim = 2u; desc.red_dims = 2u; break;
+                case 4u: desc.red_dim = 1u; break;
+                case 7u: desc.red_dim = 1u; desc.red_dims = 3u; break;
+                case 8u: desc.red_dim = 0u; break;
+                case 31u: desc.red_dim = 0u; desc.red_dims = 4u; break;
+                default: ok = false;
+                }
+            } else {
+                const int32_t ax = esp_detail::json_i32(ld, @"axis", 2);
+                ok = ok && ax >= 0 && ax <= 3;
+                desc.red_dim = uint32_t(3 - ax);
+            }
+            if (!ok) {
                 fail_reason = "unsupported reduce mode/axis in " + desc.name;
                 return false;
             }
-            desc.red_dim = ld[@"nd_axis"] ? static_cast<uint32_t>(ax) : static_cast<uint32_t>(3 - ax);
         } else if (tp == "batchnorm") {
             desc.op = EspOpType::BatchNorm;
             desc.bn_C = esp_detail::json_u32(ld, @"C", 0u);
             std::vector<float> bn_raw;
-            if (desc.bn_C == 0u || !esp_detail::read_inline_or_blob_f32(ld, @"blob_batchnorm_params", wtArch, desc.bn_C * 4u, bn_raw, fail_reason)) {
+            if (esp_detail::json_u32(ld, @"training_instancenorm", 0u)) {
+                fail_reason = "instance norm in " + desc.name;
+                return false;
+            }
+            NSString *key = ld[@"blob_batchnorm_params"] ? @"blob_batchnorm_params" : @"blob_batchnorm_params_f16";
+            if (desc.bn_C == 0u || !esp_detail::read_inline_or_blob_f32(ld, key, wtArch, desc.bn_C * 4u, bn_raw, fail_reason)) {
+                if (fail_reason.empty()) fail_reason = "missing batchnorm parameters in " + desc.name;
                 return false;
             }
             /* Espresso interleaved per-channel layout verified against EspressoCpu on SceneNet base.3 (C=64):
@@ -1653,6 +2139,21 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
             return false;
         }
         dp->layers.push_back(std::move(desc));
+        for (auto &d : after) dp->layers.push_back(std::move(d));
+    }
+
+    /* The network lists the shape of every blob for its default inputs. Ours must agree. */
+    {
+        esp_detail::ShapeMap shapes;
+        std::vector<esp_detail::ResolvedLayer> resolved;
+        for (size_t i = 0u; i < dp->in_names.size(); ++i) shapes[dp->in_names[i]] = dp->default_in_shapes[i];
+        if (!esp_detail::infer_shapes(*dp, shapes, resolved, fail_reason)) return false;
+        for (const auto &L : dp->layers) {
+            auto want = shapeMap.find(L.tops[0]);
+            if (want == shapeMap.end() || want->second == shapes[L.tops[0]]) continue;
+            fail_reason = "unexpected output shape in " + L.name;
+            return false;
+        }
     }
 
     /* Fusion pass: Conv+BN weight folding, ReLU6 (relu->neg->max(-6)->neg), SiLU (Conv/X -> Sigmoid -> Mul) & Conv+ReLU6 */
@@ -1799,113 +2300,36 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
     if (!dp->has_configurations && getenv("X1E_ANE_NO_APREPACK") == nullptr) {
         const char *esp_ig3 = getenv("X1E_ANE_ESP_IG3");
         const bool use_ig3 = !getenv("X1E_ANE_NO_IG3") && (!esp_ig3 || atoi(esp_ig3) != 0);
-        std::unordered_map<std::string, std::array<uint32_t, 4>> st_shapes;
-        for (size_t i = 0u; i < dp->in_names.size(); ++i) st_shapes[dp->in_names[i]] = dp->default_in_shapes[i];
-        for (auto &L : dp->layers) {
-            if (L.op == EspOpType::LoadConst) {
-                st_shapes[L.tops[0]] = {L.lc_shape[0], L.lc_shape[1], L.lc_shape[2], L.lc_shape[3]};
-                continue;
-            }
-            if (L.bottoms.empty() || !st_shapes.count(L.bottoms[0])) break;
-            const auto xd4 = st_shapes[L.bottoms[0]];
-            if (L.op == EspOpType::Conv) {
-                uint32_t Hi = xd4[2], Wi = xd4[3], Ho = 0u, Wo = 0u;
-                uint32_t pt = L.pt, pb = L.pb, pl = L.pl, pr = L.pr;
-                if (L.pad_mode == 1u) {
-                    Ho = (Hi + L.sy - 1u) / L.sy; Wo = (Wi + L.sx - 1u) / L.sx;
-                    uint32_t pht = ((Ho - 1u) * L.sy + L.Ny > Hi) ? ((Ho - 1u) * L.sy + L.Ny - Hi) : 0u;
-                    uint32_t pwt = ((Wo - 1u) * L.sx + L.Nx > Wi) ? ((Wo - 1u) * L.sx + L.Nx - Wi) : 0u;
-                    pt = pht >> 1; pb = pht - pt; pl = pwt >> 1; pr = pwt - pl;
-                } else {
-                    Ho = (Hi + pt + pb >= L.Ny) ? ((Hi + pt + pb - L.Ny) / L.sy + 1u) : 1u;
-                    Wo = (Wi + pl + pr >= L.Nx) ? ((Wi + pl + pr - L.Nx) / L.sx + 1u) : 1u;
-                }
-                const bool asym_pad = (pt != pb || pl != pr);
-                const uint32_t eff_ph = asym_pad ? 0u : pt, eff_pw = asym_pad ? 0u : pl;
-                const uint32_t eff_hi = asym_pad ? (Hi + pt + pb) : Hi, eff_wi = asym_pad ? (Wi + pl + pr) : Wi;
-                const bool is_dw3 = (L.groups == L.Ci && L.Ci == L.Co && L.Ny == 3u && L.Nx == 3u &&
-                                     L.sy == L.sx && eff_ph == eff_pw && !L.wt_kw_padded);
-                if (!is_dw3 && !L.raw_wvals.empty()) {
-                    if (!L.qf32) {
-                        std::vector<uint16_t> pk;
-                        L.ig3 = use_ig3 &&
-                                try_a_prepack_ig3_conv(xd4[0], L.Ci, eff_hi, eff_wi, L.Co, L.Ny, L.Nx,
-                                                       L.sy, L.sx, eff_ph, eff_pw, Ho, Wo, L.groups,
-                                                       L.wt_kw_padded, L.raw_wvals, pk, true);
-                        if (L.ig3 || try_a_prepack_nchw_conv(xd4[0], L.Ci, eff_hi, eff_wi, L.Co, L.Ny, L.Nx,
-                                                    L.sy, L.sx, eff_ph, eff_pw, Ho, Wo, L.groups,
-                                                    L.wt_kw_padded, L.raw_wvals, pk)) {
-                            if (L.ig3) L.wt_kw_padded = false;
-                            if (L.ig3 && getenv("X1E_ANE_LOG_IG3"))
-                                fprintf(stderr, "[x1e-ane] Espresso IG3 %s %u->%u %ux%u\n",
-                                        L.name.c_str(), L.Ci, L.Co, eff_hi, eff_wi);
-                            L.a_prepacked = true;
-                            L.wt_bytes = (uint32_t)(pk.size() * 2u);
-                            L.wt_off = wt_dedup.intern_raw(pk.data(), L.wt_bytes);
-                        }
-                    }
-                }
-                st_shapes[L.tops[0]] = {xd4[0], L.Co, Ho, Wo};
-            } else if (L.op == EspOpType::Pool) {
-                uint32_t Hi = xd4[2], Wi = xd4[3];
-                uint32_t kh = L.global_pooling ? Hi : L.Ny, kw = L.global_pooling ? Wi : L.Nx;
-                uint32_t sh = L.global_pooling ? 1u : (L.sy ? L.sy : 1u), sw = L.global_pooling ? 1u : (L.sx ? L.sx : 1u);
-                uint32_t pt = L.pt, pb = L.pb, pl = L.pl, pr = L.pr, Ho = 1u, Wo = 1u;
-                if (!L.global_pooling) {
-                    if (L.pad_mode == 1u) { Ho = (Hi + sh - 1u) / sh; Wo = (Wi + sw - 1u) / sw; }
-                    else if (L.pad_mode == 0u && L.top_shape_style == 2u) { Ho = (Hi + pt + pb - kh + sh - 1u) / sh + 1u; Wo = (Wi + pl + pr - kw + sw - 1u) / sw + 1u; }
-                    else { Ho = (Hi + pt + pb >= kh) ? ((Hi + pt + pb - kh) / sh + 1u) : 1u; Wo = (Wi + pl + pr >= kw) ? ((Wi + pl + pr - kw) / sw + 1u) : 1u; }
-                }
-                st_shapes[L.tops[0]] = {xd4[0], xd4[1], Ho, Wo};
-            } else if (L.op == EspOpType::Transpose) {
-                st_shapes[L.tops[0]] = {xd4[L.perm[0]], xd4[L.perm[1]], xd4[L.perm[2]], xd4[L.perm[3]]};
-            } else if (L.op == EspOpType::Activation) {
-                st_shapes[L.tops[0]] = xd4;
-            } else if (L.op == EspOpType::Upsample) {
-                uint32_t Ho = L.ups_use_frac
-                    ? std::max<uint32_t>(1u, static_cast<uint32_t>(llroundf(static_cast<float>(xd4[2]) * L.ups_frac_sy)))
-                    : (xd4[2] * L.ups_sy);
-                uint32_t Wo = L.ups_use_frac
-                    ? std::max<uint32_t>(1u, static_cast<uint32_t>(llroundf(static_cast<float>(xd4[3]) * L.ups_frac_sx)))
-                    : (xd4[3] * L.ups_sx);
-                st_shapes[L.tops[0]] = {xd4[0], xd4[1], Ho, Wo};
-            } else if (L.op == EspOpType::Elementwise) {
-                if (L.bottoms.size() == 1u) st_shapes[L.tops[0]] = xd4;
-                else if (st_shapes.count(L.bottoms[1])) {
-                    auto bd4 = st_shapes[L.bottoms[1]];
-                    st_shapes[L.tops[0]] = {std::max(xd4[0], bd4[0]), std::max(xd4[1], bd4[1]), std::max(xd4[2], bd4[2]), std::max(xd4[3], bd4[3])};
-                }
-            } else if (L.op == EspOpType::Concat) {
-                uint32_t sc = 0u;
-                for (const auto &bn : L.bottoms) if (st_shapes.count(bn)) sc += st_shapes[bn][L.concat_dim];
-                auto od = xd4;
-                od[L.concat_dim] = sc;
-                st_shapes[L.tops[0]] = od;
-            } else if (L.op == EspOpType::Slice) {
-                auto od = xd4;
-                if (L.slice_dim < 4u && L.slice_end > L.slice_start) od[L.slice_dim] = L.slice_end - L.slice_start;
-                st_shapes[L.tops[0]] = od;
-            } else if (L.op == EspOpType::Reshape) {
-                uint64_t total = (uint64_t)xd4[0] * xd4[1] * xd4[2] * xd4[3];
-                if (L.reshape_dst[0] == 0 && L.reshape_dst[1] == 0 && L.reshape_dst[2] == 0 && L.reshape_dst[3] == 0) {
-                    st_shapes[L.tops[0]] = xd4;
-                } else {
-                    std::array<uint32_t, 4> od = {1u, 1u, 1u, 1u};
-                    int neg_idx = -1;
-                    uint64_t known_prod = 1u;
-                    for (int k = 0; k < 4; ++k) {
-                        if (L.reshape_dst[k] < 0) neg_idx = k;
-                        else { uint32_t v = (L.reshape_dst[k] == 0) ? 1u : (uint32_t)L.reshape_dst[k]; od[k] = v; known_prod *= v; }
-                    }
-                    if (neg_idx >= 0 && known_prod > 0u && (total % known_prod) == 0u) od[neg_idx] = (uint32_t)(total / known_prod);
-                    st_shapes[L.tops[0]] = od;
-                }
-            } else if (L.op == EspOpType::Reduce) {
-                auto od = xd4;
-                if (L.red_dim < 4u) od[L.red_dim] = 1u;
-                st_shapes[L.tops[0]] = od;
-            } else if (L.op == EspOpType::BatchNorm) {
-                st_shapes[L.tops[0]] = xd4;
+        esp_detail::ShapeMap shapes;
+        std::vector<esp_detail::ResolvedLayer> resolved;
+        for (size_t i = 0u; i < dp->in_names.size(); ++i) shapes[dp->in_names[i]] = dp->default_in_shapes[i];
+        if (!esp_detail::infer_shapes(*dp, shapes, resolved, fail_reason)) return false;
+        for (size_t li = 0u; li < dp->layers.size(); ++li) {
+            auto &L = dp->layers[li];
+            const auto &rp = resolved[li];
+            if (L.op != EspOpType::Conv || L.raw_wvals.empty() || L.qf32) continue;
+            const uint32_t N = rp.in_d4[0], Hi = rp.in_d4[2], Wi = rp.in_d4[3], Ho = rp.out_d4[2], Wo = rp.out_d4[3];
+            const bool asym_pad = (rp.pt != rp.pb || rp.pl != rp.pr);
+            const uint32_t eff_ph = asym_pad ? 0u : rp.pt, eff_pw = asym_pad ? 0u : rp.pl;
+            const uint32_t eff_hi = asym_pad ? (Hi + rp.pt + rp.pb) : Hi, eff_wi = asym_pad ? (Wi + rp.pl + rp.pr) : Wi;
+            const bool is_dw3 = (L.groups == L.Ci && L.Ci == L.Co && L.Ny == 3u && L.Nx == 3u &&
+                                 L.sy == L.sx && eff_ph == eff_pw && !L.wt_kw_padded);
+            if (is_dw3) continue;
+            std::vector<uint16_t> pk;
+            L.ig3 = use_ig3 &&
+                    try_a_prepack_ig3_conv(N, L.Ci, eff_hi, eff_wi, L.Co, L.Ny, L.Nx,
+                                           L.sy, L.sx, eff_ph, eff_pw, Ho, Wo, L.groups,
+                                           L.wt_kw_padded, L.raw_wvals, pk, true);
+            if (L.ig3 || try_a_prepack_nchw_conv(N, L.Ci, eff_hi, eff_wi, L.Co, L.Ny, L.Nx,
+                                                 L.sy, L.sx, eff_ph, eff_pw, Ho, Wo, L.groups,
+                                                 L.wt_kw_padded, L.raw_wvals, pk)) {
+                if (L.ig3) L.wt_kw_padded = false;
+                if (L.ig3 && getenv("X1E_ANE_LOG_IG3"))
+                    fprintf(stderr, "[x1e-ane] Espresso IG3 %s %u->%u %ux%u\n",
+                            L.name.c_str(), L.Ci, L.Co, eff_hi, eff_wi);
+                L.a_prepacked = true;
+                L.wt_bytes = (uint32_t)(pk.size() * 2u);
+                L.wt_off = wt_dedup.intern_raw(pk.data(), L.wt_bytes);
             }
         }
     }

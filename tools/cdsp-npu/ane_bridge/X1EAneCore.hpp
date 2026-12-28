@@ -41,6 +41,10 @@ static constexpr size_t kGraphSurfaceCount = kGraphArgumentCount - 3u;
 static inline bool graph_io_fits(size_t inputs, size_t outputs) {
     return inputs <= kGraphSurfaceCount && outputs <= kGraphSurfaceCount - inputs;
 }
+// With more outputs than arguments, all outputs share one buffer, each at its byte_off, and the processor hands them out.
+static inline bool graph_packs_outputs(size_t inputs, size_t outputs) {
+    return !graph_io_fits(inputs, outputs) && inputs && outputs && graph_io_fits(inputs, 1u);
+}
 
 static bool ane_log_enabled() {
     static int val = -1;
@@ -223,6 +227,59 @@ struct MilCall {
     bool eliminated = false;
 };
 
+// How the client lays out a surface. A request carries only surface ids, so this has to come from the network, by the rules
+// of the client (checked on an M4 against the description of every surface of the 316 networks of the system).
+struct SurfaceLayout {
+    enum Type { Half, Unsigned, Signed } type = Half;
+    size_t channels = 0;   // of the surface: four for the pixels of a network that reads three
+    size_t interleave = 1; // channels that alternate within a row
+    float ratio = 1;       // integers hold the value times this
+    // Pixels are BGRA bytes. The Neural Engine program scales them and puts them in the order of the network.
+    bool swap = false;
+    float scale = 1, bias[4] = {};
+
+    bool plain() const { return type == Half && interleave == 1; }
+    size_t channel(size_t c) const { return swap && c < 3 ? 2 - c : c; }
+    size_t row(size_t width) const { return (width * interleave * (type == Half ? 2 : 1) + 63u) & ~size_t(63); }
+    size_t rows(size_t h, size_t n) const { return h * (channels / interleave) * n; }
+};
+
+// Between numbers in memory (sizes and strides from the width to the batch) and such a surface.
+template <bool to_surface, class T>
+static inline void copy_surface(uint8_t *bytes, size_t row, const SurfaceLayout &s, T *data, const std::array<size_t, 4> &size,
+                                const std::array<size_t, 4> &stride) {
+    for (size_t n = 0; n < size[3]; ++n) for (size_t c = 0; c < size[2]; ++c) {
+        const size_t k = s.channel(c), step = s.interleave, plane = n * (s.channels / step) + k / step, sw = stride[0];
+        T values[256];
+        if (!to_surface && s.type != SurfaceLayout::Half) {
+            for (int i = 0; i < 256; ++i) {
+                values[i] = s.type == SurfaceLayout::Signed ? T(int8_t(i) / s.ratio) : T(i / s.ratio * s.scale + s.bias[std::min<size_t>(c, 3)]);
+            }
+        }
+        for (size_t h = 0; h < size[1]; ++h) {
+            T *line = data + n * stride[3] + c * stride[2] + h * stride[1];
+            uint8_t *out = bytes + (plane * size[1] + h) * row;
+            if (s.type == SurfaceLayout::Half) {
+                auto *half = reinterpret_cast<__fp16 *>(out) + k % step;
+                for (size_t w = 0; w < size[0]; ++w) {
+                    if (to_surface) half[w * step] = __fp16(line[w * sw]); else line[w * sw] = T(half[w * step]);
+                }
+                continue;
+            }
+            out += k % step;
+            for (size_t w = 0; w < size[0]; ++w) {
+                if (to_surface) {
+                    const float v = float(line[w * sw]), x = std::isnan(v) ? 0.f : nearbyintf(v * s.ratio);
+                    out[w * step] = s.type == SurfaceLayout::Signed ? uint8_t(int8_t(std::clamp(x, -128.f, 127.f)))
+                                                                    : uint8_t(std::clamp(x, 0.f, 255.f));
+                } else {
+                    line[w * sw] = values[out[w * step]];
+                }
+            }
+        }
+    }
+}
+
 struct RuntimeTensorDesc {
     std::string name;
     std::string dtype = "fp16";
@@ -231,6 +288,14 @@ struct RuntimeTensorDesc {
     uint32_t byte_off = 0;
     uint32_t byte_size = 0;
     bool dsp_handles_bpr64 = false;
+    SurfaceLayout layout; // of the client. The processor converts anything but plain planes; the shape is NCHW then.
+
+    size_t surface_row() const { return layout.row(shape[3]); }
+    size_t surface_rows() const { return layout.rows(shape[2], shape[0]); }
+    template <bool to_surface> void convert(uint8_t *surface, void *half) const {
+        const size_t n = shape[0], c = shape[1], h = shape[2], w = shape[3];
+        copy_surface<to_surface>(surface, surface_row(), layout, static_cast<__fp16 *>(half), {w, h, c, n}, {1, w, w * h, w * h * c});
+    }
 };
 
 struct SubProc {
@@ -4283,7 +4348,7 @@ static uint64_t iosurface_copy_to_bgra8(IOSurfaceRef srf, uint8_t *dst_bgra, uin
 }
 
 static bool can_zero_copy_surface_desc(IOSurfaceRef srf, const RuntimeTensorDesc &td) {
-    if (!srf || td.byte_off != 0u || td.elms == 0u) return false;
+    if (!srf || td.byte_off != 0u || td.elms == 0u || !td.layout.plain()) return false;
     OSType fmt = IOSurfaceGetPixelFormat(srf);
     size_t bpe = IOSurfaceGetBytesPerElement(srf);
     size_t w = IOSurfaceGetWidth(srf);
@@ -4357,7 +4422,9 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
         if (err_msg) *err_msg = "IO surface count mismatch";
         return false;
     }
-    if (!graph_io_fits(n_in, n_out)) {
+    const bool packed_out = graph_packs_outputs(n_in, n_out);
+    const size_t n_out_args = packed_out ? 1u : n_out;
+    if (!packed_out && !graph_io_fits(n_in, n_out)) {
         if (err_msg) *err_msg = "EXEC_GRAPH exceeds 16 arguments";
         return false;
     }
@@ -4413,7 +4480,7 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                 memset(&zc_buf, 0, sizeof(zc_buf));
                 IOSurfaceUnlock(srf, lopt, nullptr);
             }
-        } else if (td.byte_off == 0u) {
+        } else if (td.byte_off == 0u && td.layout.plain()) {
             if (st.rpc.import_iosurf(st.sess, sid, 0u, &zc_buf) == 0 && zc_buf.buf_id != 0u) {
                 bool needs_bpr64 = false;
                 if (!td.dsp_handles_bpr64 && td.dtype != "pixel_buffer_bgra8" &&
@@ -4440,11 +4507,23 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
         lrows = (lw > 0u) ? (td.elms / lw) : 0u;
     };
 
+    /* How the DSP laid out an output it wrote straight into the client's surface. */
+    auto dsp_written_layout = [&](size_t j) -> RawOutputLayout {
+        uint32_t lw = 0u, rows = 0u, bpr64 = 0u;
+        logical_w_rows(v_outputs[j], lw, rows);
+        size_t bytes = size_t(v_outputs[j].elms) * 2u, cap = 0u;
+        if (v_outputs[j].dsp_handles_bpr64 && out_sids && out_sids[j] &&
+            dsp_query_iosurface_size(out_sids[j], cap) && core_use_bpr64(lw, rows, cap, bpr64)) {
+            bytes = size_t(rows) * bpr64;
+        }
+        return {lw, rows, bytes};
+    };
+
     /* Fast path: single-IPC batch_exec when all IO slots are zero-copy eligible */
     {
         const char *nb_env = getenv("X1E_ANE_NO_BATCH_EXEC");
         bool allow_batch = !(nb_env && nb_env[0] == '1' && nb_env[1] == '\0');
-        if (allow_batch && st.rpc.batch_exec != nullptr && (n_in + n_out > 0u)) {
+        if (allow_batch && !packed_out && st.rpc.batch_exec != nullptr && (n_in + n_out > 0u)) {
             x1e_npu_batch_surf_t bsurfs[16] = {};
             uint32_t n_bsurfs = 0u;
             bool batch_eligible = true;
@@ -4456,7 +4535,7 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                     bsurfs[n_bsurfs++] = { sid, arg_idx, IOSurfaceGetAllocSize(srf), 0ULL };
                     return true;
                 }
-                if (td.byte_off != 0u) return false;
+                if (td.byte_off != 0u || !td.layout.plain()) return false;
                 uint64_t reject_ge = 0ULL;
                 if (!td.dsp_handles_bpr64 && td.dtype != "pixel_buffer_bgra8" &&
                     td.shape.size() >= 2u && td.shape.back() > 0u) {
@@ -4519,22 +4598,8 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                         if (err_msg) *err_msg = "CDSP EXEC_GRAPH execution error";
                         return false;
                     }
-                    if (raw_layouts) {
-                        for (size_t j = 0; j < n_out; ++j) {
-                            if (!eff_out_srf[j]) {
-                                uint32_t lw = 0u, rows = 0u, bpr64 = 0u;
-                                logical_w_rows(v_outputs[j], lw, rows);
-                                size_t lbytes = size_t(v_outputs[j].elms) * 2u;
-                                if (v_outputs[j].dsp_handles_bpr64 && out_sids && out_sids[j]) {
-                                    size_t cap = 0u;
-                                    if (dsp_query_iosurface_size(out_sids[j], cap) &&
-                                        core_use_bpr64(lw, rows, cap, bpr64)) {
-                                        lbytes = (size_t)rows * bpr64;
-                                    }
-                                }
-                                raw_layouts[j] = {lw, rows, lbytes};
-                            }
-                        }
+                    for (size_t j = 0; j < n_out; ++j) {
+                        if (raw_layouts && !eff_out_srf[j]) raw_layouts[j] = dsp_written_layout(j);
                     }
                     release_owned();
                     record_bridge_stats(0u, 0u, nullptr, 1u, 0u, 0u);
@@ -4573,7 +4638,7 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
         for (size_t j = 0; j < n_out; ++j) {
             IOSurfaceRef srf = eff_out_srf[j];
             uint32_t sid = srf ? IOSurfaceGetID(srf) : (out_sids ? out_sids[j] : 0u);
-            try_import_slot(srf, sid, v_outputs[j], false, zc_outs[j], zc_out_ok[j], locked_outs[j]);
+            if (!packed_out) try_import_slot(srf, sid, v_outputs[j], false, zc_outs[j], zc_out_ok[j], locked_outs[j]);
             if (!zc_out_ok[j]) {
                 if (!srf && !(out_sids && out_sids[j])) {
                     release_io_unlocked(true, true);
@@ -4581,8 +4646,9 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                     if (err_msg) *err_msg = "cross-process multi-output IOSurfaceLookup unavailable";
                     return false;
                 }
-                if (v_buf_outs[j].buf_id == 0u) {
-                    uint32_t bsz = std::max<uint32_t>(4096u, v_outputs[j].byte_size);
+                if (j < n_out_args && v_buf_outs[j].buf_id == 0u) {
+                    const uint32_t bytes = packed_out ? v_outputs.back().byte_off + v_outputs.back().byte_size : v_outputs[j].byte_size;
+                    uint32_t bsz = std::max<uint32_t>(4096u, bytes);
                     if (st.rpc.alloc(st.sess, bsz, 0u, &v_buf_outs[j]) != 0) {
                         release_io_unlocked(true, true);
                         release_owned();
@@ -4597,7 +4663,33 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
     for (size_t i = 0; i < n_in; ++i) {
         if (!zc_in_ok[i]) {
             const auto &ri = v_inputs[i];
-            if (eff_in_srf[i]) {
+            if (!ri.layout.plain()) {
+                const size_t need = ri.surface_rows() * ri.surface_row();
+                std::vector<uint8_t> raw;
+                bool read = false;
+                if (eff_in_srf[i]) {
+                    read = IOSurfaceGetAllocSize(eff_in_srf[i]) >= need;
+                    if (read) {
+                        IOSurfaceLock(eff_in_srf[i], kIOSurfaceLockReadOnly, nullptr);
+                        ri.convert<false>(static_cast<uint8_t *>(IOSurfaceGetBaseAddress(eff_in_srf[i])), v_buf_ins[i].cpu_ptr);
+                        IOSurfaceUnlock(eff_in_srf[i], kIOSurfaceLockReadOnly, nullptr);
+                    }
+                } else if (dsp_read_iosurface_bytes(in_sids[i], raw) && raw.size() >= need) {
+                    ri.convert<false>(raw.data(), v_buf_ins[i].cpu_ptr);
+                    read = true;
+                }
+                if (!read) {
+                    {
+                        std::lock_guard<std::mutex> lk(st.mu);
+                        release_io_unlocked(true, true);
+                    }
+                    release_owned();
+                    record_bridge_stats(0u, 0u, nullptr, 0u, 1u, copy_bytes);
+                    if (err_msg) *err_msg = "converted input surface short read";
+                    return false;
+                }
+                copy_bytes += need;
+            } else if (eff_in_srf[i]) {
                 if (ri.dtype == "pixel_buffer_bgra8") {
                     uint32_t H = ri.shape.size() >= 2 ? ri.shape[0] : (uint32_t)IOSurfaceGetHeight(eff_in_srf[i]);
                     uint32_t W = ri.shape.size() >= 2 ? ri.shape[1] : (uint32_t)IOSurfaceGetWidth(eff_in_srf[i]);
@@ -4684,18 +4776,18 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
             size_t bsz = zc_in_ok[i] ? zc_ins[i].aligned_size : v_buf_ins[i].size;
             args[3u + i] = { nullptr, bsz, bid, 0u };
         }
-        for (size_t j = 0; j < n_out; ++j) {
+        for (size_t j = 0; j < n_out_args; ++j) {
             uint32_t bid = zc_out_ok[j] ? zc_outs[j].buf_id : v_buf_outs[j].buf_id;
             size_t bsz = zc_out_ok[j] ? zc_outs[j].aligned_size : v_buf_outs[j].size;
             args[3u + n_in + j] = { nullptr, bsz, bid, 0u };
         }
         rc = st.rpc.invoke(st.sess, st.skel_mod,
-                           X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_EXEC_GRAPH, (uint32_t)(3u + n_in), (uint32_t)n_out),
+                           X1E_NPU_SCALARS_MAKE(X1E_NPU_SKEL_METHOD_EXEC_GRAPH, (uint32_t)(3u + n_in), (uint32_t)n_out_args),
                            args, 15000u);
         if (ane_log_enabled()) {
             fprintf(stderr, "[x1e-ane] exec rc=%d in0=(%llu vs exp=%u) outs=[", rc,
                     (unsigned long long)args[3].len, v_inputs[0].byte_size);
-            for (size_t j = 0; j < n_out; ++j)
+            for (size_t j = 0; j < n_out_args; ++j)
                 fprintf(stderr, "%s%llu(exp=%u)", j ? "," : "",
                         (unsigned long long)args[3u + n_in + j].len, v_outputs[j].byte_size);
             fprintf(stderr, "]\n");
@@ -4717,13 +4809,11 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
     }
 
     for (size_t j = 0; j < n_out; ++j) {
-        if (raw_layouts && used_zc_out[j] && !eff_out_srf[j]) {
-            uint32_t lw = 0, rows = 0;
-            logical_w_rows(v_outputs[j], lw, rows);
-            raw_layouts[j] = {lw, rows, size_t(v_outputs[j].elms) * 2u};
-        }
+        if (raw_layouts && used_zc_out[j] && !eff_out_srf[j]) raw_layouts[j] = dsp_written_layout(j);
         if (!used_zc_out[j]) {
-            if (!v_buf_outs[j].cpu_ptr) {
+            uint8_t *staged = static_cast<uint8_t *>(v_buf_outs[packed_out ? 0u : j].cpu_ptr);
+            if (staged && packed_out) staged += v_outputs[j].byte_off;
+            if (!staged) {
                 release_owned();
                 record_bridge_stats(0u, 0u, nullptr, 0u, 1u, copy_bytes);
                 if (out_copy_bytes) *out_copy_bytes = copy_bytes;
@@ -4732,8 +4822,34 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
             }
             uint32_t lw = 0u, lrows = 0u;
             logical_w_rows(v_outputs[j], lw, lrows);
-            if (eff_out_srf[j]) {
-                uint64_t wr = iosurface_copy_from_f16(eff_out_srf[j], (const uint16_t *)v_buf_outs[j].cpu_ptr,
+            if (!v_outputs[j].layout.plain()) {
+                const auto &ro = v_outputs[j];
+                const size_t row = ro.surface_row(), rows = ro.surface_rows(), need = rows * row;
+                size_t cap = 0u;
+                bool wrote = false;
+                if (eff_out_srf[j]) {
+                    wrote = IOSurfaceGetAllocSize(eff_out_srf[j]) >= need;
+                    if (wrote) {
+                        IOSurfaceLock(eff_out_srf[j], 0, nullptr);
+                        ro.convert<true>(static_cast<uint8_t *>(IOSurfaceGetBaseAddress(eff_out_srf[j])), staged);
+                        IOSurfaceUnlock(eff_out_srf[j], 0, nullptr);
+                    }
+                } else {
+                    std::vector<uint8_t> raw(need);
+                    ro.convert<true>(raw.data(), staged);
+                    wrote = dsp_write_iosurface_bytes(out_sids[j], raw.data(), need, &cap) && cap >= need;
+                }
+                if (!wrote) {
+                    release_owned();
+                    record_bridge_stats(0u, 0u, nullptr, 0u, 1u, copy_bytes);
+                    if (out_copy_bytes) *out_copy_bytes = copy_bytes;
+                    if (err_msg) *err_msg = "converted output surface short write";
+                    return false;
+                }
+                if (raw_layouts) raw_layouts[j] = {row / 2u, rows, need};
+                copy_bytes += need;
+            } else if (eff_out_srf[j]) {
+                uint64_t wr = iosurface_copy_from_f16(eff_out_srf[j], (const uint16_t *)staged,
                                                       v_outputs[j].elms, lw, lrows);
                 copy_bytes += wr;
                 if (wr < static_cast<uint64_t>(v_outputs[j].elms) * 2u) {
@@ -4754,7 +4870,7 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                     return false;
                 }
                 std::vector<uint8_t> raw;
-                const uint16_t *src = (const uint16_t *)v_buf_outs[j].cpu_ptr;
+                const uint16_t *src = (const uint16_t *)staged;
                 if (core_use_bpr64(lw, lrows, cap, bpr64)) {
                     const size_t min_need = static_cast<size_t>(lrows - 1u) * bpr64 + static_cast<size_t>(lw) * 2u;
                     if (cap < min_need) {
