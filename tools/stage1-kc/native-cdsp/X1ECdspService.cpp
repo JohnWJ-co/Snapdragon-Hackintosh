@@ -373,6 +373,7 @@ static void glinkPollerThread(void *, wait_result_t)
     uint32_t idleIters = 0u;
 
     while (!__atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
+        // Both waits must cover the gap between the FIFO read and assert_wait.
         const uint32_t seenEpoch = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
         bool pumped = false;
         if (x1e_cdsp_pas::gPas.glinkChanUp && gMux.lock) {
@@ -402,12 +403,11 @@ static void glinkPollerThread(void *, wait_result_t)
                     ++activeLoops;
                     continue;
                 }
-                const uint32_t seen = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
                 uint64_t dl = 0;
                 clock_interval_to_deadline(2u, NSEC_PER_MSEC, &dl);
                 assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)),
                                      THREAD_UNINT, dl);
-                if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seen ||
+                if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seenEpoch ||
                     __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE) ||
                     __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) == 0) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
