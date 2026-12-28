@@ -18,6 +18,11 @@ def parser_source(text):
 
 
 def cache_source(text):
+    # What narrow_simdgroups changes must not come from a cache that was written before it.
+    for data, size in (("fe->bitcode_ptr", "fe->bitcode_size"), ("req->bitcode_bytes", "req->bitcode_size")):
+        hashing = f"nm::air::sha256_bytes({data}, {size}, payload_hash);"
+        text = replace_once(text, hashing, hashing + f"""
+        if (memmem({data}, {size}, "air.simdgroup.barrier", 21)) payload_hash[0] ^= 1;""")
     for digest, header, payload, length in (
         ("file_sha", "file_buf.data()", "payload.data()", "payload.size()"),
         ("calc_sha", "raw_data", "raw_data + 128", "payload_bytes"),
@@ -335,8 +340,44 @@ def math_intrinsics(text):
 """ + anchor)
 
 
+def narrow_simdgroups(text):
+    # Kernels that reduce through threadgroup memory in steps of threads_per_simdgroup (half a thousand in Metal Performance
+    # Shaders and Core Image) know widths up to 32 and leave out the rest of a wider group without an error. Their lanes only
+    # meet at simdgroup barriers, so groups of 32 are correct whatever the width of the wave. Kernels with simd_ functions
+    # work across the whole wave and keep its width.
+    text = replace_once(text, """        std::unordered_set<const AirFunction *> vis{&entry_fn};
+        while (!work.empty()) {
+            const AirFunction *fn = work.back();""", """        std::unordered_set<const AirFunction *> vis{&entry_fn};
+        bool barrier = false, lanes = false;
+        while (!work.empty()) {
+            const AirFunction *fn = work.back();""")
+    return replace_once(text, """                        func_uses_sgm_ = true;
+                        return;
+                    }
+                    if (!callee->is_declaration && vis.insert(callee).second) {
+                        work.push_back(callee);
+                    }
+                }
+            }
+        }
+""", """                        func_uses_sgm_ = true;
+                        return;
+                    }
+                    barrier |= callee->name == "air.simdgroup.barrier";
+                    lanes |= starts_with(callee->name, "air.simd_") || starts_with(callee->name, "air.quad_");
+                    if (!callee->is_declaration && vis.insert(callee).second) {
+                        work.push_back(callee);
+                    }
+                }
+            }
+        }
+        func_uses_sgm_ = barrier && !lanes && entry_.stage == AirStage::Compute;
+""")
+
+
 def lowering_source(text):
     text = math_intrinsics(text)
+    text = narrow_simdgroups(text)
     text = compute_mip_writes(text)
     text = dynamic_threadgroup_source(text)
     text = replace_once(text, "            AirArgMeta arg = raw_arg;", """            const bool dynamic = raw_arg.fc_pred_global_val_id != UINT32_MAX ||
