@@ -1417,7 +1417,12 @@ __attribute__((minsize)) int x1e_npu_skel_handle_invoke(uint64_t handle, uint32_
         const uint32_t force_hmx = (flags & (X1E_NPU_GEMM_FLAG_FORCE_HMX | X1E_NPU_GEMM_FLAG_B_PREPACKED)) ? 1u : 0u;
         if (!force_hvx && g_pool.hmx_locked && g_pool.vtcm_base &&
             ((M >= 16u && N >= 32u && K >= 32u) || force_hmx)) {
-            const uint32_t scratch_cap = g_pool.vtcm_size - X1E_VTCM_SCRATCH_BASE_OFF;
+            /* Bound standalone, unpacked GEMMs to the graph scratch window.
+             * Reuse A across N blocks and keep K intact for the 1024 case. */
+            uint32_t limit = g_pool.vtcm_size;
+            if (!(flags & ~X1E_NPU_GEMM_FLAG_TRANSB) && limit > X1E_VTCM_ARENA_BASE_OFF)
+                limit = X1E_VTCM_ARENA_BASE_OFF;
+            const uint32_t scratch_cap = limit - X1E_VTCM_SCRATCH_BASE_OFF;
             int rc = x1e_hmx_gemm_f16(g_pool.vtcm_base, scratch_cap, pool_run,
                                       M, N, K, flags, A, B, bias, 0u, C);
             if (rc == 0) {

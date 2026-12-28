@@ -612,6 +612,9 @@ static inline void hmx_exec_tiles_gemm_f16_layout(const uint8_t *vtcm_A, const u
                                                   uint32_t relu_hw, uint32_t out_nt_major) {
     int lrc = x1e_hvx_lock_scoped();
     int mlrc = g_x1e_hmx_held ? -1 : x1e_hmx_hw_lock_scoped();
+    /* Avoid the maximum 0xffff range on large FP16 transfers. Keep the
+     * same accumulator across packets, including the last partial one. */
+    const uint32_t tiles_per_packet = 16u;
     hmx_init_scales_1_0(vtcm_scales);
     for (uint32_t j = 0u; j < n_nt; ++j) {
         const uint8_t *wt_col = vtcm_B + (size_t)j * n_kt * X1E_HMX_TILE_BYTES;
@@ -621,9 +624,9 @@ static inline void hmx_exec_tiles_gemm_f16_layout(const uint8_t *vtcm_A, const u
                 ? ((size_t)j * n_mt + i)
                 : ((size_t)i * n_nt + j)) * X1E_HMX_TILE_BYTES;
             hmx_clracc_f16();
-            for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
+            for (uint32_t kt = 0u; kt < n_kt; kt += tiles_per_packet) {
                 uint32_t nk = n_kt - kt;
-                if (nk > 32u) nk = 32u;
+                if (nk > tiles_per_packet) nk = tiles_per_packet;
                 hmx_load_mpy_deep_f16(act_row + (size_t)kt * X1E_HMX_TILE_BYTES,
                                       wt_col + (size_t)kt * X1E_HMX_TILE_BYTES,
                                       nk * X1E_HMX_TILE_BYTES - 1u);
@@ -866,11 +869,13 @@ static __attribute__((noinline)) int x1e_hmx_gemm_f16_core(uint8_t *vtcm_base, u
     if (N_blk > X1E_HMX_N_CAP) N_blk = X1E_HMX_N_CAP;
     const uint32_t K_pad = (K + 31u) & ~31u;
     uint32_t K_blk = (K_pad > 2048u) ? 2048u : K_pad;
+    /* Pack and MAC always consume whole 32-column tiles. In particular,
+     * 96 / 2 = 48 would put the last 16 columns of packed B inside C. */
     while (M_blk > 32u || N_blk > 32u || K_blk > 128u) {
         size_t need = ((size_t)M_blk * K_blk + (size_t)N_blk * K_blk + (size_t)M_blk * N_blk) * 2u + 8192u;
         if (need <= scratch_cap) break;
         if (M_blk >= N_blk && M_blk > 64u) M_blk = (M_blk > 512u) ? (((M_blk >> 1) + 31u) & ~31u) : ((M_blk > 256u) ? 256u : ((M_blk >> 1) & ~31u));
-        else if (N_blk > 64u) N_blk = (N_blk > 512u) ? (((N_blk >> 1) + 31u) & ~31u) : ((N_blk > 256u) ? 256u : (N_blk >> 1));
+        else if (N_blk > 64u) N_blk = (N_blk > 512u) ? (((N_blk >> 1) + 31u) & ~31u) : ((N_blk > 256u) ? 256u : ((N_blk >> 1) & ~31u));
         else if (M_blk > 32u) M_blk = (M_blk > 64u) ? ((M_blk >> 1) & ~31u) : 32u;
         else if (N_blk > 32u) N_blk >>= 1;
         else if (K_blk > 256u) K_blk >>= 1;
@@ -901,7 +906,7 @@ static __attribute__((noinline)) int x1e_hmx_gemm_f16_core(uint8_t *vtcm_base, u
     __fp16 *vtcm_C_tmp = multi_k ? (__fp16 *)(vtcm_C + (size_t)M_blk * N_blk * 2u) : NULL;
     if (multi_k && (size_t)M_blk * N_blk * 2u + ((size_t)M_blk * K_blk + (size_t)N_blk * K_blk + (size_t)M_blk * N_blk) * 2u + 8192u > scratch_cap) {
         M_blk = (M_blk > 64u) ? ((M_blk >> 1) & ~31u) : 32u;
-        N_blk = (N_blk > 32u) ? (N_blk >> 1) : N_blk;
+        N_blk = (N_blk > 32u) ? ((N_blk >> 1) & ~31u) : N_blk;
         vtcm_B = vtcm_A + (size_t)M_blk * K_blk * 2u;
         vtcm_C = vtcm_B + (size_t)N_blk * K_blk * 2u;
         vtcm_C_tmp = (__fp16 *)(vtcm_C + (size_t)M_blk * N_blk * 2u);
