@@ -15,7 +15,7 @@ for src in ane_system/x1e_aned.mm ane_bridge/*.hpp ane_bridge/x1e_ane_stats.h; d
               if ($ENV{ANED_FORCE_BNNS} && $ARGV =~ /x1e_aned[.]mm$/) {
                   s/auto cp = x1e_ane::compile_cpu_mil_from_url\(url, nullptr, -1, true\);/auto cp = std::make_shared<x1e_ane::CpuMilProgram>(); cp->fail_reason = "offline BNNS comparison";/;
               }
-              if ($ENV{ANED_CROSS} && $ARGV =~ /X1EAneBnnsMil/) {
+              if ($ENV{ANED_CROSS} && $ARGV =~ /X1EAne(?:BnnsMil|EspressoCpu)/) {
                   s/IOSurfaceLookup/offline_lookup/g;
                   s/dsp_query_iosurface_size/offline_query/g;
                   s/dsp_read_iosurface_bytes/offline_read/g;

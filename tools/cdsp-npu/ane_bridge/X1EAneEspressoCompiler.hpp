@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * X1EAneEspressoCompiler.hpp: Direct Espresso (.espresso.net + .espresso.weights)
- * to Hexagon NPU EXEC_GRAPH compiler with VTCM liveness allocation and dynamic-width
+ * to Hexagon NPU EXEC_GRAPH compiler with VTCM liveness allocation and multi-configuration
  * SubProc compilation sharing one quantized/dequantized weight buffer on CDSP.
  */
 #pragma once
@@ -209,40 +209,24 @@ struct EspLayerDesc {
     bool eliminated = false;
 };
 
-static constexpr uint32_t kX1eEspCompilerVer = 8u;
+static constexpr uint32_t kX1eEspCompilerVer = 9u;
 static constexpr uint32_t kX1eEspDequantVer  = 1u;
 static constexpr uint32_t kX1eEspLayoutVer   = 10u;
 
 struct EspressoDynamicPlan {
     std::mutex mu;
-    bool has_dynamic_width = false;
+    bool has_configurations = false;
     std::string net_path;
     uint64_t content_hash = 0u;
     std::vector<EspLayerDesc> layers;
     std::vector<std::string> in_names;
     std::vector<std::string> out_names;
     std::vector<std::array<uint32_t, 4>> default_in_shapes;
-    std::vector<uint32_t> known_widths;
-    std::unordered_map<uint32_t, uint32_t> width_to_proc_idx;
-    static constexpr size_t kMaxWidthProcs = 64u;
+    using Shapes = std::vector<std::array<uint32_t, 4>>;
+    std::vector<Shapes> configuration_shapes;
+    std::unordered_map<uint32_t, uint32_t> compiled_procs;
+    static constexpr size_t kMaxProcs = 64u;
 };
-
-static inline std::shared_ptr<EspressoDynamicPlan> clone_espresso_dynamic_plan(const EspressoDynamicPlan &src,
-                                                                               uint32_t initial_procs_count) {
-    auto dst = std::make_shared<EspressoDynamicPlan>();
-    dst->has_dynamic_width = src.has_dynamic_width;
-    dst->net_path = src.net_path;
-    dst->content_hash = src.content_hash;
-    dst->layers = src.layers;
-    dst->in_names = src.in_names;
-    dst->out_names = src.out_names;
-    dst->default_in_shapes = src.default_in_shapes;
-    dst->known_widths = src.known_widths;
-    if (!src.default_in_shapes.empty() && initial_procs_count >= 1u) {
-        dst->width_to_proc_idx[src.default_in_shapes[0][3]] = 0u;
-    }
-    return dst;
-}
 
 namespace esp_detail {
 
@@ -1237,71 +1221,28 @@ static inline bool compile_subproc_for_shapes(const EspressoDynamicPlan &dp,
 
 } // namespace esp_detail
 
-static inline int ensure_espresso_proc_for_width(const std::shared_ptr<EspressoDynamicPlan> &dp,
-                                                 CompiledModelPlan &plan,
-                                                 uint32_t want_w,
-                                                 std::string &fail_reason) {
-    if (!dp || dp->in_names.empty()) {
-        fail_reason = "missing EspressoDynamicPlan";
-        return -1;
-    }
+// Procedure numbers follow the attribute name map. Equal widths (and even
+// equal pixel counts) need not identify the same shape or the same program.
+static inline int ensure_espresso_proc(const std::shared_ptr<EspressoDynamicPlan> &dp,
+                                       CompiledModelPlan &plan, uint32_t index, std::string &error) {
     std::lock_guard<std::mutex> lk(dp->mu);
-    auto it = dp->width_to_proc_idx.find(want_w);
-    if (it != dp->width_to_proc_idx.end()) {
-        return static_cast<int>(it->second);
-    }
-    if (plan.procs.size() >= EspressoDynamicPlan::kMaxWidthProcs) {
-        fail_reason = "espresso dynamic width cache limit reached";
+    auto it = dp->compiled_procs.find(index);
+    if (it != dp->compiled_procs.end()) return static_cast<int>(it->second);
+    if (index >= dp->configuration_shapes.size() || dp->configuration_shapes[index].empty()) {
+        error = "missing Espresso configuration shapes";
         return -1;
     }
-    auto shapes = dp->default_in_shapes;
-    shapes[0][3] = want_w;
+    if (plan.procs.size() >= EspressoDynamicPlan::kMaxProcs) {
+        error = "Espresso configuration cache limit reached";
+        return -1;
+    }
     SubProc sp;
-    if (!esp_detail::compile_subproc_for_shapes(*dp, shapes, sp, fail_reason)) {
-        return -1;
-    }
-    sp.name = "w" + std::to_string(want_w);
-    uint32_t new_idx = static_cast<uint32_t>(plan.procs.size());
+    if (!esp_detail::compile_subproc_for_shapes(*dp, dp->configuration_shapes[index], sp, error)) return -1;
+    sp.name = "cfg" + std::to_string(index);
+    const uint32_t slot = static_cast<uint32_t>(plan.procs.size());
     plan.procs.push_back(std::move(sp));
-    dp->width_to_proc_idx[want_w] = new_idx;
-    if (ane_log_enabled()) {
-        fprintf(stderr, "[x1e-ane] compiled espresso dynamic width W=%u -> proc=%u ops=%zu\n",
-                want_w, new_idx, (plan.procs[new_idx].exec_plan.size() - sizeof(x1e_npu_graph_hdr_t)) / sizeof(x1e_npu_graph_op_t));
-    }
-    return static_cast<int>(new_idx);
-}
-
-static inline uint32_t detect_espresso_width_from_sid(uint32_t in_sid,
-                                                      uint32_t out_sid,
-                                                      const std::shared_ptr<EspressoDynamicPlan> &dp,
-                                                      uint32_t out_w0 = 192u,
-                                                      bool *out_ambiguous = nullptr) {
-    if (out_ambiguous) *out_ambiguous = false;
-    if (!dp || dp->default_in_shapes.empty()) return 0u;
-    const auto &def_in_d4 = dp->default_in_shapes[0];
-    uint32_t def_w = def_in_d4[3];
-    uint32_t hcn = def_in_d4[0] * def_in_d4[1] * def_in_d4[2];
-    if (!in_sid || hcn == 0u || def_w == 0u) return def_w;
-
-    IOSurfaceRef in_srf = IOSurfaceLookup(in_sid);
-    size_t in_raw_sz = 0u;
-    size_t out_cap = 0u;
-    if (!in_srf) {
-        (void)dsp_query_iosurface_size(in_sid, in_raw_sz);
-    }
-    if (out_sid) {
-        IOSurfaceRef out_srf = IOSurfaceLookup(out_sid);
-        if (out_srf) {
-            out_cap = IOSurfaceGetAllocSize(out_srf);
-            CFRelease(out_srf);
-        } else {
-            (void)dsp_query_iosurface_size(out_sid, out_cap);
-        }
-    }
-    uint32_t w = resolve_espresso_width_for_surfaces(
-        in_srf, in_raw_sz, out_cap, def_w, hcn, out_w0, def_in_d4[0], dp->known_widths, out_ambiguous);
-    if (in_srf) CFRelease(in_srf);
-    return w;
+    dp->compiled_procs[index] = slot;
+    return static_cast<int>(slot);
 }
 
 static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<EspressoCpuPlan> &ep,
@@ -1411,20 +1352,24 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
     }
 
     NSDictionary *confs = [netDict[@"configurations"] isKindOfClass:[NSDictionary class]] ? netDict[@"configurations"] : nil;
-    dp->has_dynamic_width = (confs && confs.count > 1 && dp->in_names.size() == 1u);
-    if (dp->has_dynamic_width) {
-        NSString *inKey = [NSString stringWithUTF8String:dp->in_names[0].c_str()];
-        for (NSString *ck in confs) {
-            NSDictionary *cd = confs[ck];
-            NSDictionary *is = [cd isKindOfClass:[NSDictionary class]] ? cd[@"input_shapes"] : nil;
-            NSDictionary *sd = [is isKindOfClass:[NSDictionary class]] ? is[inKey] : nil;
-            if ([sd isKindOfClass:[NSDictionary class]]) {
-                uint32_t w = esp_detail::json_u32(sd, @"w", 0u);
-                if (w > 0u) dp->known_widths.push_back(w);
+    dp->has_configurations = ep->config_names.size() > 1;
+    if (dp->has_configurations) {
+        dp->configuration_shapes.resize(ep->config_names.size());
+        dp->configuration_shapes[0] = dp->default_in_shapes;
+        for (size_t i = 1; i < ep->config_names.size(); ++i) {
+            NSDictionary *cd = confs[@(ep->config_names[i].c_str())];
+            NSDictionary *inputs = [cd isKindOfClass:NSDictionary.class] ? cd[@"input_shapes"] : nil;
+            if (![inputs isKindOfClass:NSDictionary.class]) continue;
+            auto &shapes = dp->configuration_shapes[i];
+            for (const auto &name : dp->in_names) {
+                NSDictionary *sd = inputs[@(name.c_str())];
+                if (![sd isKindOfClass:NSDictionary.class] || !sd[@"n"] || !sd[@"k"] || !sd[@"h"] || !sd[@"w"]) {
+                    shapes.clear(); // This variant needs the native Espresso shape inference.
+                    break;
+                }
+                shapes.push_back(esp_detail::shape_dict_to_nchw(sd));
             }
         }
-        std::sort(dp->known_widths.begin(), dp->known_widths.end());
-        dp->known_widths.erase(std::unique(dp->known_widths.begin(), dp->known_widths.end()), dp->known_widths.end());
     }
 
     /* Backward reachability pruning from dp->out_names (skips post-NMS / unused branches) */
@@ -1636,7 +1581,7 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         } else if (tp == "squeeze") {
             // A fixed squeeze preserves the order of all non-unit dimensions.
             // Espresso may re-embed them on different axes of the NCHW buffer.
-            if (dp->has_dynamic_width || desc.bottoms.size() != 1 || desc.tops.size() != 1 ||
+            if (dp->has_configurations || desc.bottoms.size() != 1 || desc.tops.size() != 1 ||
                 !shapeMap.count(desc.bottoms[0]) || !shapeMap.count(desc.tops[0])) {
                 fail_reason = "squeeze requires fixed input and output shapes";
                 return false;
@@ -1846,7 +1791,7 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
     }
 
     /* Optional A_PREPACKED on static-shape Espresso nets */
-    if (!dp->has_dynamic_width && getenv("X1E_ANE_NO_APREPACK") == nullptr) {
+    if (!dp->has_configurations && getenv("X1E_ANE_NO_APREPACK") == nullptr) {
         const char *esp_ig3 = getenv("X1E_ANE_ESP_IG3");
         const bool use_ig3 = !getenv("X1E_ANE_NO_IG3") && (!esp_ig3 || atoi(esp_ig3) != 0);
         std::unordered_map<std::string, std::array<uint32_t, 4>> st_shapes;
@@ -1973,11 +1918,10 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         return false;
     }
 
-    if (dp->has_dynamic_width) {
-        uint32_t def_w = dp->default_in_shapes[0][3];
-        initial_sp.name = "w" + std::to_string(def_w);
+    if (dp->has_configurations) {
+        initial_sp.name = "cfg0";
         plan->procs.push_back(std::move(initial_sp));
-        dp->width_to_proc_idx[def_w] = 0u;
+        dp->compiled_procs[0] = 0;
     } else {
         plan->inputs = std::move(initial_sp.inputs);
         plan->outputs = std::move(initial_sp.outputs);

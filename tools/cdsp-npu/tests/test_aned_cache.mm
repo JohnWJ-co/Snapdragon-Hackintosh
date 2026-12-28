@@ -8,7 +8,7 @@
 #include <vector>
 #include <cassert>
 
-// Only the byte-transfer stubs can look up the test surfaces. The BNNS
+// Only the byte-transfer stubs can look up the test surfaces. The backend
 // adapter sees exactly the capacity and raw bytes exposed by the DSP API.
 static IOSurfaceRef offline_lookup(uint32_t) { return nullptr; }
 static bool offline_query(uint32_t id, size_t &capacity) {
@@ -23,16 +23,21 @@ static bool offline_read(uint32_t id, std::vector<uint8_t> &bytes) {
     if (!s) return false;
     assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr));
     auto base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(s));
-    bytes.assign(base, base + IOSurfaceGetAllocSize(s));
+    size_t size = IOSurfaceGetAllocSize(s);
+    if (getenv("ANED_KEYS") && getenv("ANED_4K")) {
+        size = (IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s) + 4095) & ~size_t(4095);
+        assert(size <= IOSurfaceGetAllocSize(s));
+    }
+    bytes.assign(base, base + size);
     IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
     CFRelease(s);
     return true;
 }
-static bool offline_write(uint32_t id, const uint8_t *bytes, size_t n, size_t *capacity) {
+static bool offline_write(uint32_t id, const uint8_t *bytes, size_t n, size_t *capacity = nullptr) {
     auto s = IOSurfaceLookup(id);
     if (!s) return false;
-    *capacity = IOSurfaceGetAllocSize(s);
-    assert(n <= *capacity && !IOSurfaceLock(s, 0, nullptr));
+    if (capacity) *capacity = IOSurfaceGetAllocSize(s);
+    assert(n <= IOSurfaceGetAllocSize(s) && !IOSurfaceLock(s, 0, nullptr));
     memcpy(IOSurfaceGetBaseAddress(s), bytes, n);
     IOSurfaceUnlock(s, 0, nullptr);
     CFRelease(s);
@@ -93,13 +98,19 @@ static Bytes native_buffer(const Blob &b, bool input) {
 
 static IOSurfaceRef make_surface(const Blob &b, bool input) {
     const size_t rows = b.elms() / b.w;
+    const size_t element = getenv("ANED_KEYS") ? 2 : 4;
+    const size_t pitch = element == 2 ? (2 * b.w + 63) & ~size_t(63) : 4 * b.w;
     NSDictionary *attrs = @{(id)kIOSurfaceWidth: @(b.w), (id)kIOSurfaceHeight: @(rows),
-                            (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(4 * b.w)};
+                            (id)kIOSurfaceBytesPerElement: @(element), (id)kIOSurfaceBytesPerRow: @(pitch)};
     IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
-    assert(s && IOSurfaceGetBytesPerRow(s) == 4 * b.w);
+    assert(s && IOSurfaceGetBytesPerRow(s) == pitch);
     IOSurfaceLock(s, 0, nullptr);
-    float *ptr = static_cast<float *>(IOSurfaceGetBaseAddress(s));
-    for (size_t i = 0; i < b.elms(); ++i) ptr[i] = input ? sample(i) : NAN;
+    auto *ptr = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s));
+    for (size_t i = 0; i < b.elms(); ++i) {
+        const float value = input ? sample(i) : NAN;
+        if (element == 2) reinterpret_cast<__fp16 *>(ptr + i / b.w * pitch)[i % b.w] = value;
+        else reinterpret_cast<float *>(ptr)[i] = value;
+    }
     IOSurfaceUnlock(s, 0, nullptr);
     IOSurfaceRef check = IOSurfaceLookup(IOSurfaceGetID(s));
     assert(check);
@@ -147,12 +158,14 @@ static void check_callbacks(X1ECdspAneReq &req, bool ok) {
     }
 }
 
-static std::vector<Bytes> evaluate(TestModel *model, const x1e_ane::EspressoCpuPlan &ep) {
+template <class Plan>
+static std::vector<Bytes> evaluate(TestModel *model, const Plan &ep, uint32_t index = 0) {
     X1ECdspAneReq req{};
     req.structInSz = 3152;
     req.structOutCap = 64;
     uint64_t handle = model.programHandle;
     uint32_t ni = ep.inputs.size(), no = ep.outputs.size();
+    memcpy(req.structIn + 0x01c, &index, 4);
     memcpy(req.structIn, &handle, 8);
     memcpy(req.structIn + 0x020, &ni, 4);
     memcpy(req.structIn + 0x81c, &no, 4);
@@ -172,12 +185,67 @@ static std::vector<Bytes> evaluate(TestModel *model, const x1e_ane::EspressoCpuP
         auto s = surfaces[ni + no - 1 - j];
         IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr);
         auto p = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s));
-        result.emplace_back(p, p + ep.outputs[j].elms() * sizeof(float));
+        const auto &b = ep.outputs[j];
+        if (IOSurfaceGetBytesPerElement(s) == 2) {
+            auto &out = result.emplace_back(b.elms() * sizeof(float));
+            for (size_t i = 0; i < b.elms(); ++i) {
+                auto *row = reinterpret_cast<__fp16 *>(p + i / b.w * IOSurfaceGetBytesPerRow(s));
+                reinterpret_cast<float *>(out.data())[i] = row[i % b.w];
+            }
+        } else result.emplace_back(p, p + b.elms() * sizeof(float));
         IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
     }
     for (auto s : surfaces) CFRelease(s);
     [[X1EAneDaemonServer new] unloadModel:model options:nil qos:0 withReply:nil];
     return result;
+}
+
+// A capture is a local plist with the source path and the original client
+// key. Never store one in the repository. Use independent native buffers for
+// the reference and force the loaded plan to recover from idle eviction.
+static void replay_configurations(TestModel *m, TestModel *byId, DaemonProgram &loaded) {
+    auto reference = compile_source(m.modelURL, espresso_key(m));
+    auto &ep = *reference->esp_plan;
+    auto attrs = build_model_attributes(byId, loaded);
+    NSDictionary *ids = attrs[@"ANEFModelDescription"][@"kANEFModelProcedureNameToIDMapKey"];
+    assert(ids.count == ep.config_names.size() && [attrs[@"NetworkStatusList"] count] == ids.count);
+    loaded.esp_plan->evict_idle_plans();
+    for (uint32_t i = 0; i < ep.config_names.size(); ++i) {
+        if (i) load_handle(byId);
+        const auto &name = ep.config_names[i];
+        NSString *symbol = [NSString stringWithFormat:@"%d@%s", ep.segment, name.c_str()];
+        assert([ids[symbol] isEqual:@(i)]);
+        auto *sp = ep.find_or_build_subplan(name);
+        assert(sp);
+        for (const auto &b : sp->inputs) native_buffer(b, true);
+        assert(!x1e_ane::g_espresso_cpu_api().plan_execute_sync(sp->plan));
+        std::vector<Bytes> expected;
+        std::vector<x1e_ane::CompareTensorSpec> specs;
+        for (const auto &b : sp->outputs) {
+            auto &buf = expected.emplace_back(native_buffer(b, false));
+            auto values = reinterpret_cast<float *>(buf.data());
+            for (size_t k = 0; k < b.elms(); ++k) values[k] = (__fp16)values[k];
+            specs.push_back({uint32_t(b.elms()), 0, 0, true});
+        }
+        if (reference->esp_dyn && reference->esp_dyn->has_configurations) {
+            std::string err;
+            int slot = x1e_ane::ensure_espresso_proc(reference->esp_dyn, *reference->npu_plan, i, err);
+            assert(slot >= 0);
+            const auto &np = reference->npu_plan->procs[slot];
+            assert(np.inputs.size() == sp->inputs.size() && np.outputs.size() == sp->outputs.size());
+            for (size_t j = 0; j < np.outputs.size(); ++j) {
+                const auto &b = sp->outputs[j];
+                const auto &shape = np.outputs[j].shape;
+                assert(shape.size() == 4 && shape[0] == b.n && shape[1] == b.c && shape[2] == b.h && shape[3] == b.w);
+            }
+        }
+        auto actual = evaluate(byId, *sp, i);
+        auto cmp = x1e_ane::compare_surface_bytes_strict(actual, expected, specs);
+        printf("segment=%d cfg=%u first=%zux%zu io=%zu+%zu cos=%.9f max=%.8g ok=%d\n",
+               ep.segment, i, sp->inputs[0].w, sp->inputs[0].h, sp->inputs.size(), sp->outputs.size(),
+               cmp.min_cos, cmp.worst_max_abs, cmp.ok);
+        assert(cmp.ok);
+    }
 }
 
 static void regression(TestModel *model) {
@@ -205,7 +273,7 @@ static void regression(TestModel *model) {
         specs.push_back({uint32_t(b.elms()), 0, 0, true});
     }
     model.cacheURLIdentifier = [NSString stringWithUTF8String:first->cache_id.c_str()];
-    const bool dynamic = first->esp_dyn && first->esp_dyn->has_dynamic_width;
+    const bool dynamic = first->esp_dyn && first->esp_dyn->has_configurations;
     const int segment = first->esp_plan->segment;
     const auto configs = first->esp_plan->config_names;
     const auto name = model.modelURL.lastPathComponent;
@@ -216,13 +284,14 @@ static void regression(TestModel *model) {
     auto restored = lookup_cached_program(byId, true);
     assert(program_is_ready(restored) && restored->mode == mode && restored->model_hash == hash);
     assert(restored->esp_plan && restored->esp_plan->segment == segment && restored->esp_plan->config_names == configs);
-    assert(dynamic == bool(restored->esp_dyn && restored->esp_dyn->has_dynamic_width));
+    assert(dynamic == bool(restored->esp_dyn && restored->esp_dyn->has_configurations));
     assert(load_or_compile_model(model, nil, false) == restored);
     restored.reset();
     clear_memory();
     load_handle(byId);
     auto loaded = g_programs().map.at(byId.programHandle);
     assert(loaded->model_hash == hash && loaded->mode == BackendMode::EspressoCpu);
+    if (getenv("ANED_KEYS")) return replay_configurations(model, byId, *loaded);
     auto actual = evaluate(byId, *loaded->esp_plan);
     auto cmp = x1e_ane::compare_surface_bytes_strict(actual, expected, specs);
     printf("%s seg=%d %s %s dyn=%d io=%zu+%zu cos=%.9f max=%.8g rel=%.8g ok=%d %s\n",
@@ -636,6 +705,14 @@ int main(int argc, char **argv) {
         if (getenv("ANED_BNNS")) {
             test_bnns_layouts();
             test_bnns(argv[1]);
+        } else if (getenv("ANED_KEYS")) {
+            for (int i = 1; i < argc; ++i) @autoreleasepool {
+                NSDictionary *capture = [NSDictionary dictionaryWithContentsOfFile:@(argv[i])];
+                assert([capture[@"path"] length] && [capture[@"key"] length]);
+                TestModel *m = model_for([capture[@"path"] UTF8String]);
+                m.key = capture[@"key"];
+                regression(m);
+            }
         } else if (getenv("ANED_STRESS")) {
             test_legacy(argv[1]);
             test_mil();

@@ -1119,13 +1119,10 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
          * So the map must be a bijection onto the procedures (aliases would overwrite
          * names[id]) and NetworkStatusList needs one entry per procedure. Otherwise only one
          * name gets registered, and a request for any other configuration comes out empty
-         * ("No input or output buffers", Vision Code=11). The CPU runner ignores the
-         * procedure index and reshapes from the input surface. */
+         * ("No input or output buffers", Vision Code=11). Procedure zero is the unnamed
+         * default. Both backends use this same ordered list. */
         const int sg = prog.esp_plan->segment;
         const auto &cfgs = prog.esp_plan->config_names;
-        if (cfgs.empty()) {
-            nameToId[[NSString stringWithFormat:@"%d@", sg]] = @0;
-        }
         for (size_t ci = 0; ci < cfgs.size(); ++ci) {
             if (ci > 0) [procsArr addObject:make_proc_dict((uint32_t)ci, inNames, outNames)];
             nameToId[[NSString stringWithFormat:@"%d@%s", sg, cfgs[ci].c_str()]] = @(ci);
@@ -1263,7 +1260,7 @@ static void select_mode_from_gate(const std::shared_ptr<DaemonProgram> &prog, bo
                                   : BackendMode::CpuMil;
         return;
     }
-    const bool dynamic = espresso && prog->esp_dyn && prog->esp_dyn->has_dynamic_width;
+    const bool dynamic = espresso && prog->esp_dyn && prog->esp_dyn->has_configurations;
     std::string key = prog->model_hash;
     if (dynamic && !prog->esp_dyn->default_in_shapes.empty()) {
         key += "#w" + std::to_string(prog->esp_dyn->default_in_shapes[0][3]);
@@ -2024,6 +2021,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 errMsg = "invalid surface or symbol index";
             } else if (isEsp && (numInputs != prog->esp_plan->inputs.size() || numOutputs != prog->esp_plan->outputs.size())) {
                 errMsg = "Espresso request IO count mismatch";
+            } else if (isEsp && procIdx >= prog->esp_plan->config_names.size()) {
+                errMsg = "invalid Espresso procedure";
             } else if (prog->mode == BackendMode::EspressoCpu ||
                 (isEsp && (!prog->npu_plan || !prog->npu_plan->supported))) {
                 reqMode = "EspressoCpu";
@@ -2032,7 +2031,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                             reqMode, (unsigned long long)progHandle, procIdx, numInputs, numOutputs);
                 }
                 ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                            orderedOut, numOutputs, &errMsg);
+                                                            orderedOut, numOutputs, &errMsg, procIdx);
             } else if (!isEsp && (prog->mode == BackendMode::CpuMil || (!isMulti && procIdx != 0u) ||
                                   (isMulti && !mappedNpu))) {
                 reqMode = prog->bnns ? "BNNS" : "CpuMil";
@@ -2051,32 +2050,21 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     ok = run_mil(effProc);
                 }
             } else {
-                const bool isDynEsp = isEsp && prog->esp_dyn && prog->esp_dyn->has_dynamic_width;
+                const bool isDynEsp = isEsp && prog->esp_dyn && prog->esp_dyn->has_configurations;
                 uint32_t npuProcIdx = isMulti ? static_cast<uint32_t>(prog->cpu_to_npu_proc[procIdx]) : 0u;
-                uint32_t detectedDynW = 0u;
                 std::string gateKey = isMulti ? proc_gate_key(*prog, procIdx) : prog->model_hash;
                 if (isDynEsp) {
-                    bool ambigW = false;
-                    detectedDynW = x1e_ane::detect_espresso_width_from_sid(
-                        orderedIn[0], numOutputs > 0u ? orderedOut[0] : 0u, prog->esp_dyn, 192u, &ambigW);
-                    if (ambigW) {
-                        fallback = "ambiguous dynamic width";
-                        reqMode = "EspressoCpu";
-                        ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                                    orderedOut, numOutputs, &errMsg);
-                        goto req_finish;
-                    }
                     std::string derr;
-                    int dpIdx = x1e_ane::ensure_espresso_proc_for_width(prog->esp_dyn, *prog->npu_plan, detectedDynW, derr);
+                    int dpIdx = x1e_ane::ensure_espresso_proc(prog->esp_dyn, *prog->npu_plan, procIdx, derr);
                     if (dpIdx < 0) {
-                        fallback = "dynamic width compilation failed";
+                        fallback = derr;
                         reqMode = "EspressoCpu";
                         ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                                    orderedOut, numOutputs, &errMsg);
+                                                                    orderedOut, numOutputs, &errMsg, procIdx);
                         goto req_finish;
                     }
                     npuProcIdx = static_cast<uint32_t>(dpIdx);
-                    gateKey = prog->model_hash + "#w" + std::to_string(detectedDynW);
+                    gateKey = prog->model_hash + "#cfg" + std::to_string(procIdx);
                 }
                 const uint32_t cpuProcIdx = isMulti ? procIdx : 0u;
                 const BackendMode cpuFallbackMode = isEsp ? BackendMode::EspressoCpu : BackendMode::CpuMil;
@@ -2109,7 +2097,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 auto run_cpu_ref = [&](x1e_ane::RawOutputLayout *layouts = nullptr) -> bool {
                     if (isEsp) {
                         return x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                                     orderedOut, numOutputs, &errMsg, layouts);
+                                                                     orderedOut, numOutputs, &errMsg, procIdx, layouts);
                     }
                     if (!ensure_cpu_mil_proc(cpuProcIdx, cpuProcName)) {
                         errMsg = "cpu mil lazy load failed";
@@ -2283,9 +2271,9 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                               std::to_string(s[2]) + "x" + std::to_string(s[3]);
                             }
                             fprintf(stderr,
-                                    "[x1e-aned] esp_probe req=%llu seg=%d proc=%u(%s)->npu=%u key=%s dynW=%u in_cap=%zu out_cap=%zu out_shape=%s ok=%d cos=%.7f max_abs=%.5f rel_l2=%.5f norm_ratio=%.4f copyB=%llu note=%s\n",
+                                    "[x1e-aned] esp_probe req=%llu seg=%d proc=%u(%s)->npu=%u key=%s in_cap=%zu out_cap=%zu out_shape=%s ok=%d cos=%.7f max_abs=%.5f rel_l2=%.5f norm_ratio=%.4f copyB=%llu note=%s\n",
                                     (unsigned long long)reqId, prog->esp_plan ? prog->esp_plan->segment : -1,
-                                    procIdx, cfgName.c_str(), npuProcIdx, gateKey.c_str(), detectedDynW,
+                                    procIdx, cfgName.c_str(), npuProcIdx, gateKey.c_str(),
                                     inCap, outCap, npuOutShape.c_str(),
                                     cmp.ok ? 1 : 0, cmp.min_cos, cmp.worst_max_abs, cmp.worst_rel_l2,
                                     cmp.worst_norm_ratio, (unsigned long long)copyBytes, cmp.note.c_str());
