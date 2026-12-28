@@ -134,7 +134,10 @@ static inline bool is_multiproc_npu(const DaemonProgram &p) {
 }
 
 static bool has_mil_reference(const std::shared_ptr<x1e_ane::CpuMilProgram> &cp) {
-    return cp && cp->valid && !cp->procs.empty();
+    return cp && cp->valid && !cp->procs.empty() &&
+           std::all_of(cp->procs.begin(), cp->procs.end(), [](const auto &proc) {
+               return !proc.inputs.empty() && !proc.return_names.empty();
+           });
 }
 
 static inline std::string proc_gate_key(const DaemonProgram &p, uint32_t procIdx) {
@@ -255,7 +258,15 @@ static void erase_cached_program_locked(const std::string &cid) {
     auto it = c.byId.find(cid);
     if (it == c.byId.end()) return;
     auto idx = c.byUrlSeg.find(url_segment_index(it->second.request_path, it->second.seg_key));
-    if (idx != c.byUrlSeg.end() && idx->second == cid) c.byUrlSeg.erase(idx);
+    if (idx != c.byUrlSeg.end() && idx->second == cid) {
+        // A second explicit identifier may share this source and segment.
+        auto other = std::find_if(c.byId.begin(), c.byId.end(), [&](const auto &kv) {
+            return kv.first != cid && kv.second.request_path == it->second.request_path &&
+                   kv.second.seg_key == it->second.seg_key;
+        });
+        if (other == c.byId.end()) c.byUrlSeg.erase(idx);
+        else idx->second = other->first;
+    }
     c.byId.erase(it);
 }
 
@@ -306,13 +317,14 @@ static void store_cached_program(const std::string &cid, const std::string &requ
     trim_cache_locked();
 }
 
-static void touch_cache_entry(const std::string &cid) {
+static void touch_cache_entry(const DaemonProgram &prog) {
+    const auto &cid = prog.cache_id;
     if (cid.empty()) return;
     const uint64_t now = steady_now_ms();
     g_lastActivityMs.store(now, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_cache().mu);
     auto it = g_cache().byId.find(cid);
-    if (it != g_cache().byId.end()) {
+    if (it != g_cache().byId.end() && it->second.program.get() == &prog) {
         it->second.last_used_ms = now;
     }
 }
@@ -345,6 +357,22 @@ static bool daemon_verbose_log() {
     return e && atoi(e) > 0;
 }
 
+static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t &nOut) {
+    if (prog.esp_plan && prog.esp_plan->ready) {
+        nIn = (uint32_t)prog.esp_plan->inputs.size();
+        nOut = (uint32_t)prog.esp_plan->outputs.size();
+    } else if (prog.npu_plan && prog.npu_plan->supported && prog.npu_plan->procs.empty()) {
+        nIn = (uint32_t)prog.npu_plan->inputs.size();
+        nOut = (uint32_t)prog.npu_plan->outputs.size();
+    } else if (has_mil_reference(prog.cpu_plan)) {
+        nIn = (uint32_t)prog.cpu_plan->procs[0].inputs.size();
+        nOut = (uint32_t)prog.cpu_plan->procs[0].return_names.size();
+    } else {
+        nIn = 0u;
+        nOut = 0u;
+    }
+}
+
 // Only model URLs enter the public field. Never log request data or source
 // image names. Collapse variable diagnostics to a bounded set of rate keys.
 static void log_backend_event(const DaemonProgram *prog, const char *mode, const std::string &reason,
@@ -365,6 +393,7 @@ static void log_backend_event(const DaemonProgram *prog, const char *mode, const
         if (last.size() >= 128u) last.erase(last.begin());
         last[bucket] = now;
     }
+    if (prog && !inputs && !outputs) program_io_counts(*prog, inputs, outputs);
     NSString *path = prog ? [NSString stringWithUTF8String:prog->url_str.c_str()] : nil;
     if (![path hasPrefix:@"/System/Library/"] && ![path hasSuffix:@".espresso.net"] &&
         ![path hasSuffix:@".mlmodelc"] && ![path hasSuffix:@".mil"]) {
@@ -993,7 +1022,12 @@ static uint64_t extract_program_handle(id model) {
 static std::string compute_url_mil_hash(NSURL *u, const std::string &prefix) {
     if (u && u.path) {
         NSString *p = u.path;
-        NSString *mp = [p hasSuffix:@".mil"] ? p : [p stringByAppendingPathComponent:@"model.mil"];
+        BOOL isDir = NO;
+        [[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&isDir];
+        NSString *mp = isDir ? [p stringByAppendingPathComponent:@"model.mil"] : p;
+        if (isDir && ![[NSFileManager defaultManager] fileExistsAtPath:mp]) {
+            mp = [p stringByAppendingPathComponent:@"main.mil"];
+        }
         NSData *d = [NSData dataWithContentsOfFile:mp];
         if (d && d.length > 0) {
             return prefix + fnv1a_hex(d.bytes, d.length);
@@ -1283,8 +1317,8 @@ static std::shared_ptr<DaemonProgram> compile_source(NSURL *url, const std::stri
             }
             return prog;
         }
-        if (np && np->supported) {
-            prog->fail_reason = "MIL CPU reference unavailable";
+        if ((np && np->supported) || (cp && !cp->fail_reason.empty() && cp->fail_reason != "cpu ref: no .mil file found")) {
+            prog->fail_reason = cp && !cp->fail_reason.empty() ? cp->fail_reason : "MIL CPU reference unavailable";
             return prog;
         }
     }
@@ -1349,11 +1383,14 @@ static std::shared_ptr<DaemonProgram> lookup_cached_program(id model, bool loadi
         return prog;
     }
     if (r && matches([r[@"request"] UTF8String], [r[@"segment"] UTF8String])) {
+        const bool needsStoredIdentity = !url || (loading && key.empty());
         request = [r[@"request"] UTF8String];
         key = [r[@"segment"] UTF8String];
         prog = compile_source([NSURL fileURLWithPath:r[@"source"]], key);
-        if (prog->model_hash != [r[@"hash"] UTF8String] && !url) {
+        if (needsStoredIdentity && prog->model_hash != [r[@"hash"] UTF8String]) {
             prog->fail_reason = "stale model cache";
+            // Preserve the stale identity until an explicit compile replaces it.
+            // A retry without a key must never turn a segment into a whole net.
             return prog;
         }
     } else {
@@ -1368,6 +1405,9 @@ static std::shared_ptr<DaemonProgram> lookup_cached_program(id model, bool loadi
             NSURL *alt = ((id(*)(id, SEL))objc_msgSend)(model, source);
             if (alt && ![alt isEqual:url]) prog = compile_source(alt, key);
         }
+    }
+    if (loading && key.empty() && cid.rfind("esp_", 0) == 0 && cid != prog->model_hash) {
+        prog->fail_reason = "Espresso cache identity mismatch";
     }
     if (prog->fail_reason.empty()) {
         select_mode_from_gate(prog, false);
@@ -1583,22 +1623,6 @@ static void memory_reaper_loop() {
     newConnection.exportedObject = self;
     [newConnection resume];
     return YES;
-}
-
-static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t &nOut) {
-    if (prog.esp_plan && prog.esp_plan->ready) {
-        nIn = (uint32_t)prog.esp_plan->inputs.size();
-        nOut = (uint32_t)prog.esp_plan->outputs.size();
-    } else if (prog.npu_plan && prog.npu_plan->supported && prog.npu_plan->procs.empty()) {
-        nIn = (uint32_t)prog.npu_plan->inputs.size();
-        nOut = (uint32_t)prog.npu_plan->outputs.size();
-    } else if (has_mil_reference(prog.cpu_plan)) {
-        nIn = (uint32_t)prog.cpu_plan->procs[0].inputs.size();
-        nOut = (uint32_t)prog.cpu_plan->procs[0].return_names.size();
-    } else {
-        nIn = 0u;
-        nOut = 0u;
-    }
 }
 
 - (void)compileModel:(id)model
@@ -1839,7 +1863,8 @@ static bool order_surfaces(const uint32_t *ids, const uint32_t *symbols, uint32_
     return true;
 }
 
-static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &resp) {
+static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &resp,
+                                    std::shared_ptr<DaemonProgram> prog = nullptr) {
     /*
      * ANEProgramRequestArgs (3152 B) layout verified on macOS 27.3 (553d):
      *   +0x000 (u64) programHandle
@@ -1887,15 +1912,14 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
     const char *errMsg = nullptr;
     uint64_t copyBytes = 0ULL;
 
-    std::shared_ptr<DaemonProgram> prog;
     if (numInputs > 0u && numOutputs > 0u && numInputs < 255u && numOutputs <= 255u - numInputs) {
-        {
+        if (!prog) {
             std::lock_guard<std::mutex> lk(g_programs().mu);
             auto it = g_programs().map.find(progHandle);
             if (it != g_programs().map.end()) prog = it->second;
         }
         if (prog) {
-            touch_cache_entry(prog->cache_id);
+            touch_cache_entry(*prog);
             std::lock_guard<std::mutex> plk(prog->mu);
             uint32_t procIdx = 0u;
             memcpy(&procIdx, req.structIn + 0x01c, 4u);
@@ -2346,8 +2370,11 @@ static void tunnel_worker_loop() {
                     if (it != g_programs().map.end()) qprog = it->second;
                 }
                 if (qprog) {
-                    std::lock_guard<std::mutex> plk(qprog->mu);
-                    if (is_multiproc_npu(*qprog)) {
+                    // Never stall the dequeue thread behind an in-flight inference.
+                    std::unique_lock<std::mutex> plk(qprog->mu, std::try_to_lock);
+                    if (!plk.owns_lock()) {
+                        useNpuQueue = true;
+                    } else if (!qprog->esp_plan && is_multiproc_npu(*qprog)) {
                         BackendMode m = (procIdx < qprog->proc_modes.size()) ? qprog->proc_modes[procIdx] : BackendMode::CpuMil;
                         useNpuQueue = (m == BackendMode::NpuOnly || m == BackendMode::DualProbe);
                     } else {
@@ -2356,13 +2383,13 @@ static void tunnel_worker_loop() {
                 }
                 inflight->fetch_add(1u, std::memory_order_acq_rel);
                 dispatch_queue_t q = useNpuQueue ? npuQueue : cpuQueue;
-                dispatch_async(q, [conn, req, completeMu, inflight]() {
+                dispatch_async(q, [conn, req, completeMu, inflight, qprog]() {
                     X1ECdspAneResp resp;
                     memset(&resp, 0, sizeof(resp));
                     resp.reqId = req.reqId;
                     resp.kr = KERN_SUCCESS;
                     resp.structOutSz = (req.structOutCap <= X1E_ANE_MAX_STRUCT) ? req.structOutCap : X1E_ANE_MAX_STRUCT;
-                    handle_ane_send_request(req, resp);
+                    handle_ane_send_request(req, resp, qprog);
                     {
                         std::lock_guard<std::mutex> lk(*completeMu);
                         kern_return_t ckr = IOConnectCallStructMethod(conn, X1ECdspMethodAneComplete,

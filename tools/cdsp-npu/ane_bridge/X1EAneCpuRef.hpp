@@ -10,6 +10,7 @@
 #pragma once
 
 #include "X1EAneCore.hpp"
+#include <unordered_set>
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 
@@ -640,6 +641,22 @@ static bool build_cpu_proc_ast(const ParsedMilFunc &fn,
             continue;
         }
 
+        // Reject operations outside the run_cpu_mil_proc dispatch before a
+        // caller advertises this procedure as a runnable reference.
+        static const std::unordered_set<std::string> supported_ops = {
+            "pixel_buffer_to_tensor", "shape", "cast", "identity", "tensor_buffer_to_tensor",
+            "tensor_to_tensor_buffer", "squeeze", "expand_dims", "reshape", "transpose", "slice_by_index",
+            "concat", "split", "tile", "pad", "gather", "conv", "linear", "matmul", "batch_matmul", "add",
+            "sub", "mul", "real_div", "maximum", "minimum", "equal", "greater", "greater_equal", "less",
+            "select", "relu", "relu6", "clamped_relu", "sigmoid", "tanh", "gelu", "silu", "swish", "exp",
+            "sqrt", "rsqrt", "clip", "softmax", "layer_norm", "batch_norm", "max_pool", "avg_pool",
+            "reduce_mean", "reduce_sum", "reduce_max", "reduce_argmax", "upsample_bilinear",
+            "upsample_nearest_neighbor"
+        };
+        if (!supported_ops.count(mc.op_name)) {
+            fail_reason = "cpu ref: unsupported MIL op " + mc.op_name;
+            return false;
+        }
         proc.calls.push_back(std::move(mc));
     }
     return !proc.calls.empty();

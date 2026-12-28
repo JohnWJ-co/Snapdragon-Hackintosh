@@ -1396,8 +1396,8 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
         if (it != producer_idx.end()) calls[it->second].use_count++;
     }
 
-    if (3u + out_proc.inputs.size() + return_names.size() > 16u) {
-        fail_reason = "too many graph IO tensors";
+    if (!graph_io_fits(out_proc.inputs.size(), return_names.size())) {
+        fail_reason = "EXEC_GRAPH exceeds 16 arguments";
         return false;
     }
 
@@ -4013,10 +4013,6 @@ static std::shared_ptr<CompiledModelPlan> compile_mil_from_url_impl(NSURL *url) 
         if (!compile_mil_func_to_proc(funcs[jb.func_idx], jb.flex_map, plan->base_path,
                                       is_e5_ane_mil, wt_dedup, sp, err)) {
             plan->fail_reason = err;
-            return plan;
-        }
-        if (!graph_io_fits(sp.inputs.size(), sp.outputs.size())) {
-            plan->fail_reason = "EXEC_GRAPH exceeds 16 arguments";
             return plan;
         }
         if (multi_proc) {
