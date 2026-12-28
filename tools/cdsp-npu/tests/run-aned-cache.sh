@@ -30,4 +30,6 @@ if [[ ${ANED_CROSS:-0} == 1 ]]; then flags+=(-DX1E_ANED_MOCK_SURFACES); fi
 clang++ -arch arm64 -std=c++17 -O1 -DACCELERATE_NEW_LAPACK -DX1E_ANED_OFFLINE -fobjc-arc \
     ${flags[@]+"${flags[@]}"} tests/test_aned_cache.mm -framework Foundation -framework IOSurface \
     -framework IOKit -framework CoreFoundation -framework Accelerate -o probe
+# ANED_CLIENT=1 probe <net> [configuration] is run once per network, in a process of its own.
+if [[ ${ANED_BUILD_ONLY:-0} == 1 ]]; then echo "$PWD/probe"; exit; fi
 ./probe "$@"

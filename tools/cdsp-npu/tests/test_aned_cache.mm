@@ -12,10 +12,17 @@
 // Only the byte-transfer stubs can look up the test surfaces. The backend
 // adapter sees exactly the capacity and raw bytes exposed by the DSP API.
 static IOSurfaceRef offline_lookup(uint32_t) { return nullptr; }
+// ANED_4K: the machine under test rounds an allocation up to its own, smaller page.
+static size_t offline_size(IOSurfaceRef s) {
+    if (!getenv("ANED_4K")) return IOSurfaceGetAllocSize(s);
+    const size_t size = (IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s) + 4095) & ~size_t(4095);
+    assert(size <= IOSurfaceGetAllocSize(s));
+    return size;
+}
 static bool offline_query(uint32_t id, size_t &capacity) {
     auto s = IOSurfaceLookup(id);
     if (!s) return false;
-    capacity = IOSurfaceGetAllocSize(s);
+    capacity = offline_size(s);
     CFRelease(s);
     return true;
 }
@@ -24,12 +31,7 @@ static bool offline_read(uint32_t id, std::vector<uint8_t> &bytes) {
     if (!s) return false;
     assert(!IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr));
     auto base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(s));
-    size_t size = IOSurfaceGetAllocSize(s);
-    if (getenv("ANED_KEYS") && getenv("ANED_4K")) {
-        size = (IOSurfaceGetBytesPerRow(s) * IOSurfaceGetHeight(s) + 4095) & ~size_t(4095);
-        assert(size <= IOSurfaceGetAllocSize(s));
-    }
-    bytes.assign(base, base + size);
+    bytes.assign(base, base + offline_size(s));
     IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
     CFRelease(s);
     return true;
@@ -37,8 +39,8 @@ static bool offline_read(uint32_t id, std::vector<uint8_t> &bytes) {
 static bool offline_write(uint32_t id, const uint8_t *bytes, size_t n, size_t *capacity = nullptr) {
     auto s = IOSurfaceLookup(id);
     if (!s) return false;
-    if (capacity) *capacity = IOSurfaceGetAllocSize(s);
-    assert(n <= IOSurfaceGetAllocSize(s) && !IOSurfaceLock(s, 0, nullptr));
+    if (capacity) *capacity = offline_size(s);
+    assert(n <= offline_size(s) && !IOSurfaceLock(s, 0, nullptr));
     memcpy(IOSurfaceGetBaseAddress(s), bytes, n);
     IOSurfaceUnlock(s, 0, nullptr);
     CFRelease(s);
@@ -750,7 +752,48 @@ static TestModel *synthetic(NSString *dir, NSString *name, bool container, const
     return m;
 }
 
+static void test_surfaces() {
+    using S = x1e_ane::EspressoSurface;
+    NSDictionary *image = @{@"use_direct_cvpixelbuffer":@1, @"scale":@2, @"bias_r":@10, @"bias_g":@20, @"bias_b":@30};
+    NSDictionary *net = @{@"transform_params":@{@"image":image, @"mask":@{@"use_direct_cvpixelbuffer":@1}},
+        @"numerical_parameters":@{@"flow":@{@"interleave_factor":@2}, @"logits":@{@"qspec.compute_path":@2, @"qspec.is_signed":@1,
+                                  @"qspec.ratio_to_float_model":@4}, @"out":@{@"supported_4cc_formats":@"32BGRA"}}};
+    auto surface = [&](const char *name, size_t channels, size_t wanted, bool out) {
+        return x1e_ane::espresso_surface(net, name, channels, wanted, out);
+    };
+    // The channel count of the key is the client's word: one that does not fit the network must not select a layout.
+    assert(surface("image", 3, 1, false).plain() && surface("image", 2, 4, false).plain() && surface("image", 3, 3, false).plain());
+    assert(surface("image", 3, 4, true).plain() && surface("other", 4, 4, false).plain() && surface("flow", 3, 0, false).plain());
+    assert(surface("mask", 1, 1, false).scale == 1 / 255.f && surface("out", 4, 0, true).type == S::Unsigned);
+    auto check = [](const S &s, size_t channels, std::vector<float> values, std::vector<uint8_t> bytes) {
+        Blob b;
+        b.w = 2, b.h = 1, b.c = channels, b.n = 1;
+        std::vector<float> data(values.size());
+        b.bound->data = data.data();
+        std::vector<uint8_t> memory(s.rows(1, 1) * s.row(2));
+        memcpy(memory.data(), bytes.data(), bytes.size());
+        x1e_ane::copy_espresso_surface<false>(memory.data(), s.row(2), s, b);
+        assert(data == values);
+        if (s.type == S::Unsigned) return;
+        std::vector<uint8_t> back(memory.size());
+        x1e_ane::copy_espresso_surface<true>(back.data(), s.row(2), s, b);
+        assert(back == memory);
+    };
+    check(surface("image", 3, 4, false), 3, {16, 24, 24, 32, 32, 40}, {1, 2, 3, 4, 5, 6, 7, 8}); // BGRA to scaled RGB
+    check(surface("flow", 2, 0, false), 2, {1, 2, -1, -2}, {0, 0x3c, 0, 0xbc, 0, 0x40, 0, 0xc0});
+    auto logits = surface("logits", 1, 0, true);
+    check(logits, 1, {.25, -.5}, {1, 0xfe});
+    Blob b;
+    b.w = 2, b.h = b.c = b.n = 1;
+    float wide[] = {1000, -1000};
+    b.bound->data = wide;
+    std::vector<uint8_t> bytes(64);
+    x1e_ane::copy_espresso_surface<true>(bytes.data(), 64, logits, b);
+    assert(bytes[0] == 0x7f && bytes[1] == 0x80);
+}
+
 static void test_synthetic(const char *root) {
+    test_surfaces();
     setenv("ANED_KEYS", "1", 1);
     NSString *dir = @(root);
     NSDictionary *first = @{@"isegment":@0, @"inputs":@{@"a":@{}}, @"outputs":@{@"x":@{}}};
@@ -779,6 +822,181 @@ static void test_synthetic(const char *root) {
     puts("synthetic segments, containers and pixel buffers passed");
 }
 
+// Run the system's own Espresso client against the service in this process, and the same network on the Neural Engine of
+// this Mac as the reference. The client decides which procedure, surfaces and sizes a request carries.
+static bool to_service = false;
+static int requests = 0;
+
+template <class F>
+static void replace_client(const char *name, F make) {
+    Method m = class_getInstanceMethod(objc_getClass("_ANEClient"), sel_registerName(name));
+    assert(m);
+    method_setImplementation(m, imp_implementationWithBlock(make(method_getImplementation(m), sel_registerName(name))));
+}
+
+static bool send_request(id model, id request) {
+    auto list = [&](const char *name) { return ((NSArray *(*)(id, SEL))objc_msgSend)(request, sel_registerName(name)); };
+    auto number = [](id o, const char *name) { return ((id (*)(id, SEL))objc_msgSend)(o, sel_registerName(name)); };
+    X1ECdspAneReq req{};
+    req.structInSz = 3152;
+    req.structOutCap = 64;
+    req.scalarInCnt = 1;
+    req.scalarIn[0] = 1;
+    const uint64_t handle = ((uint64_t (*)(id, SEL))objc_msgSend)(model, sel_registerName("programHandle"));
+    const uint32_t index = [number(request, "procedureIndex") unsignedIntValue];
+    NSArray *arrays[] = {list("inputArray"), list("outputArray")}, *slots[] = {list("inputIndexArray"), list("outputIndexArray")};
+    const uint32_t ni = [arrays[0] count], no = [arrays[1] count];
+    memcpy(req.structIn, &handle, 8);
+    memcpy(req.structIn + 0x01c, &index, 4);
+    memcpy(req.structIn + 0x020, &ni, 4);
+    memcpy(req.structIn + 0x81c, &no, 4);
+    for (uint32_t i = 0; i < ni + no; ++i) {
+        const bool out = i >= ni;
+        id object = arrays[out][out ? i - ni : i];
+        const uint32_t slot = [slots[out][out ? i - ni : i] unsignedIntValue];
+        const auto surface = ((IOSurfaceRef (*)(id, SEL))objc_msgSend)(object, sel_registerName("ioSurface"));
+        const uint32_t sid = IOSurfaceGetID(surface);
+        if (getenv("ANED_TRACE")) printf("proc=%u %s slot=%u %zux%zu row=%zu size=%zu\n", index, out ? "out" : "in", slot,
+            IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface), IOSurfaceGetBytesPerRow(surface), IOSurfaceGetAllocSize(surface));
+        memcpy(req.structIn + 0x024 + 4 * i, &sid, 4);
+        memcpy(req.structIn + 0x420 + 4 * i, &slot, 4);
+    }
+    X1ECdspAneResp resp{};
+    handle_ane_send_request(req, resp);
+    uint64_t cb[8];
+    memcpy(cb, resp.structOut, sizeof cb);
+    ++requests;
+    const bool ok = !resp.kr && !cb[4];
+    void (^done)(BOOL, NSError *) = ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("completionHandler"));
+    if (done) done(ok, nil);
+    return ok;
+}
+
+static void route_client() {
+    using Load = BOOL (*)(id, SEL, id, id, unsigned, NSError **);
+    using Map = BOOL (*)(id, SEL, id, id, BOOL, NSError **);
+    using Unmap = void (*)(id, SEL, id, id);
+    using Eval = BOOL (*)(id, SEL, id, id, id, unsigned, NSError **);
+    replace_client("compileModel:options:qos:error:", [](IMP old, SEL sel) {
+        return ^BOOL(id o, id model, id options, unsigned qos, NSError **error) {
+            return to_service ? YES : ((Load)old)(o, sel, model, options, qos, error);
+        };
+    });
+    replace_client("loadModel:options:qos:error:", [](IMP old, SEL sel) {
+        return ^BOOL(id o, id model, id options, unsigned qos, NSError **error) {
+            if (!to_service) return ((Load)old)(o, sel, model, options, qos, error);
+            __block BOOL loaded = NO;
+            [[X1EAneDaemonServer new] compileModel:model sandboxExtension:nil options:nil qos:0
+                withReply:^(BOOL ok, NSDictionary *, NSString *cid, NSError *e) {
+                    loaded = ok;
+                    if (ok) ((void (*)(id, SEL, id))objc_msgSend)(model, sel_registerName("setCacheURLIdentifier:"), cid);
+                    else if (error) *error = e;
+                }];
+            if (loaded) [[X1EAneDaemonServer new] loadModel:model sandboxExtension:nil options:nil qos:0
+                withReply:^(BOOL ok, NSDictionary *attrs, uint64_t handle, uint64_t buffers, int8_t depth, uint32_t ni, uint32_t no,
+                            NSString *, NSError *e) {
+                    loaded = ok;
+                    if (!ok && error) *error = e;
+                    if (ok) ((void (*)(id, SEL, id, uint64_t, uint64_t, uint64_t, int8_t, uint32_t, uint32_t))objc_msgSend)(model,
+                        sel_registerName("updateModelAttributes:state:programHandle:intermediateBufferHandle:queueDepth:numInputs:numOutputs:"),
+                        attrs, 3, handle, buffers, depth, ni, no);
+                }];
+            return loaded;
+        };
+    });
+    replace_client("unloadModel:options:qos:error:", [](IMP old, SEL sel) {
+        return ^BOOL(id o, id model, id options, unsigned qos, NSError **error) {
+            if (!to_service) return ((Load)old)(o, sel, model, options, qos, error);
+            [[X1EAneDaemonServer new] unloadModel:model options:nil qos:0 withReply:nil];
+            return YES;
+        };
+    });
+    replace_client("mapIOSurfacesWithModel:request:cacheInference:error:", [](IMP old, SEL sel) {
+        return ^BOOL(id o, id model, id request, BOOL cache, NSError **error) {
+            return to_service ? YES : ((Map)old)(o, sel, model, request, cache, error);
+        };
+    });
+    replace_client("unmapIOSurfacesWithModel:request:", [](IMP old, SEL sel) {
+        return ^void(id o, id model, id request) { if (!to_service) ((Unmap)old)(o, sel, model, request); };
+    });
+    replace_client("evaluateWithModel:options:request:qos:error:", [](IMP old, SEL sel) {
+        return ^BOOL(id o, id model, id options, id request, unsigned qos, NSError **error) {
+            return to_service ? send_request(model, request) : ((Eval)old)(o, sel, model, options, request, qos, error);
+        };
+    });
+}
+
+static int run_client(const char *path, const char *configuration, std::vector<std::vector<float>> &results) {
+    auto &api = x1e_ane::g_espresso_cpu_api();
+    assert(api.load_symbols());
+    // ANED_REFERENCE=cpu tells a difference between Apple's own engines from an error of the service.
+    const bool cpu = !to_service && getenv("ANED_REFERENCE") && !strcmp(getenv("ANED_REFERENCE"), "cpu");
+    void *context = api.create_context(cpu ? 0 : 10007, -1), *plan = context ? api.create_plan(context, 0) : nullptr;
+    x1e_ane::EspressoNetHandle net{};
+    assert(plan);
+    if (api.plan_add_network(plan, path, cpu ? 65568 : 65552, &net)) return -100;
+    if (*configuration && api.select_configuration(net, configuration)) return -101;
+    if (int rc = api.plan_build(plan)) return rc;
+    std::vector<x1e_ane::EspressoBuffer> outputs;
+    outputs.reserve(256); // Espresso keeps the addresses
+    auto each = [](const x1e_ane::EspressoBuffer &b, auto &&visit) {
+        size_t n = 0;
+        for (size_t batch = 0; batch < std::max<size_t>(1, b.batch_number); ++batch)
+            for (size_t c = 0; c < std::max<size_t>(1, b.channels); ++c)
+                for (size_t y = 0; y < std::max<size_t>(1, b.height); ++y)
+                    for (size_t x = 0; x < std::max<size_t>(1, b.width); ++x)
+                        visit(static_cast<float *>(b.data)[batch * b.stride_batch_number + c * b.stride_channels +
+                                                          y * b.stride_height + x * (b.stride_width ?: 1)], n++);
+    };
+    for (int i = 0; const char *name = api.get_input_blob_name(net, i); ++i) {
+        x1e_ane::EspressoBuffer b{};
+        if (!x1e_ane::EspressoCpuPlan::bind_blob(api, net, name, false, b)) return -102;
+        // Images are bytes; everything else is close to one.
+        const auto layout = x1e_ane::espresso_surface(x1e_ane::read_espresso_json(@(path)), name, b.channels, b.channels, false);
+        const float scale = layout.type == x1e_ane::EspressoSurface::Half ? 1 / 256.f : 1;
+        if (getenv("ANED_TRACE")) printf("%s type=%d channels=%zu/%zu interleave=%zu scale=%g bias=%g swap=%d\n", name, layout.type,
+            b.channels, layout.channels, layout.interleave, layout.scale, layout.bias[0], layout.swap);
+        each(b, [scale](float &v, size_t k) { v = float((37 * k + 19) % 251) * scale; });
+    }
+    for (int i = 0; const char *name = api.get_output_blob_name(net, i); ++i) {
+        if (!x1e_ane::EspressoCpuPlan::bind_blob(api, net, name, true, outputs.emplace_back())) return -103;
+    }
+    const int rc = api.plan_execute_sync(plan);
+    for (auto &b : outputs) {
+        auto &r = results.emplace_back();
+        each(b, [&](float &v, size_t) { r.push_back(v); });
+    }
+    return rc;
+}
+
+static void test_client(const char *path, const char *configuration) {
+    assert(dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW));
+    route_client();
+    std::vector<std::vector<float>> reference, ours;
+    const int expected = run_client(path, configuration, reference);
+    to_service = true;
+    const int rc = run_client(path, configuration, ours);
+    double worst = 1;
+    for (size_t j = 0; !rc && !expected && j < ours.size(); ++j) {
+        double aa = 0, ab = 0, bb = 0, delta = 0;
+        for (size_t i = 0; i < ours[j].size(); ++i) {
+            const double a = ours[j][i], b = reference[j][i];
+            delta = std::max(delta, std::abs(a - b));
+            aa += a * a, ab += a * b, bb += b * b;
+        }
+        const double cos = aa && bb ? ab / sqrt(aa * bb) : double(aa == bb);
+        if (delta <= 1e-3) continue; // below the steps of an output that is all but zero
+        worst = std::isfinite(cos) ? std::min(worst, cos) : -1;
+        if (cos >= 0.99) continue;
+        printf("  output %zu n=%zu cos=%.6f norms=%.6g %.6g:", j, ours[j].size(), cos, sqrt(aa), sqrt(bb));
+        for (size_t i = 0; i < ours[j].size() && i < 4; ++i) printf(" %.5g/%.5g", ours[j][i], reference[j][i]);
+        puts("");
+    }
+    printf("CLIENT\t%s\t%s\tapple=%d\tours=%d\trequests=%d\tcos=%.6f\n", path, *configuration ? configuration : "-", expected, rc,
+           requests, rc || expected ? NAN : worst);
+    _exit(0);
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     assert(argc > 1);
@@ -792,6 +1010,8 @@ int main(int argc, char **argv) {
         if (getenv("ANED_BNNS")) {
             test_bnns_layouts();
             test_bnns(argv[1]);
+        } else if (getenv("ANED_CLIENT")) {
+            test_client(argv[1], argc > 2 ? argv[2] : "");
         } else if (getenv("ANED_SYNTHETIC")) {
             test_synthetic(argv[1]);
         } else if (getenv("ANED_KEYS")) {

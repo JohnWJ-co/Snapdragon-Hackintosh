@@ -156,6 +156,23 @@ static inline EspressoCpuApi &g_espresso_cpu_api() {
     return *api;
 }
 
+// How the client lays out a surface. A request carries only surface ids, so this has to come from the network, by the rules
+// of the client (checked on an M4 against the description of every surface of the 316 networks of the system).
+struct EspressoSurface {
+    enum Type { Half, Unsigned, Signed } type = Half;
+    size_t channels = 0;   // of the surface: four for the pixels of a network that reads three
+    size_t interleave = 1; // channels that alternate within a row
+    float ratio = 1;       // integers hold the value times this
+    // Pixels are BGRA bytes. The Neural Engine program scales them and puts them in the order of the network.
+    bool swap = false;
+    float scale = 1, bias[4] = {};
+
+    bool plain() const { return type == Half && interleave == 1; }
+    size_t channel(size_t c) const { return swap && c < 3 ? 2 - c : c; }
+    size_t row(size_t width) const { return (width * interleave * (type == Half ? 2 : 1) + 63u) & ~size_t(63); }
+    size_t rows(size_t h, size_t n) const { return h * (channels / interleave) * n; }
+};
+
 struct EspressoCpuPlan {
     static constexpr size_t kMaxShapeCache = 4u;
 
@@ -190,7 +207,9 @@ struct EspressoCpuPlan {
     /* Espresso names an ANE procedure "<segment>@<configuration>" (e.g. "0@img_input_1_4_1_32_1000_"),
      * so the published name map needs one entry per configuration of the .espresso.net. */
     int segment = 0;
+    size_t combined = 0; // of segments, when the client compiles all of them as one program ("C0,1,@<configuration>")
     std::vector<std::string> config_names;
+    std::vector<EspressoSurface> input_surfaces, output_surfaces;
     bool ready = false;
 
     void evict_idle_plans() {
@@ -431,8 +450,10 @@ static inline NSString *resolve_espresso_net_path(NSURL *url) {
  * them (output.3 is an internal blob) instead of the network's own inputs/outputs. */
 struct EspressoSegmentSpec {
     int segment = 0;
+    size_t combined = 0; // the whole network, which the client had cut into this many segments
     std::vector<std::string> inputs;
     std::vector<std::string> outputs;
+    std::vector<size_t> input_channels; // zero when the key does not say
     bool empty() const { return inputs.empty() && outputs.empty(); }
 };
 
@@ -503,6 +524,43 @@ static inline bool espresso_uses_planar_video(NSDictionary *net, const EspressoS
         }
     }
     return false;
+}
+
+static inline EspressoSurface espresso_surface(NSDictionary *net, const std::string &blob, size_t channels, size_t wanted, bool output) {
+    NSString *name = @(blob.c_str());
+    auto entry = [&](NSString *table) -> NSDictionary * {
+        NSDictionary *all = net[table], *d = [all isKindOfClass:NSDictionary.class] ? all[name] : nil;
+        return [d isKindOfClass:NSDictionary.class] ? d : nil;
+    };
+    EspressoSurface s;
+    s.channels = channels;
+    NSDictionary *numbers = entry(@"numerical_parameters");
+    NSString *format = numbers[@"supported_4cc_formats"];
+    const size_t factor = [numbers[@"interleave_factor"] unsignedLongValue];
+    if ([format isEqual:@"32BGRA"] && channels == 4) {
+        s.type = EspressoSurface::Unsigned;
+        s.interleave = 4;
+    } else if ([format isEqual:@"TwoComponent16Half"] || factor > 1) {
+        s.interleave = [format isEqual:@"TwoComponent16Half"] ? 2 : factor;
+    } else if ([format isEqual:@"OneComponent16Half"]) {
+    } else if ([numbers[@"qspec.compute_path"] intValue] == 2) {
+        s.type = [numbers[@"qspec.is_signed"] boolValue] ? EspressoSurface::Signed : EspressoSurface::Unsigned;
+        s.ratio = [numbers[@"qspec.ratio_to_float_model"] floatValue];
+    } else if (NSDictionary *image = output ? nil : entry(@"transform_params"); [image[@"use_direct_cvpixelbuffer"] boolValue]) {
+        const size_t pixel = wanted ?: channels == 3 ? 4 : channels;
+        if ((pixel == 1 && channels == 1) || (pixel == 4 && (channels == 3 || channels == 4))) {
+            s.type = EspressoSurface::Unsigned;
+            s.channels = s.interleave = pixel;
+            s.swap = pixel == 4 && ![image[@"is_network_bgr"] boolValue];
+            s.scale = image[@"scale"] ? [image[@"scale"] floatValue] : 1 / 255.f;
+            const bool bgr = pixel == 4 && !s.swap;
+            NSString *keys[] = {pixel == 1 ? @"bias_g" : bgr ? @"bias_b" : @"bias_r", @"bias_g", bgr ? @"bias_r" : @"bias_b", @"bias_a"};
+            for (int i = 0; i < 4; ++i) s.bias[i] = [image[keys[i]] floatValue];
+        }
+    }
+    if (s.channels % s.interleave) s.interleave = 1;
+    if (!(s.ratio > 0)) s.ratio = 1;
+    return s;
 }
 
 static inline uint64_t esp_fnv1a_64(const void *data, size_t len) {
@@ -756,6 +814,10 @@ static inline std::shared_ptr<EspressoCpuPlan> compile_espresso_cpu_from_url(NSU
     if (!netPath) return nullptr;
     auto ep = std::make_shared<EspressoCpuPlan>();
     if (seg) ep->segment = seg->segment;
+    if (seg && seg->combined) {
+        ep->combined = seg->combined;
+        seg = nullptr;
+    }
     ep->orig_net_path = [netPath UTF8String];
     NSDictionary *net = read_espresso_json(netPath);
     if (espresso_uses_planar_video(net, seg)) {
@@ -792,8 +854,42 @@ static inline std::shared_ptr<EspressoCpuPlan> compile_espresso_cpu_from_url(NSU
             ep->outputs.push_back(std::move(bs));
         }
     }
-    (void)ep->rebuild({});
+    if (!ep->rebuild({})) return ep;
+    for (size_t i = 0; i < ep->inputs.size(); ++i) {
+        const auto &b = ep->inputs[i];
+        const size_t channels = seg && i < seg->input_channels.size() ? seg->input_channels[i] : 0;
+        ep->input_surfaces.push_back(espresso_surface(net, b.name, b.c, channels, false));
+    }
+    for (const auto &b : ep->outputs) ep->output_surfaces.push_back(espresso_surface(net, b.name, b.c, 0, true));
     return ep;
+}
+
+// Copy between the native buffer of a blob and a surface that is not in plain half precision planes.
+template <bool to_surface>
+static inline void copy_espresso_surface(uint8_t *bytes, size_t row, const EspressoSurface &s, const EspressoCpuPlan::BlobSpec &b) {
+    const auto &e = *b.bound;
+    auto *data = static_cast<float *>(e.data);
+    const size_t sw = e.stride_width ?: 1, sh = e.stride_height ?: b.w * sw, sc = e.stride_channels ?: b.h * sh,
+                 sn = e.stride_batch_number ?: b.c * sc;
+    for (size_t n = 0; n < b.n; ++n) for (size_t c = 0; c < b.c; ++c) for (size_t h = 0; h < b.h; ++h) {
+        float *line = data + n * sn + c * sc + h * sh;
+        const size_t k = s.channel(c);
+        uint8_t *out = bytes + ((n * (s.channels / s.interleave) + k / s.interleave) * b.h + h) * row;
+        for (size_t w = 0; w < b.w; ++w) {
+            float &v = line[w * sw];
+            const size_t at = w * s.interleave + k % s.interleave;
+            auto integer = [&](float low, float high) { return std::isnan(v) ? 0.f : std::clamp(nearbyintf(v * s.ratio), low, high); };
+            if (s.type == EspressoSurface::Half) {
+                auto &x = reinterpret_cast<__fp16 *>(out)[at];
+                if (to_surface) x = v; else v = x;
+            } else if (s.type == EspressoSurface::Unsigned) {
+                if (to_surface) out[at] = uint8_t(integer(0, 255)); else v = out[at] / s.ratio * s.scale + s.bias[std::min<size_t>(c, 3)];
+            } else {
+                auto &x = reinterpret_cast<int8_t *>(out)[at];
+                if (to_surface) x = int8_t(integer(-128, 127)); else v = x / s.ratio;
+            }
+        }
+    }
 }
 
 static inline void read_iosurface_to_esp_buf(IOSurfaceRef srf, const EspressoCpuPlan::BlobSpec &bs) {
@@ -1097,15 +1193,19 @@ static inline bool run_espresso_cpu_surface_ids(const std::shared_ptr<EspressoCp
         return false;
     }
 
-    auto fits = [](IOSurfaceRef s, size_t raw_size, size_t elements) {
+    auto fits = [](IOSurfaceRef s, size_t raw_size, const EspressoSurface &layout, const EspressoCpuPlan::BlobSpec &b) {
+        const size_t elements = b.elms();
+        if (!layout.plain()) {
+            return b.c <= layout.channels && (s ? IOSurfaceGetAllocSize(s) : raw_size) >= layout.rows(b.h, b.n) * layout.row(b.w);
+        }
         if (!s) return elements <= raw_size / 2;
         const bool fp32 = IOSurfaceGetPixelFormat(s) == 0x4C303066u ||
                           (!IOSurfaceGetPixelFormat(s) && IOSurfaceGetBytesPerElement(s) == 4);
         return elements <= IOSurfaceGetAllocSize(s) / (fp32 ? 4 : 2);
     };
     for (size_t i = 0; i < n_in + n_out; ++i) {
-        const bool valid = i < n_in ? fits(in_srfs[i], in_raws[i].size(), sp->inputs[i].elms())
-                                    : fits(out_srfs[i - n_in], out_caps[i - n_in], sp->outputs[i - n_in].elms());
+        const bool valid = i < n_in ? fits(in_srfs[i], in_raws[i].size(), ep->input_surfaces[i], sp->inputs[i])
+                                    : fits(out_srfs[i - n_in], out_caps[i - n_in], ep->output_surfaces[i - n_in], sp->outputs[i - n_in]);
         if (!valid) {
             release_srfs();
             if (err_msg) *err_msg = "short Espresso surface";
@@ -1113,7 +1213,14 @@ static inline bool run_espresso_cpu_surface_ids(const std::shared_ptr<EspressoCp
         }
     }
     for (size_t i = 0u; i < n_in; ++i) {
-        if (in_srfs[i]) {
+        const auto &layout = ep->input_surfaces[i];
+        if (!layout.plain()) {
+            const size_t row = layout.row(sp->inputs[i].w);
+            if (in_srfs[i]) IOSurfaceLock(in_srfs[i], kIOSurfaceLockReadOnly, nullptr);
+            auto *bytes = in_srfs[i] ? static_cast<uint8_t *>(IOSurfaceGetBaseAddress(in_srfs[i])) : in_raws[i].data();
+            copy_espresso_surface<false>(bytes, row, layout, sp->inputs[i]);
+            if (in_srfs[i]) IOSurfaceUnlock(in_srfs[i], kIOSurfaceLockReadOnly, nullptr);
+        } else if (in_srfs[i]) {
             read_iosurface_to_esp_buf(in_srfs[i], sp->inputs[i]);
         } else {
             read_raw_bytes_to_esp_buf(in_raws[i].data(), in_raws[i].size(), sp->inputs[i]);
@@ -1126,7 +1233,27 @@ static inline bool run_espresso_cpu_surface_ids(const std::shared_ptr<EspressoCp
         return false;
     }
     for (size_t j = 0u; j < n_out; ++j) {
-        if (out_srfs[j]) {
+        const auto &layout = ep->output_surfaces[j];
+        if (!layout.plain()) {
+            const auto &b = sp->outputs[j];
+            const size_t row = layout.row(b.w), rows = layout.rows(b.h, b.n);
+            bool written = true;
+            if (out_srfs[j]) {
+                IOSurfaceLock(out_srfs[j], 0, nullptr);
+                copy_espresso_surface<true>(static_cast<uint8_t *>(IOSurfaceGetBaseAddress(out_srfs[j])), row, layout, b);
+                IOSurfaceUnlock(out_srfs[j], 0, nullptr);
+            } else {
+                std::vector<uint8_t> bytes(rows * row);
+                copy_espresso_surface<true>(bytes.data(), row, layout, b);
+                written = dsp_write_iosurface_bytes(out_sids[j], bytes.data(), bytes.size());
+            }
+            if (!written) {
+                release_srfs();
+                if (err_msg) *err_msg = "espresso cpu cross-process output IOSurface write failed";
+                return false;
+            }
+            if (raw_layouts) raw_layouts[j] = {row / 2u, rows, rows * row};
+        } else if (out_srfs[j]) {
             write_esp_buf_to_iosurface(sp->outputs[j], out_srfs[j]);
         } else {
             std::vector<uint8_t> bytes;

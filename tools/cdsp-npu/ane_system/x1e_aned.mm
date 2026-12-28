@@ -16,6 +16,7 @@
  *   - `X1E_ANED_LOG=1` enables verbose per-request logging to /var/log/x1e-aned.log.
  */
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #import <IOSurface/IOSurface.h>
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
@@ -1086,6 +1087,16 @@ static NSDictionary *make_proc_dict(uint32_t pidx,
     };
 }
 
+// The client reads the name of an output up to its first "@". It knows a blob whose own name contains one by a digest instead.
+static std::string client_symbol(const std::string &blob) {
+    if (blob.find('@') == std::string::npos) return blob;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(blob.data(), CC_LONG(blob.size()), digest);
+    char hex[33];
+    for (int i = 0; i < 16; ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    return hex;
+}
+
 static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog) {
     NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
     SEL s = sel_registerName("modelAttributes");
@@ -1104,7 +1115,7 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
     if (prog.esp_plan && prog.esp_plan->ready) {
         std::vector<std::string> inNames, outNames;
         for (const auto &b : prog.esp_plan->inputs) inNames.push_back(b.name);
-        for (const auto &b : prog.esp_plan->outputs) outNames.push_back(b.name);
+        for (const auto &b : prog.esp_plan->outputs) outNames.push_back(client_symbol(b.name) + "@output");
         NSMutableArray *inS = nil, *outS = nil;
         [procsArr addObject:make_proc_dict(0u, inNames, outNames, &inS, &outS)];
         if (inS) topInSyms = inS;
@@ -1127,7 +1138,11 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
         for (size_t ci = 0; ci < cfgs.size(); ++ci) {
             if (ci > 0) [procsArr addObject:make_proc_dict((uint32_t)ci, inNames, outNames)];
             const char *name = ci || cfgs.size() == 1u ? cfgs[ci].c_str() : "default";
-            nameToId[[NSString stringWithFormat:@"%d@%s", sg, name]] = @(ci);
+            NSMutableString *segments = [NSMutableString string];
+            for (size_t i = 0; i < prog.esp_plan->combined; ++i) [segments appendFormat:@"%s%zu,", i ? "" : "C", i];
+            if (prog.esp_plan->combined) name = ci ? name : "default";
+            else [segments appendFormat:@"%d", sg];
+            nameToId[[NSString stringWithFormat:@"%@@%s", segments, name]] = @(ci);
         }
         NSMutableArray *nsl = [NSMutableArray arrayWithCapacity:procsArr.count];
         for (NSUInteger pi = 0; pi < procsArr.count; ++pi) [nsl addObject:@{}];
@@ -1296,12 +1311,22 @@ static bool parse_espresso_segment_key(const std::string &key, x1e_ane::Espresso
     NSData *data = [NSData dataWithBytes:key.data() length:key.size()];
     NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![d isKindOfClass:NSDictionary.class]) return false;
+    if (NSArray *all = d[@"all_inputs"]) {
+        seg.combined = [all isKindOfClass:NSArray.class] ? all.count : 0;
+        return seg.combined > 0;
+    }
     NSDictionary *ins = d[@"inputs"], *outs = d[@"outputs"];
     if (![ins isKindOfClass:NSDictionary.class] || ![outs isKindOfClass:NSDictionary.class] ||
         !ins.count || !outs.count || ins[@""] || outs[@""]) return false;
     if (d[@"isegment"] && ![d[@"isegment"] isKindOfClass:NSNumber.class]) return false;
     seg.segment = [d[@"isegment"] intValue];
-    for (NSString *n in [[ins allKeys] sortedArrayUsingSelector:@selector(compare:)]) seg.inputs.push_back(n.UTF8String);
+    for (NSString *n in [[ins allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *blob = ins[n];
+        NSArray *shape = [blob isKindOfClass:NSDictionary.class] ? blob[@"shape"] : nil; // width, height, depth, channels, batch
+        const bool known = [shape isKindOfClass:NSArray.class] && shape.count > 3 && [shape[3] isKindOfClass:NSNumber.class];
+        seg.inputs.push_back(n.UTF8String);
+        seg.input_channels.push_back(known ? [shape[3] unsignedLongValue] : 0);
+    }
     for (NSString *n in [[outs allKeys] sortedArrayUsingSelector:@selector(compare:)]) seg.outputs.push_back(n.UTF8String);
     return true;
 }

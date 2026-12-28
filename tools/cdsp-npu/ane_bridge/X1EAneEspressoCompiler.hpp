@@ -1255,6 +1255,11 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         fail_reason = "invalid espresso plan";
         return false;
     }
+    for (const auto *list : {&ep->input_surfaces, &ep->output_surfaces}) {
+        if (std::all_of(list->begin(), list->end(), [](const EspressoSurface &s) { return s.plain(); })) continue;
+        fail_reason = "surface with integers or interleaved channels";
+        return false;
+    }
     if (!graph_io_fits(ep->inputs.size(), ep->outputs.size())) {
         fail_reason = "EXEC_GRAPH exceeds 16 arguments";
         return false;
