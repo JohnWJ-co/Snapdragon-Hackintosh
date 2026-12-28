@@ -7,8 +7,8 @@ namespace x1e_cdsp {
 
 // Admission and the reference count share one CAS. Once draining starts,
 // no caller can pass a stale Running check and reach hardware after kOff.
-// PM transitions are serialized by IOKit. IRQ and poller use the second
-// gate so that replies can still drain while normal admission is closed.
+// PM transitions are serialized by IOKit. The poller uses the second gate
+// so that replies can still drain while normal admission is closed.
 class Gate {
     static constexpr uint32_t closed = 1u << 31;
     uint32_t word = 0;
@@ -70,9 +70,9 @@ struct SleepState {
         __atomic_store_n(&phase, Draining, __ATOMIC_RELEASE);
         return true;
     }
-    bool drained() const {
-        return calls.idle() && !pendingDma();
-    }
+    // A call that timed out keeps its buffers mapped until reboot, so a late
+    // DMA stays contained. It must not keep the machine awake.
+    bool drained() const { return calls.idle(); }
     bool transportIdle(bool started) const {
         return transport.blocked() && transport.idle() &&
                (!started || __atomic_load_n(&pollerParked, __ATOMIC_ACQUIRE));

@@ -341,11 +341,12 @@ static void drainIpcc()
     if (gotGlink) kickPoller();
 }
 
+// SPI 261 is level triggered: returning without clearing the source re-enters
+// at once, so the handler never bails out on a closed gate. Sleep masks the SPI
+// before it closes the transport and unmasks it only after reopening it.
 static void cdspIpccIrqHandler(void *)
 {
-    if (!gSleep.transport.enter()) return;
     drainIpcc();
-    gSleep.transport.leave();
 }
 
 static int setCdspIrqEnabled(bool enable)
@@ -406,6 +407,18 @@ static void prepareSleep()
         IOSleep(2);
     }
 
+    // No PAS or IRQ setup means just a software gate, including on kOn.
+    const int stage = x1e_cdsp_pas::gPas.stage;
+    x1e_cdsp::WakePlan plan;
+    plan.capture(stage != x1e_cdsp_pas::StIdle, stage == x1e_cdsp_pas::StGlinkUp,
+                  __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE),
+                  __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0);
+    if (plan.maskSpi &&
+        armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false) != kIOReturnSuccess)
+        return vetoSleep("ipcc-mask");
+    // Every veto below unwinds through kOn, which unmasks from this snapshot.
+    gWake = plan;
+
     gSleep.transport.close();
     const bool started = __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE);
     if (started) kickPoller();
@@ -414,32 +427,22 @@ static void prepareSleep()
         IOSleep(1);
     }
 
-    // No PAS or IRQ setup means just a software gate, including on kOn.
-    const int stage = x1e_cdsp_pas::gPas.stage;
-    x1e_cdsp::WakePlan plan;
-    plan.capture(stage != x1e_cdsp_pas::StIdle, stage == x1e_cdsp_pas::StGlinkUp,
-                  __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE),
-                  __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0);
     if (plan.probe) {
-        // No more host writers. Even the passive receive descriptors must
-        // have reached the peer before we mask its doorbell.
+        // No more host writers. The passive receive descriptors should reach
+        // the peer now. A peer that stopped reading is dead: sleep anyway, as
+        // staying awake with the lid closed is worse, and let linkSurvived()
+        // find the unread FIFO and take the device offline on wake.
         const auto &link = x1e_cdsp_pas::gPas.link->glink;
-        plan.txHead = *link.tx.head;
-        while (*link.tx.tail != plan.txHead) {
-            if (mach_absolute_time() >= deadline) return vetoSleep("glink-tx-busy");
+        gWake.txHead = *link.tx.head;
+        while (*link.tx.tail != gWake.txHead) {
+            if (mach_absolute_time() >= deadline) {
+                IOLog("[x1e-cdsp] peer stopped reading GLINK before sleep\n");
+                break;
+            }
             IOSleep(1);
         }
     }
-    if (plan.maskSpi) {
-        if (armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false) != kIOReturnSuccess) {
-            return vetoSleep("ipcc-mask");
-        }
-        if (plan.restoreIrq && setCdspIrqEnabled(false) != 0) {
-            (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, true);
-            return vetoSleep("ipcc-disable");
-        }
-    }
-    gWake = plan;
+    if (plan.restoreIrq) (void)setCdspIrqEnabled(false);
     if (!gSleep.park(started)) vetoSleep("park-raced");
 }
 
@@ -469,14 +472,8 @@ static void resumeDevice()
     const uint32_t phase = gSleep.state();
     if (phase == SleepState::Running || phase == SleepState::Offline) return;
     // A veto returns via normal kOn without freezing or losing link ownership.
-    bool alive = phase == SleepState::Draining || !gWake.probe || linkSurvived();
-    if (alive && gWake.maskSpi) {
-        if (gWake.restoreIrq) alive = setCdspIrqEnabled(true) == 0;
-        if (alive && armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, true) != kIOReturnSuccess) {
-            if (gWake.restoreIrq) (void)setCdspIrqEnabled(false);
-            alive = false;
-        }
-    }
+    const bool alive = phase == SleepState::Draining || !gWake.probe || linkSurvived();
+    const x1e_cdsp::WakePlan plan = gWake;
     gWake = {};
     if (!alive) {
         __atomic_store_n(&gMux.stopPoller, true, __ATOMIC_RELEASE);
@@ -484,6 +481,14 @@ static void resumeDevice()
         IOLog("[x1e-cdsp] resume failed, offline until reboot\n");
     }
     gSleep.resume(alive);
+    // Interrupts come last. Without them the poller still serves the link.
+    if (alive && plan.maskSpi) {
+        if (plan.restoreIrq) (void)setCdspIrqEnabled(true);
+        if (armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, true) != kIOReturnSuccess) {
+            if (plan.restoreIrq) (void)setCdspIrqEnabled(false);
+            IOLog("[x1e-cdsp] IPCC interrupt not restored, polling\n");
+        }
+    }
     thread_wakeup(reinterpret_cast<event_t>(&gSleep.transport));
     if (!alive) {
         for (auto &slot : gMux.slots)
@@ -2507,7 +2512,7 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
         const X1ECdspInvokeArg &a = in->args[i];
         if (a.bufId != 0u) {
             ClientBuf *cb = findBufLocked(a.bufId);
-            if (!cb || a.ptr > cb->reqBytes || a.length > cb->reqBytes - a.ptr) {
+            if (!cb || a.ptr > cb->alignedBytes || a.length > cb->alignedBytes - a.ptr) {
                 IOLockUnlock(fLock);
                 releaseZcMds();
                 if (bounce) IOFree(bounce, inlineNeed);

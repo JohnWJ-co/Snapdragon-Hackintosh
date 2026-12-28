@@ -74,14 +74,15 @@ static void timeoutAndLateReply() {
     pm.dmaTimedOut();
     pm.dmaTimedOut();
     pm.calls.leave();
-    assert(pm.begin() && !pm.drained());
-    pm.dmaReplied();
-    assert(!pm.drained());
-    pm.dmaReplied();
-    assert(pm.drained());
+    // A dead call keeps its mappings but must not block every later sleep.
+    assert(pm.begin() && pm.drained() && pm.pendingDma() == 2);
     pm.transport.close();
     assert(pm.park(false));
     pm.resume(true);
+    assert(pm.pendingDma() == 2);
+    pm.dmaReplied();
+    pm.dmaReplied();
+    assert(pm.pendingDma() == 0);
 }
 
 static void closeWhileParked(bool survives) {
