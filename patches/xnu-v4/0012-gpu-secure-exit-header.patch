@@ -1,0 +1,67 @@
+--- a/X1EAdrenoSecureExit.hpp
++++ b/X1EAdrenoSecureExit.hpp
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// Host-testable EL2 monitor dual-gate and non-ZAP secure mode exit for Adreno X1-85.
++// When Gunyah is present (daily macOS, x1e-monitor absent/0), isEl2MonitorPresent()
++// short-circuits without issuing HVC and RBBM_SECVID_TRUST_CNTL (0x0F400) is NEVER touched.
++// Only when our own EL2 monitor answers HVC 0xC6007831 with "X1EMON" + SCTLR 0x1005 + ver>=3
++// does exitSecureModeNoZap() write RBBM_SECVID_TRUST_CNTL = 0 and verify readback == 0.
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_adreno_sec {
++
++static constexpr uint32_t kRegRbbmStatus3        = 0x00213u; // PA 0x03D0084C
++static constexpr uint32_t kRegRbbmSecvidTrustCntl = 0x0F400u; // PA 0x03D3D000
++
++// Must match build/el2-efi/v1/b/DarwinBootPkg/Driver/Monitor.S (L519-527) and arm_init.c (L1189-1196).
++static constexpr uint64_t kMonitorHvcInfo   = 0xC6007831ULL;
++static constexpr uint64_t kMonitorMagic     = 0x5831454D4F4EULL; // "X1EMON"
++static constexpr uint64_t kMonitorSctlrBits = 0x1005ULL;         // MMU + I-cache + D-cache on
++static constexpr uint64_t kMonitorMinVer    = 3ULL;
++
++template <typename ParseBootArgFn, typename HvcQueryFn>
++static inline bool isEl2MonitorPresent(ParseBootArgFn &&parseBootArg, HvcQueryFn &&hvcQuery)
++{
++    // Gate 1: boot-arg short-circuit. Daily Gunyah macOS has no x1e-monitor=1 -> ZERO HVC calls.
++    uint32_t monArg = 0u;
++    if (!parseBootArg("x1e-monitor", &monArg) || monArg == 0u)
++        return false;
++
++    // Gate 2: live runtime HVC verification against our own EL2 monitor ABI.
++    uint64_t r0 = 0ULL;
++    uint64_t r1 = 0ULL;
++    hvcQuery(kMonitorHvcInfo, &r0, &r1);
++    const uint64_t sctlr = r1 >> 32;
++    const uint64_t ver   = r1 & 0xFFFFFFFFULL;
++    return (r0 == kMonitorMagic) && (sctlr == kMonitorSctlrBits) && (ver >= kMonitorMinVer);
++}
++
++template <typename IsMonitorFn, typename GpuRdFn, typename GpuWrFn, typename LogFn>
++static inline bool exitSecureModeNoZap(
++    IsMonitorFn &&isMonitor,
++    GpuRdFn &&gpuRd,
++    GpuWrFn &&gpuWr,
++    LogFn &&log,
++    const char *tag)
++{
++    const char *where = tag ? tag : "BRINGUP";
++    if (!isMonitor()) {
++        log("no-ZAP[%s]: REFUSED writing RBBM_SECVID_TRUST_CNTL (EL2 monitor not verified)", where);
++        return false;
++    }
++    const uint32_t before    = gpuRd(kRegRbbmSecvidTrustCntl);
++    const uint32_t st3Before = gpuRd(kRegRbbmStatus3);
++    gpuWr(kRegRbbmSecvidTrustCntl, 0u);
++    const uint32_t after     = gpuRd(kRegRbbmSecvidTrustCntl);
++    const uint32_t st3After  = gpuRd(kRegRbbmStatus3);
++    const bool ok = (after == 0u);
++    log("no-ZAP[%s]: RBBM_SECVID_TRUST_CNTL(0x0F400) %#x -> %#x, RBBM_STATUS3 %#x -> %#x (%s)",
++        where, before, after, st3Before, st3After, ok ? "OK" : "VERIFY_FAILED");
++    return ok;
++}
++
++} // namespace x1e_adreno_sec

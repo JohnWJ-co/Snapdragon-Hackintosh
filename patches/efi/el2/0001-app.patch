@@ -1,0 +1,146 @@
+diff --git a/DarwinBootPkg/DarwinBoot.dsc b/DarwinBootPkg/DarwinBoot.dsc
+index f437c4f..ff0f5d5 100644
+--- a/DarwinBootPkg/DarwinBoot.dsc
++++ b/DarwinBootPkg/DarwinBoot.dsc
+@@ -18,6 +18,7 @@
+   PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
+   PrintLib|MdePkg/Library/BasePrintLib/BasePrintLib.inf
+   UefiDriverEntryPoint|MdePkg/Library/UefiDriverEntryPoint/UefiDriverEntryPoint.inf
++  UefiApplicationEntryPoint|MdePkg/Library/UefiApplicationEntryPoint/UefiApplicationEntryPoint.inf
+   UefiBootServicesTableLib|MdePkg/Library/UefiBootServicesTableLib/UefiBootServicesTableLib.inf
+   UefiLib|MdePkg/Library/UefiLib/UefiLib.inf
+   UefiRuntimeServicesTableLib|MdePkg/Library/UefiRuntimeServicesTableLib/UefiRuntimeServicesTableLib.inf
+@@ -31,4 +32,5 @@
+ 
+ [Components]
+   DarwinBootPkg/Driver/DarwinBoot.inf
++  DarwinBootPkg/Driver/DarwinBootEl2.inf
+   Test/Validation.inf
+diff --git a/DarwinBootPkg/Driver/DarwinBootEl2.c b/DarwinBootPkg/Driver/DarwinBootEl2.c
+new file mode 100644
+index 0000000..ba52f9e
+--- /dev/null
++++ b/DarwinBootPkg/Driver/DarwinBootEl2.c
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// DarwinBoot as an application. Load options: <kernel path> <RAM disk path, or -> [boot arguments...]
++// The paths are absolute, on the volume this program was loaded from.
++#include "DarwinBoot.c"
++
++STATIC
++CHAR16 *
++NextWord (CHAR16 **Cursor)
++{
++  CHAR16  *Start;
++  CHAR16  *End;
++
++  for (Start = *Cursor; *Start == L' '; Start++) {}
++  for (End = Start; (*End != 0) && (*End != L' '); End++) {}
++  if (*End != 0) { *End++ = 0; }
++  *Cursor = End;
++  return Start;
++}
++
++STATIC
++EFI_STATUS
++Refuse (CONST CHAR16 *What, EFI_STATUS Status)
++{
++  Print (L"DARWINBOOT-EL2: %s: %r\nNothing was started. Back in 10 s.\n", What, Status);
++  gBS->Stall (10 * 1000 * 1000);
++  return Status;
++}
++
++EFI_STATUS
++EFIAPI
++DarwinBootAppEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
++{
++  EFI_LOADED_IMAGE_PROTOCOL        *Loaded;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
++  EFI_FILE_PROTOCOL                *Root;
++  UNIXNU_LOADER_BOOT_REQUEST       Request;
++  EFI_STATUS                       Status;
++  CHAR16                           *Options;
++  CHAR16                           *Kernel;
++  CHAR16                           *Ramdisk;
++
++  (VOID)SystemTable;
++  mImage = ImageHandle;
++  Print (L"DARWINBOOT-EL2: running in EL%u\n", (UINT32)(DarwinCurrentEl () >> 2));
++  Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded);
++  if (EFI_ERROR (Status)) { return Refuse (L"loaded image", Status); }
++  if ((Loaded->LoadOptions == NULL) || (Loaded->LoadOptionsSize < 4)) { return Refuse (L"no load options", EFI_INVALID_PARAMETER); }
++  Options = AllocateZeroPool (Loaded->LoadOptionsSize + sizeof (CHAR16));
++  if (Options == NULL) { return Refuse (L"memory", EFI_OUT_OF_RESOURCES); }
++  CopyMem (Options, Loaded->LoadOptions, Loaded->LoadOptionsSize);
++  Kernel = NextWord (&Options);
++  Ramdisk = NextWord (&Options);
++  while (*Options == L' ') { Options++; }
++  if ((*Kernel == 0) || (*Ramdisk == 0)) { return Refuse (L"kernel and RAM disk paths are needed", EFI_INVALID_PARAMETER); }
++  ZeroMem (&Request, sizeof (Request));
++  Request.Volume = Loaded->DeviceHandle;
++  Request.KernelPath = Kernel;
++  Request.BootArgs = Options;
++  if (StrCmp (Ramdisk, L"-") != 0) {
++    Status = gBS->HandleProtocol (Loaded->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
++    if (EFI_ERROR (Status)) { return Refuse (L"volume", Status); }
++    Status = Fs->OpenVolume (Fs, &Root);
++    if (EFI_ERROR (Status)) { return Refuse (L"volume", Status); }
++    Status = ReadFile (Root, Ramdisk, SIZE_512MB, &Request.Ramdisk, &Request.RamdiskSize);
++    Root->Close (Root);
++    if (EFI_ERROR (Status)) { return Refuse (L"RAM disk", Status); }
++  }
++  // Boot() returns only if it gave up before leaving UEFI.
++  return Refuse (Kernel, Boot (NULL, &Request));
++}
+diff --git a/DarwinBootPkg/Driver/DarwinBootEl2.inf b/DarwinBootPkg/Driver/DarwinBootEl2.inf
+new file mode 100644
+index 0000000..5e4e519
+--- /dev/null
++++ b/DarwinBootPkg/Driver/DarwinBootEl2.inf
+@@ -0,0 +1,46 @@
++## SPDX-License-Identifier: BSD-2-Clause-Patent
++# DarwinBoot as a stand-alone application, for the EL2 experiments. It installs no protocol, so it can be
++# started from a menu that has already loaded the DarwinBoot driver.
++[Defines]
++  INF_VERSION = 0x00010019
++  BASE_NAME = DarwinBootEl2
++  FILE_GUID = 5C0B8A0E-3B0B-4C55-9C2B-7A5E2D1F6E21
++  MODULE_TYPE = UEFI_APPLICATION
++  VERSION_STRING = 0.1
++  ENTRY_POINT = DarwinBootAppEntry
++
++[Sources]
++  DarwinBootEl2.c
++  PackedRamdisk.h
++  MemoryWindow.h
++  LoaderInputs.h
++  BootArgs.h
++  BootVideo.h
++  DiagFont.h
++  Entry.S
++
++[Packages]
++  MdePkg/MdePkg.dec
++  UniXNUPkg/UniXNUPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  MemoryAllocationLib
++  PrintLib
++  UefiApplicationEntryPoint
++  UefiBootServicesTableLib
++  UefiLib
++
++[Protocols]
++  gUniXNULoaderProtocolGuid ## UNDEFINED
++  gEfiSimpleFileSystemProtocolGuid ## CONSUMES
++  gEfiLoadedImageProtocolGuid ## CONSUMES
++  gEfiGraphicsOutputProtocolGuid ## CONSUMES
++  gEfiBlockIoProtocolGuid ## SOMETIMES_CONSUMES
++  gEfiDecompressProtocolGuid ## SOMETIMES_CONSUMES
++
++[Guids]
++  gEfiFileInfoGuid
++  gEfiHobListGuid ## SOMETIMES_CONSUMES ## SystemTable

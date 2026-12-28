@@ -1,0 +1,36 @@
+--- a/X1EExternalDisplay.h
++++ b/X1EExternalDisplay.h
+@@ -175,6 +175,7 @@
+         IOLockUnlock(link->lock);
+         return kIOReturnOffline;
+     }
++#if !defined(X1E_V4_MINIMAL_GOP)
+     if (!gX1EWdogLock || !IOLockTryLock(gX1EWdogLock)) {
+         IOLockUnlock(link->lock);
+         return kIOReturnBusy;
+@@ -185,6 +186,7 @@
+         IOLockUnlock(link->lock);
+         return kIOReturnNotReady;
+     }
++#endif
+     const auto &hardware = link->hardware();
+     const uint32_t previous = fRefreshHz;
+     const uint32_t counter = (fDpuIntfOff + x1e_typec_dp::kIntfFrameCount) / 4u;
+@@ -251,6 +253,7 @@
+     }
+     scheduleNextVBL();
+     int disarmError = 0;
++#if !defined(X1E_V4_MINIMAL_GOP)
+     if (ownTimer) {
+         for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+             if (attempt) IOSleep(1);
+@@ -265,6 +268,9 @@
+     }
+     fPanel->setProperty("X1EDp0Status", link->status);
+     IOLockUnlock(gX1EWdogLock);
++#else
++    fPanel->setProperty("X1EDp0Status", link->status);
++#endif
+     IOLockUnlock(link->lock);
+     return changed && !disarmError ? kIOReturnSuccess : kIOReturnIOError;
+ }

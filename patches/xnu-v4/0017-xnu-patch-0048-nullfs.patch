@@ -1,0 +1,21 @@
+--- a/0048-x1e-enable-nullfs.patch
++++ b/0048-x1e-enable-nullfs.patch
+@@ -0,0 +1,18 @@
++Subject: [PATCH] x1e: enable nullfs in BCM2837 FILESYS_BASE for App Translocation
++
++Apple macOS uses nullfs (FT_NULLFS = 22) for SecTranslocate when launching
++quarantined or App Store wrapped iOS/iPadOS applications. Without nullfs,
++CoreServicesUIAgent fails with NSPOSIXErrorDomain Code=19 (ENODEV) and
++Finder/App Store reports error -36.
++
++--- a/config/MASTER.arm64.bcm2837
+++++ b/config/MASTER.arm64.bcm2837
++@@ -33,7 +33,7 @@
++ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
++ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
++ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
++-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases ]
+++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs nullfs config_ext_resolver config_firmlinks config_searchfs config_volfs config_file_leases ]
++ #  FILESYS_RELEASE= [ FILESYS_BASE ]
++ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts mockfs ]
++ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts mockfs ]

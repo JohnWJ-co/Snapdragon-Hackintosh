@@ -1,0 +1,36 @@
+--- a/DarwinBootPkg/Driver/Monitor.S
++++ b/DarwinBootPkg/Driver/Monitor.S
+@@ -1334,13 +1334,15 @@
+   ldp x9, x10, [x13]
+   mov x26, #0                   // masked flag
+   str x10, [x11, #(H_META + 8 - H_SIZE)]
+-  tbz x24, #0, 6f
+   and x13, x9, #3
+   cmp x13, #1
+   b.ne 6f
++  tbnz x24, #4, 51f             // VTIMER_MASK: mask guest PPI 27 while masked by VMM
++  tbz x24, #0, 6f
+   mrs x13, cntpct_el0
+   cmp x13, x10
+   b.lo 6f
++51:
+   orr x9, x9, #2                // temporary IMASK = 1
+   mov x26, #1
+ 6:
+@@ -1358,6 +1360,16 @@
+   tbz x24, #1, 7f
+   orr x9, x9, #(1 << 18)        // TID3: trap ID register reads for VMM filtering
+ 7:
++  tbnz x24, #0, 73f             // VGIC active -> ICH_LR delivers virtual IRQs
++  tbz x24, #2, 71f
++  orr x9, x9, #(1 << 7)         // VI: virtual IRQ pending (non-VGIC userspace GIC mode)
++71:
++  tbz x24, #3, 73f
++  orr x9, x9, #(1 << 6)         // VF: virtual FIQ pending
++73:
++  tbz x24, #5, 74f
++  orr x9, x9, #(1 << 8)         // VSE: virtual SError pending
++74:
+   msr hcr_el2, x9
+   mov x9, #0x33FF
+   movk x9, #0x4010, lsl #16     // TAM, TTA

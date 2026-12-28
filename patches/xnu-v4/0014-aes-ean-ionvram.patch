@@ -1,0 +1,19 @@
+--- a/X1EEAN.cpp
++++ b/X1EEAN.cpp
+@@ -232,6 +232,16 @@
+         OSSafeReleaseNULL(sealed);
+         self->fSealed = nullptr;
+     }
++#ifdef X1E_PUBLISH_IONVRAM
++    {
++        OSDictionary *nvMatch = IOService::serviceMatching("IODTNVRAM");
++        IOService *nv = nvMatch ? IOService::waitForMatchingService(nvMatch) : nullptr;
++        OSSafeReleaseNULL(nvMatch);
++        OSSafeReleaseNULL(nv);
++        IOService::publishResource("IONVRAM");
++        IOLog("[x1e-ean] published IONVRAM resource (IODTNVRAM ready)\n");
++    }
++#endif
+     self->release();
+     thread_terminate(current_thread());
+ }

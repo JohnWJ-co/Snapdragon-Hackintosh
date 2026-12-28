@@ -1,0 +1,325 @@
+--- a/test_usb_smmu.cpp
++++ b/test_usb_smmu.cpp
+@@ -0,0 +1,322 @@
++/* Host unit tests for X1EUsbSmmu.hpp covering:
++ *  1. All succeed on real p1soak-target-2.log APPS SMMU snapshot (must skip CB[81..94], pick CB[80]).
++ *  2. Single-SID failure (no free SMR slot for one controller).
++ *  3. All-fail (no clean free Context Bank available).
++ *  4. Read-back mismatch on SMR/S2CR (must halt controller BEFORE restoring old SMR/S2CR).
++ *  5. Read-back mismatch on CB SCTLR (must roll back bank, leave all SMR/S2CR untouched).
++ *  6. Partial failure full rollback helper (halt before restoring modified slots + bank).
++ */
++#include "X1EUsbSmmu.hpp"
++
++#include <cassert>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++struct FakeSmmu {
++    static constexpr uint32_t kSize = 0x100000u; // 1 MiB
++    std::unordered_map<uint32_t, uint32_t> regs;
++    std::vector<std::string> events;
++    uint32_t mismatchAddr = 0xFFFFFFFFu;
++    uint32_t mismatchValue = 0;
++    bool mismatchOnce = false;
++    bool mismatchArmed = false;
++    uint32_t tlbiCount = 0;
++    std::vector<uint32_t> haltedSids;
++    std::vector<uint32_t> restoreOrder; // pairs of event types
++
++    void loadTargetSnapshot() {
++        regs.clear();
++        events.clear();
++        haltedSids.clear();
++        tlbiCount = 0;
++        mismatchAddr = 0xFFFFFFFFu;
++        mismatchArmed = false;
++        mismatchOnce = false;
++        // Exact values from p1soak-target-2.log & p4-target-1.log (bare-metal QSMMU-500)
++        regs[0x00u] = 0x002d0406u; // sCR0
++        regs[0x20u] = 0x7c017e9au; // IDR0: S1TS=1, NUMSMRG=154 (0x9a, > 128)
++        regs[0x24u] = 0x6000005fu; // IDR1: pages=128 (4096), numcb=95
++        regs[0x28u] = 0x00005222u; // IDR2: PTFSv8_4k=1
++        // SMR[0..9], SMR[127]
++        const uint32_t smrs[] = {
++            0x800001a0u, 0x80000520u, 0x80000160u,
++            0x80001420u, 0x80001460u, 0x800014a0u,
++            0x80001400u, 0x800014e0u, 0x80021c00u, 0x80000480u
++        };
++        const uint32_t s2crs[] = { 0, 1, 2, 3, 3, 3, 3, 3, 4, 5 };
++        for (uint32_t i = 0; i < 10; i++) {
++            regs[0x800u + 4u * i] = smrs[i];
++            regs[0xC00u + 4u * i] = s2crs[i];
++        }
++        for (uint32_t i = 10; i < 127; i++) {
++            regs[0x800u + 4u * i] = 0;
++            regs[0xC00u + 4u * i] = 0x00020000u;
++        }
++        regs[0x800u + 4u * 127] = 0x80001882u;
++        regs[0xC00u + 4u * 127] = 0x03000051u;
++        // CBAR[0..5] = 0x35e03, CBAR[6..80] = 0x20000, CBAR[81..94] = non-default S2 values
++        for (uint32_t b = 0; b <= 5; b++)
++            regs[0x1000u + 4u * b] = 0x00035e03u;
++        for (uint32_t b = 6; b <= 80; b++)
++            regs[0x1000u + 4u * b] = 0x00020000u;
++        const uint32_t reservedCbar[] = {
++            0x3b, 0x39, 0x1f, 0x2a, 0x1e, 0x1b, 0x16,
++            0x0d, 0x0c, 0x0b, 0x0a, 0x09, 0x06, 0x03
++        };
++        for (uint32_t i = 0; i < 14; i++)
++            regs[0x1000u + 4u * (81u + i)] = reservedCbar[i];
++    }
++
++    uint32_t rd(uint32_t off) {
++        // Guard: must never read extended >127 SMR/S2CR offsets (0xA00..0xBFF, 0xE00..0xFFF)
++        assert(!(off >= 0xA00u && off < 0xC00u));
++        assert(!(off >= 0xE00u && off < 0x1000u));
++        if (off == 0x74u) return 0u; // TLBGSTATUS idle
++        auto it = regs.find(off);
++        return it == regs.end() ? 0u : it->second;
++    }
++
++    void wr(uint32_t off, uint32_t val) {
++        assert(!(off >= 0xA00u && off < 0xC00u));
++        assert(!(off >= 0xE00u && off < 0x1000u));
++        if (off == 0x68u) { tlbiCount++; return; }
++        if (off == 0x70u) { return; }
++        if (mismatchArmed && off == mismatchAddr) {
++            regs[off] = mismatchValue; // corrupt write to trigger readback failure
++            if (mismatchOnce) mismatchArmed = false;
++            events.push_back("WR_CORRUPT");
++            return;
++        }
++        regs[off] = val;
++        if (off >= 0x800u && off < 0xA00u)
++            events.push_back("WR_SMR");
++        else if (off >= 0xC00u && off < 0xE00u)
++            events.push_back("WR_S2CR");
++    }
++
++    void halt(uint32_t sidIdx) {
++        haltedSids.push_back(sidIdx);
++        events.push_back("HALT");
++    }
++};
++
++static void quietLog(const char *fmt, ...) {
++    (void)fmt;
++}
++
++static void testAllSucceedOnTargetSnapshot() {
++    FakeSmmu smmu;
++    smmu.loadTargetSnapshot();
++    const uint16_t sids[3] = { 0x14A0u, 0x1420u, 0x1460u };
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, 3, FakeSmmu::kSize, 0x88000000ULL,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(res.cbOk);
++    assert(res.bank == 80u); // MUST skip CB[81..94] and pick CB[80]!
++    assert(res.routedCount == 3u);
++    assert(res.failedCount == 0u);
++    for (int i = 0; i < 3; i++) {
++        assert(res.sidOk[i]);
++        assert(res.status[i] == x1e_usb_smmu::SidStatus::Ok);
++    }
++    // Untouched sibling USB/reserved slots & CB[3] & CB[81..94]
++    assert(smmu.rd(0x800u + 4u * 6) == 0x80001400u);
++    assert(smmu.rd(0xC00u + 4u * 6) == 0x00000003u);
++    assert(smmu.rd(0x800u + 4u * 7) == 0x800014e0u);
++    assert(smmu.rd(0xC00u + 4u * 7) == 0x00000003u);
++    assert(smmu.rd(0x1000u + 4u * 3) == 0x00035e03u);
++    assert(smmu.rd(0x1000u + 4u * 94) == 0x00000003u);
++    assert(smmu.rd(0x1000u + 4u * 81) == 0x0000003bu);
++    // Routed slots point to CB[80]
++    assert(smmu.rd(0xC00u + 4u * 3) == 80u);
++    assert(smmu.rd(0xC00u + 4u * 4) == 80u);
++    assert(smmu.rd(0xC00u + 4u * 5) == 80u);
++    assert(smmu.tlbiCount >= 1u);
++    std::printf("ok   testAllSucceedOnTargetSnapshot (picked CB[%u])\n", res.bank);
++}
++
++static void testSingleSidFailure() {
++    FakeSmmu smmu;
++    smmu.loadTargetSnapshot();
++    // Fill all free SMR slots (10..126) and remove SID 0x1420 so it has no slot.
++    smmu.regs[0x800u + 4u * 3] = 0x80001111u; // occupied by another device
++    for (uint32_t i = 10; i < 127; i++)
++        smmu.regs[0x800u + 4u * i] = 0x80002000u + i;
++    const uint16_t sids[3] = { 0x14A0u, 0x1420u, 0x1460u };
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, 3, FakeSmmu::kSize, 0x88000000ULL,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(res.cbOk);
++    assert(res.routedCount == 2u);
++    assert(res.failedCount == 1u);
++    assert(res.sidOk[0] && res.status[0] == x1e_usb_smmu::SidStatus::Ok);
++    assert(!res.sidOk[1] && res.status[1] == x1e_usb_smmu::SidStatus::NoSlot);
++    assert(res.sidOk[2] && res.status[2] == x1e_usb_smmu::SidStatus::Ok);
++    // Slot 3 must stay untouched
++    assert(smmu.rd(0x800u + 4u * 3) == 0x80001111u);
++    assert(smmu.rd(0xC00u + 4u * 3) == 3u);
++    std::printf("ok   testSingleSidFailure (routed=%u failed=%u)\n", res.routedCount, res.failedCount);
++}
++
++static void testAllFailNoCleanBank() {
++    FakeSmmu smmu;
++    smmu.loadTargetSnapshot();
++    // Mark all banks 6..80 as non-default S2 banks as well.
++    for (uint32_t b = 6; b <= 80; b++)
++        smmu.regs[0x1000u + 4u * b] = 0x00000055u;
++    const uint16_t sids[3] = { 0x14A0u, 0x1420u, 0x1460u };
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, 3, FakeSmmu::kSize, 0x88000000ULL,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(!res.cbOk);
++    assert(res.bank == ~0u);
++    assert(res.routedCount == 0u);
++    assert(res.failedCount == 3u);
++    for (int i = 0; i < 3; i++)
++        assert(!res.sidOk[i]);
++    // Ensure SMR[3..5] untouched
++    assert(smmu.rd(0xC00u + 4u * 3) == 3u);
++    assert(smmu.rd(0xC00u + 4u * 4) == 3u);
++    assert(smmu.rd(0xC00u + 4u * 5) == 3u);
++    std::printf("ok   testAllFailNoCleanBank\n");
++}
++
++static void testReadbackMismatchRollsBackAfterHalt() {
++    FakeSmmu smmu;
++    smmu.loadTargetSnapshot();
++    // Corrupt S2CR write for SID 0x1420 (slot 3) ONLY ONCE so rollback restore succeeds.
++    smmu.mismatchAddr = 0xC00u + 4u * 3;
++    smmu.mismatchValue = 0xDEADBEEFu;
++    smmu.mismatchOnce = true;
++    smmu.mismatchArmed = true;
++    const uint16_t sids[3] = { 0x14A0u, 0x1420u, 0x1460u };
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, 3, FakeSmmu::kSize, 0x88000000ULL,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(res.cbOk);
++    assert(res.sidOk[0]);
++    assert(!res.sidOk[1] && res.status[1] == x1e_usb_smmu::SidStatus::ReadbackMismatch);
++    assert(res.sidOk[2]);
++    // Controller 1 MUST have been halted before slot 3 was restored to old SMR/S2CR.
++    assert(smmu.haltedSids.size() == 1u && smmu.haltedSids[0] == 1u);
++    assert(smmu.rd(0x800u + 4u * 3) == 0x80001420u);
++    assert(smmu.rd(0xC00u + 4u * 3) == 0x00000003u);
++    // Verify HALT appeared strictly after WR_CORRUPT and before restore WR_SMR.
++    int corruptIdx = -1, haltIdx = -1, restoreIdx = -1;
++    for (int i = 0; i < (int)smmu.events.size(); i++) {
++        if (smmu.events[i] == "WR_CORRUPT") corruptIdx = i;
++        else if (corruptIdx >= 0 && haltIdx < 0 && smmu.events[i] == "HALT") haltIdx = i;
++        else if (haltIdx >= 0 && restoreIdx < 0 && smmu.events[i] == "WR_SMR") restoreIdx = i;
++    }
++    assert(corruptIdx >= 0 && haltIdx > corruptIdx && restoreIdx > haltIdx);
++    std::printf("ok   testReadbackMismatchRollsBackAfterHalt\n");
++}
++
++static void testCbReadbackMismatchRollsBackBank() {
++    FakeSmmu smmu;
++    smmu.loadTargetSnapshot();
++    // Corrupt SCTLR.M write for CB[80] (note: setup writes SCTLR=0 first, then SCTLR=0x1027).
++    // Fail persistently on CB[80].SCTLR so the enable write reads back 0.
++    uint32_t cb80Off = (128u + 80u) * 4096u;
++    smmu.mismatchAddr = cb80Off + 0x00u;
++    smmu.mismatchValue = 0u;
++    smmu.mismatchOnce = false;
++    smmu.mismatchArmed = true;
++    const uint16_t sids[3] = { 0x14A0u, 0x1420u, 0x1460u };
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, 3, FakeSmmu::kSize, 0x88000000ULL,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(!res.cbOk);
++    assert(res.routedCount == 0u);
++    assert(res.failedCount == 3u);
++    // Bank 80 restored to clean default CBAR
++    assert(smmu.rd(0x1000u + 4u * 80) == 0x00020000u);
++    assert(smmu.rd(0x1800u + 4u * 80) == 0u);
++    // No SMR touched
++    assert(smmu.rd(0xC00u + 4u * 3) == 3u);
++    assert(smmu.rd(0xC00u + 4u * 4) == 3u);
++    assert(smmu.rd(0xC00u + 4u * 5) == 3u);
++    std::printf("ok   testCbReadbackMismatchRollsBackBank\n");
++}
++
++static void testPartialRollbackAll() {
++    FakeSmmu smmu;
++    smmu.loadTargetSnapshot();
++    const uint16_t sids[3] = { 0x14A0u, 0x1420u, 0x1460u };
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, 3, FakeSmmu::kSize, 0x88000000ULL,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(res.cbOk && res.routedCount == 3u);
++    x1e_usb_smmu::rollbackPartialAll(
++        res, 3, 4096u,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(!res.cbOk && res.routedCount == 0u);
++    assert(smmu.haltedSids.size() == 3u);
++    assert(smmu.rd(0xC00u + 4u * 3) == 3u);
++    assert(smmu.rd(0xC00u + 4u * 4) == 3u);
++    assert(smmu.rd(0xC00u + 4u * 5) == 3u);
++    assert(smmu.rd(0x1000u + 4u * 80) == 0x00020000u);
++    std::printf("ok   testPartialRollbackAll\n");
++}
++
++static void testUnsupportedZeroGroupsFails() {
++    FakeSmmu smmu;
++    smmu.loadTargetSnapshot();
++    smmu.regs[0x20u] = 0x7c017e00u; // NUMSMRG = 0
++    const uint16_t sids[3] = { 0x14A0u, 0x1420u, 0x1460u };
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, 3, FakeSmmu::kSize, 0x88000000ULL,
++        [&](uint32_t off) { return smmu.rd(off); },
++        [&](uint32_t off, uint32_t v) { smmu.wr(off, v); },
++        [](int) {},
++        [&](uint32_t idx) { smmu.halt(idx); },
++        quietLog);
++    assert(!res.cbOk);
++    assert(res.routedCount == 0u && res.failedCount == 3u);
++    std::printf("ok   testUnsupportedZeroGroupsFails\n");
++}
++
++int main() {
++    testAllSucceedOnTargetSnapshot();
++    testSingleSidFailure();
++    testAllFailNoCleanBank();
++    testReadbackMismatchRollsBackAfterHalt();
++    testCbReadbackMismatchRollsBackBank();
++    testPartialRollbackAll();
++    testUnsupportedZeroGroupsFails();
++    std::printf("USB SMMU UNIT TEST: PASS (7/7)\n");
++    return 0;
++}

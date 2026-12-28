@@ -1,0 +1,323 @@
+--- a/X1EUsbSmmu.hpp
++++ b/X1EUsbSmmu.hpp
+@@ -0,0 +1,320 @@
++#pragma once
++/* Host-testable SMMU v2 coherency setup & rollback logic for X1E80100 USB DWC3 controllers.
++ * Clean-room implementation matching the APPS SMMU (0x15000000) hardware specification
++ * and the register snapshot captured in research/2026-12-26-el1-v4/p1soak-target-2.log.
++ */
++#include <stdint.h>
++
++namespace x1e_usb_smmu {
++
++static constexpr uint32_t kMaxSids = 8u;
++static constexpr uint32_t kDefaultFreeCbar = 0x00020000u; // TYPE=10b (S1 + S2 bypass), clean unused bank
++static constexpr uint32_t kOurCbar = 0x0001F300u;         // Stage-1 + S2 bypass, WB-IS configured by driver
++static constexpr uint32_t kOurCba2r = 1u;                 // VA64=1
++static constexpr uint32_t kOurSctlr = 0x00001027u;        // M=1, TRE=1, AFE=1, CFRE=1
++
++enum class SidStatus : uint8_t {
++    NotAttempted = 0,
++    Ok = 1,
++    NoSlot = 2,
++    ReadbackMismatch = 3,
++    CbFail = 4,
++    RolledBack = 5,
++};
++
++struct SavedSlot {
++    bool modified;
++    uint32_t slot;
++    uint32_t oldSmr;
++    uint32_t oldS2cr;
++    uint32_t newSmr;
++    uint32_t newS2cr;
++};
++
++struct SetupResult {
++    bool cbOk;
++    uint32_t bank;
++    uint32_t pages;
++    uint32_t oldCba2r;
++    uint32_t oldCbar;
++    uint32_t routedCount;
++    uint32_t failedCount;
++    SidStatus status[kMaxSids];
++    bool sidOk[kMaxSids];
++    SavedSlot saved[kMaxSids];
++};
++
++template <typename ReadFn, typename WriteFn, typename DelayFn>
++static inline void tlbInvalidateGlobal(ReadFn &&rd, WriteFn &&wr, DelayFn &&delayUs)
++{
++    wr(0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
++    wr(0x70u, 0xFFFFFFFFu); // TLBGSYNC
++    for (int i = 0; i < 1000 && (rd(0x74u) & 1u); i++)
++        delayUs(1);
++}
++
++template <typename ReadFn, typename WriteFn, typename DelayFn, typename HaltFn, typename LogFn>
++static inline void rollbackSlot(
++    uint32_t sidIndex,
++    SavedSlot &sv,
++    ReadFn &&rd,
++    WriteFn &&wr,
++    DelayFn &&delayUs,
++    HaltFn &&haltController,
++    LogFn &&log)
++{
++    if (!sv.modified)
++        return;
++    // Always halt the controller BEFORE restoring its SMR/S2CR.
++    haltController(sidIndex);
++    wr(0x800u + 4u * sv.slot, sv.oldSmr);
++    wr(0xC00u + 4u * sv.slot, sv.oldS2cr);
++    tlbInvalidateGlobal(rd, wr, delayUs);
++    log("SMMU rollback slot[%u]: restored SMR=%#x S2CR=%#x (was SMR=%#x S2CR=%#x)",
++        sv.slot, rd(0x800u + 4u * sv.slot), rd(0xC00u + 4u * sv.slot), sv.oldSmr, sv.oldS2cr);
++    sv.modified = false;
++}
++
++template <typename ReadFn, typename WriteFn, typename DelayFn>
++static inline void rollbackBank(
++    uint32_t bank,
++    uint32_t pages,
++    uint32_t pageSize,
++    uint32_t oldCba2r,
++    uint32_t oldCbar,
++    ReadFn &&rd,
++    WriteFn &&wr,
++    DelayFn &&delayUs)
++{
++    uint32_t cbOff = (pages + bank) * pageSize;
++    wr(cbOff + 0x00u, 0u); // SCTLR = 0
++    wr(cbOff + 0x618u, 0xFFFFFFFFu); // TLBIALL
++    wr(cbOff + 0x7F0u, 0xFFFFFFFFu); // TLBSYNC
++    for (int i = 0; i < 1000 && (rd(cbOff + 0x7F4u) & 1u); i++)
++        delayUs(1);
++    wr(0x1000u + 4u * bank, oldCbar);
++    wr(0x1800u + 4u * bank, oldCba2r);
++    tlbInvalidateGlobal(rd, wr, delayUs);
++}
++
++template <typename ReadFn, typename WriteFn, typename DelayFn, typename HaltFn, typename LogFn>
++static inline SetupResult setupCoherency(
++    const uint16_t *sids,
++    uint32_t numSids,
++    uint32_t smmuBytes,
++    uint64_t tablePa,
++    ReadFn &&rd,
++    WriteFn &&wr,
++    DelayFn &&delayUs,
++    HaltFn &&haltController,
++    LogFn &&log)
++{
++    SetupResult out{};
++    out.bank = ~0u;
++    if (numSids > kMaxSids)
++        numSids = kMaxSids;
++
++    uint32_t idr0 = rd(0x20u);
++    uint32_t idr1 = rd(0x24u);
++    uint32_t idr2 = rd(0x28u);
++    uint32_t rawGroups = idr0 & 0xffu;
++    uint32_t banks = idr1 & 0xffu;
++    uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
++    uint32_t pageSize = (idr1 & (1u << 31)) ? 65536u : 4096u;
++    out.pages = pages;
++
++    // Qualcomm MMU-500 (X1E80100 bare-metal without Gunyah) reports IDR0.NUMSMRG = 154 (> 128),
++    // whereas architected ARM SMMUv2 GR0 SMR[0..127] (0x800..0x9fc) and S2CR[0..127] (0xc00..0xdfc)
++    // hold the 128 standard groups (verified readable on target in p1soak-target-2.log, with all
++    // 3 USB SIDs in SMR[3..5]). Cap scan/alloc to 128 so we never access unverified >127 slots.
++    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || rawGroups == 0 ||
++        banks < 2 || banks > 128 || (uint64_t)(pages + banks) * pageSize > smmuBytes) {
++        log("SMMU: unsupported geometry (idr0=%#x idr1=%#x idr2=%#x)", idr0, idr1, idr2);
++        for (uint32_t s = 0; s < numSids; s++) {
++            out.status[s] = SidStatus::CbFail;
++            out.failedCount++;
++        }
++        return out;
++    }
++    uint32_t groups = rawGroups;
++    if (groups > 128u) {
++        log("SMMU: IDR0 reports %u SMR groups (>128, QSMMU bare-metal); capping scan/alloc to 128", rawGroups);
++        groups = 128u;
++    }
++
++    // Track already-used Context Banks from active SMR/S2CR entries.
++    uint64_t usedBanks[2] = { 0, 0 };
++    for (uint32_t i = 0; i < groups; i++) {
++        uint32_t smr = rd(0x800u + 4u * i);
++        uint32_t s2cr = rd(0xC00u + 4u * i);
++        if (!(smr & 0x80000000u))
++            continue;
++        if ((s2cr & 0x30000u) == 0u) {
++            uint32_t b = s2cr & 0xffu;
++            if (b < banks)
++                usedBanks[b / 64u] |= (1ULL << (b % 64u));
++        }
++    }
++
++    // Pick one unused, disabled Context Bank with clean default CBAR (0x00020000).
++    // Explicitly excludes non-default / Stage-2 banks (e.g. CB[81..94] on X1E80100).
++    uint32_t bank = ~0u;
++    for (int b = (int)banks - 1; b >= 1; b--) {
++        if ((usedBanks[b / 64] >> (b % 64)) & 1ULL)
++            continue;
++        uint32_t cbar = rd(0x1000u + 4u * (uint32_t)b);
++        if (cbar != kDefaultFreeCbar)
++            continue;
++        uint32_t cbOff = (pages + (uint32_t)b) * pageSize;
++        if (rd(cbOff + 0x00u) & 1u) // SCTLR.M already enabled
++            continue;
++        bank = (uint32_t)b;
++        break;
++    }
++    if (bank == ~0u) {
++        log("SMMU: no clean free Context Bank found (requiring CBAR=%#x)", kDefaultFreeCbar);
++        for (uint32_t s = 0; s < numSids; s++) {
++            out.status[s] = SidStatus::CbFail;
++            out.failedCount++;
++        }
++        return out;
++    }
++
++    out.bank = bank;
++    out.oldCba2r = rd(0x1800u + 4u * bank);
++    out.oldCbar = rd(0x1000u + 4u * bank);
++    uint32_t cbOff = (pages + bank) * pageSize;
++    uint32_t asid = bank & 0xffu;
++
++    // Configure Context Bank for AArch64 Stage-1 36-bit (64 GiB) WB-IS identity mapping.
++    wr(0x1800u + 4u * bank, kOurCba2r);
++    wr(0x1000u + 4u * bank, kOurCbar);
++    wr(cbOff + 0x00u, 0u);
++    wr(cbOff + 0x38u, 0x000000FFu); // MAIR0[0] = 0xFF (WB-RWA)
++    wr(cbOff + 0x3Cu, 0u);          // MAIR1 = 0
++    wr(cbOff + 0x10u, 0x00038001u); // TCR2: PASIZE=36-bit, AS=1, SEP=111
++    wr(cbOff + 0x30u, 0x0080351Cu); // TCR: T0SZ=28 (64 GiB), WB-RWA, IS, 4K, EPD1=1
++    wr(cbOff + 0x20u, (uint32_t)(tablePa & 0xffffffffu));
++    wr(cbOff + 0x24u, (uint32_t)(tablePa >> 32) | (asid << 16));
++    wr(cbOff + 0x28u, 0u);
++    wr(cbOff + 0x2Cu, asid << 16);
++    wr(cbOff + 0x34u, 0u);
++    wr(cbOff + 0x58u, 0xFFFFFFFFu); // Clear FSR
++    wr(cbOff + 0x618u, 0xFFFFFFFFu); // TLBIALL
++    wr(cbOff + 0x7F0u, 0xFFFFFFFFu); // TLBSYNC
++    for (int i = 0; i < 1000 && (rd(cbOff + 0x7F4u) & 1u); i++)
++        delayUs(1);
++    wr(cbOff + 0x00u, kOurSctlr);
++
++    // Read-back verify Context Bank configuration before touching any SMR/S2CR.
++    uint32_t gotCba2r = rd(0x1800u + 4u * bank);
++    uint32_t gotCbar = rd(0x1000u + 4u * bank);
++    uint32_t gotSctlr = rd(cbOff + 0x00u);
++    if ((gotCba2r & 1u) != kOurCba2r || gotCbar != kOurCbar || (gotSctlr & 1u) != 1u) {
++        log("SMMU: CB[%u] readback mismatch (CBA2R=%#x CBAR=%#x SCTLR=%#x), rolling back bank",
++            bank, gotCba2r, gotCbar, gotSctlr);
++        rollbackBank(bank, pages, pageSize, out.oldCba2r, out.oldCbar, rd, wr, delayUs);
++        out.bank = ~0u;
++        for (uint32_t s = 0; s < numSids; s++) {
++            out.status[s] = SidStatus::ReadbackMismatch;
++            out.failedCount++;
++        }
++        return out;
++    }
++    out.cbOk = true;
++
++    // Route each USB SID into CB[bank] with immediate read-back verification.
++    for (uint32_t s = 0; s < numSids; s++) {
++        uint16_t sid = sids[s];
++        uint32_t slot = ~0u;
++        uint32_t freeSlot = ~0u;
++        for (uint32_t i = 0; i < groups; i++) {
++            uint32_t smr = rd(0x800u + 4u * i);
++            if (!(smr & 0x80000000u)) {
++                if (freeSlot == ~0u)
++                    freeSlot = i;
++                continue;
++            }
++            uint16_t id = (uint16_t)(smr & 0x7fffu);
++            uint16_t mask = (uint16_t)((smr >> 16) & 0x7fffu);
++            if (((id ^ sid) & (uint16_t)~mask) == 0u) {
++                slot = i;
++                break;
++            }
++        }
++        if (slot == ~0u)
++            slot = freeSlot;
++        if (slot == ~0u) {
++            log("SMMU: no SMR slot for SID %#x", sid);
++            out.status[s] = SidStatus::NoSlot;
++            out.sidOk[s] = false;
++            out.failedCount++;
++            continue;
++        }
++
++        uint32_t oldSmr = rd(0x800u + 4u * slot);
++        uint32_t oldS2cr = rd(0xC00u + 4u * slot);
++        uint32_t wantS2cr = bank & 0xffu;
++        uint32_t wantSmr = 0x80000000u | (uint32_t)sid;
++
++        out.saved[s] = { true, slot, oldSmr, oldS2cr, wantSmr, wantS2cr };
++        wr(0xC00u + 4u * slot, wantS2cr);
++        wr(0x800u + 4u * slot, wantSmr);
++
++        uint32_t gotSmr = rd(0x800u + 4u * slot);
++        uint32_t gotS2cr = rd(0xC00u + 4u * slot);
++        if (gotSmr != wantSmr || gotS2cr != wantS2cr) {
++            log("SMMU: SID %#x slot[%u] readback mismatch (SMR got=%#x want=%#x, S2CR got=%#x want=%#x)",
++                sid, slot, gotSmr, wantSmr, gotS2cr, wantS2cr);
++            rollbackSlot(s, out.saved[s], rd, wr, delayUs, haltController, log);
++            out.status[s] = SidStatus::ReadbackMismatch;
++            out.sidOk[s] = false;
++            out.failedCount++;
++            continue;
++        }
++
++        out.status[s] = SidStatus::Ok;
++        out.sidOk[s] = true;
++        out.routedCount++;
++    }
++
++    // If EVERY SID failed, roll back the Context Bank so hardware is completely untouched.
++    if (out.routedCount == 0) {
++        rollbackBank(bank, pages, pageSize, out.oldCba2r, out.oldCbar, rd, wr, delayUs);
++        out.cbOk = false;
++        out.bank = ~0u;
++    } else {
++        tlbInvalidateGlobal(rd, wr, delayUs);
++    }
++    return out;
++}
++
++template <typename ReadFn, typename WriteFn, typename DelayFn, typename HaltFn, typename LogFn>
++static inline void rollbackPartialAll(
++    SetupResult &res,
++    uint32_t numSids,
++    uint32_t pageSize,
++    ReadFn &&rd,
++    WriteFn &&wr,
++    DelayFn &&delayUs,
++    HaltFn &&haltController,
++    LogFn &&log)
++{
++    if (numSids > kMaxSids)
++        numSids = kMaxSids;
++    for (uint32_t s = 0; s < numSids; s++) {
++        if (res.saved[s].modified) {
++            rollbackSlot(s, res.saved[s], rd, wr, delayUs, haltController, log);
++            res.sidOk[s] = false;
++            res.status[s] = SidStatus::RolledBack;
++        }
++    }
++    if (res.cbOk && res.bank != ~0u) {
++        rollbackBank(res.bank, res.pages, pageSize, res.oldCba2r, res.oldCbar, rd, wr, delayUs);
++        res.cbOk = false;
++        res.bank = ~0u;
++    }
++    res.routedCount = 0;
++}
++
++} // namespace x1e_usb_smmu

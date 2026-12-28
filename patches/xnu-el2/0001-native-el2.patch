@@ -1,0 +1,432 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 1445093..2b931f9 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2478,10 +2478,11 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+ #define KERNEL_CNTV_CTL_EL0  "S3_1_C15_C0_5"
+ #define KERNEL_CNTKCTL_EL1   "S3_4_C15_C9_6"
+ #else
+-#define KERNEL_CNTV_TVAL_EL0 "CNTV_TVAL_EL0"
++/* X1E in EL2: the EL2 physical timer (interrupt 26). The counter stays CNTVCT_EL0, which has no offset for an E2H host. */
++#define KERNEL_CNTV_TVAL_EL0 "CNTHP_TVAL_EL2"
+ #define KERNEL_CNTVCT_EL0    "CNTVCT_EL0"
+ #define KERNEL_CNTVCTSS_EL0  "CNTVCTSS_EL0"
+-#define KERNEL_CNTV_CTL_EL0  "CNTV_CTL_EL0"
++#define KERNEL_CNTV_CTL_EL0  "CNTHP_CTL_EL2"
+ #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
+ #endif
+ 
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index de5af60..d5bbd67 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -559,14 +559,15 @@
+ #define PSR64_MODE_EL1          (0x1 << PSR64_MODE_EL_SHIFT)
+ #define PSR64_MODE_EL0          0
+ 
+-#define PSR64_MODE_EL_KERNEL    (PSR64_MODE_EL1)
++#define X1E_NATIVE_EL2          1                /* the kernel runs as an E2H host, see x1e_el2_entry.h */
++#define PSR64_MODE_EL_KERNEL    (PSR64_MODE_EL2)
+ 
+ #define PSR64_MODE_SPX          0x1
+ #define PSR64_MODE_SP0          0
+ 
+ #define PSR64_USER32_DEFAULT    (PSR64_MODE_RW_32 | PSR64_MODE_EL0 | PSR64_MODE_SP0 | PSR64_SSBS_U32_DEFAULT)
+ #define PSR64_USER64_DEFAULT    (PSR64_MODE_RW_64 | PSR64_MODE_EL0 | PSR64_MODE_SP0 | PSR64_SSBS_U64_DEFAULT)
+-#define PSR64_KERNEL_STANDARD   (DAIF_STANDARD_DISABLE | PSR64_MODE_RW_64 | PSR64_MODE_EL1 | PSR64_MODE_SP0 | PSR64_SSBS_KRN_DEFAULT)
++#define PSR64_KERNEL_STANDARD   (DAIF_STANDARD_DISABLE | PSR64_MODE_RW_64 | PSR64_MODE_EL_KERNEL | PSR64_MODE_SP0 | PSR64_SSBS_KRN_DEFAULT)
+ #if __ARM_PAN_AVAILABLE__
+ #define PSR64_KERNEL_DEFAULT    (PSR64_KERNEL_STANDARD | PSR64_PAN)
+ #else
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 001b02f..f4e620c 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -44,6 +44,8 @@
+ 
+ 
+ 
++#include <arm64/x1e_el2_entry.h>
++
+ .macro MSR_VBAR_EL1_X0
+ #if defined(KERNEL_INTEGRITY_KTRR)
+ 	mov	x1, lr
+@@ -129,8 +131,19 @@ LEXT(LowResetVectorBase)
+ LEXT(reset_vector)
+ 	// Preserve x0 for start_first_cpu, if called
+ 	// Unlock the core for debugging
+-	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
++	adrp	x9, EXT(LowExceptionVectorBase)@page
++	add		x9, x9, EXT(LowExceptionVectorBase)@pageoff
++	mrs		x14, VBAR_EL2						// for the report
++	msr		VBAR_EL2, x9						// by its own name: E2H may still be off
++	isb
++	X1E_TRACE_STEP 1
++	X1E_TRACE_ARRIVAL
++	X1E_TRACE_STEP 2
++	X1E_EL2_ENTRY
++	X1E_EL2_CLEAR
++	msr		OSLAR_EL1, xzr
++	X1E_TRACE_STEP 3
+ 
+ #if !(defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR))
+ 	// Set low reset vector before attempting any loads
+@@ -245,40 +258,43 @@ LEXT(_start)
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
+ 	/* EL1 SP 0 */
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	/* EL1 SP1 */
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	/* EL0 64 */
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	/* EL0 32 */
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
+ 	.align	7
+-	b		.
++	b		x1e_early_fault
++	.align	7
++x1e_early_fault:
++	X1E_TRACE_FAULT
+ 	.align 12, 0
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -305,6 +321,28 @@ LEXT(start_cpu)
+ 	add		lr, lr, EXT(arm_init_cpu)@pageoff
+ 	b		start_cpu
+ 
++.macro X1E_EARLY_FB_BAR row_start, row_count, color_lo, color_hi
++	ldr		x9, [x20, #0x28]					// Video.v_baseAddr
++	cbz		x9, 9f
++	ldr		x10, [x20, #0x38]					// Video.v_rowBytes
++	cbz		x10, 9f
++	mov		x11, #\row_start
++	madd	x9, x11, x10, x9					// ptr = base + row_start * rowBytes
++	mov		x12, #\row_count
++	mul		x11, x12, x10						// total_bytes = row_count * rowBytes
++	lsr		x11, x11, #2						// total_pixels = total_bytes / 4
++	mov		w12, #\color_lo
++	movk	w12, #\color_hi, lsl #16
++8:
++	cbz		x11, 7f
++	str		w12, [x9], #4
++	subs	x11, x11, #1
++	b.ne	8b
++7:
++	dsb		sy
++9:
++.endmacro
++
+ 	.align 2
+ start_cpu:
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -327,6 +365,7 @@ start_cpu:
+ 
+ 
+ 
++	X1E_TRACE_STEP 4
+ 	// Set TPIDR_EL0 with cached CPU info
+ 	ldr		x0, [x21, CPU_TPIDR_EL0]
+ 	msr		TPIDR_EL0, x0
+@@ -476,8 +515,10 @@ start_cpu:
+ LEXT(start_first_cpu)
+ 
+ 	// Unlock the core for debugging
+-	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
++	X1E_KEEP_BOOT_KEY
++	X1E_EL2_ENTRY
++	msr		OSLAR_EL1, xzr
+ 
+ 	mov		x20, x0
+ 	mov		x21, #0
+@@ -497,27 +538,6 @@ LEXT(start_first_cpu)
+ 
+ #if defined(BCM2837)
+ 	// X1E Stage 1 early diagnostic: draw solid BGRA bar (MMU OFF, preserves x20-x26, lr)
+-.macro X1E_EARLY_FB_BAR row_start, row_count, color_lo, color_hi
+-	ldr		x9, [x20, #0x28]					// Video.v_baseAddr
+-	cbz		x9, 9f
+-	ldr		x10, [x20, #0x38]					// Video.v_rowBytes
+-	cbz		x10, 9f
+-	mov		x11, #\row_start
+-	madd	x9, x11, x10, x9					// ptr = base + row_start * rowBytes
+-	mov		x12, #\row_count
+-	mul		x11, x12, x10						// total_bytes = row_count * rowBytes
+-	lsr		x11, x11, #2						// total_pixels = total_bytes / 4
+-	mov		w12, #\color_lo
+-	movk	w12, #\color_hi, lsl #16
+-8:
+-	cbz		x11, 7f
+-	str		w12, [x9], #4
+-	subs	x11, x11, #1
+-	b.ne	8b
+-7:
+-	dsb		sy
+-9:
+-.endmacro
+ 
+ 	// Blue bar (y=120..144): entered XNU _start_first_cpu (MMU OFF)
+ 	X1E_EARLY_FB_BAR 120, 24, 0x88FF, 0xFF00
+@@ -868,6 +888,7 @@ common_start:
+ #if defined(BCM2837)
+ 	// Yellow bar (y=148..172): bootstrap pagetables ready, about to enable MMU
+ 	X1E_EARLY_FB_BAR 148, 24, 0xDD00, 0xFFFF
++	X1E_TRACE_STEP 5
+ #endif
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+@@ -895,6 +916,7 @@ common_start:
+ #if defined(BCM2837)
+ 	// Orange bar (y=176..196): MMU + caches + PAC keys active, about to enter _arm_init
+ 	X1E_EARLY_FB_BAR 176, 20, 0x8800, 0xFFFF
++	X1E_TRACE_STEP 6
+ #endif
+ 
+ 	// Clear thread pointer
+diff --git a/osfmk/arm64/x1e_el2_entry.h b/osfmk/arm64/x1e_el2_entry.h
+new file mode 100644
+index 0000000..64fa400
+--- /dev/null
++++ b/osfmk/arm64/x1e_el2_entry.h
+@@ -0,0 +1,199 @@
++/*
++ * Native EL2 host entry for X1E80100 (VHE: HCR_EL2.E2H = TGE = 1).
++ *
++ * With E2H set, the *_EL1 names used everywhere else in the kernel reach the EL2 registers, so this is the only place that has to
++ * know what the machine looks like before that. It runs first on every core, MMU off, interrupts masked. Uses x9 only.
++ *
++ * Every register gets a complete value, never a modified old one. Measured on the target (2026-12-24, tools/stage0-el2/README.md):
++ * CPU 4 and 8 arrive from PSCI CPU_ON with E2H = 0, CPU 1 arrives with traps and event-counting bits another program left in
++ * MDCR_EL2 and CNTHCTL_EL2, and ICH_HCR_EL2 is still enabled on the boot core.
++ */
++#ifndef _X1E_EL2_ENTRY_H_
++#define _X1E_EL2_ENTRY_H_
++
++/*
++ * The pointer authentication keys. The kernel turns authentication on (SCTLR_EL1_DEFAULT) but writes the keys nowhere, it expects to find the
++ * same ones on every core. In EL2 that is not so: the boot core still has what an earlier program loaded, the others come out of reset.
++ * The boot core signs the kernel's function pointers, so the first `blraa` on any other core failed (E3, runs 1 to 7; reproduced in QEMU).
++ * Fixed values: a core that comes back from sleep needs the same ones again. They are no secret, just as the reset values were none.
++ */
++.macro X1E_PAC_KEY name, v
++	mov		x9, #\v
++	movk	x9, #(\v ^ 0x5a5a), lsl #16
++	movk	x9, #(\v ^ 0x3c3c), lsl #32
++	movk	x9, #(\v ^ 0x6969), lsl #48
++	msr		\name, x9
++.endm
++.macro X1E_PAC_KEYS
++	X1E_PAC_KEY APIAKeyLo_EL1, 0x1f35
++	X1E_PAC_KEY APIAKeyHi_EL1, 0x27d4
++	X1E_PAC_KEY APIBKeyLo_EL1, 0x3a91
++	X1E_PAC_KEY APIBKeyHi_EL1, 0x4c6e
++	X1E_PAC_KEY APDAKeyLo_EL1, 0x58b3
++	X1E_PAC_KEY APDAKeyHi_EL1, 0x6207
++	X1E_PAC_KEY APDBKeyLo_EL1, 0x7de8
++	X1E_PAC_KEY APDBKeyHi_EL1, 0x895a
++	X1E_PAC_KEY APGAKeyLo_EL1, 0x96c1
++	X1E_PAC_KEY APGAKeyHi_EL1, 0xab7f
++.endm
++
++.macro X1E_EL2_ENTRY
++	mrs		x9, CurrentEL
++	cmp		x9, #(2 << 2)
++	b.ne	.								// the loader has already refused a wrong level on the boot core
++	mov		x9, #0x88000000					// RW | TGE
++	movk	x9, #0x4, lsl #32				// E2H; stage 2 off, no traps, no virtual interrupts
++	msr		HCR_EL2, x9
++	isb										// from here on the E2H layout of CPTR_EL2 and CNTHCTL_EL2 applies
++	mov		x9, #(3 << 20)					// FPEN: FP and SIMD not trapped
++	msr		CPTR_EL2, x9
++	mov		x9, #3							// EL0PCTEN | EL0VCTEN, event stream off
++	msr		CNTHCTL_EL2, x9
++	msr		CNTVOFF_EL2, xzr
++	msr		HSTR_EL2, xzr
++	mrs		x9, ID_AA64DFR0_EL1
++	ubfx	x9, x9, #8, #4					// PMUVer: 0 none, 15 not the architected one
++	sub		x9, x9, #1
++	cmp		x9, #14
++	mov		x9, #0
++	b.hs	8f
++	mrs		x9, PMCR_EL0
++	ubfx	x9, x9, #11, #5					// N
++8:	msr		MDCR_EL2, x9					// HPMN = N, no traps, counting allowed
++	msr		S3_4_C14_C2_1, xzr				// CNTHP_CTL_EL2: the kernel timer
++	msr		S3_4_C14_C3_1, xzr				// CNTHV_CTL_EL2
++	msr		S3_5_C14_C2_1, xzr				// CNTP_CTL_EL02
++	msr		S3_5_C14_C3_1, xzr				// CNTV_CTL_EL02: the firmware left this one running
++	X1E_PAC_KEYS
++	mrs		x9, ID_AA64PFR0_EL1
++	ubfx	x9, x9, #24, #4					// GIC system registers
++	cbz		x9, 9f
++	mov		x9, #0xf						// SRE | DFB | DIB | Enable
++	msr		S3_4_C12_C9_5, x9				// ICC_SRE_EL2
++	isb
++	msr		S3_4_C12_C11_0, xzr				// ICH_HCR_EL2
++9:	isb
++.endm
++
++/*
++ * Other cores only, after X1E_EL2_ENTRY: state that a program which used this core before may have left behind and that nothing else in
++ * the kernel resets. CPU 1 arrives with such state, CPU 4 and 8 do not. Uses x9.
++ */
++.macro X1E_EL2_CLEAR
++	msr		VTTBR_EL2, xzr
++	msr		MDSCR_EL1, xzr					// no debug exceptions, before OSLAR_EL1 lets them through
++	mrs		x9, ID_AA64DFR0_EL1
++	ubfx	x9, x9, #8, #4
++	sub		x9, x9, #1
++	cmp		x9, #14
++	b.hs	8f
++	mov		x9, #0xffffffff
++	msr		S3_3_C9_C12_2, x9				// PMCNTENCLR_EL0
++	msr		S3_0_C9_C14_2, x9				// PMINTENCLR_EL1
++	msr		S3_3_C9_C12_3, x9				// PMOVSCLR_EL0
++8:	mrs		x9, ID_AA64PFR0_EL1
++	ubfx	x9, x9, #24, #4
++	cbz		x9, 9f
++	msr		S3_0_C12_C12_7, xzr				// ICC_IGRPEN1_EL1: off until the driver is ready
++	msr		S3_0_C12_C9_0, xzr				// ICC_AP1R0_EL1: an interrupt that was never ended would block all others
++9:	isb
++.endm
++
++/*
++ * Steps 1 to 6 of arm/x1e_smp_trace.h, by physical address: `n` is the step. Uses x9 to x13.
++ */
++.macro X1E_TRACE_WHO skip
++	adrp	x9, EXT(x1e_smp_trace)@page
++	add		x9, x9, EXT(x1e_smp_trace)@pageoff
++	dc		civac, x9						// with the MMU on: do not trust a cached copy
++	dsb		sy
++	mrs		x10, MPIDR_EL1
++	and		x10, x10, #0xffffff
++	ldr		x11, [x9]
++	cmp		x10, x11
++	b.ne	\skip
++.endm
++
++.macro X1E_TRACE_STEP n
++	X1E_TRACE_WHO 3f
++	ldr		x12, [x9, #8]
++	mov		x11, #\n
++	str		x11, [x9, #16]
++	dc		civac, x9
++	dsb		sy
++	mrs		x10, CNTVCT_EL0
++2:	isb
++	mrs		x11, CNTVCT_EL0
++	sub		x11, x11, x10
++	cmp		x11, x12
++	b.lo	2b
++3:
++.endm
++
++.macro X1E_TRACE_REG i, name
++	mrs		x10, \name
++	str		x10, [x9, #(64 + 8 * \i)]
++.endm
++
++/* The boot core, before X1E_EL2_ENTRY: which instruction key it arrived with. Not a secret, it is replaced right after this. Uses x9, x10. */
++.macro X1E_KEEP_BOOT_KEY
++	adrp	x9, EXT(x1e_smp_trace)@page
++	add		x9, x9, EXT(x1e_smp_trace)@pageoff
++	add		x9, x9, #256
++	dc		civac, x9
++	dsb		sy
++	mrs		x10, APIAKeyLo_EL1
++	str		x10, [x9]
++	mrs		x10, APIAKeyHi_EL1
++	str		x10, [x9, #8]
++	dsb		sy
++	dc		civac, x9						// the MMU is off: drop a copy that the loader left in a cache
++	dsb		sy
++.endm
++
++/* What the firmware handed over, before anything is changed. Only registers that Linux uses on this machine in EL2 as well. x14 = VBAR_EL2. */
++.macro X1E_TRACE_ARRIVAL
++	X1E_TRACE_WHO 3f
++	X1E_TRACE_REG 0, HCR_EL2
++	X1E_TRACE_REG 1, SCTLR_EL2
++	str		x14, [x9, #(64 + 8 * 2)]		// VBAR_EL2, read before it was replaced
++	X1E_TRACE_REG 3, TTBR0_EL2
++	X1E_TRACE_REG 4, TCR_EL2
++	X1E_TRACE_REG 5, VTTBR_EL2
++	X1E_TRACE_REG 6, MDCR_EL2
++	X1E_TRACE_REG 7, MDSCR_EL1
++	X1E_TRACE_REG 8, PMCR_EL0
++	X1E_TRACE_REG 9, S3_3_C9_C12_1			// PMCNTENSET_EL0
++	X1E_TRACE_REG 10, S3_0_C9_C14_1			// PMINTENSET_EL1
++	X1E_TRACE_REG 11, ISR_EL1
++	X1E_TRACE_REG 12, S3_4_C12_C11_0		// ICH_HCR_EL2
++	X1E_TRACE_REG 13, S3_0_C12_C12_4		// ICC_CTLR_EL1
++	X1E_TRACE_REG 14, S3_0_C12_C9_0			// ICC_AP1R0_EL1
++	X1E_TRACE_REG 15, S3_0_C12_C12_7		// ICC_IGRPEN1_EL1
++	X1E_TRACE_REG 16, S3_0_C4_C6_0			// ICC_PMR_EL1
++	X1E_TRACE_REG 17, CNTHCTL_EL2
++	X1E_TRACE_REG 26, APIAKeyLo_EL1			// words 34 and 35, next to the boot core's
++	X1E_TRACE_REG 27, APIAKeyHi_EL1
++	mov		x10, #1
++	str		x10, [x9, #48]					// recorded
++	dsb		sy
++3:
++.endm
++
++/* The vectors in use before the MMU is on come here: record what happened and stop. */
++.macro X1E_TRACE_FAULT
++	X1E_TRACE_WHO 3f
++	mrs		x10, ESR_EL2
++	mrs		x11, ELR_EL2
++	stp		x10, x11, [x9, #24]
++	mrs		x10, FAR_EL2
++	str		x10, [x9, #40]
++	ldr		x10, [x9, #16]
++	orr		x10, x10, #0x100
++	str		x10, [x9, #16]
++	dsb		sy
++3:	wfe
++	b		3b
++.endm
++
++#endif /* _X1E_EL2_ENTRY_H_ */

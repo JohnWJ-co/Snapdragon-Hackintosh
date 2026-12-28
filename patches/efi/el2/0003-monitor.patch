@@ -1,0 +1,1888 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -60,7 +60,7 @@
+ 
+ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+-VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
++VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes, UINT64 Slot, UINT64 MonitorEntry);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+ VOID EFIAPI DarwinReset (VOID);
+ 
+@@ -69,8 +69,10 @@
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+ 
++#include "Monitor.h"
++
+ // After ExitBootServices: the kernel must start at the exception level it was built for. "x1e-el2=1" asks for EL2,
+-// anything else for EL1. On a mismatch a red block stays on the screen for 15 s and the machine restarts.
++// "x1e-monitor=1" too, for the monitor, which then starts the kernel in EL1; anything else for EL1. On a mismatch a red block stays on the screen for 15 s and the machine restarts.
+ // No boot service may be called here.
+ STATIC
+ VOID
+@@ -82,7 +84,7 @@
+   UINT64           Y;
+   volatile UINT32  *Row;
+ 
+-  Want = (AsciiStrStr (CommandLine, "x1e-el2=1") != NULL) ? 8 : 4;
++  Want = ((AsciiStrStr (CommandLine, "x1e-el2=1") != NULL) || (AsciiStrStr (CommandLine, "x1e-monitor=1") != NULL)) ? 8 : 4;
+   if (DarwinCurrentEl () == Want) { return; }
+   if ((Video[0] != 0) && (Video[3] >= 480) && (Video[4] >= 480)) {
+     for (Y = 40; Y < 360; Y++) {
+@@ -1056,8 +1058,12 @@
+   UINT64                          UnusedPilBytes;
+   DARWIN_PHYS_RANGE               UnusedPil[8];
+   UINTN                           UnusedPilCount;
++  EFI_PHYSICAL_ADDRESS            Monitor;
++  UINT64                          Slot;
+ 
+   (VOID)This;
++  Monitor = 0;
++  Slot = 0;
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
+       ((DarwinCurrentEl () != 4) && (DarwinCurrentEl () != 8))) {
+@@ -1078,6 +1084,10 @@
+       CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
+     }
+   }
++  if ((AsciiStrStr (CommandLine, "x1e-monitor=1") != NULL) && (AsciiStrStr (CommandLine, "x1e-el2=1") != NULL)) {
++    Print (L"DARWINBOOT: x1e-monitor=1 is for a kernel in EL1, x1e-el2=1 for one in EL2\n");
++    return EFI_INVALID_PARAMETER;
++  }
+   Root = NULL;
+   Image = NULL;
+   Tree = NULL;
+@@ -1396,6 +1406,11 @@
+   }
+   Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+          Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
++  if (AsciiStrStr (CommandLine, "x1e-monitor=1") != NULL) {
++    Status = MonitorPrepare (Video, ArgsAddress, Address + Kernel.Entry - Kernel.Base, READ_SYSREG (mpidr_el1), Address, Address + ((Excluded == NULL) ? WindowSize : HeadSize), &Monitor, &Slot);
++    if (EFI_ERROR (Status)) { goto Fail; }
++    Print (L"DARWINBOOT: EL2 monitor at 0x%lx + 0x%x, not part of the kernel's memory\n", (UINT64)Monitor, MONITOR_SIZE);
++  }
+   Print (L"DARWINBOOT: command line: %a\n", CommandLine);
+   Print (L"DARWINBOOT: inputs validated; exiting boot services\n");
+ 
+@@ -1481,8 +1496,9 @@
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+       RequireLevel (CommandLine, Video);
++      if (Monitor != 0) { DarwinFlush (Monitor, MONITOR_SIZE); }   // it starts with its MMU off
+       if (Excluded == NULL) {
+-        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
++        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4], Slot, (Monitor != 0) ? Monitor + MONITOR_ENTRY : 0);
+         CpuDeadLoop ();
+       }
+       // The usable memory behind the head leaves the data cache as the head does in DarwinEnter. An excluded
+@@ -1493,7 +1509,7 @@
+         Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
+       }
+       if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
+-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
++      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4], Slot, (Monitor != 0) ? Monitor + MONITOR_ENTRY : 0);
+       CpuDeadLoop ();
+     }
+     if (Status != EFI_INVALID_PARAMETER) {
+@@ -1514,6 +1530,7 @@
+   if (TreePath != NULL) { FreePool (TreePath); }
+   if (Map != NULL) { FreePool (Map); }
+   if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (Allocated)); }
++  if (Monitor != 0) { gBS->FreePages (Monitor, EFI_SIZE_TO_PAGES (MONITOR_SIZE)); }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
+   return Status;
+ }
+--- a/DarwinBootPkg/Driver/DarwinBootEl2.inf
++++ b/DarwinBootPkg/Driver/DarwinBootEl2.inf
+@@ -18,6 +18,8 @@
+   BootVideo.h
+   DiagFont.h
+   Entry.S
++  Monitor.S
++  Monitor.h
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -16,6 +16,8 @@
+   BootVideo.h
+   DiagFont.h
+   Entry.S
++  Monitor.S
++  Monitor.h
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -27,8 +27,11 @@
+ // x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size, x4=frame buffer
+ // PA (0 for none), x5=its size in bytes. Runs in EL1, or in EL2 after the switch.
+ // In EL2 the kernel starts with the MMU and caches off, HCR_EL2 = RW | TGE | E2H and the EL2 timers off.
++// x7 = entry of the EL2 monitor, or 0. If it is there, it gets the core instead, MMU off, with x0 = x6, its slot.
+ ASM_FUNC(DarwinEnter)
+   msr daifset, #15
++  mov x19, x6
++  mov x20, x7
+   mrs x6, ctr_el0
+   ubfx x6, x6, #16, #4
+   mov x7, #4
+@@ -103,6 +106,10 @@
+   bic x4, x4, #0x1000
+   msr sctlr_el2, x4
+   isb
++  cbz x20, 7f
++  mov x0, x19
++  br x20
++7:
+   mov x4, #0x80000000         // RW
+   orr x4, x4, #0x8000000      // TGE
+   orr x4, x4, #0x400000000    // E2H
+--- a/DarwinBootPkg/Driver/Monitor.h
++++ b/DarwinBootPkg/Driver/Monitor.h
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The EL2 monitor (Monitor.S). Boot argument "x1e-monitor=1": after the switch to EL2 it stays there and XNU starts in EL1.
++#pragma once
++
++#define MONITOR_ENTRY   0x800
++#define MONITOR_SCREEN  0x4000    // [0..1] frame buffer and bytes per line, [4..7] the last error, [8..9] XNU's window: first byte, end
++#define MONITOR_SLOTS   0x5000
++#define MONITOR_TABLES  0x16000
++#define MONITOR_SIZE    0x26000
++
++extern UINT8 DarwinMonitor[];
++extern UINT8 DarwinMonitorEnd[];
++
++// Page tables for the monitor: 4 KiB granule, 39 bits, physical = virtual, write-back, inner shareable. Blocks as large as they fit.
++#define MONITOR_RW      0x0040000000000740ULL   // accessed, inner shareable, not executable
++#define MONITOR_RX      0x00000000000007C0ULL   // read-only
++
++STATIC
++BOOLEAN
++MonitorMap (UINT64 *Root, UINT64 *Next, UINT64 End, UINT64 From, UINT64 To, UINT64 Attributes)
++{
++  UINT64  *Table;
++  UINT64  *Entry;
++  UINT64  Bytes;
++  UINTN   Shift;
++
++  if (((From | To) & (SIZE_4KB - 1)) || (To > SIZE_512GB)) { return FALSE; }
++  for (; From < To; From += Bytes) {
++    for (Table = Root, Shift = 30; ; Shift -= 9) {
++      Entry = &Table[(From >> Shift) & 511];
++      Bytes = 1ULL << Shift;
++      if (((From & (Bytes - 1)) == 0) && (To - From >= Bytes) && (*Entry == 0)) {
++        *Entry = From | Attributes | ((Shift == 12) ? 3 : 1);
++        break;
++      }
++      if (Shift == 12) { return FALSE; }              // mapped twice
++      if (*Entry == 0) {
++        if (*Next >= End) { return FALSE; }
++        *Entry = *Next | 3;
++        *Next += SIZE_4KB;
++      }
++      if ((*Entry & 3) != 3) { return FALSE; }
++      Table = (UINT64 *)(UINTN)(*Entry & 0x0000FFFFFFFFF000ULL);
++    }
++  }
++  return TRUE;
++}
++
++// Reserved memory: neither XNU nor a later use of the firmware's memory map can take it. Runs before the final memory map.
++STATIC
++EFI_STATUS
++MonitorPrepare (CONST UINT64 Video[6], UINT64 Args, UINT64 Entry, UINT64 Mpidr, UINT64 Window, UINT64 WindowEnd, EFI_PHYSICAL_ADDRESS *Monitor, UINT64 *Slot)
++{
++  EFI_STATUS  Status;
++  UINTN       Size;
++  UINT64      *Screen;
++  UINT64      Tables;
++  UINT64      Next;
++  UINT64      Number;
++
++  Size = (UINTN)DarwinMonitorEnd - (UINTN)DarwinMonitor;
++  Number = ((Mpidr >> 16) & 255) * 4 + ((Mpidr >> 8) & 255) + (Mpidr & 255);   // as in Monitor.S, CpuOn
++  if ((Size > MONITOR_SCREEN) || (Number >= 16)) { return EFI_UNSUPPORTED; }
++  Status = gBS->AllocatePages (AllocateAnyPages, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (MONITOR_SIZE), Monitor);
++  if (EFI_ERROR (Status)) { return Status; }
++  ZeroMem ((VOID *)(UINTN)*Monitor, MONITOR_SIZE);
++  CopyMem ((VOID *)(UINTN)*Monitor, DarwinMonitor, Size);
++  Screen = (UINT64 *)(UINTN)(*Monitor + MONITOR_SCREEN);
++  if ((Video[0] != 0) && (Video[3] >= 1500) && (Video[4] >= 200)) { Screen[0] = Video[0]; Screen[1] = Video[2]; }
++  Screen[8] = Window;
++  Screen[9] = WindowEnd;
++  Tables = *Monitor + MONITOR_TABLES;
++  Next = Tables + SIZE_4KB;
++  if (!MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, *Monitor, *Monitor + MONITOR_SCREEN, MONITOR_RX) ||
++      !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, *Monitor + MONITOR_SCREEN, *Monitor + MONITOR_SIZE, MONITOR_RW) ||
++      !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, Window, WindowEnd, MONITOR_RW)) { return EFI_UNSUPPORTED; }
++  *Slot = *Monitor + MONITOR_SLOTS + Number * 64;
++  ((UINT64 *)(UINTN)*Slot)[0] = Entry;
++  ((UINT64 *)(UINTN)*Slot)[1] = Args;
++  return EFI_SUCCESS;
++}
+--- a/DarwinBootPkg/Driver/Monitor.S
++++ b/DarwinBootPkg/Driver/Monitor.S
+@@ -0,0 +1,1658 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The EL2 monitor: it stays in EL2 and runs XNU in EL1 on every core. See docs/handbook/29-el1-host-el2-monitor.md.
++//
++// The loader copies DarwinMonitor .. DarwinMonitorEnd to reserved memory that XNU never sees, so everything here is position independent.
++// The loader also builds the page tables (Monitor.h). Addresses are physical ones; only the monitor's own memory and XNU's window are mapped, because
++// a speculative access to memory that the firmware protects can reset this chip. A core turns its MMU and caches on before its first load or store.
++// There is no stage 2 for XNU, so nothing traps but SMC and HVC. Interrupts, the virtual timer and the GIC belong to XNU.
++//
++// Layout of the reserved memory (Monitor.h has the same numbers):
++//   0x00000 vectors   0x00800 entry of every core, x0 = its slot. Read-only
++//   0x04000 written by the loader: screen for error reports, XNU's window. The last error
++//   0x05000 16 slots of 64 bytes: entry, context, times entered, SMCs, HVCs, running vCPU and its VM (0: XNU runs)
++//   0x05400 32 virtual machines of 64 bytes: root of the stage 2 tables (0: free), next free table page, end of these pages, 1 while its vCPU runs
++//   0x05C00 lock for the machines, then what every core sets up alike: HCR_EL2 for guests, first part of a stage 2 entry, features, VTCR_EL2
++//   0x06000 16 pages, one per core: XNU's state while a guest runs, and the stack at the end   0x16000 page tables
++//
++// Virtual machines (V2): one vCPU each, no virtual interrupts or timer yet. XNU calls with HVC, x0 = number; the answer is x0 = 0 or an error:
++// -1 not supported, -2 bad argument, -3 busy, -4 no memory, -5 already mapped. x1 to x3 carry results, everything else is preserved.
++//   0xC6007840 create   x1 = physical address and x2 = size of memory for the tables, 3 pages or more -> x1 = number, x2 = features, x3 = address bits
++//   0xC6007841 destroy  x1 = number. The table memory is XNU's again
++//   0xC6007842 map      x1 = number, x2 = guest address, x3 = physical address, x4 = 4 KiB pages (up to 512), x5 = 1 read + 2 write + 4 execute -> x1 = pages done
++//   0xC6007843 unmap    x1 = number, x2 = guest address, x3 = pages (up to 512) -> x1 = pages that were mapped. No core can use them any more
++//   0xC6007844 run      x1 = number, x2 = physical address of the vCPU's page (V_ below) -> x1 = reason, x2 = ESR_EL2, x3 = guest physical address
++// Reasons: 1 an interrupt for XNU, 2 HVC, 3 memory that is not mapped that way, 4 any other trap (ESR_EL2 tells), 5 SError.
++// XNU may hand over only memory of its own window. It is trusted otherwise: nothing here protects XNU or the monitor from XNU.
++// Written from the Arm Architecture Reference Manual; no code of others in it.
++#include <AsmMacroLib.h>
++
++  .arch_extension pauth
++
++#define ENTRY    0x800
++#define SCREEN   0x4000
++#define VCPUS    0x4400         // 32 VMs * 8 slots * 8 bytes (one 64-byte cache line per VM): vcpu_pa | explicit(0x100) | valid(0x1)
++#define MAX_VCPUS 256
++#define VM_VCPU_SLOTS 8
++#define VM_ALIVE 0x80000000
++#define MONITOR_SZ 0x26000
++#define SLOTS    0x5000
++#define STACKS   0x6000
++#define TABLES   0x16000
++#define VERSION  3
++#define VMS      0x400          // from SLOTS
++#define LOCK     0xC00          // from SLOTS
++
++// A vCPU's page. XNU's own state has the same layout, with H_ in addition.
++#define V_X      0x000          // x0 to x30
++#define V_PC     0x0F8          // PC, PSTATE
++#define V_SYS    0x108          // the system registers in the order of STATE, then VMPIDR_EL2
++#define V_KEYS   0x1C8          // the ten halves of the pointer authentication keys: IA, IB, DA, DB, GA
++#define V_FPCR   0x218          // FPCR, FPSR
++#define V_Q      0x230          // q0 to q31
++#define V_EXIT   0x430          // reason, ESR_EL2, FAR_EL2, guest physical address
++#define V_TIMER  0x450          // guest CNTV_CTL_EL0, CNTV_CVAL_EL0
++#define V_CTRL   0x460          // flags (bit 0 vGIC, bit 1 TID3), running (1 while a core runs this vCPU)
++#define V_GIC    0x470          // ich_hcr, vmcr, ap0r0, ap1r0, vtr, misr, eisr, elrsr
++#define V_GIC_LR 0x4B0          // ich_lr[0..7]
++#define H_SIZE   0x500
++#define H_DEBUG  0x500          // MDSCR_EL1, MDCR_EL2
++#define H_TIMER  0x510          // CNTV_CTL_EL0, CNTV_CVAL_EL0
++#define H_HCR    0x520          // HCR_EL2, ICC_SRE_EL1
++#define H_META   0x530          // bit 0: guest CNTV temporarily masked; bits 8..15: n_lr; +8: saved guest_cntv_cval
++
++#define HCRX_EL2     S3_4_C1_C2_2
++#define HFGRTR_EL2   S3_4_C1_C1_4
++#define HFGWTR_EL2   S3_4_C1_C1_5
++#define HFGITR_EL2   S3_4_C1_C1_6
++#define HDFGRTR_EL2  S3_4_C3_C1_4
++#define HDFGWTR_EL2  S3_4_C3_C1_5
++#define HAFGRTR_EL2  S3_4_C3_C1_6
++#define ICC_SRE_EL2  S3_4_C12_C9_5
++#define ICH_AP0R0_EL2 S3_4_C12_C8_0
++#define ICH_AP1R0_EL2 S3_4_C12_C9_0
++#define ICH_HCR_EL2  S3_4_C12_C11_0
++#define ICH_VTR_EL2  S3_4_C12_C11_1
++#define ICH_MISR_EL2 S3_4_C12_C11_2
++#define ICH_EISR_EL2 S3_4_C12_C11_3
++#define ICH_ELRSR_EL2 S3_4_C12_C11_5
++#define ICH_VMCR_EL2 S3_4_C12_C11_7
++#define ICH_LR0_EL2  S3_4_C12_C12_0
++#define ICH_LR1_EL2  S3_4_C12_C12_1
++#define ICH_LR2_EL2  S3_4_C12_C12_2
++#define ICH_LR3_EL2  S3_4_C12_C12_3
++#define ICH_LR4_EL2  S3_4_C12_C12_4
++#define ICH_LR5_EL2  S3_4_C12_C12_5
++#define ICH_LR6_EL2  S3_4_C12_C12_6
++#define ICH_LR7_EL2  S3_4_C12_C12_7
++#define ICC_SRE_EL1  S3_0_C12_C12_5
++#define ICC_IGRPEN1  S3_0_C12_C12_7
++#define ICC_AP1R0    S3_0_C12_C9_0
++
++// The keys are no secret. Every core has to start with the same ones, XNU expects that and writes them nowhere (E3, runs 1 to 7).
++.macro KEY reg, v
++  mov x9, #\v
++  movk x9, #(\v ^ 0x5a5a), lsl #16
++  movk x9, #(\v ^ 0x3c3c), lsl #32
++  movk x9, #(\v ^ 0x6969), lsl #48
++  msr \reg, x9
++.endm
++
++// The state that XNU and a guest both have. The same list saves and loads it, for either side.
++.macro STATE op
++  \op 0x00, sp_el0, sp_el1
++  \op 0x10, elr_el1, spsr_el1
++  \op 0x20, sctlr_el1, cpacr_el1
++  \op 0x30, ttbr0_el1, ttbr1_el1
++  \op 0x40, tcr_el1, mair_el1
++  \op 0x50, amair_el1, vbar_el1
++  \op 0x60, esr_el1, far_el1
++  \op 0x70, afsr0_el1, afsr1_el1
++  \op 0x80, contextidr_el1, par_el1
++  \op 0x90, tpidr_el0, tpidrro_el0
++  \op 0xA0, tpidr_el1, cntkctl_el1
++  \op 0xB0, csselr_el1, vmpidr_el2
++  \op 0xC0, APIAKeyLo_EL1, APIAKeyHi_EL1
++  \op 0xD0, APIBKeyLo_EL1, APIBKeyHi_EL1
++  \op 0xE0, APDAKeyLo_EL1, APDAKeyHi_EL1
++  \op 0xF0, APDBKeyLo_EL1, APDBKeyHi_EL1
++  \op 0x100, APGAKeyLo_EL1, APGAKeyHi_EL1
++  \op 0x110, fpcr, fpsr
++.endm
++
++.macro SAVE at, a, b
++  mrs x9, \a
++  mrs x10, \b
++  stp x9, x10, [x11, #\at]
++.endm
++
++.macro LOAD at, a, b
++  ldp x9, x10, [x11, #\at]
++  msr \a, x9
++  msr \b, x10
++.endm
++
++.macro VECTORS op
++  \op q0, q1, [x11]
++  \op q2, q3, [x11, #0x20]
++  \op q4, q5, [x11, #0x40]
++  \op q6, q7, [x11, #0x60]
++  \op q8, q9, [x11, #0x80]
++  \op q10, q11, [x11, #0xA0]
++  \op q12, q13, [x11, #0xC0]
++  \op q14, q15, [x11, #0xE0]
++  \op q16, q17, [x11, #0x100]
++  \op q18, q19, [x11, #0x120]
++  \op q20, q21, [x11, #0x140]
++  \op q22, q23, [x11, #0x160]
++  \op q24, q25, [x11, #0x180]
++  \op q26, q27, [x11, #0x1A0]
++  \op q28, q29, [x11, #0x1C0]
++  \op q30, q31, [x11, #0x1E0]
++.endm
++
++// An exception from EL1 or EL0: a guest's exit, or XNU's call.
++.macro LOWER n
++  .balign 128
++  stp x29, x30, [sp, #-16]!
++  mov x30, #\n
++  b Lower
++.endm
++
++.macro BAD n
++  .balign 128
++  mov x0, #\n
++  b Fault
++.endm
++
++  .text
++  .balign 4096
++  .globl ASM_PFX(DarwinMonitor)
++ASM_PFX(DarwinMonitor):
++Base:
++  BAD 0
++  BAD 1
++  BAD 2
++  BAD 3
++  BAD 4
++  BAD 5
++  BAD 6
++  BAD 7
++  LOWER 8                       // synchronous, IRQ, FIQ, SError from AArch64
++  LOWER 9
++  LOWER 10
++  LOWER 11
++  LOWER 12                      // the same from AArch32, which only a guest's EL0 can use
++  LOWER 13
++  LOWER 14
++  LOWER 15
++  .balign 128
++
++// ---- 0x800: a core arrives here in EL2, from the loader or from PSCI CPU_ON. x0 = physical address of its slot. The MMU is off.
++// Every register gets a complete value: CPU 1 of the target arrives with E2H, traps and counters that another program left (E1b).
++  msr daifset, #15
++  msr spsel, #1
++  mov x19, x0
++  adr x20, Base
++  msr vbar_el2, x20
++  msr tpidr_el2, x19
++  tlbi alle2                    // with the E2H the core arrived with
++  dsb nsh
++  isb
++  mov x9, #(1 << 31)            // RW: EL1 is AArch64
++  orr x9, x9, #(1 << 19)        // TSC: SMC comes here
++  orr x9, x9, #2                // SWIO: XNU's set/way invalidation also cleans, or it would throw away what the monitor wrote
++  orr x9, x9, #(3 << 40)        // APK, API: pointer authentication is EL1's own
++  mrs x10, id_aa64pfr0_el1
++  ubfx x10, x10, #56, #4        // CSV2 >= 2: SCXTNUM exists
++  cmp x10, #2
++  b.lo 1f
++  orr x9, x9, #(1 << 53)        // EnSCXT
++1:
++  msr hcr_el2, x9               // E2H = TGE = 0: from here on the plain EL2 layout of the registers below applies
++  isb
++  mov x9, #0x0830
++  movk x9, #0x30C5, lsl #16     // MMU and caches off until everything below is in place
++  msr sctlr_el2, x9
++  mov x9, #0x33FF               // FP and SIMD open; SVE and SME closed, the chip has neither
++  msr cptr_el2, x9
++  mov x9, #3                    // EL1 may use the physical counter and timer
++  msr cnthctl_el2, x9
++  msr cntvoff_el2, xzr          // must stay 0 on this chip; CNTPOFF_EL2 must not be touched at all
++  msr hstr_el2, xzr
++  msr vttbr_el2, xzr
++  mrs x9, midr_el1
++  msr vpidr_el2, x9
++  mrs x9, mpidr_el1
++  msr vmpidr_el2, x9
++  msr cnthp_ctl_el2, xzr
++  msr cntp_ctl_el0, xzr
++  msr cntv_ctl_el0, xzr
++  mrs x9, id_aa64mmfr1_el1
++  ubfx x10, x9, #8, #4          // VH: the EL2 virtual timer exists
++  cbz x10, 1f
++  msr S3_4_C14_C3_1, xzr        // CNTHV_CTL_EL2
++1:
++  ubfx x10, x9, #40, #4
++  cbz x10, 1f
++  msr HCRX_EL2, xzr
++1:
++  mrs x9, id_aa64mmfr0_el1
++  ubfx x9, x9, #56, #4
++  cbz x9, 1f
++  msr HFGRTR_EL2, xzr           // no fine-grained traps
++  msr HFGWTR_EL2, xzr
++  msr HFGITR_EL2, xzr
++  msr HDFGRTR_EL2, xzr
++  msr HDFGWTR_EL2, xzr
++  mrs x9, id_aa64pfr0_el1
++  ubfx x9, x9, #44, #4          // AMU
++  cbz x9, 1f
++  msr HAFGRTR_EL2, xzr
++1:
++  mov x10, #0
++  mrs x9, id_aa64dfr0_el1
++  ubfx x9, x9, #8, #4           // PMUVer: 0 none, 15 not the architected one
++  sub x9, x9, #1
++  cmp x9, #14
++  b.hs 1f
++  mrs x10, pmcr_el0
++  ubfx x10, x10, #11, #5        // N: all counters are EL1's
++  mov x9, #0xFFFFFFFF
++  msr pmcntenclr_el0, x9
++  msr pmintenclr_el1, x9
++  msr pmovsclr_el0, x9
++1:
++  msr mdcr_el2, x10
++  msr mdscr_el1, xzr
++  mrs x9, id_aa64pfr0_el1
++  ubfx x9, x9, #24, #4          // GIC system registers
++  cbz x9, 1f
++  mov x9, #15                   // SRE, DFB, DIB, Enable
++  msr ICC_SRE_EL2, x9
++  isb
++  msr ICH_HCR_EL2, xzr
++  mov x9, #7
++  msr ICC_SRE_EL1, x9
++  isb
++  msr ICC_IGRPEN1, xzr          // off until XNU's driver is ready
++  msr ICC_AP1R0, xzr            // an interrupt that was never ended would block all others
++1:
++  KEY APIAKeyLo_EL1, 0x1f35
++  KEY APIAKeyHi_EL1, 0x27d4
++  KEY APIBKeyLo_EL1, 0x3a91
++  KEY APIBKeyHi_EL1, 0x4c6e
++  KEY APDAKeyLo_EL1, 0x58b3
++  KEY APDAKeyHi_EL1, 0x6207
++  KEY APDBKeyLo_EL1, 0x7de8
++  KEY APDBKeyHi_EL1, 0x895a
++  KEY APGAKeyLo_EL1, 0x96c1
++  KEY APGAKeyHi_EL1, 0xab7f
++  // EL1 starts as Gunyah hands a core over (measured in E1b): MMU off, FP closed, everything masked, SP_EL1.
++  mov x9, #0x0980
++  movk x9, #0x30D0, lsl #16
++  msr sctlr_el1, x9
++  msr cpacr_el1, xzr
++  msr cntkctl_el1, xzr
++  msr vbar_el1, xzr
++  msr contextidr_el1, xzr
++  msr tpidr_el1, xzr
++  mov x9, #0x3C5
++  msr spsr_el2, x9
++  mov x9, #0xFF                 // attribute 0: normal memory, write-back
++  msr mair_el2, x9
++  mov x9, #0x3519               // 39 bits, 4 KiB pages, walks write-back and inner shareable
++  movk x9, #0x8080, lsl #16
++  mrs x10, id_aa64mmfr0_el1
++  and x10, x10, #15
++  mov x11, #5
++  cmp x10, x11
++  csel x10, x10, x11, lo
++  orr x9, x9, x10, lsl #16      // physical address size
++  msr tcr_el2, x9
++  add x9, x20, #TABLES
++  msr ttbr0_el2, x9
++  isb
++  tlbi alle2
++  tlbi alle1
++  ic iallu
++  dsb sy
++  isb
++  mov x9, #0x183D               // MMU, data cache, stack alignment check, instruction cache
++  movk x9, #0x30C5, lsl #16
++  msr sctlr_el2, x9
++  isb
++  // This core's stack: the slot number gives its place.
++  add x9, x20, #SLOTS
++  sub x9, x19, x9               // 64 bytes per slot -> 4 KiB per stack
++  add x10, x20, #STACKS
++  add x9, x10, x9, lsl #6
++  add x9, x9, #0x1000
++  mov sp, x9
++  // What guests get on this chip. All cores are alike, so all write the same.
++  add x11, x20, #SLOTS
++  add x11, x11, #LOCK
++  mov x12, #0x263F              // VM, SWIO, PTW, FMO, IMO, AMO, FB, BSU, TWI
++  movk x12, #0x8038, lsl #16    // TSC, TIDCP, TACR, RW
++  movk x12, #0x0318, lsl #32    // TLOR, TERR, APK, API
++  mov x13, #0x743               // a page: normal memory, readable, inner shareable, accessed
++  mov x14, #0
++  mrs x9, id_aa64mmfr2_el1
++  ubfx x9, x9, #40, #4          // FWB: stage 2 makes all memory of a guest write-back, also while the guest's MMU is off
++  cbz x9, 1f
++  orr x12, x12, #(1 << 46)
++  orr x13, x13, #0x18
++  mov x14, #1
++  b 2f
++1:
++  orr x13, x13, #0x3C
++2:
++  mrs x9, id_aa64mmfr0_el1
++  and x10, x9, #15
++  cmp x10, #2                   // 40 bits of physical address, more than the 39 that a guest gets
++  b.lo 4f
++  ubfx x10, x9, #40, #4         // 4 KiB pages for stage 2: 0 look at stage 1, 1 no
++  cmp x10, #1
++  b.eq 4f
++  b.hi 3f
++  ubfx x10, x9, #28, #4
++  cmp x10, #15
++  b.eq 4f
++3:
++  orr x14, x14, #2
++4:
++  mrs x9, tcr_el2
++  and x9, x9, #0x70000          // physical address size as for the monitor
++  mov x10, #0x3559              // 39 bits, start at level 1, walks write-back and inner shareable
++  movk x10, #0x8000, lsl #16
++  orr x9, x9, x10
++  stp x12, x13, [x11, #8]
++  stp x14, x9, [x11, #24]
++  ldr x9, [x19, #16]
++  add x9, x9, #1
++  str x9, [x19, #16]
++  ldp x9, x0, [x19]
++  msr elr_el2, x9
++  mov x1, xzr
++  mov x2, xzr
++  mov x3, xzr
++  mov x9, xzr
++  mov x10, xzr
++  mov x19, xzr
++  mov x20, xzr
++  dsb sy
++  isb
++  eret
++  dsb nsh
++  isb
++
++// ---- An exception from below. x29 and x30 are on the stack, x30 = vector number; everything else still belongs to whoever was running.
++Lower:
++  mrs x29, tpidr_el2
++  ldr x29, [x29, #40]
++  cbnz x29, GuestExit
++  cmp x30, #8
++  b.eq 1f
++  mov x0, x30                   // XNU's interrupts do not come here, and it has no AArch32 programs
++  b Fault
++1:
++  mrs x30, esr_el2
++  lsr x29, x30, #26
++  cmp x29, #0x16
++  b.eq Hvc
++  cmp x29, #0x17
++  b.eq Smc
++  mov x0, #8
++  b Fault
++
++Smc:
++  mrs x29, tpidr_el2
++  ldr x30, [x29, #24]
++  add x30, x30, #1
++  str x30, [x29, #24]
++  mrs x30, elr_el2              // a trapped SMC returns to itself
++  add x30, x30, #4
++  msr elr_el2, x30
++  and w29, w0, #0xBFFFFFFF      // PSCI: the 32-bit and the 64-bit form are the same call
++  mov w30, #0x84000000
++  sub w29, w29, w30
++  cmp w29, #3
++  b.eq CpuOn
++  cmp w29, #2                   // CPU_OFF resets the target
++  b.eq Deny
++  cmp w29, #12                  // CPU_DEFAULT_SUSPEND
++  b.eq Deny
++  cmp w29, #14                  // SYSTEM_SUSPEND
++  b.eq Deny
++  cmp w29, #8                   // SYSTEM_OFF -> SYSTEM_RESET (prevent unattended power-off)
++  b.ne 0f
++  mov w0, #9
++  movk w0, #0x8400, lsl #16
++  b 1f
++0:
++  cmp w29, #1                   // CPU_SUSPEND: plain standby returns here, a power down would come back past the monitor
++  b.ne 1f
++  tbnz w1, #30, Deny
++1:
++  smc #0                        // the secure firmware gets the caller's x0 to x17 and its answer goes straight back
++Return:
++  ldp x29, x30, [sp], #16
++  eret
++  dsb nsh
++  isb
++
++Deny:
++  mov x0, #-3
++  b Return
++
++// CPU_ON: x1 = MPIDR, x2 = entry, x3 = context. The core starts at the monitor's entry instead and goes on to XNU's from there.
++CpuOn:
++  stp x1, x2, [sp, #-16]!
++  stp x3, x4, [sp, #-16]!
++  tbnz w0, #30, 1f
++  mov w1, w1                    // the 32-bit form
++  mov w2, w2
++  mov w3, w3
++1:
++  ubfx x29, x1, #16, #8         // slot = Aff2 * 4 + Aff1 + Aff0: unique for the target (three clusters of four, Aff0 = 0) and for QEMU (Aff0 only)
++  lsl x29, x29, #2
++  ubfx x30, x1, #8, #8
++  add x29, x29, x30
++  and x30, x1, #0xFF
++  add x29, x29, x30
++  mov x0, #-2                   // INVALID_PARAMETERS
++  cmp x29, #16
++  b.hs 2f
++  adr x30, Base
++  add x4, x30, #SLOTS
++  add x4, x4, x29, lsl #6
++  stp x2, x3, [x4]
++  dsb sy
++  mov x0, #3
++  movk x0, #0xC400, lsl #16
++  add x2, x30, #ENTRY
++  mov x3, x4
++  smc #0
++2:
++  ldp x3, x4, [sp], #16
++  ldp x1, x2, [sp], #16
++  b Return
++
++// HVC 0xC6007831: who is there? x0 = "X1EMON", x1 = version, and in its high half which of MMU, data and instruction cache are on; x2 = which slots a core has entered through, x3 = SMCs of this core.
++Hvc:
++  mrs x29, tpidr_el2
++  ldr x30, [x29, #32]
++  add x30, x30, #1
++  str x30, [x29, #32]
++  mov w30, #0x7831
++  movk w30, #0xC600, lsl #16
++  sub w30, w0, w30
++  cbz w30, 1f
++  sub w30, w30, #15             // 0x7840 to 0x7844, plus 0x7846..0x7848
++  cmp w30, #4
++  b.lo VmCall
++  b.eq VcpuRun
++  cmp w30, #6                   // 0xC6007846: VmRegisterVcpu (keep 0x7845 returning -1)
++  b.eq VmCall
++  cmp w30, #7                   // 0xC6007847: VmProtect
++  b.eq VmCall
++  cmp w30, #8                   // 0xC6007848: VmUnregisterVcpu
++  b.eq VmCall
++  mov x0, #-1                   // NOT_SUPPORTED
++  b Return
++1:
++  ldr x3, [x29, #24]
++  adr x30, Base
++  add x30, x30, #SLOTS
++  mov x2, #0
++  mov x1, #0
++1:
++  add x0, x30, x1, lsl #6
++  ldr x0, [x0, #16]
++  cbz x0, 2f
++  mov x29, #1
++  lsl x29, x29, x1
++  orr x2, x2, x29
++2:
++  add x1, x1, #1
++  cmp x1, #16
++  b.lo 1b
++  mrs x1, sctlr_el2
++  mov w0, #0x1005
++  and w1, w1, w0
++  lsl x1, x1, #32
++  orr x1, x1, #VERSION
++  mov x0, #0x4F4E               // "NO"
++  movk x0, #0x454D, lsl #16     // "ME"
++  movk x0, #0x5831, lsl #32     // "1X"
++  b Return
++
++// ---- Create, destroy, map, unmap. One at a time; nothing here takes longer than 512 pages.
++.macro WINDOW from, bytes       // only memory that XNU owns; uses x10 and x11
++  sub x16, x17, #(SLOTS - SCREEN)
++  ldp x10, x11, [x16, #64]
++  cmp \from, x10
++  b.lo Invalid
++  cmp \from, x11
++  b.hs Invalid
++  sub x11, x11, \from
++  cmp \bytes, x11
++  b.hi Invalid
++.endm
++
++.macro GUESTRANGE from, pages   // 1 to 512 whole pages below 2^39; x9 = bytes; uses x10 and x11
++  tst \from, #0xFFF
++  b.ne Invalid
++  sub x9, \pages, #1
++  cmp x9, #512
++  b.hs Invalid
++  lsl x9, \pages, #12
++  lsr x10, \from, #39
++  cbnz x10, Invalid
++  add x10, \from, x9
++  mov x11, #(1 << 39)
++  cmp x10, x11
++  b.hi Invalid
++.endm
++
++VmCall:
++  stp x4, x5, [sp, #-112]!
++  stp x6, x7, [sp, #16]
++  stp x8, x9, [sp, #32]
++  stp x10, x11, [sp, #48]
++  stp x12, x13, [sp, #64]
++  stp x14, x15, [sp, #80]
++  stp x16, x17, [sp, #96]
++  adr x17, Base
++  add x17, x17, #SLOTS
++  add x16, x17, #LOCK
++  mov w14, #1
++1:
++  ldaxr w15, [x16]
++  cbnz w15, 1b
++  stxr w15, w14, [x16]
++  cbnz w15, 1b
++  cbz w30, VmCreate
++  sub x15, x1, #1               // x15 = the machine, x14 = its tables
++  cmp x15, #32
++  b.hs Invalid
++  add x15, x17, x15, lsl #6
++  add x15, x15, #VMS
++  ldr x14, [x15]
++  cbz x14, Invalid
++  cmp w30, #2
++  b.lo VmDestroy
++  b.eq VmMap
++  cmp w30, #3
++  b.eq VmUnmap
++  cmp w30, #6
++  b.eq VmRegisterVcpu
++  cmp w30, #7
++  b.eq VmProtect
++  b VmUnregisterVcpu
++
++Unsupported:
++  mov x0, #-1
++  b VmDone
++Invalid:
++  mov x0, #-2
++  b VmDone
++Busy:
++  mov x0, #-3
++  b VmDone
++Full:
++  mov x0, #-4
++VmDone:
++  add x16, x17, #LOCK
++  stlr wzr, [x16]
++  ldp x16, x17, [sp, #96]
++  ldp x14, x15, [sp, #80]
++  ldp x12, x13, [sp, #64]
++  ldp x10, x11, [sp, #48]
++  ldp x8, x9, [sp, #32]
++  ldp x6, x7, [sp, #16]
++  ldp x4, x5, [sp], #112
++  b Return
++
++// Empties the page at x10. Uses x11 and x13.
++Zero:
++  mov x11, x10
++  add x13, x10, #0x1000
++1:
++  stp xzr, xzr, [x11], #16
++  cmp x11, x13
++  b.lo 1b
++  dsb ishst                     // empty before anything points to it
++  ret
++
++// No core keeps a translation of machine x1 with tables x14. Uses x9.
++Forget:
++  dsb ishst
++  orr x9, x14, x1, lsl #48
++  msr vttbr_el2, x9
++  isb
++  tlbi vmalls12e1is
++  dsb ish
++  msr vttbr_el2, xzr
++  isb
++  ret
++
++// Check that [x10, x10 + x11) does not overlap the monitor reserved area, any VM page table pool,
++// or (for CheckSafeRange) any registered vCPU page. Must be called with LOCK held.
++// Clobbers only x0, x6, x7, x8, x9, x12, x13, x16. Preserves x1..x5, x10, x11, x14, x15, x17, x19..x28.
++CheckMemAndPools:
++  adds x12, x10, x11
++  b.cs 9f
++  sub x13, x17, #SLOTS
++  add x16, x13, #MONITOR_SZ
++  cmp x10, x16
++  b.hs 1f
++  cmp x13, x12
++  b.lo 9f
++1:
++  add x13, x17, #VMS
++  mov x6, #32
++2:
++  ldr x7, [x13]
++  cbz x7, 3f
++  ldr x8, [x13, #16]
++  cmp x10, x8
++  b.hs 3f
++  cmp x7, x12
++  b.lo 9f
++3:
++  add x13, x13, #64
++  subs x6, x6, #1
++  b.ne 2b
++  mov x0, #0
++  ret
++9:
++  mov x0, #-2
++  ret
++
++CheckSafeRange:
++  adds x12, x10, x11
++  b.cs 9f
++  sub x13, x17, #SLOTS
++  add x16, x13, #MONITOR_SZ
++  cmp x10, x16
++  b.hs 1f
++  cmp x13, x12
++  b.lo 9f
++1:
++  add x13, x17, #VMS
++  mov x6, #32
++2:
++  ldr x7, [x13]
++  cbz x7, 3f
++  ldr x8, [x13, #16]
++  cmp x10, x8
++  b.hs 3f
++  cmp x7, x12
++  b.lo 9f
++3:
++  add x13, x13, #64
++  subs x6, x6, #1
++  b.ne 2b
++  mov x6, #MAX_VCPUS
++  sub x13, x17, #(SLOTS - VCPUS)
++4:
++  ldr x7, [x13], #8
++  cbz x7, 6f
++  and x7, x7, #~0xFFF
++  add x8, x7, #0x1000
++  cmp x10, x8
++  b.hs 6f
++  cmp x7, x12
++  b.lo 9f
++6:
++  subs x6, x6, #1
++  b.ne 4b
++5:
++  mov x0, #0
++  ret
++9:
++  mov x0, #-2
++  ret
++
++VmCreate:
++  ldr x9, [x17, #(LOCK + 24)]
++  tbz x9, #1, Unsupported
++  orr x10, x1, x2
++  tst x10, #0xFFF
++  b.ne Invalid
++  cmp x2, #0x3000
++  b.lo Invalid
++  WINDOW x1, x2
++  mov x10, x1
++  mov x11, x2
++  bl CheckSafeRange
++  cbnz x0, Invalid
++  ldr x9, [x17, #(LOCK + 24)]
++  mov x15, #0
++  add x14, x17, #VMS
++1:
++  ldr x10, [x14]
++  cbz x10, 2f
++  add x14, x14, #64
++  add x15, x15, #1
++  cmp x15, #32
++  b.lo 1b
++  b Full
++2:
++  mov x10, x1
++  bl Zero
++  add x10, x1, #0x1000
++  add x11, x1, x2
++  stp x10, x11, [x14, #8]
++  str x1, [x14]
++  // Clear this VM's dedicated 8-slot VCPUS cache line before publishing ALIVE.
++  sub x13, x17, #(SLOTS - VCPUS)
++  add x13, x13, x15, lsl #6
++  stp xzr, xzr, [x13]
++  stp xzr, xzr, [x13, #0x10]
++  stp xzr, xzr, [x13, #0x20]
++  stp xzr, xzr, [x13, #0x30]
++  mov x10, #VM_ALIVE
++  add x11, x14, #24
++  stlr x10, [x11]
++  add x1, x15, #1
++  and x2, x9, #1                // feature 0: the guest's memory is always cached (FWB)
++  mov x3, #39
++  mov x0, #0
++  b VmDone
++
++VmDestroy:
++  // Atomically clear ALIVE only when active_vcpus == 0 (run_state == VM_ALIVE).
++  add x10, x15, #24
++  mov x11, #VM_ALIVE
++1:
++  ldaxr x9, [x10]
++  cmp x9, x11
++  b.ne 9f
++  stlxr w12, xzr, [x10]
++  cbnz w12, 1b
++  str xzr, [x15]
++  stp xzr, xzr, [x15, #8]
++  // Clear all 8 VCPUS slots owned by vm_id (x1) so stale registrations cannot leak.
++  sub x12, x1, #1
++  sub x13, x17, #(SLOTS - VCPUS)
++  add x13, x13, x12, lsl #6
++  stp xzr, xzr, [x13]
++  stp xzr, xzr, [x13, #0x10]
++  stp xzr, xzr, [x13, #0x20]
++  stp xzr, xzr, [x13, #0x30]
++  bl Forget
++  mov x0, #0
++  b VmDone
++9:
++  clrex
++  b Busy
++
++VmRegisterVcpu:
++  tst x2, #0xFFF
++  b.ne Invalid
++  sub x16, x17, #(SLOTS - SCREEN)
++  ldp x10, x11, [x16, #64]
++  cmp x2, x10
++  b.lo Invalid
++  cmp x2, x11
++  b.hs Invalid
++  sub x11, x11, x2
++  cmp x11, #0x1000
++  b.lo Invalid
++  mov x10, x2
++  mov x11, #0x1000
++  bl CheckMemAndPools
++  cbnz x0, Invalid
++  sub x12, x1, #1
++  sub x13, x17, #(SLOTS - VCPUS)
++  add x10, x13, x12, lsl #6     // own VM's 64-byte VCPUS line
++  add x11, x10, #64             // end of own VM's line
++  mov x6, #MAX_VCPUS
++1:
++  ldr x8, [x13]
++  cbz x8, 2f
++  and x9, x8, #~0xFFF
++  cmp x9, x2
++  b.ne 2f
++  cmp x13, x10
++  b.lo Busy
++  cmp x13, x11
++  b.hs Busy
++  orr x8, x2, #0x100            // explicit
++  orr x8, x8, #1                // + valid
++  stlr x8, [x13]
++  mov x0, #0
++  b VmDone
++2:
++  add x13, x13, #8
++  subs x6, x6, #1
++  b.ne 1b
++  mov x6, #VM_VCPU_SLOTS
++3:
++  ldr x8, [x10]
++  cbz x8, 4f
++  add x10, x10, #8
++  subs x6, x6, #1
++  b.ne 3b
++  b Full
++4:
++  orr x8, x2, #0x100            // explicit
++  orr x8, x8, #1                // + valid
++  stlr x8, [x10]
++  mov x0, #0
++  b VmDone
++
++VmMap:
++  tst x3, #0xFFF
++  b.ne Invalid
++  GUESTRANGE x2, x4
++  WINDOW x3, x9
++  mov x10, x3
++  mov x11, x9
++  bl CheckSafeRange
++  cbnz x0, Invalid
++  cmp x5, #8
++  b.hs Invalid
++  tbz x5, #0, Invalid
++  ldr x12, [x17, #(LOCK + 16)]
++  tbz x5, #1, 1f
++  orr x12, x12, #0x80           // writable
++1:
++  tbnz x5, #2, 2f
++  orr x12, x12, #(1 << 54)      // not executable
++2:
++  mov x8, #0
++3:
++  mov x7, #30                   // level 1, 2, 3
++  mov x9, x14
++4:
++  lsr x10, x2, x7
++  and x10, x10, #511
++  add x9, x9, x10, lsl #3
++  ldr x10, [x9]
++  cmp x7, #12
++  b.eq 6f
++  cbnz x10, 5f
++  ldp x10, x11, [x15, #8]
++  cmp x10, x11
++  mov x0, #-4
++  b.hs 7f
++  add x11, x10, #0x1000
++  str x11, [x15, #8]
++  bl Zero
++  orr x10, x10, #3
++  str x10, [x9]
++5:
++  and x9, x10, #0x0000FFFFFFFFF000
++  sub x7, x7, #9
++  b 4b
++6:
++  mov x0, #-5
++  cbnz x10, 7f
++  orr x10, x3, x12
++  str x10, [x9]
++  add x2, x2, #0x1000
++  add x3, x3, #0x1000
++  add x8, x8, #1
++  cmp x8, x4
++  b.lo 3b
++  mov x0, #0
++7:
++  dsb ishst
++  tbz x5, #2, 8f
++  ic ialluis                    // XNU has just written the code
++8:
++  dsb ish
++  isb
++  mov x1, x8
++  b VmDone
++
++VmUnmap:
++  GUESTRANGE x2, x3
++  mov x8, #0
++  mov x6, #0
++3:
++  mov x7, #30
++  mov x9, x14
++4:
++  lsr x10, x2, x7
++  and x10, x10, #511
++  add x9, x9, x10, lsl #3
++  ldr x10, [x9]
++  cbz x10, 6f
++  cmp x7, #12
++  b.eq 5f
++  and x9, x10, #0x0000FFFFFFFFF000
++  sub x7, x7, #9
++  b 4b
++5:
++  str xzr, [x9]
++  add x8, x8, #1
++6:
++  add x2, x2, #0x1000
++  add x6, x6, #1
++  cmp x6, x3
++  b.lo 3b
++  bl Forget
++  mov x1, x8
++  mov x0, #0
++  b VmDone
++
++// HVC 0xC6007847: VmProtect(vm_id=x1, ipa=x2, pages=x3, prot=x4) -> x1 = pages updated.
++// Updates S2AP (bit 7 = W) and XN (bit 54 = !X) in-place on mapped 4 KiB L3 PTEs.
++VmProtect:
++  GUESTRANGE x2, x3
++  cmp x4, #8
++  b.hs Invalid
++  tbz x4, #0, Invalid
++  // Build mask of modifiable bits (bit 7 = W, bit 54 = XN) and new bits in x12
++  ldr x13, [x17, #(LOCK + 16)]
++  and x13, x13, #~0x80
++  and x13, x13, #~(1 << 54)
++  mov x12, #0
++  tbz x4, #1, 1f
++  orr x12, x12, #0x80
++1:
++  tbnz x4, #2, 2f
++  orr x12, x12, #(1 << 54)
++2:
++  mov x8, #0
++  mov x6, #0
++3:
++  mov x7, #30
++  mov x9, x14
++4:
++  lsr x10, x2, x7
++  and x10, x10, #511
++  add x9, x9, x10, lsl #3
++  ldr x10, [x9]
++  cbz x10, 6f
++  cmp x7, #12
++  b.eq 5f
++  and x9, x10, #0x0000FFFFFFFFF000
++  sub x7, x7, #9
++  b 4b
++5:
++  // Preserve PA and attributes, replace only S2AP.W (bit 7) and XN (bit 54)
++  and x10, x10, #~0x80
++  and x10, x10, #~(1 << 54)
++  orr x10, x10, x12
++  str x10, [x9]
++  add x8, x8, #1
++6:
++  add x2, x2, #0x1000
++  add x6, x6, #1
++  cmp x6, x3
++  b.lo 3b
++  bl Forget
++  tbnz x4, #2, 7f
++  b 8f
++7:
++  ic ialluis
++  dsb ish
++  isb
++8:
++  mov x1, x8
++  mov x0, #0
++  b VmDone
++
++// HVC 0xC6007848: VmUnregisterVcpu(vm_id=x1, vcpu_pa=x2)
++// Removes vcpu_pa from this VM's VCPUS slots only if that specific vCPU is not running (V_CTRL+8 == 0).
++VmUnregisterVcpu:
++  tst x2, #0xFFF
++  b.ne Invalid
++  sub x12, x1, #1
++  sub x13, x17, #(SLOTS - VCPUS)
++  add x10, x13, x12, lsl #6
++  mov x6, #VM_VCPU_SLOTS
++1:
++  ldr x8, [x10]
++  cbz x8, 2f
++  and x9, x8, #~0xFFF
++  cmp x9, x2
++  b.ne 2f
++  add x11, x2, #(V_CTRL + 8)
++  ldar x9, [x11]
++  cbnz x9, Busy
++  stlr xzr, [x10]
++  mov x0, #0
++  b VmDone
++2:
++  add x10, x10, #8
++  subs x6, x6, #1
++  b.ne 1b
++  mov x0, #-2
++  b VmDone
++
++// ---- The state of either side to or from the page at x0. Uses x9 to x11.
++StateSave:
++  add x11, x0, #V_SYS
++  STATE SAVE
++  add x11, x0, #V_Q
++  VECTORS stp
++  ret
++
++StateLoad:
++  add x11, x0, #V_SYS
++  STATE LOAD
++  add x11, x0, #V_Q
++  VECTORS ldp
++  ret
++
++// ---- Run a vCPU: XNU's registers go to this core's page, and from there back when the guest stops. x19 XNU's state, x20 the vCPU, x21 the machine, x22 the slot.
++VcpuRun:
++  mov x30, sp
++  and x30, x30, #~0xFFF         // the stack is at the end of the same page
++  stp x0, x1, [x30]
++  stp x2, x3, [x30, #0x10]
++  stp x4, x5, [x30, #0x20]
++  stp x6, x7, [x30, #0x30]
++  stp x8, x9, [x30, #0x40]
++  stp x10, x11, [x30, #0x50]
++  stp x12, x13, [x30, #0x60]
++  stp x14, x15, [x30, #0x70]
++  stp x16, x17, [x30, #0x80]
++  stp x18, x19, [x30, #0x90]
++  stp x20, x21, [x30, #0xA0]
++  stp x22, x23, [x30, #0xB0]
++  stp x24, x25, [x30, #0xC0]
++  stp x26, x27, [x30, #0xD0]
++  mov x19, x30
++  ldp x9, x10, [sp], #16
++  str x28, [x19, #0xE0]
++  stp x9, x10, [x19, #0xE8]
++  mrs x22, tpidr_el2
++  adr x17, Base
++  add x17, x17, #SLOTS
++  mov x20, x2
++  mov x0, #-2
++  tst x20, #0xFFF
++  b.ne RunEnd
++  sub x16, x17, #(SLOTS - SCREEN)
++  ldp x10, x11, [x16, #64]
++  cmp x20, x10
++  b.lo RunEnd
++  cmp x20, x11
++  b.hs RunEnd
++  sub x21, x1, #1
++  cmp x21, #32
++  b.hs RunEnd
++  add x21, x17, x21, lsl #6
++  add x21, x21, #VMS
++  ldr x9, [x20, #(V_PC + 8)]    // only EL1 or EL0, or the guest would run as the monitor
++  ands x10, x9, #0x1F
++  b.eq 1f
++  cmp x10, #4
++  b.eq 1f
++  cmp x10, #5
++  b.eq 1f
++  cmp x10, #0x10                // EL0 in AArch32, if the chip has it
++  b.ne RunEnd
++  mrs x10, id_aa64pfr0_el1
++  and x10, x10, #15
++  cmp x10, #2
++  b.ne RunEnd
++1:
++  // Lock-free fast path: atomically bump this VM's run_state (bit 31 = ALIVE, bits 0..30 = active_vcpus).
++  add x10, x21, #24
++2:
++  ldaxr x9, [x10]
++  tbz x9, #31, RunInvalid
++  add x9, x9, #1
++  stlxr w11, x9, [x10]
++  cbnz w11, 2b
++  ldr x23, [x21]                // stage-2 root table
++  // Lock-free O(1) lookup in this VM's dedicated 8-slot VCPUS cache line.
++  sub x12, x1, #1
++  sub x13, x17, #(SLOTS - VCPUS)
++  add x13, x13, x12, lsl #6
++  mov x6, #VM_VCPU_SLOTS
++20:
++  ldar x8, [x13]
++  cbz x8, 21f
++  and x9, x8, #~0xFFF
++  cmp x9, x20
++  b.eq 24f
++21:
++  add x13, x13, #8
++  subs x6, x6, #1
++  b.ne 20b
++  // Slow path: first-time implicit registration under global LOCK.
++  add x16, x17, #LOCK
++  mov w14, #1
++22:
++  ldaxr w15, [x16]
++  cbnz w15, 22b
++  stxr w15, w14, [x16]
++  cbnz w15, 22b
++  sub x12, x1, #1
++  sub x13, x17, #(SLOTS - VCPUS)
++  add x10, x13, x12, lsl #6
++  add x11, x10, #64
++  mov x6, #VM_VCPU_SLOTS
++  mov x14, x10
++23:
++  ldr x8, [x14], #8
++  cbz x8, 26f
++  and x9, x8, #~0xFFF
++  cmp x9, x20
++  b.eq 29f                      // concurrently registered by another thread for this VM
++26:
++  subs x6, x6, #1
++  b.ne 23b
++  // Refuse if another VM holds an explicit registration (bit 8 = 1) for x20.
++  mov x6, #MAX_VCPUS
++  mov x14, x13
++27:
++  ldr x8, [x14]
++  cbz x8, 28f
++  and x9, x8, #~0xFFF
++  cmp x9, x20
++  b.ne 28f
++  cmp x14, x10
++  b.lo 30f
++  cmp x14, x11
++  b.hs 30f
++  b 28f
++30:
++  tbnz x8, #8, 31f
++28:
++  add x14, x14, #8
++  subs x6, x6, #1
++  b.ne 27b
++  mov x10, x20
++  mov x11, #0x1000
++  bl CheckMemAndPools
++  cbnz x0, 32f
++  sub x12, x1, #1
++  sub x13, x17, #(SLOTS - VCPUS)
++  add x10, x13, x12, lsl #6
++  mov x6, #VM_VCPU_SLOTS
++33:
++  ldr x8, [x10]
++  cbz x8, 34f
++  add x10, x10, #8
++  subs x6, x6, #1
++  b.ne 33b
++  mov x0, #-4
++  b 32f
++34:
++  orr x8, x20, #1               // implicit + valid (bit 8 = 0)
++  stlr x8, [x10]
++29:
++  mov x0, #0
++  b 32f
++31:
++  mov x0, #-2
++32:
++  add x16, x17, #LOCK
++  stlr wzr, [x16]
++  cbnz x0, RunPutErr
++24:
++  // Lock-free exclusive claim of this vCPU page (prevents same vCPU on two cores).
++  add x10, x20, #(V_CTRL + 8)
++  mov x14, #1
++25:
++  ldaxr x9, [x10]
++  cbnz x9, RunBusy
++  stlxr w11, x14, [x10]
++  cbnz w11, 25b
++  b 3f
++RunInvalid:
++  clrex
++  mov x0, #-2
++  b RunEnd
++RunBusy:
++  clrex
++  mov x0, #-3
++RunPutErr:
++  add x9, x21, #24
++35:
++  ldaxr x10, [x9]
++  sub x10, x10, #1
++  stlxr w11, x10, [x9]
++  cbnz w11, 35b
++  b RunEnd
++3:
++
++  mrs x9, elr_el2
++  mrs x10, spsr_el2
++  stp x9, x10, [x19, #V_PC]
++  mov x0, x19
++  bl StateSave
++  add x11, x19, #H_SIZE
++  mrs x9, mdscr_el1
++  mrs x12, mdcr_el2
++  stp x9, x12, [x11]
++  mrs x9, cntv_ctl_el0
++  mrs x10, cntv_cval_el0
++  stp x9, x10, [x11, #(H_TIMER - H_SIZE)]
++  mrs x13, hcr_el2
++  mrs x14, ICC_SRE_EL1
++  stp x13, x14, [x11, #(H_HCR - H_SIZE)]
++  stp x20, x21, [x22, #40]
++  // Swap XNU's virtual timer onto EL2 physical timer (CNTHP, PPI 26), so a guest cannot silence host ticks.
++  and x13, x9, #3
++  cmp x13, #1
++  b.ne 1f
++  msr cnthp_cval_el2, x10
++  mov x13, #1
++  msr cnthp_ctl_el2, x13
++  b 2f
++1:
++  msr cnthp_ctl_el2, xzr
++2:
++  // Guest control flags: bit 0 = vGIC enabled, bit 1 = TID3 trap enabled.
++  ldr x24, [x20, #V_CTRL]
++  mov x25, #0                   // n_lr
++  tbnz x24, #0, 3f
++  mov x9, #0x1C00               // TC, TALL0, TALL1: no GIC registers (V2 mode)
++  msr ICH_HCR_EL2, x9
++  mov x9, #7
++  msr ICC_SRE_EL2, x9           // Enable = 0 closes ICC_SRE_EL1, but a chip may ignore that (QEMU does): hence H_HCR
++  b 5f
++3:
++  mov x9, #15
++  msr ICC_SRE_EL2, x9
++  isb
++  mrs x25, ICH_VTR_EL2
++  str x25, [x20, #(V_GIC + 0x20)]
++  and x25, x25, #0x1F
++  add x25, x25, #1              // number of implemented list registers
++  cmp x25, #8
++  b.ls 4f
++  mov x25, #8
++4:
++  add x13, x20, #V_GIC
++  ldr x9, [x13, #0x08]
++  msr ICH_VMCR_EL2, x9
++  ldr x9, [x13, #0x10]
++  msr ICH_AP0R0_EL2, x9
++  ldr x9, [x13, #0x18]
++  msr ICH_AP1R0_EL2, x9
++  add x13, x20, #V_GIC_LR
++  ldr x9, [x13, #0x00]
++  msr ICH_LR0_EL2, x9
++  cmp x25, #1
++  b.le 40f
++  ldr x9, [x13, #0x08]
++  msr ICH_LR1_EL2, x9
++  cmp x25, #2
++  b.le 40f
++  ldr x9, [x13, #0x10]
++  msr ICH_LR2_EL2, x9
++  cmp x25, #3
++  b.le 40f
++  ldr x9, [x13, #0x18]
++  msr ICH_LR3_EL2, x9
++  cmp x25, #4
++  b.le 40f
++  ldr x9, [x13, #0x20]
++  msr ICH_LR4_EL2, x9
++  cmp x25, #5
++  b.le 40f
++  ldr x9, [x13, #0x28]
++  msr ICH_LR5_EL2, x9
++  cmp x25, #6
++  b.le 40f
++  ldr x9, [x13, #0x30]
++  msr ICH_LR6_EL2, x9
++  cmp x25, #7
++  b.le 40f
++  ldr x9, [x13, #0x38]
++  msr ICH_LR7_EL2, x9
++40:
++  ldr x9, [x20, #V_GIC]
++  orr x9, x9, #1                // En = 1
++  msr ICH_HCR_EL2, x9
++5:
++  // Load guest virtual timer; mask hardware PPI 27 whenever guest CNTV has already fired
++  // (regardless of whether vINTID 27 fit in an LR), preventing a permanent PPI 27 livelock on eret.
++  add x13, x20, #V_TIMER
++  ldp x9, x10, [x13]
++  mov x26, #0                   // masked flag
++  str x10, [x11, #(H_META + 8 - H_SIZE)]
++  tbz x24, #0, 6f
++  and x13, x9, #3
++  cmp x13, #1
++  b.ne 6f
++  mrs x13, cntpct_el0
++  cmp x13, x10
++  b.lo 6f
++  orr x9, x9, #2                // temporary IMASK = 1
++  mov x26, #1
++6:
++  orr x13, x26, x25, lsl #8
++  str x13, [x11, #(H_META - H_SIZE)]
++  msr cntv_cval_el0, x10
++  msr cntv_ctl_el0, x9
++  // From here on EL1 is the guest's.
++  ldr x1, [x19, #8]
++  orr x9, x23, x1, lsl #48
++  msr vttbr_el2, x9
++  ldr x9, [x17, #(LOCK + 32)]
++  msr vtcr_el2, x9
++  ldr x9, [x17, #(LOCK + 8)]
++  tbz x24, #1, 7f
++  orr x9, x9, #(1 << 18)        // TID3: trap ID register reads for VMM filtering
++7:
++  msr hcr_el2, x9
++  mov x9, #0x33FF
++  movk x9, #0x4010, lsl #16     // TAM, TTA
++  msr cptr_el2, x9
++  mov x9, #0x4E60               // performance counters, debug, statistical profiling, trace filter
++  movk x9, #0x0008, lsl #16
++  orr x9, x9, x12
++  msr mdcr_el2, x9
++  mov x9, #1                    // the physical counter, not the physical timer
++  msr cnthctl_el2, x9
++  msr mdscr_el1, xzr
++  isb
++  mov x0, x20
++  bl StateLoad
++  ldp x9, x10, [x20, #V_PC]
++  msr elr_el2, x9
++  msr spsr_el2, x10
++  isb
++  mov x30, x20
++  b Go
++
++// x0 = an error: nothing has been switched.
++RunEnd:
++  str x0, [x19]
++  mov x30, x19
++Go:
++  ldp x0, x1, [x30]
++  ldp x2, x3, [x30, #0x10]
++  ldp x4, x5, [x30, #0x20]
++  ldp x6, x7, [x30, #0x30]
++  ldp x8, x9, [x30, #0x40]
++  ldp x10, x11, [x30, #0x50]
++  ldp x12, x13, [x30, #0x60]
++  ldp x14, x15, [x30, #0x70]
++  ldp x16, x17, [x30, #0x80]
++  ldp x18, x19, [x30, #0x90]
++  ldp x20, x21, [x30, #0xA0]
++  ldp x22, x23, [x30, #0xB0]
++  ldp x24, x25, [x30, #0xC0]
++  ldp x26, x27, [x30, #0xD0]
++  ldp x28, x29, [x30, #0xE0]
++  ldr x30, [x30, #0xF0]
++  eret
++  dsb nsh
++  isb
++
++// ---- The guest stopped. x29 = its vCPU, x30 = vector number.
++GuestExit:
++  stp x0, x1, [x29]
++  stp x2, x3, [x29, #0x10]
++  stp x4, x5, [x29, #0x20]
++  stp x6, x7, [x29, #0x30]
++  stp x8, x9, [x29, #0x40]
++  stp x10, x11, [x29, #0x50]
++  stp x12, x13, [x29, #0x60]
++  stp x14, x15, [x29, #0x70]
++  stp x16, x17, [x29, #0x80]
++  stp x18, x19, [x29, #0x90]
++  stp x20, x21, [x29, #0xA0]
++  stp x22, x23, [x29, #0xB0]
++  stp x24, x25, [x29, #0xC0]
++  stp x26, x27, [x29, #0xD0]
++  mov x20, x29
++  mov x24, x30
++  ldp x9, x10, [sp], #16
++  str x28, [x20, #0xE0]
++  stp x9, x10, [x20, #0xE8]
++  mrs x22, tpidr_el2
++  ldr x21, [x22, #48]
++  mov x19, sp
++  sub x19, x19, #0x1000
++  mrs x9, elr_el2
++  mrs x10, spsr_el2
++  stp x9, x10, [x20, #V_PC]
++  mov x0, x20
++  bl StateSave
++  // Why? x25 reason, x26 ESR_EL2, x27 FAR_EL2, x28 guest physical address
++  mov x26, #0
++  mov x27, #0
++  mov x28, #0
++  and x24, x24, #3
++  mov x25, #1
++  sub x9, x24, #1
++  cmp x9, #2                    // IRQ and FIQ stay pending, XNU takes them when it runs again
++  b.lo 4f
++  mrs x26, esr_el2
++  mov x25, #5
++  cbnz x24, 4f
++  mrs x27, far_el2
++  lsr x9, x26, #26
++  mov x25, #2
++  cmp x9, #0x16
++  b.eq 4f
++  mov x25, #4
++  cmp x9, #0x20                 // instruction or data access of the guest
++  b.eq 1f
++  cmp x9, #0x24
++  b.ne 4f
++1:
++  and x10, x26, #0x3F
++  cmp x10, #0x10                // anything else but a translation, access or permission fault
++  b.hs 4f
++  mov x25, #3
++  and x12, x27, #0xFFF
++  tbnz x26, #7, 2f              // during the guest's own table walk
++  and x11, x10, #0x3C
++  cmp x11, #0x0C
++  b.ne 3f
++  at s1e1r, x27                 // HPFAR_EL2 is not valid for a permission fault: ask the guest's own tables
++  isb
++  mrs x9, par_el1
++  mov x28, #-1                  // the guest changed them meanwhile
++  tbnz x9, #0, 4f
++  and x9, x9, #0x0000FFFFFFFFF000
++  orr x28, x9, x12
++  b 4f
++2:
++  mov x12, #0
++3:
++  mrs x9, hpfar_el2
++  and x9, x9, #0x00000FFFFFFFFFF0
++  orr x28, x12, x9, lsl #8
++4:
++  add x11, x20, #V_EXIT
++  stp x25, x26, [x11]
++  stp x27, x28, [x11, #16]
++  // Stop host CNTHP proxy and guest CNTV immediately, and save guest virtual timer state.
++  add x11, x19, #H_SIZE
++  mrs x9, cntv_ctl_el0
++  mrs x10, cntv_cval_el0
++  msr cnthp_ctl_el2, xzr
++  msr cntv_ctl_el0, xzr
++  ldp x12, x13, [x11, #(H_META - H_SIZE)]
++  tbz x12, #0, 5f
++  cmp x10, x13
++  b.ne 5f
++  and x14, x9, #3
++  cmp x14, #3
++  b.ne 5f
++  bic x9, x9, #2                // undo temporary IMASK set on entry
++5:
++  add x13, x20, #V_TIMER
++  stp x9, x10, [x13]
++  // Save vGIC state if enabled.
++  ldr x14, [x20, #V_CTRL]
++  tbz x14, #0, 6f
++  add x13, x20, #V_GIC
++  mrs x9, ICH_HCR_EL2
++  str x9, [x13, #0x00]
++  mrs x9, ICH_VMCR_EL2
++  str x9, [x13, #0x08]
++  mrs x9, ICH_AP0R0_EL2
++  str x9, [x13, #0x10]
++  mrs x9, ICH_AP1R0_EL2
++  str x9, [x13, #0x18]
++  mrs x9, ICH_VTR_EL2
++  str x9, [x13, #0x20]
++  mrs x9, ICH_MISR_EL2
++  str x9, [x13, #0x28]
++  mrs x9, ICH_EISR_EL2
++  str x9, [x13, #0x30]
++  mrs x9, ICH_ELRSR_EL2
++  str x9, [x13, #0x38]
++  ubfx x12, x12, #8, #8         // n_lr
++  add x13, x20, #V_GIC_LR
++  cbz x12, 6f
++  mrs x9, ICH_LR0_EL2
++  str x9, [x13, #0x00]
++  cmp x12, #1
++  b.le 6f
++  mrs x9, ICH_LR1_EL2
++  str x9, [x13, #0x08]
++  cmp x12, #2
++  b.le 6f
++  mrs x9, ICH_LR2_EL2
++  str x9, [x13, #0x10]
++  cmp x12, #3
++  b.le 6f
++  mrs x9, ICH_LR3_EL2
++  str x9, [x13, #0x18]
++  cmp x12, #4
++  b.le 6f
++  mrs x9, ICH_LR4_EL2
++  str x9, [x13, #0x20]
++  cmp x12, #5
++  b.le 6f
++  mrs x9, ICH_LR5_EL2
++  str x9, [x13, #0x28]
++  cmp x12, #6
++  b.le 6f
++  mrs x9, ICH_LR6_EL2
++  str x9, [x13, #0x30]
++  cmp x12, #7
++  b.le 6f
++  mrs x9, ICH_LR7_EL2
++  str x9, [x13, #0x38]
++6:
++  // EL1 is XNU's again.
++  str xzr, [x22, #40]
++  ldp x9, x12, [x11, #(H_HCR - H_SIZE)]
++  msr hcr_el2, x9
++  msr vttbr_el2, xzr
++  mov x9, #0x33FF
++  msr cptr_el2, x9
++  ldp x9, x10, [x11]
++  msr mdscr_el1, x9
++  msr mdcr_el2, x10
++  mov x9, #3
++  msr cnthctl_el2, x9
++  msr ICH_HCR_EL2, xzr
++  mov x9, #15
++  msr ICC_SRE_EL2, x9
++  msr ICC_SRE_EL1, x12
++  ldp x9, x10, [x11, #(H_TIMER - H_SIZE)]
++  msr cntv_cval_el0, x10
++  msr cntv_ctl_el0, x9
++  isb
++  mov x0, x19
++  bl StateLoad
++  ldp x9, x10, [x19, #V_PC]
++  msr elr_el2, x9
++  msr spsr_el2, x10
++  dmb ishst
++  add x9, x20, #(V_CTRL + 8)
++  stlr xzr, [x9]
++  add x9, x21, #24
++7:
++  ldaxr x10, [x9]
++  sub x10, x10, #1
++  stlxr w11, x10, [x9]
++  cbnz w11, 7b
++  stp xzr, x25, [x19]
++  stp x26, x28, [x19, #0x10]
++  isb
++  mov x30, x19
++  b Go
++
++// ---- Something that must not happen. x0 = vector number. Four rows of 64 squares, highest bit left, a white square is a 1:
++// vector number << 32 | MPIDR, ESR_EL2, ELR_EL2, FAR_EL2. 30 s to take a photo, then a restart.
++// The MMU goes off first: the screen is not mapped, and the error page is never written through the cache.
++Fault:
++  msr daifset, #15
++  mov x1, #0x0830
++  movk x1, #0x30C5, lsl #16
++  msr sctlr_el2, x1
++  isb
++  adr x20, Base
++  add x20, x20, #SCREEN
++  mrs x1, mpidr_el1
++  mov w1, w1
++  orr x1, x1, x0, lsl #32
++  mrs x2, esr_el2
++  mrs x3, elr_el2
++  mrs x4, far_el2
++  stp x1, x2, [x20, #32]
++  stp x3, x4, [x20, #48]
++  dsb sy
++  ldp x5, x6, [x20]             // frame buffer, bytes per line
++  cbz x5, 7f
++  add x19, x20, #32
++  mov x7, #0                    // row
++1:
++  ldr x8, [x19, x7, lsl #3]
++  mov x9, #0                    // column
++2:
++  lsl x10, x8, x9
++  mov w11, #0xFF                // blue
++  movk w11, #0xFF60, lsl #16
++  tbz x10, #63, 3f
++  mov w11, #-1
++3:
++  mov x12, #40                  // y = 40 + row * 32, x = 40 + column * 20 + (column / 4) * 8
++  add x12, x12, x7, lsl #5
++  madd x13, x12, x6, x5
++  mov x12, #20
++  mul x12, x9, x12
++  lsr x14, x9, #2
++  add x12, x12, x14, lsl #3
++  add x12, x12, #40
++  add x13, x13, x12, lsl #2
++  mov x14, #24
++4:
++  mov x15, #0
++5:
++  str w11, [x13, x15, lsl #2]
++  add x15, x15, #1
++  cmp x15, #16
++  b.lo 5b
++  add x13, x13, x6
++  subs x14, x14, #1
++  b.ne 4b
++  add x9, x9, #1
++  cmp x9, #64
++  b.lo 2b
++  add x7, x7, #1
++  cmp x7, #4
++  b.lo 1b
++  dsb sy
++7:
++  mrs x1, cntfrq_el0
++  mov x2, #30
++  mul x1, x1, x2
++  isb
++  mrs x2, cntpct_el0
++8:
++  isb
++  mrs x3, cntpct_el0
++  sub x3, x3, x2
++  cmp x3, x1
++  b.lo 8b
++  mov x0, #9                    // PSCI SYSTEM_RESET
++  movk x0, #0x8400, lsl #16
++  smc #0
++9:
++  wfe
++  b 9b
++
++  .globl ASM_PFX(DarwinMonitorEnd)
++ASM_PFX(DarwinMonitorEnd):

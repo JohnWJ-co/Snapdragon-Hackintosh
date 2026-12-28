@@ -1,0 +1,316 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -593,7 +593,7 @@
+ 
+ STATIC
+ EFI_STATUS
+-AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address)
++AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, BOOLEAN HighWindow, EFI_PHYSICAL_ADDRESS *Address)
+ {
+   EFI_MEMORY_DESCRIPTOR *Map;
+   EFI_MEMORY_DESCRIPTOR *Descriptor;
+@@ -626,6 +626,15 @@
+     if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
+     Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
+     if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
++    if (HighWindow && (WindowSize == 0x200000000ULL) && (RunBytes >= WindowSize + 0x20000000ULL)) {
++      UINT64  Bias  = Kernel->Base & (BLOCK_SIZE - 1);
++      UINT64  Limit = End - 0x10000000ULL - WindowSize;
++      UINT64  High  = ((Limit - Bias) & ~((UINT64)BLOCK_SIZE - 1)) + Bias;
++      if (High > Candidate) {
++        Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &High);
++        if (!EFI_ERROR (Status)) { *Address = High; break; }
++      }
++    }
+     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
+     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
+   }
+@@ -738,6 +747,24 @@
+   return FALSE;
+ }
+ 
++STATIC
++UINT64
++FindDramBase (CONST UINT8 *Tree, UINTN TreeSize)
++{
++  STATIC CONST CHAR8  Name[32] = "dram-base";
++  UINTN               Offset;
++  UINT32              Length;
++
++  for (Offset = 0; Offset + 36 <= TreeSize; Offset += 4) {
++    if (CompareMem (Tree + Offset, Name, sizeof (Name)) != 0) { continue; }
++    Length = ReadUnaligned32 ((CONST UINT32 *)(Tree + Offset + 32)) & 0x7fffffff;
++    if ((Length == 8) && (Offset + 44 <= TreeSize)) {
++      return ReadUnaligned64 ((CONST UINT64 *)(Tree + Offset + 36));
++    }
++  }
++  return 0x880000000ULL;
++}
++
+ // Fill the device tree's table from a memory map and report the usable bytes as the memory size. FALSE when the
+ // head is no longer whole, which the head allocation rules out.
+ STATIC
+@@ -1060,10 +1087,14 @@
+   UINTN                           UnusedPilCount;
+   EFI_PHYSICAL_ADDRESS            Monitor;
+   UINT64                          Slot;
++  UINT64                          MonitorTableNext;
++  UINT64                          DramBase;
+ 
+   (VOID)This;
+   Monitor = 0;
+   Slot = 0;
++  MonitorTableNext = 0;
++  DramBase = 0x880000000ULL;
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
+       ((DarwinCurrentEl () != 4) && (DarwinCurrentEl () != 8))) {
+@@ -1133,6 +1164,7 @@
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
++  DramBase = FindDramBase (Tree, TreeSize);
+   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &WindowFloor, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (!AdtWindowConsistent (WindowFloor, ExcludedOffset)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+@@ -1200,7 +1232,10 @@
+   if (EFI_ERROR (Status)) { goto Fail; }
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, SIZE_16KB);
+   if (ExcludedOffset == MAX_UINTN) {
+-    Status = AllocateWindow (&Kernel, WindowSize, &Address);
++    BOOLEAN  HighWindow = (OutsideOffset != MAX_UINTN) &&
++                          !DarwinBootArgDisabled (CommandLine, "memory-outside=0") &&
++                          !DarwinBootArgDisabled (CommandLine, "window-low=1");
++    Status = AllocateWindow (&Kernel, WindowSize, HighWindow, &Address);
+     Allocated = WindowSize;
+   } else {
+     UINT64  ConfigWindowSize;
+@@ -1407,7 +1442,7 @@
+   Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+          Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+   if (AsciiStrStr (CommandLine, "x1e-monitor=1") != NULL) {
+-    Status = MonitorPrepare (Video, ArgsAddress, Address + Kernel.Entry - Kernel.Base, READ_SYSREG (mpidr_el1), Address, Address + ((Excluded == NULL) ? WindowSize : HeadSize), &Monitor, &Slot);
++    Status = MonitorPrepare (Video, ArgsAddress, Address + Kernel.Entry - Kernel.Base, READ_SYSREG (mpidr_el1), Address, Address + ((Excluded == NULL) ? WindowSize : HeadSize), &Monitor, &Slot, &MonitorTableNext);
+     if (EFI_ERROR (Status)) { goto Fail; }
+     Print (L"DARWINBOOT: EL2 monitor at 0x%lx + 0x%x, not part of the kernel's memory\n", (UINT64)Monitor, MONITOR_SIZE);
+   }
+@@ -1496,7 +1531,12 @@
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+       RequireLevel (CommandLine, Video);
+-      if (Monitor != 0) { DarwinFlush (Monitor, MONITOR_SIZE); }   // it starts with its MMU off
++      if (Monitor != 0) {
++        if ((OutsideOffset != MAX_UINTN) && !DarwinBootArgDisabled (CommandLine, "memory-outside=0")) {
++          (VOID)MonitorAddOutside (Monitor, &MonitorTableNext, (CONST UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCount, DramBase, Address);
++        }
++        DarwinFlush (Monitor, MONITOR_SIZE);
++      }   // it starts with its MMU off
+       if (Excluded == NULL) {
+         DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4], Slot, (Monitor != 0) ? Monitor + MONITOR_ENTRY : 0);
+         CpuDeadLoop ();
+--- a/DarwinBootPkg/Driver/Monitor.h
++++ b/DarwinBootPkg/Driver/Monitor.h
+@@ -3,10 +3,11 @@
+ #pragma once
+ 
+ #define MONITOR_ENTRY   0x800
+-#define MONITOR_SCREEN  0x4000    // [0..1] frame buffer and bytes per line, [4..7] the last error, [8..9] XNU's window: first byte, end
++#define MONITOR_SCREEN  0x4000    // [0..1] frame buffer and bytes per line, [4..7] the last error, [8..9] XNU's window: first byte, end; [16] outside count; [18..49] outside (base,end) pairs
+ #define MONITOR_SLOTS   0x5000
+ #define MONITOR_TABLES  0x16000
+-#define MONITOR_SIZE    0x26000
++#define MONITOR_SIZE    0x46000
++#define MONITOR_OUTSIDE_MAX 16
+ 
+ extern UINT8 DarwinMonitor[];
+ extern UINT8 DarwinMonitorEnd[];
+@@ -49,7 +50,7 @@
+ // Reserved memory: neither XNU nor a later use of the firmware's memory map can take it. Runs before the final memory map.
+ STATIC
+ EFI_STATUS
+-MonitorPrepare (CONST UINT64 Video[6], UINT64 Args, UINT64 Entry, UINT64 Mpidr, UINT64 Window, UINT64 WindowEnd, EFI_PHYSICAL_ADDRESS *Monitor, UINT64 *Slot)
++MonitorPrepare (CONST UINT64 Video[6], UINT64 Args, UINT64 Entry, UINT64 Mpidr, UINT64 Window, UINT64 WindowEnd, EFI_PHYSICAL_ADDRESS *Monitor, UINT64 *Slot, UINT64 *TableNext)
+ {
+   EFI_STATUS  Status;
+   UINTN       Size;
+@@ -69,13 +70,52 @@
+   if ((Video[0] != 0) && (Video[3] >= 1500) && (Video[4] >= 200)) { Screen[0] = Video[0]; Screen[1] = Video[2]; }
+   Screen[8] = Window;
+   Screen[9] = WindowEnd;
++  Screen[16] = 0;
+   Tables = *Monitor + MONITOR_TABLES;
+   Next = Tables + SIZE_4KB;
+   if (!MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, *Monitor, *Monitor + MONITOR_SCREEN, MONITOR_RX) ||
+       !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, *Monitor + MONITOR_SCREEN, *Monitor + MONITOR_SIZE, MONITOR_RW) ||
+       !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, Window, WindowEnd, MONITOR_RW)) { return EFI_UNSUPPORTED; }
++  *TableNext = Next;
+   *Slot = *Monitor + MONITOR_SLOTS + Number * 64;
+   ((UINT64 *)(UINTN)*Slot)[0] = Entry;
+   ((UINT64 *)(UINTN)*Slot)[1] = Args;
+   return EFI_SUCCESS;
+ }
++
++// Called once right after ExitBootServices succeeds, before DarwinFlush(Monitor, MONITOR_SIZE).
++// Maps only XNU-adoptable outside DRAM ranges [DramBase, Window) into EL2 page tables and Screen[16..49].
++STATIC
++UINTN
++MonitorAddOutside (UINT64 Monitor, UINT64 *TableNext, CONST UINT8 *OutsideTable, UINTN OutsideCount, UINT64 DramBase, UINT64 Window)
++{
++  UINT64  *Screen;
++  UINT64  *Root;
++  UINT64  End;
++  UINTN   Index;
++  UINTN   Kept;
++
++  if ((Monitor == 0) || (TableNext == NULL) || (OutsideTable == NULL) || (OutsideCount == 0)) { return 0; }
++  Screen = (UINT64 *)(UINTN)(Monitor + MONITOR_SCREEN);
++  Root = (UINT64 *)(UINTN)(Monitor + MONITOR_TABLES);
++  End = Monitor + MONITOR_SIZE;
++  Kept = 0;
++  for (Index = 0; (Index < OutsideCount) && (Kept < MONITOR_OUTSIDE_MAX); Index++) {
++    UINT64  Base = ReadUnaligned64 ((CONST UINT64 *)(OutsideTable + Index * 16));
++    UINT64  Len  = ReadUnaligned64 ((CONST UINT64 *)(OutsideTable + Index * 16 + 8));
++    UINT64  A;
++    UINT64  B;
++
++    if ((Len == 0) || (Len > MAX_UINT64 - Base)) { continue; }
++    A = ALIGN_VALUE (Base, SIZE_4KB);
++    B = (Base + Len) & ~(UINT64)(SIZE_4KB - 1);
++    if ((A >= B) || (A < DramBase) || (B > Window)) { continue; }
++    if ((A < End) && (Monitor < B)) { continue; }   // never overlap monitor reserved pages
++    if (!MonitorMap (Root, TableNext, End, A, B, MONITOR_RW)) { break; }
++    Screen[18 + Kept * 2] = A;
++    Screen[19 + Kept * 2] = B;
++    Kept++;
++  }
++  Screen[16] = Kept;
++  return Kept;
++}
+--- a/DarwinBootPkg/Driver/Monitor.S
++++ b/DarwinBootPkg/Driver/Monitor.S
+@@ -34,7 +34,7 @@
+ #define MAX_VCPUS 256
+ #define VM_VCPU_SLOTS 8
+ #define VM_ALIVE 0x80000000
+-#define MONITOR_SZ 0x26000
++#define MONITOR_SZ 0x46000
+ #define SLOTS    0x5000
+ #define STACKS   0x6000
+ #define TABLES   0x16000
+@@ -523,17 +523,43 @@
+   b Return
+ 
+ // ---- Create, destroy, map, unmap. One at a time; nothing here takes longer than 512 pages.
+-.macro WINDOW from, bytes       // only memory that XNU owns; uses x10 and x11
++// Check that [x10, x10 + x11) lies within XNU's primary window [Screen[8], Screen[9])
++// or one of the adopted outside ranges at Screen[18..49] (count in Screen[16], <= 16).
++// Preserves x1..x5, x9, x10, x11, x14, x15, x17, x19..x28. Clobbers x0, x6, x7, x8, x16.
++CheckInXnuMem:
+   sub x16, x17, #(SLOTS - SCREEN)
+-  ldp x10, x11, [x16, #64]
+-  cmp \from, x10
+-  b.lo Invalid
+-  cmp \from, x11
+-  b.hs Invalid
+-  sub x11, x11, \from
+-  cmp \bytes, x11
+-  b.hi Invalid
+-.endm
++  ldp x6, x7, [x16, #64]
++  cmp x10, x6
++  b.lo 1f
++  cmp x10, x7
++  b.hs 1f
++  sub x7, x7, x10
++  cmp x11, x7
++  b.ls 8f
++1:
++  ldr x8, [x16, #128]
++  cbz x8, 9f
++  cmp x8, #16
++  b.hi 9f
++  add x16, x16, #144
++2:
++  ldp x6, x7, [x16], #16
++  cmp x10, x6
++  b.lo 3f
++  cmp x10, x7
++  b.hs 3f
++  sub x7, x7, x10
++  cmp x11, x7
++  b.ls 8f
++3:
++  subs x8, x8, #1
++  b.ne 2b
++9:
++  mov x0, #-2
++  ret
++8:
++  mov x0, #0
++  ret
+ 
+ .macro GUESTRANGE from, pages   // 1 to 512 whole pages below 2^39; x9 = bytes; uses x10 and x11
+   tst \from, #0xFFF
+@@ -714,9 +740,11 @@
+   b.ne Invalid
+   cmp x2, #0x3000
+   b.lo Invalid
+-  WINDOW x1, x2
++  WINDOW_CREATE_CHECK:
+   mov x10, x1
+   mov x11, x2
++  bl CheckInXnuMem
++  cbnz x0, Invalid
+   bl CheckSafeRange
+   cbnz x0, Invalid
+   ldr x9, [x17, #(LOCK + 24)]
+@@ -783,17 +811,10 @@
+ VmRegisterVcpu:
+   tst x2, #0xFFF
+   b.ne Invalid
+-  sub x16, x17, #(SLOTS - SCREEN)
+-  ldp x10, x11, [x16, #64]
+-  cmp x2, x10
+-  b.lo Invalid
+-  cmp x2, x11
+-  b.hs Invalid
+-  sub x11, x11, x2
+-  cmp x11, #0x1000
+-  b.lo Invalid
+   mov x10, x2
+   mov x11, #0x1000
++  bl CheckInXnuMem
++  cbnz x0, Invalid
+   bl CheckMemAndPools
+   cbnz x0, Invalid
+   sub x12, x1, #1
+@@ -839,9 +860,10 @@
+   tst x3, #0xFFF
+   b.ne Invalid
+   GUESTRANGE x2, x4
+-  WINDOW x3, x9
+   mov x10, x3
+   mov x11, x9
++  bl CheckInXnuMem
++  cbnz x0, Invalid
+   bl CheckSafeRange
+   cbnz x0, Invalid
+   cmp x5, #8
+@@ -975,12 +997,11 @@
+   mov x0, #-2
+   tst x20, #0xFFF
+   b.ne RunEnd
+-  sub x16, x17, #(SLOTS - SCREEN)
+-  ldp x10, x11, [x16, #64]
+-  cmp x20, x10
+-  b.lo RunEnd
+-  cmp x20, x11
+-  b.hs RunEnd
++  mov x10, x20
++  mov x11, #0x1000
++  bl CheckInXnuMem
++  cbnz x0, RunEnd
++  mov x0, #-2
+   sub x21, x1, #1
+   cmp x21, #32
+   b.hs RunEnd

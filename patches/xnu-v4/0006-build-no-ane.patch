@@ -1,0 +1,18 @@
+--- a/build-xnu-x1e.sh
++++ b/build-xnu-x1e.sh
+@@ -74,11 +74,14 @@
+ if [ -e "$OBJDIR/bsd/${KCONF}/Makefile" ] && ! grep -q -- "-DCONFIG_VOLFS" "$OBJDIR/bsd/${KCONF}/Makefile" 2>/dev/null; then
+   rm -f "$OBJDIR/bsd/${KCONF}/Makefile" "$OBJDIR/bsd/${KCONF}/bsd.filelist" "$OBJDIR/bsd/${KCONF}/vfs_lookup.o" "$OBJDIR/mach.${KCONF_LC}.bcm2837.link/mach.${KCONF_LC}.bcm2837.a"
+ fi
++if [ -e "$OBJDIR/bsd/${KCONF}/nullfs.h" ] && ! grep -q "define NULLFS 1" "$OBJDIR/bsd/${KCONF}/nullfs.h" 2>/dev/null; then
++  rm -f "$OBJDIR/bsd/${KCONF}/Makefile" "$OBJDIR/bsd/${KCONF}/bsd.filelist" "$OBJDIR/bsd/${KCONF}/vfs_conf.o" "$OBJDIR/mach.${KCONF_LC}.bcm2837.link/mach.${KCONF_LC}.bcm2837.a"
++fi
+ 
+ ARM64E_FLAGS="-D__PTRAUTH_INTRINSICS__=1 -fptrauth-function-pointer-type-discrimination"
+ X_CFLAGS="$ARM64E_FLAGS -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_SOURCE_PTHREAD=0 -DXNU_NATIVE_PAN=1 -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -DXNU_NATIVE_CS_HASH_CACHE=1 -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+ if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
+-  X_CFLAGS+=" -DX1E_ANE_COMPAT=1"
++  : # V4 P3-P5: do not enable X1E_ANE_COMPAT (no ANE/NPU)
+ fi
+ if [[ "${X1E_KC_PROFILE:-legacy}" == 26C60 ]]; then
+   X_CFLAGS+=" -DX1E_KC_26C60=1"

@@ -1,0 +1,1175 @@
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 5a2799e..9f94b47 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5399,7 +5399,10 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
+-	assert(iomediaClass);
++	/* x1e: a collection without IOStorageFamily (RAM disk test) has no media to publish */
++	if (!iomediaClass) {
++		return;
++	}
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index de8cedd..83f22fc 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -356,6 +356,7 @@ static uint64_t x1e_fb_pa = 0;
+ static uint32_t x1e_fb_stride_px = 0;
+ static volatile bool x1e_vm_done = false;
+ volatile bool x1e_console_ready = false;
++#include <arm/x1e_smp_trace.h>
+ 
+ static volatile uint32_t *
+ x1e_get_fb_ptr(void)
+@@ -453,11 +454,11 @@ x1e_early_crash_screen(uint64_t tag, uint64_t v0, uint64_t v1, uint64_t v2, uint
+ 	if (freq == 0) {
+ 		freq = 19200000ULL;
+ 	}
+-	__asm__ volatile ("isb; mrs %0, CNTPCT_EL0" : "=r" (start));
++	__asm__ volatile ("isb\n\tmrs %0, CNTPCT_EL0" : "=r" (start));
+ 	uint64_t target = start + 15ULL * freq;
+ 	for (;;) {
+ 		uint64_t now = 0;
+-		__asm__ volatile ("isb; mrs %0, CNTPCT_EL0" : "=r" (now));
++		__asm__ volatile ("isb\n\tmrs %0, CNTPCT_EL0" : "=r" (now));
+ 		if (now >= target) {
+ 			break;
+ 		}
+@@ -481,6 +482,23 @@ x1e_early_crash_screen(uint64_t tag, uint64_t v0, uint64_t v1, uint64_t v2, uint
+ 		__asm__ volatile ("wfe");
+ 	}
+ }
++
++/*
++ * Native EL2: the kernel must run as an E2H host with stage 2 off, on SP0, with the MMU on. Anything else means the switch or a later
++ * step lost that state, and every _EL1 register name in the kernel would then reach the wrong register. Shows the values and resets.
++ */
++static void
++x1e_el2_check(__unused uint64_t where)
++{
++#if X1E_NATIVE_EL2
++	const uint64_t el = __builtin_arm_rsr64("CurrentEL") >> 2, spsel = __builtin_arm_rsr64("SPSel");
++	const uint64_t hcr = el == 2 ? __builtin_arm_rsr64("HCR_EL2") : 0, sctlr = el == 2 ? __builtin_arm_rsr64("SCTLR_EL2") : 0;
++	const uint64_t host = (1ULL << 34) | (1ULL << 27); /* E2H, TGE */
++	if (el != 2 || spsel != 0 || (hcr & (host | 1)) != host || (sctlr & 1) == 0) {
++		x1e_early_crash_screen(0xE200E20000000000ULL | where, el, spsel, hcr, sctlr);
++	}
++#endif
++}
+ #endif /* defined(BCM2837) */
+ 
+ __startup_func
+@@ -510,6 +528,7 @@ arm_init(
+ 	port_crumb = 102;
+ #if defined(BCM2837)
+ 	x1e_early_fb_bar_early(220, 16, 0xFF66FF66U); /* Light Green: slide + static_if done */
++	x1e_el2_check(1);
+ #endif
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+@@ -758,6 +777,7 @@ arm_init(
+ 		}
+ 	}
+ 	x1e_early_fb_bar_early(280, 16, 0xFF00FFFFU); /* Cyan: arm_vm_init returned */
++	x1e_el2_check(2);
+ #endif
+ 	boot_progress_stage("arm_vm_init returned");
+ 	port_crumb = 2;
+@@ -908,6 +928,9 @@ arm_init_cpu(
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
++#if defined(BCM2837)
++	x1e_trace_step(7);
++#endif
+ 
+ #ifdef __arm64__
+ 	configure_timer_apple_regs();
+@@ -960,6 +983,9 @@ arm_init_cpu(
+ 
+ 	cpu_machine_idle_init(FALSE);
+ 
++#if defined(BCM2837)
++	x1e_trace_step(8);
++#endif
+ 	cpu_init();
+ 
+ #ifdef  APPLETYPHOON
+@@ -1038,6 +1064,10 @@ arm_init_cpu(
+ 	}
+ #endif
+ 
++#if defined(BCM2837)
++	x1e_trace_step(9);
++	x1e_pair_steps();
++#endif
+ 	secondary_cpu_main(NULL);
+ }
+ 
+@@ -1085,7 +1115,120 @@ arm_init_idle_cpu(
+ extern int (*PE_halt_restart)(unsigned int type);
+ #define X1E_PE_RESTART_CPU 1
+ 
+-static thread_call_t x1e_reset_call;
++static thread_call_t x1e_reset_call, x1e_el2_report_call;
++
++/*
++ * Every 5 s: proof on the screen of the level the kernel runs in, and that its timer interrupt keeps arriving (26 in EL2, 27 in EL1).
++ * Without 0001-native-el2 the same code builds into the EL1 control kernel.
++ */
++#if X1E_NATIVE_EL2
++#define X1E_STEP "[x1e-el2] "
++#define X1E_HCR __builtin_arm_rsr64("HCR_EL2")
++#define X1E_TIMER_CTL __builtin_arm_rsr64("CNTHP_CTL_EL2")
++#else
++#define X1E_STEP "[x1e-el1 control] "
++#define X1E_HCR 0ULL
++#define X1E_TIMER_CTL __builtin_arm_rsr64("CNTV_CTL_EL0")
++#endif
++extern volatile uint64_t armcpu_timer_interrupts;
++extern volatile uint32_t armcpu_gic_ready, armcpu_gic_revision, armcpu_gic_boot[8];
++
++/* Waits without a timer: polls the counter and lets every other thread run first, the interrupt driver among them. */
++static void
++x1e_el2_spin(uint32_t secs)
++{
++	const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0"), ticks = secs * __builtin_arm_rsr64("CNTFRQ_EL0");
++	while (__builtin_arm_rsr64("CNTVCT_EL0") - from < ticks && (secs > 5 || armcpu_timer_interrupts == 0)) {
++		thread_yield_internal(1000);
++	}
++}
++
++static void
++x1e_el2_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	uint64_t deadline = 0, ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	printf(X1E_STEP "up %llu s, counter %llu s, EL%llu, HCR_EL2 0x%llx, page %u, timer interrupts %llu\n", ns / NSEC_PER_SEC,
++	    __builtin_arm_rsr64("CNTVCT_EL0") / __builtin_arm_rsr64("CNTFRQ_EL0"),
++	    __builtin_arm_rsr64("CurrentEL") >> 2, X1E_HCR, (unsigned)PAGE_SIZE, armcpu_timer_interrupts);
++	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(x1e_el2_report_call, deadline);
++}
++
++/*
++ * Which kernel this is, and how it maps ordinary memory: shareability of table walks (TCR) and of a page of the kernel itself (from an
++ * address translation), 3 inner, 2 outer. Everything that is known to run on several cores in EL2 on this SoC family uses 3.
++ */
++#define X1E_BUILD "E4 kernel 10"
++static void
++x1e_say_build(void)
++{
++	const uint64_t tcr = __builtin_arm_rsr64("TCR_EL1");
++	const boolean_t was = ml_set_interrupts_enabled(FALSE);
++	__asm__ volatile ("at s1e1r, %0" :: "r" (&x1e_el2_report_call));
++	__builtin_arm_isb(ISB_SY);
++	const uint64_t par = __builtin_arm_rsr64("PAR_EL1");
++	ml_set_interrupts_enabled(was);
++	printf(X1E_STEP X1E_BUILD ": memory shareability %llu, table walks %llu and %llu (3 inner, 2 outer), set/way cleaning when idle: %s\n",
++	    (par & 1) ? 9 : (par >> 7) & 3, (tcr >> 12) & 3, (tcr >> 28) & 3, x1e_setway == 0 ? "never" : x1e_setway == 1 ? "yes" : "not at first");
++}
++
++static void
++x1e_el2_report_init(void)
++{
++	x1e_say_build();
++	x1e_el2_report_call = thread_call_allocate(x1e_el2_report, NULL);
++	if (x1e_el2_report_call != NULL) {
++		x1e_el2_report(NULL, NULL);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, x1e_el2_report_init);
++
++#include <arm/x1e_smp_check.h>
++
++/*
++ * x1e-el2-wait=N: sleep N seconds before bsd_init, where a kernel without its extensions ends in a panic. Only a working timer wakes it.
++ * The verdict comes at half time, so that it stays on the screen for the other half.
++ * Without a single timer interrupt nothing would ever wake up, not even x1e-reset-after: that case says so, stays 30 s and restarts.
++ */
++void x1e_el2_wait(void);
++void
++x1e_el2_wait(void)
++{
++	uint32_t secs = 0;
++	if (!PE_parse_boot_argn("x1e-el2-wait", &secs, sizeof(secs)) || secs == 0 || secs > 600) {
++		return;
++	}
++	printf(X1E_STEP "waiting %u s before bsd_init\n", secs);
++	x1e_el2_spin(5);
++	if (armcpu_timer_interrupts == 0) {
++		printf(X1E_STEP "no timer interrupt in 5 s: GIC revision %u, driver ready %u, IGROUPR0 0x%x, ISENABLER0 0x%x, GICD_CTLR 0x%x, PMR 0x%x, "
++		    "IGRPEN1 %u, SRE 0x%x, timer control 0x%llx, pending 0x%llx, DAIF 0x%llx\n\n" X1E_STEP "RESULT: FAIL (EL%llu)\n\n",
++		    armcpu_gic_revision, armcpu_gic_ready, armcpu_gic_boot[0], armcpu_gic_boot[1], armcpu_gic_boot[2], armcpu_gic_boot[5],
++		    armcpu_gic_boot[6], armcpu_gic_boot[7], X1E_TIMER_CTL, __builtin_arm_rsr64("ISR_EL1"), __builtin_arm_rsr64("DAIF"),
++		    __builtin_arm_rsr64("CurrentEL") >> 2);
++		x1e_el2_spin(30);
++		if (PE_halt_restart != NULL) {
++			PE_halt_restart(X1E_PE_RESTART_CPU);
++		}
++	}
++	const uint32_t half = secs / 2 + 1;
++	uint32_t smp = 0;
++	if (PE_parse_boot_argn("x1e-smp-test", &smp, sizeof(smp)) && smp != 0) {
++		x1e_nap(x1e_smp_test(half) ? 25000 : (secs - half) * 1000);
++		return;
++	}
++	const uint64_t from = armcpu_timer_interrupts, start = __builtin_arm_rsr64("CNTVCT_EL0");
++	for (uint32_t i = 0; i < half; i++) {
++		assert_wait_timeout((event_t)&x1e_el2_report_call, THREAD_UNINT, 1, NSEC_PER_SEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	const uint64_t ms = (__builtin_arm_rsr64("CNTVCT_EL0") - start) * 1000 / __builtin_arm_rsr64("CNTFRQ_EL0");
++	printf(X1E_STEP "%u waits of 1 s took %llu ms, %llu timer interrupts\n\n" X1E_STEP "RESULT: %s (EL%llu)\n\n", half, ms, armcpu_timer_interrupts - from,
++	    ms >= half * 1000ULL && ms <= half * 1050ULL && armcpu_timer_interrupts - from >= half ? "PASS" : "FAIL", __builtin_arm_rsr64("CurrentEL") >> 2);
++	assert_wait_timeout((event_t)&x1e_el2_report_call, THREAD_UNINT, secs - half, NSEC_PER_SEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
+ 
+ static void
+ x1e_reset_after_cb(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..fa5b6b4 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -339,6 +339,14 @@ platform_cache_idle_enter(
+ {
+ 	platform_cache_disable();
+ 
++#if defined(BCM2837)
++	extern bool x1e_idle_setway(void); /* arm/x1e_smp_trace.h */
++	extern void x1e_mark(uint32_t n);
++	x1e_mark(3);
++	if (!x1e_idle_setway()) {
++		return;
++	}
++#endif
+ 	/*
+ 	 * If we're only using a single CPU, just write back any
+ 	 * dirty cachelines.  We can avoid doing housekeeping
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..7da7ce3 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -503,6 +503,12 @@ cpu_signal_internal(cpu_data_t *target_proc,
+ 	__builtin_arm_dsb(DSB_ISHST);
+ 
+ 	if (!(target_proc->cpu_signal & SIGPdisabled)) {
++#if defined(BCM2837)
++		extern void x1e_mark(uint32_t n); /* arm/x1e_smp_trace.h */
++		if (target_proc != current_proc) {
++			x1e_mark(2);
++		}
++#endif
+ 		/* Make sure cpu_phys_id is actually initialized */
+ 		assert3u(os_atomic_load(&target_proc->cpu_flags, relaxed) & (InitState | StartedState),
+ 		    ==, InitState | StartedState);
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index d4bb03e..a47ede8 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1350,7 +1350,8 @@ void ml_thread_set_jop_pid(thread_t thread, task_t task);
+ void *
+ ml_poison_ptr(void *ptr, ptrauth_key key);
+ 
+-#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM
++/* X1E: this kernel is built for ARMv8.0, but the CPU has FPAC: a damaged pointer from user space must not panic the kernel. */
++#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ /*
+  * ptrauth_sign_unauthenticated() reimplemented using asm volatile, forcing the
+  * compiler to assume this operation has side-effects and cannot be reordered
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index a17a07d..0a3a984 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -452,6 +452,10 @@ void
+ ClearIdlePop(
+ 	boolean_t wfi)
+ {
++#if defined(BCM2837)
++	extern void x1e_mark(uint32_t n); /* arm/x1e_smp_trace.h; called right after WFI */
++	x1e_mark(4);
++#endif
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
+diff --git a/osfmk/arm/x1e_smp_check.h b/osfmk/arm/x1e_smp_check.h
+new file mode 100644
+index 0000000..7df1682
+--- /dev/null
++++ b/osfmk/arm/x1e_smp_check.h
+@@ -0,0 +1,366 @@
++/*
++ * x1e-smp-test=1: every core has to prove itself, round after round for half of x1e-el2-wait. Included by arm_init.c only.
++ *
++ *   timer   ten sleeps of 100 ms on all cores at once; only the core's own timer interrupt can end them
++ *   pages   every core hands a freshly filled page to every other core, which checks it, frees it and hands a new one back. One message
++ *           is under way at a time, so the receiver sleeps and only an interrupt from the sending core wakes it
++ *   remap   one address changes between two pages while all cores read it: a core that keeps an old translation reads the old page
++ *   count   all cores add to one atomic counter and to one plain counter behind a lock
++ *
++ * With x1e-setway=2 the verdict is followed by a second test, now with set/way cache cleaning in the idle loop: RESULT 2. If the machine
++ * resets there and not before, set/way is what it does not survive.
++ */
++#include <kern/simple_lock.h>
++#include <vm/vm_kern_xnu.h>
++#include <vm/pmap.h>
++
++#define X1E_CORES 16
++#define X1E_LINE __attribute__((aligned(128)))
++enum { X1E_NONE, X1E_ASK, X1E_ANSWER, X1E_TURN, X1E_END };
++enum { X1E_TIMER, X1E_PAGES, X1E_REMAP, X1E_COUNT, X1E_PHASES };
++static const char *const x1e_phase_name[X1E_PHASES] = { "timer", "pages", "remap", "count" };
++
++struct x1e_core {
++	uint32_t cpu, mpidr, el, slept_ms, timers, received, ipis;
++	uint32_t bad_place, bad_timer, bad_page, bad_remap, lost;
++	uint64_t hcr, added, phases;
++	struct { uint32_t kind, from; vm_offset_t page; uint64_t tag; } box X1E_LINE;
++} X1E_LINE;
++
++static struct x1e_core x1e_core[X1E_CORES];
++static uint32_t x1e_cores;
++static uint32_t x1e_go X1E_LINE, x1e_done X1E_LINE, x1e_stop, x1e_step X1E_LINE, x1e_seen X1E_LINE;
++static uint64_t x1e_tag X1E_LINE, x1e_atomic X1E_LINE, x1e_plain X1E_LINE;
++static vm_offset_t x1e_window, x1e_two[2];
++SIMPLE_LOCK_DECLARE(x1e_plain_lock, 0);
++extern volatile uint32_t armcpu_core_timer[], armcpu_core_sgi[], armcpu_smp_step[], armcpu_smp_fail[], armcpu_smp_tried;
++extern volatile int32_t armcpu_smp_psci_rc[];
++
++static uint64_t
++x1e_ms(void)
++{
++	return __builtin_arm_rsr64("CNTVCT_EL0") * 1000 / __builtin_arm_rsr64("CNTFRQ_EL0");
++}
++
++static void
++x1e_nap(uint32_t ms)
++{
++	static uint32_t never;
++	assert_wait_timeout((event_t)&never, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static vm_offset_t
++x1e_fill(struct x1e_core *c, uint64_t *tag)
++{
++	vm_offset_t page = 0;
++	*tag = os_atomic_inc(&x1e_tag, relaxed);
++	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS) {
++		c->bad_page++;
++		return 0;
++	}
++	for (uint32_t i = 0; i < PAGE_SIZE / 8; i++) {
++		((uint64_t *)page)[i] = (*tag << 16) ^ i;
++	}
++	return page;
++}
++
++static void
++x1e_check(struct x1e_core *c, vm_offset_t page, uint64_t tag)
++{
++	bool good = page != 0;
++	for (uint32_t i = 0; good && i < PAGE_SIZE / 8; i++) {
++		good = ((uint64_t *)page)[i] == ((tag << 16) ^ i);
++	}
++	c->bad_page += !good;
++	if (page != 0) {
++		kmem_free(kernel_map, page, PAGE_SIZE);
++	}
++}
++
++static void
++x1e_send(struct x1e_core *c, uint32_t to, uint32_t kind, vm_offset_t page, uint64_t tag)
++{
++	struct x1e_core *t = &x1e_core[to];
++	t->box.from = (uint32_t)(c - x1e_core);
++	t->box.page = page;
++	t->box.tag = tag;
++	os_atomic_store(&t->box.kind, kind, release);
++	thread_wakeup((event_t)&t->box);
++}
++
++static uint32_t
++x1e_receive(struct x1e_core *c, uint32_t *from, vm_offset_t *page, uint64_t *tag)
++{
++	uint32_t kind;
++	for (;;) {
++		assert_wait_timeout((event_t)&c->box, THREAD_UNINT, 5000, NSEC_PER_MSEC);
++		if ((kind = os_atomic_load(&c->box.kind, acquire)) != X1E_NONE) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && os_atomic_load(&c->box.kind, acquire) == X1E_NONE) {
++			c->lost++;
++			return X1E_NONE;
++		}
++	}
++	*from = c->box.from;
++	*page = c->box.page;
++	*tag = c->box.tag;
++	os_atomic_store(&c->box.kind, X1E_NONE, release);
++	c->received++;
++	return kind;
++}
++
++static void
++x1e_pages(struct x1e_core *c, uint32_t me)
++{
++	uint32_t from = 0;
++	vm_offset_t page = 0;
++	uint64_t tag = 0;
++	bool turn = me == 0;
++	const uint32_t before = armcpu_core_sgi[c->cpu];
++	for (;;) {
++		if (turn) {
++			for (uint32_t r = 0; r < 20; r++) {
++				for (uint32_t to = 0; to < x1e_cores; to++) {
++					if (to == me) {
++						continue;
++					}
++					page = x1e_fill(c, &tag);
++					x1e_send(c, to, X1E_ASK, page, tag);
++					if (x1e_receive(c, &from, &page, &tag) != X1E_ANSWER) {
++						return;
++					}
++					x1e_check(c, page, tag);
++				}
++			}
++			turn = false;
++			if (me + 1 < x1e_cores) {
++				x1e_send(c, me + 1, X1E_TURN, 0, 0);
++				continue;
++			}
++			for (uint32_t to = 0; to < me; to++) {
++				x1e_send(c, to, X1E_END, 0, 0);
++			}
++			break;
++		}
++		const uint32_t kind = x1e_receive(c, &from, &page, &tag);
++		if (kind == X1E_ASK) {
++			x1e_check(c, page, tag);
++			page = x1e_fill(c, &tag);
++			x1e_send(c, from, X1E_ANSWER, page, tag);
++		} else if (kind == X1E_TURN) {
++			turn = true;
++		} else {
++			break; /* X1E_END, or nothing came */
++		}
++	}
++	c->ipis += armcpu_core_sgi[c->cpu] - before;
++}
++
++static void
++x1e_timer(struct x1e_core *c)
++{
++	const uint32_t before = armcpu_core_timer[c->cpu];
++	const uint64_t start = x1e_ms();
++	for (uint32_t i = 0; i < 10; i++) {
++		x1e_nap(100);
++	}
++	c->slept_ms = (uint32_t)(x1e_ms() - start);
++	c->timers += armcpu_core_timer[c->cpu] - before;
++	c->bad_timer += c->slept_ms < 1000 || c->slept_ms > 1200 || armcpu_core_timer[c->cpu] - before < 10;
++}
++
++/* Nobody sleeps here: the first core changes the mapping, all of them read it through whatever translation they hold. */
++static void
++x1e_remap(struct x1e_core *c, uint32_t me)
++{
++	const uint64_t limit = x1e_ms() + 5000;
++	for (uint32_t k = 1; k <= 500; k++) {
++		if (me == 0) {
++			while (os_atomic_load(&x1e_seen, acquire) != (k - 1) * x1e_cores) {
++				if (x1e_ms() > limit) {
++					c->lost++;
++					return;
++				}
++			}
++			if (pmap_enter(kernel_pmap, x1e_window, (ppnum_t)atop(kvtophys(x1e_two[k & 1])), VM_PROT_READ | VM_PROT_WRITE, VM_PROT_NONE,
++			    VM_WIMG_USE_DEFAULT, TRUE, PMAP_MAPPING_TYPE_INFER) != KERN_SUCCESS) {
++				c->bad_remap++;
++			}
++			os_atomic_store(&x1e_step, k, release);
++		}
++		while (os_atomic_load(&x1e_step, acquire) < k) {
++			if (x1e_ms() > limit) {
++				c->lost++;
++				return;
++			}
++		}
++		c->bad_remap += *(volatile uint64_t *)x1e_window != 0x1000 + (k & 1);
++		os_atomic_inc(&x1e_seen, release);
++	}
++}
++
++static void
++x1e_count(struct x1e_core *c)
++{
++	const uint64_t limit = x1e_ms() + 200;
++	while (x1e_ms() < limit) {
++		for (uint32_t i = 0; i < 100; i++) {
++			os_atomic_inc(&x1e_atomic, relaxed);
++			simple_lock(&x1e_plain_lock, LCK_GRP_NULL);
++			x1e_plain++;
++			simple_unlock(&x1e_plain_lock);
++			c->added++;
++		}
++	}
++}
++
++static void
++x1e_worker(void *arg, __unused wait_result_t w)
++{
++	struct x1e_core *c = arg;
++	const uint32_t me = (uint32_t)(c - x1e_core);
++	thread_bind(cpu_to_processor((int)c->cpu));
++	thread_block(THREAD_CONTINUE_NULL);
++	for (uint32_t phase = 0;; phase++) {
++		while (os_atomic_load(&x1e_go, acquire) <= phase) {
++			assert_wait_timeout((event_t)&x1e_go, THREAD_UNINT, 100, NSEC_PER_MSEC);
++			if (os_atomic_load(&x1e_go, acquire) > phase) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			} else {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		}
++		if (os_atomic_load(&x1e_stop, acquire)) {
++			break;
++		}
++		c->mpidr = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
++		c->el = (uint32_t)(__builtin_arm_rsr64("CurrentEL") >> 2);
++		c->hcr = X1E_HCR;
++		c->bad_place += cpu_number() != (int)c->cpu || c->mpidr != ml_get_topology_info()->cpus[c->cpu].phys_id;
++#if X1E_NATIVE_EL2
++		c->bad_place += c->el != 2 || c->hcr != 0x488000000ULL;
++#endif
++		switch (phase % X1E_PHASES) {
++		case X1E_TIMER: x1e_timer(c); break;
++		case X1E_PAGES: x1e_pages(c, me); break;
++		case X1E_REMAP: x1e_remap(c, me); break;
++		case X1E_COUNT: x1e_count(c); break;
++		}
++		c->phases++;
++		os_atomic_inc(&x1e_done, release);
++	}
++	thread_terminate(current_thread());
++}
++
++/* Runs one phase on all cores. False: not all of them came back within 30 s. */
++static bool
++x1e_phase(uint32_t phase)
++{
++	const uint64_t limit = x1e_ms() + 30000;
++	x1e_step = 0;
++	x1e_seen = 0;
++	os_atomic_store(&x1e_done, 0, relaxed);
++	os_atomic_store(&x1e_go, phase + 1, release);
++	thread_wakeup((event_t)&x1e_go);
++	while (os_atomic_load(&x1e_done, acquire) < x1e_cores) {
++		if (x1e_ms() > limit) {
++			return false;
++		}
++		x1e_nap(10);
++	}
++	return true;
++}
++
++/* Rounds for `secs` seconds. False: a phase did not end. */
++static bool
++x1e_rounds(uint32_t secs, uint32_t *phase)
++{
++	const uint64_t start = x1e_ms();
++	const uint32_t first = *phase;
++	bool ended = true;
++	while (ended && x1e_ms() - start < secs * 1000ULL) {
++		for (uint32_t i = 0; ended && i < X1E_PHASES; i++, (*phase)++) {
++			ended = x1e_phase(*phase);
++			if (*phase - first < X1E_PHASES || !ended) {
++				printf(X1E_STEP "round %u %s: %s\n", *phase / X1E_PHASES + 1, x1e_phase_name[i], ended ? "ended" : "NOT ENDED after 30 s");
++			}
++		}
++	}
++	return ended;
++}
++
++/* All cores wait for the next phase while this looks at what they recorded so far. */
++static bool
++x1e_verdict(uint32_t phase)
++{
++	bool good = true;
++	uint64_t added = 0;
++	for (uint32_t i = 0; i < x1e_cores; i++) {
++		struct x1e_core *c = &x1e_core[i];
++		const bool ok = c->phases == phase && c->bad_place + c->bad_timer + c->bad_page + c->bad_remap + c->lost == 0 && c->ipis >= c->received / 2;
++		good = good && ok;
++		added += c->added;
++		printf(X1E_STEP "cpu %-2u 0x%05x EL%u  timer %u ms %u  messages %u IPI %u  wrong: place %u timer %u page %u remap %u lost %u  %s\n",
++		    c->cpu, c->mpidr, c->el, c->slept_ms, c->timers, c->received, c->ipis, c->bad_place, c->bad_timer, c->bad_page, c->bad_remap, c->lost,
++		    ok ? "ok" : "FAIL");
++	}
++	printf(X1E_STEP "%u rounds, counted %llu, atomic %llu, locked %llu, GIC revision %u\n", phase / X1E_PHASES, added, x1e_atomic, x1e_plain,
++	    armcpu_gic_revision);
++	return good && added == x1e_atomic && added == x1e_plain && added != 0;
++}
++
++/* Returns whether the second test ran as well. */
++static bool
++x1e_smp_test(uint32_t secs)
++{
++	const uint32_t all = (uint32_t)ml_get_max_cpu_number() + 1;
++	uint64_t limit = x1e_ms() + 80000;
++	while (armcpu_smp_tried + 1 < all && x1e_ms() < limit) {
++		x1e_nap(50);
++	}
++	x1e_nap(200);
++	for (uint32_t cpu = 0; cpu < all && cpu < X1E_CORES; cpu++) {
++		if (cpu == 0 || armcpu_smp_step[cpu] == 7) {
++			x1e_core[x1e_cores++].cpu = cpu;
++		} else {
++			printf(X1E_STEP "cpu %u MPIDR 0x%x NOT ONLINE: step %u, fail %u, PSCI %d\n", cpu, ml_get_topology_info()->cpus[cpu].phys_id,
++			    armcpu_smp_step[cpu], armcpu_smp_fail[cpu], armcpu_smp_psci_rc[cpu]);
++		}
++	}
++	printf(X1E_STEP "%u of %u CPUs online, testing for %u s\n", x1e_cores, all, secs);
++	bool good = x1e_cores == all;
++	kmem_alloc(kernel_map, &x1e_window, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_DIAG);
++	for (uint32_t i = 0; i < 2; i++) {
++		kmem_alloc(kernel_map, &x1e_two[i], PAGE_SIZE, KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_DIAG);
++		*(uint64_t *)x1e_two[i] = 0x1000 + i;
++	}
++	for (uint32_t i = 0; i < x1e_cores; i++) {
++		thread_t thread;
++		if (kernel_thread_start(x1e_worker, &x1e_core[i], &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	}
++	uint32_t phase = 0;
++	good = x1e_rounds(secs, &phase) && good;
++	good = x1e_verdict(phase) && good;
++	printf("\n" X1E_STEP "RESULT: %s (EL%llu, %u of %u CPUs)\n\n", good ? "PASS" : "FAIL", __builtin_arm_rsr64("CurrentEL") >> 2, x1e_cores, all);
++
++	const bool second = x1e_setway == 2 && good;
++	if (second) {
++		printf(X1E_STEP "in 5 s the test goes on with set/way cache cleaning in the idle loop. A reset after this line points to it\n");
++		x1e_nap(5000);
++		os_atomic_store(&x1e_setway, 1, release);
++		printf(X1E_STEP "set/way cleaning is ON\n");
++		good = x1e_rounds(secs / 2, &phase);
++		good = x1e_verdict(phase) && good;
++		printf("\n" X1E_STEP "RESULT 2: %s (EL%llu, %u of %u CPUs, set/way cleaning on)\n\n", good ? "PASS" : "FAIL",
++		    __builtin_arm_rsr64("CurrentEL") >> 2, x1e_cores, all);
++	}
++	os_atomic_store(&x1e_stop, 1, release);
++	os_atomic_store(&x1e_go, UINT32_MAX, release);
++	thread_wakeup((event_t)&x1e_go);
++	return second;
++}
+diff --git a/osfmk/arm/x1e_smp_trace.h b/osfmk/arm/x1e_smp_trace.h
+new file mode 100644
+index 0000000..54a6c27
+--- /dev/null
++++ b/osfmk/arm/x1e_smp_trace.h
+@@ -0,0 +1,305 @@
++/*
++ * x1e-smp-trace=ms: a core that is being started writes a number to memory at each step and then waits that long, while the boot core
++ * reads the numbers and prints them. A reset of the whole machine then leaves the last step on the screen. Included by arm_init.c only.
++ *
++ *    1 arrived      2 firmware's register values recorded      3 EL2 set up, left-overs cleared      4 found its own data
++ *    5 about to turn on the MMU      6 MMU on      7 first C code      8 before cpu_init      9 before its idle thread
++ *   10 in the CPU driver     11 its redistributor found     12 redistributor awake     13 its private interrupts set up
++ *   14 CPU interface set up  15 private interrupts on       16 distributor written     17 group 1 on     18 timer on
++ *   19 known to the scheduler (between 9 and 10)            20 about to switch to its idle thread's stack (after 19)
++ *   21 idle for the first time    22 about to wait for an interrupt (WFI) for the first time
++ * Between 9 and 19, finer (kernel 6). The machine reset in there twice, about 4.6 s after the start call both times, so two things have to
++ * be told apart: a place in the code and a time. x1e-smp-hold=ms makes step 9 of the first core that reports last that long.
++ *   34 the same counter as the boot core: atomic adds      35 the same with exclusive load and store      36 the same cache lines
++ *   23 has its idle thread      24 kernel page tables, user half empty      25 processor state updated      26 no debugger waits
++ *   27 holds the scheduler's locks    28 counted as available, commpage written    29 marked as running    30 load average    31 lock released
++ *   32 safe memory reclamation on     33 waiting threads released
++ *   37 counted, commpage next (between 27 and 28)      38 listed as started (between 28 and 29)
++ * Steps 27 to 30, 37 and 38 hold a lock that the boot core may want, so it may not be able to print them. Three large numbers in the upper
++ * half of the screen do not depend on it: white, drawn by the new core, its step; green, drawn by the boot core while it is stopped
++ * (x1e_freeze), tenths of a second; orange, what the boot core does next after that (x1e_mark):
++ *    1 lets interrupts in again      2 sends an interrupt to another core      3 waits for an interrupt (WFI)      4 woke up from that
++ */
++#define X1E_TRACE_SIZE 16384            /* whole pages, nothing else in them, for either page size */
++struct x1e_smp_trace {
++	uint64_t who;                   /* MPIDR of the core that reports, or ~0 */
++	uint64_t ticks;                 /* pause after each step */
++	uint64_t step, esr, elr, far, recorded;
++	uint64_t hold;                  /* pause after step 9 */
++	uint64_t reg[24];               /* 0..17 register values at step 2, 18..23 x1e_mmu_state() at step 9 */
++	uint64_t key[4];                /* APIAKey, low and high half, as the core arrived: 0, 1 boot core, 2, 3 the core that reports (EL2 kernel only) */
++	uint8_t  fill[X1E_TRACE_SIZE - 36 * 8];
++} __attribute__((aligned(X1E_TRACE_SIZE)));
++
++struct x1e_smp_trace x1e_smp_trace = { .who = ~0ULL };
++static volatile struct x1e_smp_trace *x1e_trace;
++
++/* Draws up to three digits, 48 x 80 pixels each, on black. Field 0, 1, 2 from left to right. Only needs the frame buffer. */
++static void
++x1e_number(uint32_t field, uint32_t value, uint32_t colour)
++{
++	static const uint16_t font[10] = { 0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF };
++	volatile uint32_t *fb = x1e_early_fb_va;
++	const uint32_t x0 = x1e_fb_stride_px * 5 / 8 + field * 240, y0 = 380;
++	if (fb == NULL || x0 + 240 > x1e_fb_stride_px) {
++		return;
++	}
++	for (uint32_t y = 0; y < 112; y++) {
++		for (uint32_t x = 0; x < 224; x++) {
++			uint32_t c = 0xFF000000U;
++			if (x < 4 || x >= 220 || y < 4 || y >= 108) {
++				c = 0xFF606060U;
++			} else if (x >= 16 && x < 208 && y >= 16 && y < 96) {
++				const uint32_t place = (x - 16) / 64, column = (x - 16) % 64 / 16, row = (y - 16) / 16;
++				const uint32_t power = place == 0 ? 100 : place == 1 ? 10 : 1;
++				if (column < 3 && (value >= power || power == 1) && ((font[value / power % 10] >> (14 - row * 3 - column)) & 1)) {
++					c = colour;
++				}
++			}
++			fb[(y0 + y) * x1e_fb_stride_px + x0 + x] = c;
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void x1e_trace_begin(uint64_t mpidr, uint32_t ms, uint32_t hold);
++void x1e_mmu_state(uint64_t out[6]);
++void x1e_pair_test(uint32_t step, uint32_t side);
++uint64_t x1e_pair_read(uint32_t word);
++uint32_t x1e_freeze(uint32_t ms, uint32_t seen[][2], uint32_t max);
++void x1e_mark(uint32_t n);
++void x1e_trace_step(uint32_t step);
++uint64_t x1e_trace_read(uint32_t word);
++
++/* On the boot core, before it starts the core `mpidr`. ~0 ends the reports. */
++void
++x1e_trace_begin(uint64_t mpidr, uint32_t ms, uint32_t hold)
++{
++	if (x1e_trace == NULL) {
++		FlushPoC_DcacheRegion((vm_offset_t)&x1e_smp_trace, sizeof(x1e_smp_trace));
++		x1e_trace = (volatile struct x1e_smp_trace *)ml_io_map_wcomb(ml_static_vtop((vm_offset_t)&x1e_smp_trace), sizeof(x1e_smp_trace));
++		if (x1e_trace == NULL) {
++			return;
++		}
++	}
++	x1e_trace->who = ~0ULL;
++	for (uint32_t i = 2; i < 32; i++) {
++		((volatile uint64_t *)x1e_trace)[i] = 0;
++	}
++	x1e_trace->ticks = ms * __builtin_arm_rsr64("CNTFRQ_EL0") / 1000;
++	x1e_trace->hold = hold * __builtin_arm_rsr64("CNTFRQ_EL0") / 1000;
++	x1e_trace->who = mpidr;
++	__builtin_arm_dsb(DSB_SY);
++	FlushPoC_DcacheRegion((vm_offset_t)&x1e_smp_trace, 512);       /* drops a copy that a cache fetched on its own */
++}
++
++/* What this core's MMU does with ordinary kernel memory: SCTLR, TCR, MAIR, TTBR1, PAR of a kernel variable and the page table entry behind it. */
++static uint64_t x1e_state_probe;
++void
++x1e_mmu_state(uint64_t out[6])
++{
++	const uint64_t tcr = __builtin_arm_rsr64("TCR_EL1"), ttbr = __builtin_arm_rsr64("TTBR1_EL1");
++	const boolean_t was = ml_set_interrupts_enabled(FALSE);
++	__asm__ volatile ("at s1e1r, %0" :: "r" (&x1e_state_probe));
++	__builtin_arm_isb(ISB_SY);
++	out[4] = __builtin_arm_rsr64("PAR_EL1");
++	ml_set_interrupts_enabled(was);
++	const uint32_t shift = ((tcr >> 30) & 3) == 2 ? 12 : 14, bits = shift - 3, va_bits = 64 - ((tcr >> 16) & 63);
++	const uint64_t va = (uint64_t)&x1e_state_probe & ((1ULL << va_bits) - 1);
++	uint64_t entry = 0, table = ttbr & 0xfffffffff000ULL;
++	for (int level = 3 - (int)((va_bits - shift - 1) / bits); level <= 3; level++) {
++		entry = *(volatile uint64_t *)phystokv(table + 8 * ((va >> (shift + bits * (3 - level))) & ((1ULL << bits) - 1)));
++		if ((entry & 1) == 0 || (entry & 2) == 0) {
++			break;
++		}
++		table = entry & 0xfffffffff000ULL & ~((1ULL << shift) - 1);
++	}
++	out[0] = __builtin_arm_rsr64("SCTLR_EL1");
++	out[1] = tcr;
++	out[2] = __builtin_arm_rsr64("MAIR_EL1");
++	out[3] = ttbr;
++	out[5] = entry;
++}
++
++static bool
++x1e_trace_mine(void)
++{
++	return x1e_trace != NULL && x1e_trace->who == (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff);
++}
++
++/* On the core that is being started. */
++void
++x1e_trace_step(uint32_t step)
++{
++	if (!x1e_trace_mine()) {
++		return;
++	}
++	if (step == 9) {
++		uint64_t state[6];
++		x1e_mmu_state(state);
++		for (uint32_t i = 0; i < 6; i++) {
++			x1e_trace->reg[18 + i] = state[i];
++		}
++	}
++	x1e_number(0, step, 0xFFFFFFFFU);
++	x1e_trace->step = step;
++	__builtin_arm_dsb(DSB_SY);
++	const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0");
++	const uint64_t ticks = step == 9 && x1e_trace->hold != 0 ? x1e_trace->hold : (step >= 27 && step <= 30) || step >= 37 ? x1e_trace->ticks / 2 : x1e_trace->ticks;
++	while (__builtin_arm_rsr64("CNTVCT_EL0") - from < ticks) {
++		__builtin_arm_isb(ISB_SY);
++	}
++}
++
++/*
++ * x1e-setway: does the idle loop clean the caches by set and way (`dc cisw`) before WFI, as XNU does on processors other than Apple's?
++ *   1 yes (default)     0 never     2 not at first; x1e_smp_check.h turns it on for a second test after the verdict
++ * The operation exists for a core that is about to lose power. WFI keeps the caches, the caches of this SoC are coherent and need no
++ * cleaning for instructions (CTR_EL0.IDC = DIC = 1), and Linux never does it at run time.
++ */
++TUNABLE_WRITEABLE(uint32_t, x1e_setway, "x1e-setway", 1);
++
++/* Called right before WFI. True: clean by set and way. The first time on a core that reports, it says so and waits. */
++bool x1e_idle_setway(void);
++bool
++x1e_idle_setway(void)
++{
++	const bool clean = os_atomic_load(&x1e_setway, relaxed) == 1;
++	if (x1e_trace != NULL && x1e_trace->who == (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) && x1e_trace->step == 18) {
++		x1e_trace_step(21);
++		if (clean) {
++			FlushPoU_Dcache();
++		}
++		x1e_trace_step(22);
++	}
++	return clean;
++}
++
++uint64_t
++x1e_trace_read(uint32_t word)
++{
++	return x1e_trace != NULL && word < 36 ? ((volatile uint64_t *)x1e_trace)[word] : 0;
++}
++
++/*
++ * Steps 34 to 36: the boot core (side 0) and the new core (side 1) work on the same memory for 0.4 s, the new one 0.2 s later so that the
++ * step is on the screen first. No atomic add may get lost, and each side must find its own words as it left them.
++ */
++#define X1E_PAIR_LINES 2048
++static struct {
++	uint64_t shared[2] __attribute__((aligned(128)));       /* step 34, step 35 */
++	uint64_t mine[2][4] __attribute__((aligned(128)));      /* per side: adds at step 34, at step 35, rounds and errors at step 36 */
++	uint64_t line[X1E_PAIR_LINES][8] __attribute__((aligned(128)));
++} x1e_pair;
++
++void
++x1e_pair_test(uint32_t step, uint32_t side)
++{
++	const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0"), ticks = __builtin_arm_rsr64("CNTFRQ_EL0") * 4 / 10;
++	uint64_t n = 0, errors = 0;
++	while (__builtin_arm_rsr64("CNTVCT_EL0") - from < ticks) {
++		__builtin_arm_isb(ISB_SY);
++		if (step == 34) {
++			for (uint32_t i = 0; i < 64; i++, n++) {
++				os_atomic_inc(&x1e_pair.shared[0], acq_rel);
++			}
++		} else if (step == 35) {
++			for (uint32_t i = 0; i < 64; i++, n++) {
++				uint64_t old;
++				uint32_t failed;
++				__asm__ volatile ("1: ldaxr %0, [%2]\n add %0, %0, #1\n stlxr %w1, %0, [%2]\n cbnz %w1, 1b" : "=&r" (old), "=&r" (failed) : "r" (&x1e_pair.shared[1]) : "memory");
++			}
++		} else {
++			for (uint32_t i = 0; i < X1E_PAIR_LINES; i++) {
++				volatile uint64_t *word = &x1e_pair.line[i][side * 4];
++				errors += *word != n;
++				*word = n + 1;
++			}
++			n++;
++		}
++	}
++	x1e_pair.mine[side][step - 34] = n;
++	x1e_pair.mine[side][3] += errors;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++/* 0, 1 shared counters of step 34 and 35, then what side 0 did (4 words) and what side 1 did. */
++uint64_t
++x1e_pair_read(uint32_t word)
++{
++	return word < 2 ? os_atomic_load(&x1e_pair.shared[word], acquire) : word < 10 ? os_atomic_load(&x1e_pair.mine[(word - 2) / 4][(word - 2) % 4], acquire) : 0;
++}
++
++/* On the new core, after step 9. Only the first core that reports does it: that is the one with the long pause. */
++static void
++x1e_pair_steps(void)
++{
++	if (x1e_trace_mine() && x1e_trace->hold != 0) {
++		for (uint32_t step = 34; step <= 36; step++) {
++			x1e_trace_step(step);
++			x1e_pair_test(step, 1);
++		}
++	}
++}
++
++/*
++ * The boot core stops: interrupts masked, no scheduling, no idling, no locks. It only looks at the new core's steps and draws the time.
++ * It goes on 1.5 s after the new core was about to idle for the first time, or after `ms`. Whatever happens on the machine in between is the
++ * new core's doing. Returns how many (step, ms) pairs it saw.
++ */
++static bool x1e_marks;
++static void
++x1e_pause_ms(uint32_t ms)
++{
++	const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0"), ticks = ms * (__builtin_arm_rsr64("CNTFRQ_EL0") / 1000);
++	while (__builtin_arm_rsr64("CNTVCT_EL0") - from < ticks) {
++		__builtin_arm_isb(ISB_SY);
++	}
++}
++
++uint32_t
++x1e_freeze(uint32_t ms, uint32_t seen[][2], uint32_t max)
++{
++	const uint64_t khz = __builtin_arm_rsr64("CNTFRQ_EL0") / 1000, daif = __builtin_arm_rsr64("DAIF"), from = __builtin_arm_rsr64("CNTVCT_EL0");
++	uint32_t n = 0, last = 0, shown = ~0U;
++	uint64_t idle = 0;
++	__asm__ volatile ("msr DAIFSet, #3" ::: "memory");
++	for (;;) {
++		const uint32_t now = (uint32_t)((__builtin_arm_rsr64("CNTVCT_EL0") - from) / khz), step = (uint32_t)x1e_trace_read(2);
++		if (step != last) {
++			last = step;
++			if (n < max) {
++				seen[n][0] = step;
++				seen[n++][1] = now;
++			}
++			if (step == 22) {
++				idle = now;
++			}
++		}
++		if (now / 100 != shown) {
++			shown = now / 100;
++			x1e_number(1, shown, 0xFF44FF44U);
++		}
++		if (now > ms || (idle != 0 && now > idle + 1500)) {
++			break;
++		}
++		__builtin_arm_isb(ISB_SY);
++	}
++	x1e_marks = true;
++	x1e_mark(1);
++	__builtin_arm_wsr64("DAIF", daif);
++	return n;
++}
++
++/* On the boot core after x1e_freeze(): the first time it is about to do something, the number stays on the screen for 0.3 s before it does it. */
++void
++x1e_mark(uint32_t n)
++{
++	static uint32_t done;
++	if (!x1e_marks || (done & (1U << n)) != 0 || (__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) != 0) {
++		return;
++	}
++	done |= 1U << n;
++	x1e_number(2, n, 0xFFFFAA00U);
++	x1e_pause_ms(300);
++}
+diff --git a/osfmk/kern/machine.c b/osfmk/kern/machine.c
+index 6192ac6..186ad48 100644
+--- a/osfmk/kern/machine.c
++++ b/osfmk/kern/machine.c
+@@ -147,6 +147,9 @@ processor_offline_intstack(processor_t processor) __dead2;
+  *	Flag processor as up and running, and available
+  *	for scheduling.
+  */
++#if defined(BCM2837)
++extern void x1e_trace_step(uint32_t step);
++#endif
+ void
+ processor_up(
+ 	processor_t                     processor)
+@@ -168,6 +171,9 @@ processor_up(
+ 	 */
+ 	wait_while_mp_kdp_trap(false);
+ #endif
++#if defined(BCM2837)
++	x1e_trace_step(26);
++#endif
+ 
+ 	/* Boot CPU coming online for the first time, either at boot or after sleep */
+ 	__assert_only bool is_first_online_processor;
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..713c6fb 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -8624,6 +8624,9 @@ sched_assert_not_last_online_cpu(__assert_only int cpu_id)
+ 	    "attempting to shut down the last online CPU!");
+ }
+ 
++#if defined(BCM2837)
++extern void x1e_trace_step(uint32_t step);
++#endif
+ /*
+  * This is the unified single function to change published active core counts based on processor mode.
+  * Each type of flag affects the other in terms of how the counts change.
+@@ -8735,6 +8738,9 @@ counts_up:
+ 		}
+ #endif /* CONFIG_SCHED_SMT */
+ 	}
++#if defined(BCM2837)
++	x1e_trace_step(37);
++#endif
+ 	commpage_update_active_cpus();
+ 
+ 	return;
+@@ -8769,6 +8775,9 @@ sched_mark_processor_online(processor_t processor, __assert_only processor_reaso
+ 	spl_t s = splsched();
+ 	simple_lock(&sched_available_cores_lock, LCK_GRP_NULL);
+ 	pset_lock(pset);
++#if defined(BCM2837)
++	x1e_trace_step(27);
++#endif
+ 
+ 	/* Boot CPU coming online for the first time, either at boot or after sleep */
+ 	bool is_first_online_processor = sched_all_cpus_offline();
+@@ -8779,12 +8788,18 @@ sched_mark_processor_online(processor_t processor, __assert_only processor_reaso
+ 	assert((processor != master_processor) || (reason == REASON_SYSTEM) || support_bootcpu_shutdown);
+ 
+ 	sched_processor_change_mode_locked(processor, PCM_ONLINE, true);
++#if defined(BCM2837)
++	x1e_trace_step(28);
++#endif
+ 
+ 	assert(processor->processor_offline_state == PROCESSOR_OFFLINE_STARTING ||
+ 	    processor->processor_offline_state == PROCESSOR_OFFLINE_STARTED_NOT_RUNNING ||
+ 	    processor->processor_offline_state == PROCESSOR_OFFLINE_FINAL_SYSTEM_SLEEP);
+ 
+ 	processor_update_offline_state_locked(processor, PROCESSOR_OFFLINE_STARTED_NOT_WAITED);
++#if defined(BCM2837)
++	x1e_trace_step(38);
++#endif
+ 
+ 	++pset->online_processor_count;
+ 	/* We have to mark the processor as RUNNING and not DISPATCHING because
+@@ -8792,6 +8807,9 @@ sched_mark_processor_online(processor_t processor, __assert_only processor_reaso
+ 	 * running on the idle thread, which is not true at boot.
+ 	 * <rdar://156413254> */
+ 	pset_update_processor_state(pset, processor, PROCESSOR_RUNNING);
++#if defined(BCM2837)
++	x1e_trace_step(29);
++#endif
+ 
+ 	if (processor->is_recommended) {
+ 		SCHED(pset_made_schedulable)(pset);
+@@ -8799,15 +8817,27 @@ sched_mark_processor_online(processor_t processor, __assert_only processor_reaso
+ 
+ 	SCHED(update_pset_load_average)(pset, 0);
+ 	pset_update_rt_stealable_state(pset);
++#if defined(BCM2837)
++	x1e_trace_step(30);
++#endif
+ 
+ 	pset_unlock(pset);
++#if defined(BCM2837)
++	x1e_trace_step(31);
++#endif
+ 
+ 	smr_cpu_up(processor, SMR_CPU_REASON_OFFLINE);
+ 
+ 	simple_unlock(&sched_available_cores_lock);
+ 	splx(s);
++#if defined(BCM2837)
++	x1e_trace_step(32);
++#endif
+ 
+ 	pulled_thread_queue_flush(threadq);
++#if defined(BCM2837)
++	x1e_trace_step(33);
++#endif
+ 
+ 	return is_first_online_processor;
+ }
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index c5ff9c1..746caef 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -912,6 +912,8 @@ kernel_bootstrap_thread(void)
+ 	PE_lockdown_iokit();
+ #endif
+ #if defined(BCM2837)
++	extern void x1e_el2_wait(void);
++	x1e_el2_wait();
+ 	{
+ 		unsigned int smp_wanted = 0;
+ 		if (PE_parse_boot_argn("sheng-smp", &smp_wanted, sizeof(smp_wanted)) && smp_wanted != 0) {
+@@ -1056,6 +1058,9 @@ processor_start_thread(void *machine_param,
+  *	This may be the first thread ever run on a processor, or
+  *	it could be a processor that was previously offlined.
+  */
++#if defined(BCM2837)
++extern void x1e_trace_step(uint32_t step);
++#endif
+ static void __attribute__((noreturn))
+ load_context(
+ 	thread_t                thread)
+@@ -1067,10 +1072,16 @@ load_context(
+ 
+ 	load_context_kprintf("machine_set_current_thread\n");
+ 	machine_set_current_thread(thread);
++#if defined(BCM2837)
++	x1e_trace_step(23);
++#endif
+ 
+ 	load_context_kprintf("processor_up\n");
+ 
+ 	PMAP_ACTIVATE_KERNEL(processor->cpu_id);
++#if defined(BCM2837)
++	x1e_trace_step(24);
++#endif
+ 
+ 	/*
+ 	 * Acquire a stack if none attached.  The panic
+@@ -1103,7 +1114,13 @@ load_context(
+ 	processor->starting_pri = thread->sched_pri;
+ 	processor->deadline = UINT64_MAX;
+ 	thread->last_processor = processor;
++#if defined(BCM2837)
++	x1e_trace_step(25);
++#endif
+ 	processor_up(processor);
++#if defined(BCM2837)
++	x1e_trace_step(19);
++#endif
+ 	struct recount_snap snap = { 0 };
+ 	recount_snapshot(&snap);
+ 	processor->last_dispatch = snap.rsn_time_mach;
+@@ -1114,6 +1131,9 @@ load_context(
+ 	PMAP_ACTIVATE_USER(thread, processor->cpu_id);
+ 
+ 	load_context_kprintf("machine_load_context\n");
++#if defined(BCM2837)
++	x1e_trace_step(20);
++#endif
+ 
+ #if KASAN_TBI
+ 	__asan_handle_no_return();
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 388f4dd..893eb14 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -54,7 +54,7 @@ x1e_busy_wait_seconds(uint32_t seconds)
+ 	if (freq == 0) {
+ 		freq = 19200000ULL;
+ 	}
+-	__asm__ volatile ("isb; mrs %0, CNTVCT_EL0" : "=r" (start));
++	__asm__ volatile ("isb\n\tmrs %0, CNTVCT_EL0" : "=r" (start));
+ 	uint64_t target = start + (uint64_t)seconds * freq;
+ 	for (;;) {
+ 		uint64_t now = 0;

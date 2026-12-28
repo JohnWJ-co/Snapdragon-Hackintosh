@@ -1,0 +1,188 @@
+--- a/test_adreno_secure_exit.cpp
++++ b/test_adreno_secure_exit.cpp
+@@ -0,0 +1,185 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for X1EAdrenoSecureExit.hpp (G0: EL2 monitor dual-gate + non-ZAP secure exit).
++#include "X1EAdrenoSecureExit.hpp"
++
++#include <cassert>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <unordered_map>
++
++namespace {
++
++static void quietLog(const char *, ...) {}
++
++struct FakeGpu {
++    std::unordered_map<uint32_t, uint32_t> regs;
++    uint32_t rdCount = 0;
++    uint32_t wrCount = 0;
++    bool stickyTrustCntl = false;
++
++    FakeGpu() {
++        regs[x1e_adreno_sec::kRegRbbmSecvidTrustCntl] = 1u; // starts in secure mode
++        regs[x1e_adreno_sec::kRegRbbmStatus3] = 0x01000000u;
++    }
++
++    uint32_t rd(uint32_t dw) {
++        rdCount++;
++        auto it = regs.find(dw);
++        return it == regs.end() ? 0u : it->second;
++    }
++
++    void wr(uint32_t dw, uint32_t val) {
++        wrCount++;
++        if (dw == x1e_adreno_sec::kRegRbbmSecvidTrustCntl && stickyTrustCntl)
++            return; // simulate XPU/firmware rejecting write
++        regs[dw] = val;
++        if (dw == x1e_adreno_sec::kRegRbbmSecvidTrustCntl && val == 0u)
++            regs[x1e_adreno_sec::kRegRbbmStatus3] &= ~0x01000000u;
++    }
++};
++
++static void testDailyGunyahZeroHvcZeroMmio() {
++    uint32_t hvcCalls = 0;
++    FakeGpu gpu;
++
++    auto parseAbsent = [](const char *, uint32_t *) { return false; };
++    auto parseZero = [](const char *, uint32_t *out) { *out = 0u; return true; };
++    auto hvc = [&](uint64_t, uint64_t *r0, uint64_t *r1) {
++        hvcCalls++;
++        *r0 = x1e_adreno_sec::kMonitorMagic;
++        *r1 = (x1e_adreno_sec::kMonitorSctlrBits << 32) | 3ULL;
++    };
++
++    assert(!x1e_adreno_sec::isEl2MonitorPresent(parseAbsent, hvc));
++    assert(hvcCalls == 0u);
++    assert(!x1e_adreno_sec::isEl2MonitorPresent(parseZero, hvc));
++    assert(hvcCalls == 0u);
++
++    bool ok = x1e_adreno_sec::exitSecureModeNoZap(
++        [&]() { return x1e_adreno_sec::isEl2MonitorPresent(parseAbsent, hvc); },
++        [&](uint32_t dw) { return gpu.rd(dw); },
++        [&](uint32_t dw, uint32_t v) { gpu.wr(dw, v); },
++        quietLog, "GUNYAH_GUARD");
++    assert(!ok);
++    assert(hvcCalls == 0u);
++    assert(gpu.rdCount == 0u && gpu.wrCount == 0u);
++    std::printf("ok   testDailyGunyahZeroHvcZeroMmio\n");
++}
++
++static void testSpoofedOrOldMonitorRejected() {
++    uint32_t hvcCalls = 0;
++    FakeGpu gpu;
++    auto parseOne = [](const char *, uint32_t *out) { *out = 1u; return true; };
++
++    // Bad magic
++    auto hvcBadMagic = [&](uint64_t fn, uint64_t *r0, uint64_t *r1) {
++        assert(fn == x1e_adreno_sec::kMonitorHvcInfo);
++        hvcCalls++;
++        *r0 = 0xDEADBEEFULL;
++        *r1 = (x1e_adreno_sec::kMonitorSctlrBits << 32) | 3ULL;
++    };
++    assert(!x1e_adreno_sec::isEl2MonitorPresent(parseOne, hvcBadMagic));
++    assert(hvcCalls == 1u);
++
++    // Bad SCTLR
++    auto hvcBadSctlr = [&](uint64_t, uint64_t *r0, uint64_t *r1) {
++        hvcCalls++;
++        *r0 = x1e_adreno_sec::kMonitorMagic;
++        *r1 = (0x0000ULL << 32) | 3ULL;
++    };
++    assert(!x1e_adreno_sec::isEl2MonitorPresent(parseOne, hvcBadSctlr));
++
++    // Old monitor version (< 3)
++    auto hvcOldVer = [&](uint64_t, uint64_t *r0, uint64_t *r1) {
++        hvcCalls++;
++        *r0 = x1e_adreno_sec::kMonitorMagic;
++        *r1 = (x1e_adreno_sec::kMonitorSctlrBits << 32) | 2ULL;
++    };
++    bool ok = x1e_adreno_sec::exitSecureModeNoZap(
++        [&]() { return x1e_adreno_sec::isEl2MonitorPresent(parseOne, hvcOldVer); },
++        [&](uint32_t dw) { return gpu.rd(dw); },
++        [&](uint32_t dw, uint32_t v) { gpu.wr(dw, v); },
++        quietLog, "OLD_VER");
++    assert(!ok);
++    assert(gpu.rdCount == 0u && gpu.wrCount == 0u);
++    std::printf("ok   testSpoofedOrOldMonitorRejected\n");
++}
++
++static void testValidEl2MonitorWritesAndVerifies() {
++    uint32_t hvcCalls = 0;
++    FakeGpu gpu;
++    auto parseOne = [](const char *k, uint32_t *out) {
++        assert(std::strcmp(k, "x1e-monitor") == 0);
++        *out = 1u;
++        return true;
++    };
++    auto hvcValid = [&](uint64_t fn, uint64_t *r0, uint64_t *r1) {
++        assert(fn == x1e_adreno_sec::kMonitorHvcInfo);
++        hvcCalls++;
++        *r0 = x1e_adreno_sec::kMonitorMagic;
++        *r1 = (x1e_adreno_sec::kMonitorSctlrBits << 32) | 3ULL;
++    };
++
++    bool ok = x1e_adreno_sec::exitSecureModeNoZap(
++        [&]() { return x1e_adreno_sec::isEl2MonitorPresent(parseOne, hvcValid); },
++        [&](uint32_t dw) { return gpu.rd(dw); },
++        [&](uint32_t dw, uint32_t v) { gpu.wr(dw, v); },
++        quietLog, "BRINGUP");
++    assert(ok);
++    assert(hvcCalls == 1u);
++    assert(gpu.wrCount == 1u);
++    assert(gpu.regs[x1e_adreno_sec::kRegRbbmSecvidTrustCntl] == 0u);
++    assert((gpu.regs[x1e_adreno_sec::kRegRbbmStatus3] & 0x01000000u) == 0u);
++
++    // Simulate Hang Recovery & Slumber wake re-entering secure mode (register resets to 1)
++    gpu.regs[x1e_adreno_sec::kRegRbbmSecvidTrustCntl] = 1u;
++    assert(x1e_adreno_sec::exitSecureModeNoZap(
++        [&]() { return x1e_adreno_sec::isEl2MonitorPresent(parseOne, hvcValid); },
++        [&](uint32_t dw) { return gpu.rd(dw); },
++        [&](uint32_t dw, uint32_t v) { gpu.wr(dw, v); },
++        quietLog, "RECOVERY"));
++    assert(gpu.regs[x1e_adreno_sec::kRegRbbmSecvidTrustCntl] == 0u);
++
++    gpu.regs[x1e_adreno_sec::kRegRbbmSecvidTrustCntl] = 1u;
++    assert(x1e_adreno_sec::exitSecureModeNoZap(
++        [&]() { return x1e_adreno_sec::isEl2MonitorPresent(parseOne, hvcValid); },
++        [&](uint32_t dw) { return gpu.rd(dw); },
++        [&](uint32_t dw, uint32_t v) { gpu.wr(dw, v); },
++        quietLog, "SLUMBER"));
++    assert(gpu.regs[x1e_adreno_sec::kRegRbbmSecvidTrustCntl] == 0u);
++    assert(gpu.wrCount == 3u);
++    std::printf("ok   testValidEl2MonitorWritesAndVerifies (bringup + recovery + slumber)\n");
++}
++
++static void testReadbackNonZeroFails() {
++    FakeGpu gpu;
++    gpu.stickyTrustCntl = true;
++    auto parseOne = [](const char *, uint32_t *out) { *out = 1u; return true; };
++    auto hvcValid = [](uint64_t, uint64_t *r0, uint64_t *r1) {
++        *r0 = x1e_adreno_sec::kMonitorMagic;
++        *r1 = (x1e_adreno_sec::kMonitorSctlrBits << 32) | 4ULL; // future ver >= 3 also accepted
++    };
++
++    bool ok = x1e_adreno_sec::exitSecureModeNoZap(
++        [&]() { return x1e_adreno_sec::isEl2MonitorPresent(parseOne, hvcValid); },
++        [&](uint32_t dw) { return gpu.rd(dw); },
++        [&](uint32_t dw, uint32_t v) { gpu.wr(dw, v); },
++        quietLog, "STICKY_FAIL");
++    assert(!ok);
++    assert(gpu.wrCount == 1u);
++    assert(gpu.regs[x1e_adreno_sec::kRegRbbmSecvidTrustCntl] == 1u);
++    std::printf("ok   testReadbackNonZeroFails\n");
++}
++
++} // namespace
++
++int main() {
++    testDailyGunyahZeroHvcZeroMmio();
++    testSpoofedOrOldMonitorRejected();
++    testValidEl2MonitorWritesAndVerifies();
++    testReadbackNonZeroFails();
++    std::printf("ADRENO SECURE EXIT UNIT TEST: PASS (4/4)\n");
++    return 0;
++}

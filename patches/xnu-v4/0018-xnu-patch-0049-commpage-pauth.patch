@@ -1,0 +1,68 @@
+--- a/0049-x1e-commpage-pauth-from-isar1.patch
++++ b/0049-x1e-commpage-pauth-from-isar1.patch
+@@ -0,0 +1,65 @@
++diff --git i/osfmk/arm/commpage/commpage.c w/osfmk/arm/commpage/commpage.c
++index 5c6b4fa..4338748 100644
++--- i/osfmk/arm/commpage/commpage.c
+++++ w/osfmk/arm/commpage/commpage.c
++@@ -524,9 +524,21 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
++ 		gARM_FEAT_FRINTTS = 1;
++ 		bits |= kHasFeatFRINTTS;
++ 	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_GPI_MASK) >= ID_AA64ISAR1_EL1_GPI_EN) {
++-		gARM_FEAT_PACIMP = 1;
++-		bits |= kHasArmv8GPI;
+++	{
+++		/*
+++		 * X1E: standard ARMv8.3-8.6 CPUs (e.g. Oryon, ID_AA64ISAR1_EL1 GPA=1, APA=5)
+++		 * report QARMA5 pointer authentication in GPA/APA rather than Apple's IMPDEF
+++		 * GPI/API fields. Honor both so commpage, sysctl, sleh, and task reflect real
+++		 * EL0 PAuth/PAuth2/FPAC/FPACCOMBINE and pacga support.
+++		 */
+++		uint64_t gpi = (isar1 & ID_AA64ISAR1_EL1_GPI_MASK) >> ID_AA64ISAR1_EL1_GPI_OFFSET;
+++		uint64_t gpa = (isar1 & ID_AA64ISAR1_EL1_GPA_MASK) >> ID_AA64ISAR1_EL1_GPA_OFFSET;
+++		if (gpi >= 1) {
+++			gARM_FEAT_PACIMP = 1;
+++		}
+++		if (gpi >= 1 || gpa >= 1) {
+++			bits |= kHasArmv8GPI;
+++		}
++ 	}
++ 	if ((isar1 & ID_AA64ISAR1_EL1_LRCPC_MASK) >= ID_AA64ISAR1_EL1_LRCPC_EN) {
++ 		gARM_FEAT_LRCPC = 1;
++@@ -544,18 +556,23 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
++ 		gARM_FEAT_JSCVT = 1;
++ 		bits |= kHasFeatJSCVT;
++ 	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
++-		gARM_FEAT_PAuth = 1;
++-		bits |= kHasFeatPAuth;
++-	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
++-		gARM_FEAT_PAuth2 = 1;
++-	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
++-		gARM_FEAT_FPAC = 1;
++-	}
++-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
++-		gARM_FEAT_FPACCOMBINE = 1;
+++	{
+++		uint64_t api = (isar1 & ID_AA64ISAR1_EL1_API_MASK) >> ID_AA64ISAR1_EL1_API_OFFSET;
+++		uint64_t apa = (isar1 & ID_AA64ISAR1_EL1_APA_MASK) >> ID_AA64ISAR1_EL1_APA_OFFSET;
+++		uint64_t pauth = (api > apa) ? api : apa;
+++		if (pauth >= 1) {
+++			gARM_FEAT_PAuth = 1;
+++			bits |= kHasFeatPAuth;
+++		}
+++		if (pauth >= 3) {
+++			gARM_FEAT_PAuth2 = 1;
+++		}
+++		if (pauth >= 4) {
+++			gARM_FEAT_FPAC = 1;
+++		}
+++		if (pauth >= 5) {
+++			gARM_FEAT_FPACCOMBINE = 1;
+++		}
++ 	}
++ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
++ 		gARM_FEAT_DPB = 1;

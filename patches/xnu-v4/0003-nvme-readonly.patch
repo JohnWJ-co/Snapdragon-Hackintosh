@@ -1,0 +1,301 @@
+--- a/X1ENVMeBlock.cpp
++++ b/X1ENVMeBlock.cpp
+@@ -32,7 +32,10 @@
+ extern volatile uint32_t x1e_klog_cap;
+ extern volatile uint32_t x1e_klog_pos;
+ extern void (* volatile x1e_klog_flush_fn)(void);
++extern void x1e_nlog_handoff_stop(void);
++#if !defined(X1E_NVME_READONLY)
+ extern "C" void x1e_klog_flush_now(void);
++#endif
+ }
+ 
+ namespace {
+@@ -193,9 +196,22 @@
+         return kIOReturnSuccess;
+     }
+     IOReturn reportRemovability(bool *removable) override { *removable = false; return kIOReturnSuccess; }
+-    IOReturn reportWriteProtection(bool *protect) override { *protect = !write_enabled_; return kIOReturnSuccess; }
++    IOReturn reportWriteProtection(bool *protect) override {
++#if defined(X1E_NVME_READONLY)
++        *protect = true;
++#else
++        *protect = !write_enabled_;
++#endif
++        return kIOReturnSuccess;
++    }
+     IOReturn getWriteCacheState(bool *enabled) override { *enabled = false; return kIOReturnSuccess; }
+-    IOReturn setWriteCacheState(bool) override { return write_enabled_ ? kIOReturnSuccess : kIOReturnNotWritable; }
++    IOReturn setWriteCacheState(bool) override {
++#if defined(X1E_NVME_READONLY)
++        return kIOReturnNotWritable;
++#else
++        return write_enabled_ ? kIOReturnSuccess : kIOReturnNotWritable;
++#endif
++    }
+     IOReturn doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions) override;
+     IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
+                               IOStorageAttributes *attributes, IOStorageCompletion *completion) override;
+@@ -210,6 +226,7 @@
+     UInt64 blocks_ = 0;
+     UInt64 block_size_ = 512;
+     uint64_t read_ops_ = 0;
++#if !defined(X1E_NVME_READONLY)
+     uint64_t write_ops_ = 0;
+     struct WriteRange {
+         uint64_t first_lba = 0;
+@@ -217,6 +234,7 @@
+     };
+     WriteRange write_ranges_[2] = {};
+     unsigned write_range_count_ = 0;
++#endif
+     bool write_enabled_ = false;
+     bool write_warned_ = false;
+     char vendor_[16] = "WD";
+@@ -225,6 +243,7 @@
+     char info_[4] = "";
+ 
+     static void publishAfterBSD(void *arg, wait_result_t);
++#if !defined(X1E_NVME_READONLY)
+     static void logTimerFired(OSObject *owner, IOTimerEventSource *sender);
+     static void panicFlushLog(void);
+     void setup_klog_ring();
+@@ -249,16 +268,18 @@
+         }
+         return false;
+     }
++    void discover_apfs_write_whitelist();
++#endif
+     bool wait_ready(bool ready);
+     uint32_t doorbell(uint16_t qid, bool cq) const { return 0x1000u + (2u * qid + (cq ? 1u : 0u)) * (4u << dstrd_); }
+     int submit(Queue &q, SQE cmd, uint32_t *dw0_out);
+     bool adopt_controller();
+-    void discover_apfs_write_whitelist();
+     int rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks);
+ };
+ 
+ OSDefineMetaClassAndStructors(X1ENVMeBlock, IOBlockStorageDevice)
+ 
++#if !defined(X1E_NVME_READONLY)
+ X1ENVMeBlock *X1ENVMeBlock::s_instance_ = nullptr;
+ 
+ // Per-machine disk layout (config/machine.env -> -D flags). The build refuses to run without them.
+@@ -386,13 +407,14 @@
+         s_instance_->flush_klog(true);
+     }
+ }
++#endif /* !defined(X1E_NVME_READONLY) */
+ 
+ bool
+ X1ENVMeBlock::wait_ready(bool ready)
+ {
+     for (uint32_t ms = 0; ms <= timeout_ms_; ms++) {
+         const uint32_t csts = bar_.r32(kCSTS);
+-        if (csts == 0xffffffffu || (csts & kCSTS_CFS)) {
++        if (csts == 0xffffffffu || (ready && (csts & kCSTS_CFS))) {
+             IOLog("[x1e-nvme] CSTS=0x%08x (fatal) while waiting for RDY=%d\n", csts, ready);
+             return false;
+         }
+@@ -452,20 +474,25 @@
+     DMA ident;
+     bool ok = false;
+ 
+-    if (!rp.map_io(kEcamRootPort, 0x1000) || !ssd.map_io(kEcamSSD, 0x1000)) {
+-        IOLog("[x1e-nvme] cannot map ECAM\n");
++    uint64_t ecam = kEcamSSD;
++    const bool has_custom_ecam = PE_parse_boot_argn("x1e-nlog-ecam", &ecam, sizeof(ecam)) && ecam != kEcamSSD;
++    if ((!has_custom_ecam && !rp.map_io(kEcamRootPort, 0x1000)) || !ssd.map_io(ecam, 0x1000)) {
++        IOLog("[x1e-nvme] cannot map ECAM 0x%llx\n", ecam);
+         goto out;
+     }
+     {
+         const uint32_t ssd_id = ssd.r32(0);
+         if (ssd_id == 0xffffffffu || ssd_id == 0) {
+-            IOLog("[x1e-nvme] no SSD behind PCIe6 root port\n");
++            IOLog("[x1e-nvme] no SSD at ECAM 0x%llx\n", ecam);
+             goto out;
+         }
+-        const uint16_t rp_cmd = rp.r16(4), ssd_cmd = ssd.r16(4);
+-        if ((rp_cmd & 0x6) != 0x6) {
+-            rp.w16(4, rp_cmd | 0x6);
++        if (!has_custom_ecam) {
++            const uint16_t rp_cmd = rp.r16(4);
++            if ((rp_cmd & 0x6) != 0x6) {
++                rp.w16(4, rp_cmd | 0x6);
++            }
+         }
++        const uint16_t ssd_cmd = ssd.r16(4);
+         if ((ssd_cmd & 0x6) != 0x6) {
+             ssd.w16(4, ssd_cmd | 0x6);
+         }
+@@ -498,6 +525,33 @@
+         goto out;
+     }
+ 
++    /* Hazard #1: flush and permanently stop early x1e_nlog before resetting CC.EN. */
++    x1e_nlog_handoff_stop();
++
++    /* On bare-metal EL2-monitor boots without x1e-nlog=2 (P3+), PCIe SMMUv3 (0x15400000)
++     * starts disabled with GBPA.ABORT=1 (bit 20). Clear ABORT once so the SSD can DMA. */
++    if (!has_custom_ecam) {
++        Mapping smmu;
++        if (smmu.map_io(0x15400000ULL, 0x1000)) {
++            const uint32_t cr0 = smmu.r32(0x20);
++            const uint32_t gbpa = smmu.r32(0x44);
++            if (cr0 == 0 && (gbpa & (1u << 20))) {
++                for (int i = 0; i < 1000 && (smmu.r32(0x44) & (1u << 31)); i++) {
++                    IODelay(100);
++                }
++                smmu.w32(0x44, (gbpa & ~(1u << 20)) | (1u << 31));
++                for (int i = 0; i < 1000 && (smmu.r32(0x44) & (1u << 31)); i++) {
++                    IODelay(100);
++                }
++                const uint32_t after = smmu.r32(0x44);
++                IOLog("[x1e-nvme] PCIe SMMUv3 GBPA.ABORT %s (0x%08x -> 0x%08x, CR0=0x%x/0x%x; no DMA isolation, P6 todo)\n",
++                    (after & ((1u << 20) | (1u << 31))) == 0 ? "cleared" : "FAILED",
++                    gbpa, after, smmu.r32(0x20), smmu.r32(0x24));
++            }
++            smmu.release();
++        }
++    }
++
+     bar_.w32(kCC, bar_.r32(kCC) & ~1u);
+     if (!wait_ready(false)) {
+         goto out;
+@@ -574,7 +628,11 @@
+         }
+     }
+ 
++#if !defined(X1E_NVME_READONLY)
+     discover_apfs_write_whitelist();
++#else
++    write_enabled_ = false;
++#endif
+     IOLog("[x1e-nvme] X1ENVMeBlock ready (%s): \"%s\" fw \"%s\", %llu x %llu B (%llu MiB)\n",
+         write_enabled_ ? "APFS-WHITELIST-RW" : "READ-ONLY",
+         product_, revision_, blocks_, block_size_, (blocks_ * block_size_) >> 20);
+@@ -587,6 +645,7 @@
+     return ok;
+ }
+ 
++#if !defined(X1E_NVME_READONLY)
+ void
+ X1ENVMeBlock::discover_apfs_write_whitelist()
+ {
+@@ -655,6 +714,7 @@
+         IOLog("[x1e-nvme] write whitelist DISABLED (no qualifying Apple partitions); staying READ-ONLY\n");
+     }
+ }
++#endif /* !defined(X1E_NVME_READONLY) */
+ 
+ int
+ X1ENVMeBlock::rw_blocks_locked(bool write, uint64_t lba, uint32_t nblks)
+@@ -662,6 +722,13 @@
+     const IOByteCount bytes = (IOByteCount)nblks * block_size_;
+     const unsigned pages = (unsigned)((bytes + kPageSize - 1) / kPageSize);
+ 
++#if defined(X1E_NVME_READONLY)
++    if (write) {
++        return -2;
++    }
++    SQE c = {};
++    c.cdw0 = 0x02u;   // Compile-time READ-ONLY: NVMe Read (0x02) only
++#else
+     if (write) {
+         // Defense-in-depth: enforce LBA whitelist directly before issuing NVMe Write
+         if (!is_write_allowed(lba, nblks)) {
+@@ -673,6 +740,7 @@
+ 
+     SQE c = {};
+     c.cdw0 = write ? 0x01u : 0x02u;   // NVMe Write (0x01) or Read (0x02)
++#endif
+     c.nsid = 1;
+     c.prp1 = bounce_.pa;
+     if (pages == 2) {
+@@ -692,6 +760,11 @@
+ 
+     int st = submit(io_, c, nullptr);
+     if (st == 0) {
++#if defined(X1E_NVME_READONLY)
++        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)bounce_.va, bytes);
++        __builtin_arm_dsb(0xf);
++        read_ops_++;
++#else
+         if (!write) {
+             IOFlushProcessorCache(kernel_task, (IOVirtualAddress)bounce_.va, bytes);
+             __builtin_arm_dsb(0xf);
+@@ -699,6 +772,7 @@
+         } else {
+             write_ops_++;
+         }
++#endif
+     }
+     return st;
+ }
+@@ -706,6 +780,9 @@
+ IOReturn
+ X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
+ {
++#if defined(X1E_NVME_READONLY)
++    return kIOReturnSuccess;
++#else
+     if (!write_enabled_) {
+         return kIOReturnSuccess;
+     }
+@@ -716,6 +793,7 @@
+     int st = submit(io_, c, nullptr);
+     IOLockUnlock(io_lock_);
+     return (st == 0) ? kIOReturnSuccess : kIOReturnIOError;
++#endif
+ }
+ 
+ IOReturn
+@@ -729,6 +807,14 @@
+ 
+     const bool write = (buffer->getDirection() == kIODirectionOut);
+     if (write) {
++#if defined(X1E_NVME_READONLY)
++        if (!write_warned_) {
++            write_warned_ = true;
++            IOLog("[x1e-nvme] BLOCKED write in compile-time READ-ONLY build: lba=%llu nblks=%llu\n", block, nblks);
++        }
++        IOStorage::complete(completion, kIOReturnNotWritable, 0);
++        return kIOReturnSuccess;
++#else
+         if (!is_write_allowed(block, nblks)) {
+             if (!write_warned_) {
+                 write_warned_ = true;
+@@ -737,6 +823,7 @@
+             IOStorage::complete(completion, kIOReturnNotWritable, 0);
+             return kIOReturnSuccess;
+         }
++#endif
+     }
+ 
+     const UInt64 max_chunk_blks = kBounceBytes / block_size_;
+@@ -797,6 +884,7 @@
+     IOLog("[x1e-nvme] X1ENVMeBlock published to IOStorageFamily after IOBSD\n");
+     self->release();
+ 
++#if !defined(X1E_NVME_READONLY)
+     uint32_t grow = 0;
+     if (PE_parse_boot_argn("x1e-apfs-grow", &grow, sizeof(grow)) && grow != 0) {
+         IOSleep(25000);
+@@ -862,6 +950,7 @@
+         }
+         x1e_klog_flush_now();
+     }
++#endif /* !defined(X1E_NVME_READONLY) */
+ 
+     thread_terminate(current_thread());
+ }
+@@ -876,7 +965,9 @@
+     if (!io_lock_ || !adopt_controller()) {
+         return false;
+     }
++#if !defined(X1E_NVME_READONLY)
+     setup_klog_ring();
++#endif
+ 
+     OSDictionary *protocol = OSDictionary::withCapacity(2);
+     OSDictionary *device = OSDictionary::withCapacity(2);

@@ -1,0 +1,364 @@
+--- a/X1EUsbXhci.cpp
++++ b/X1EUsbXhci.cpp
+@@ -22,6 +22,7 @@
+ #include <sys/sysctl.h>
+ #include "X1EUsbTouch.h"
+ #include "X1EUsbXhciABI.h"
++#include "X1EUsbSmmu.hpp"
+ #include "../native-display/X1EPlatformShared.h"
+ #if X1E_USB4_HANDOFF
+ #include "../native-usb4/X1EUsb4Reservation.h"
+@@ -320,6 +321,7 @@
+ static IOBufferMemoryDescriptor *gSmmuL1Table = nullptr;
+ static uint32_t gSmmuBank = ~0u;
+ static uint32_t gSmmuPages = 0;
++static uint32_t gPublishedMask = 0;
+ 
+ // Permanent lightweight U3-resume guardian for all 3 X1E80100 DWC3 controllers:
+ // AppleUSBXHCIPort briefly suspends root ports to U3 (PLS=3) right after Address Device,
+@@ -362,6 +364,8 @@
+ #endif
+ 
+     for (uint32_t i = 0; i < 3u; i++) {
++        if (!((__atomic_load_n(&gPublishedMask, __ATOMIC_ACQUIRE) >> i) & 1u))
++            continue;
+ #if X1E_USB4_HANDOFF
+         if (kControllers[i].busNum == gExcludedBus ||
+             x1e_usb4::isBusReservedForUsb4(gUsb4PortMask, kControllers[i].busNum)) continue;
+@@ -454,18 +458,54 @@
+ // on X1E80100 APPS SMMU (0x15000000) and route USB SIDs (0x14a0, 0x1420, 0x1460) to it.
+ // Architecture follows SmmuIdentity.h (BSD-2-Clause-Patent): AppleUSBXHCI performs no CPU
+ // cache maintenance, whereas an SMMU bypass bank leaves Qualcomm DWC3 DMA non-coherent.
+-static bool setupUsbSmmuCoherency(const uint16_t *sids, uint32_t numSids)
++static bool haltControllerByIndex(uint32_t idx)
+ {
++    if (idx >= (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])))
++        return false;
++    const auto &desc = kControllers[idx];
++    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionInOut);
++    if (!md)
++        return false;
++    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
++    md->release();
++    if (!map)
++        return false;
++    volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++    uint32_t capLen = mmioRead32(base, 0x00u) & 0xffu;
++    bool halted = false;
++    if (capLen >= 0x20u && capLen <= 0x100u && (capLen & 3u) == 0u) {
++        uint32_t cmd = mmioRead32(base, capLen + 0x00u);
++        uint32_t sts = mmioRead32(base, capLen + 0x04u);
++        if ((cmd & 1u) || !(sts & 1u)) {
++            mmioWrite32(base, capLen + 0x00u, cmd & ~1u);
++            for (int i = 0; i < 50; i++) {
++                sts = mmioRead32(base, capLen + 0x04u);
++                if (sts & 1u)
++                    break;
++                IOSleep(1);
++            }
++        }
++        halted = (mmioRead32(base, capLen + 0x04u) & 1u) != 0u;
++    }
++    map->release();
++    IOLog("[x1e-usb] SMMU rollback halt %s -> halted=%u\n", desc.name, halted ? 1u : 0u);
++    return halted;
++}
++
++static void setupUsbSmmuCoherency(const uint16_t *sids, const uint32_t *ctrlIndices, uint32_t numSids, bool *outOk)
++{
++    for (uint32_t i = 0; i < numSids; i++)
++        outOk[i] = false;
+     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kAppsSmmuPhys, kAppsSmmuBytes, kIODirectionInOut);
+     if (!md) {
+         IOLog("[x1e-usb] SMMU: IOMemoryDescriptor failed\n");
+-        return false;
++        return;
+     }
+     IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+     md->release();
+     if (!map) {
+         IOLog("[x1e-usb] SMMU: map 0x15000000 failed\n");
+-        return false;
++        return;
+     }
+     volatile uint32_t *smmu = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+     uint32_t scr0 = mmioRead32(smmu, 0x00u);
+@@ -479,44 +519,6 @@
+     IOLog("[x1e-usb] SMMU @ 0x15000000: SCR0=%#x IDR0=%#x IDR1=%#x IDR2=%#x groups=%u banks=%u pages=%u pgSz=%u\n",
+           scr0, idr0, idr1, idr2, groups, banks, pages, pageSize);
+ 
+-    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0 || groups > 128 || banks < 2 || banks > 128 ||
+-        (uint64_t)(pages + banks) * pageSize > kAppsSmmuBytes) {
+-        IOLog("[x1e-usb] SMMU: unsupported geometry, skipping\n");
+-        map->release();
+-        return false;
+-    }
+-
+-    // Track already-used Context Banks from active SMR/S2CR entries
+-    uint64_t usedBanks[2] = { 0, 0 };
+-    for (uint32_t i = 0; i < groups; i++) {
+-        uint32_t smr = mmioRead32(smmu, 0x800u + 4u * i);
+-        uint32_t s2cr = mmioRead32(smmu, 0xC00u + 4u * i);
+-        if (!(smr & 0x80000000u))
+-            continue;
+-        if ((s2cr & 0x30000u) == 0u) {
+-            uint32_t b = s2cr & 0xffu;
+-            if (b < banks)
+-                usedBanks[b / 64u] |= (1ULL << (b % 64u));
+-        }
+-    }
+-
+-    // Pick one unused Context Bank scanning downward from banks - 1
+-    uint32_t bank = ~0u;
+-    for (int b = (int)banks - 1; b >= 1; b--) {
+-        if ((usedBanks[b / 64] >> (b % 64)) & 1ULL)
+-            continue;
+-        uint32_t cbOff = (pages + (uint32_t)b) * pageSize;
+-        if (mmioRead32(smmu, cbOff + 0x00u) & 1u) // SCTLR.M already enabled
+-            continue;
+-        bank = (uint32_t)b;
+-        break;
+-    }
+-    if (bank == ~0u) {
+-        IOLog("[x1e-usb] SMMU: no free Context Bank found\n");
+-        map->release();
+-        return false;
+-    }
+-
+     // Allocate 4 KiB-aligned Stage-1 L1 page table: 64 x 1 GiB WB-IS blocks covering 0..64 GiB
+     if (!gSmmuL1Table) {
+         gSmmuL1Table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+@@ -524,86 +526,50 @@
+         if (!gSmmuL1Table) {
+             IOLog("[x1e-usb] SMMU: L1 page table allocation failed\n");
+             map->release();
+-            return false;
++            return;
+         }
+         uint64_t *l1 = reinterpret_cast<uint64_t *>(gSmmuL1Table->getBytesNoCopy());
+         bzero(l1, 4096u);
+         for (uint64_t gib = 0; gib < 64ULL; gib++) {
+-            // 1 GiB L1 Block: AttrIndx=0 (MAIR0=0xFF WB-RWA), AP=RW (01), SH=IS (11), AF=1, Block (01) -> 0x741
+             l1[gib] = (gib << 30) | 0x741ULL;
+         }
+         cleanCacheRange(l1, 4096u);
+     }
+     IOPhysicalAddress tablePa = gSmmuL1Table->getPhysicalAddress();
+-    uint32_t cbOff = (pages + bank) * pageSize;
+-    uint32_t asid = bank & 0xffu;
+-
+-    // Configure Context Bank `bank` for AArch64 Stage-1 36-bit (64 GiB) WB-IS identity mapping
+-    mmioWrite32(smmu, 0x1800u + 4u * bank, 1u);                // CBA2R: VA64=1
+-    mmioWrite32(smmu, 0x1000u + 4u * bank, 0x0001F300u);       // CBAR: Stage-1 + S2 bypass
+-    mmioWrite32(smmu, cbOff + 0x00u, 0u);                      // SCTLR = 0 while configuring
+-    mmioWrite32(smmu, cbOff + 0x38u, 0x000000FFu);             // MAIR0[0] = 0xFF (Normal Outer/Inner WB-RWA)
+-    mmioWrite32(smmu, cbOff + 0x3Cu, 0u);                      // MAIR1 = 0
+-    mmioWrite32(smmu, cbOff + 0x10u, 0x00038001u);             // TCR2: PASIZE=36-bit, AS=1, SEP=111
+-    mmioWrite32(smmu, cbOff + 0x30u, 0x0080351Cu);             // TCR: T0SZ=28 (64 GiB), WB-RWA, IS, 4K, EPD1=1
+-    mmioWrite32(smmu, cbOff + 0x20u, (uint32_t)(tablePa & 0xffffffffu));
+-    mmioWrite32(smmu, cbOff + 0x24u, (uint32_t)(tablePa >> 32) | (asid << 16));
+-    mmioWrite32(smmu, cbOff + 0x28u, 0u);
+-    mmioWrite32(smmu, cbOff + 0x2Cu, asid << 16);
+-    mmioWrite32(smmu, cbOff + 0x34u, 0u);                      // CONTEXTIDR = 0
+-    mmioWrite32(smmu, cbOff + 0x58u, 0xFFFFFFFFu);             // Clear FSR
+-    mmioWrite32(smmu, cbOff + 0x618u, 0xFFFFFFFFu);            // TLBIALL
+-    mmioWrite32(smmu, cbOff + 0x7F0u, 0xFFFFFFFFu);            // TLBSYNC
+-    for (int i = 0; i < 1000 && (mmioRead32(smmu, cbOff + 0x7F4u) & 1u); i++)
+-        IODelay(1);
+-    mmioWrite32(smmu, cbOff + 0x00u, 0x00001027u);             // SCTLR: M=1, TRE=1, AFE=1, CFRE=1
+-    IOLog("[x1e-usb] SMMU: CB[%u] enabled (tablePa=%#llx SCTLR=%#x FSR=%#x)\n",
+-          bank, (unsigned long long)tablePa, mmioRead32(smmu, cbOff + 0x00u), mmioRead32(smmu, cbOff + 0x58u));
+-
+-    // Route each USB SID into CB[bank]
+-    uint32_t routed = 0;
+-    for (uint32_t s = 0; s < numSids; s++) {
+-        uint16_t sid = sids[s];
+-        uint32_t slot = ~0u;
+-        uint32_t freeSlot = ~0u;
+-        for (uint32_t i = 0; i < groups; i++) {
+-            uint32_t smr = mmioRead32(smmu, 0x800u + 4u * i);
+-            if (!(smr & 0x80000000u)) {
+-                if (freeSlot == ~0u) freeSlot = i;
+-                continue;
+-            }
+-            uint16_t id = (uint16_t)(smr & 0x7fffu);
+-            uint16_t mask = (uint16_t)((smr >> 16) & 0x7fffu);
+-            if (((id ^ sid) & (uint16_t)~mask) == 0u) {
+-                slot = i;
+-                break;
+-            }
+-        }
+-        if (slot == ~0u) slot = freeSlot;
+-        if (slot == ~0u) {
+-            IOLog("[x1e-usb] SMMU: no SMR slot for SID %#x\n", sid);
+-            continue;
+-        }
+-        uint32_t oldSmr = mmioRead32(smmu, 0x800u + 4u * slot);
+-        uint32_t oldS2cr = mmioRead32(smmu, 0xC00u + 4u * slot);
+-        mmioWrite32(smmu, 0xC00u + 4u * slot, bank & 0xffu);               // S2CR: TYPE=0 (Translation), CBNDX=bank
+-        mmioWrite32(smmu, 0x800u + 4u * slot, 0x80000000u | (uint32_t)sid); // SMR: VALID=1, MASK=0, ID=sid
+-        IOLog("[x1e-usb] SMMU: SID %#x -> slot[%u] CB[%u] (old SMR=%#x S2CR=%#x -> new SMR=%#x S2CR=%#x)\n",
+-              sid, slot, bank, oldSmr, oldS2cr,
+-              mmioRead32(smmu, 0x800u + 4u * slot), mmioRead32(smmu, 0xC00u + 4u * slot));
+-        routed++;
+-    }
+-
+-    // Global TLB invalidate after SMR/S2CR updates (ARM SMMUv2 GR0: 0x68=TLBIALLNSNH, 0x70=TLBGSYNC, 0x74=TLBGSTATUS)
+-    mmioWrite32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
+-    mmioWrite32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
+-    for (int i = 0; i < 1000 && (mmioRead32(smmu, 0x74u) & 1u); i++)
+-        IODelay(1);
+-
+-    gSmmuBank = bank;
+-    gSmmuPages = pages;
++    auto res = x1e_usb_smmu::setupCoherency(
++        sids, numSids, (uint32_t)kAppsSmmuBytes, (uint64_t)tablePa,
++        [&](uint32_t off) { return mmioRead32(smmu, off); },
++        [&](uint32_t off, uint32_t v) { mmioWrite32(smmu, off, v); },
++        [](int us) { IODelay(us); },
++        [&](uint32_t sIdx) { (void)haltControllerByIndex(ctrlIndices[sIdx]); },
++        [](const char *fmt, ...) {
++            char buf[256];
++            va_list ap;
++            va_start(ap, fmt);
++            vsnprintf(buf, sizeof(buf), fmt, ap);
++            va_end(ap);
++            IOLog("[x1e-usb] %s\n", buf);
++        });
++
++    if (res.cbOk) {
++        gSmmuBank = res.bank;
++        gSmmuPages = res.pages;
++        IOLog("[x1e-usb] SMMU: CB[%u] enabled & verified (tablePa=%#llx routed=%u failed=%u)\n",
++              res.bank, (unsigned long long)tablePa, res.routedCount, res.failedCount);
++    } else {
++        gSmmuBank = ~0u;
++        IOLog("[x1e-usb] SMMU: setup failed (routed=%u failed=%u), bank rolled back\n",
++              res.routedCount, res.failedCount);
++    }
++
++    for (uint32_t i = 0; i < numSids && i < x1e_usb_smmu::kMaxSids; i++) {
++        outOk[i] = res.sidOk[i];
++        IOLog("[x1e-usb] SMMU: SID %#x (ctrl=%u) -> ok=%u status=%u slot=%u oldSMR=%#x oldS2CR=%#x newSMR=%#x newS2CR=%#x\n",
++              sids[i], ctrlIndices[i], res.sidOk[i] ? 1u : 0u, (unsigned)res.status[i],
++              res.saved[i].slot, res.saved[i].oldSmr, res.saved[i].oldS2cr,
++              res.saved[i].newSmr, res.saved[i].newS2cr);
++    }
+     map->release();
+-    return routed > 0;
+ }
+ 
+ } // namespace
+@@ -1644,9 +1610,16 @@
+     PE_parse_boot_argn("x1e-usb-smmu", &enableSmmu, sizeof(enableSmmu));
+     IOLog("[x1e-usb] X1EUsbManager starting (x1e-usb-host=%u x1e-usb-smmu=%u)\n", enableHost, enableSmmu);
+ 
++    if (!enableHost) {
++        IOLog("[x1e-usb] X1EUsbManager done: 0/3 controllers published (disabled by x1e-usb-host=0)\n");
++        registerService();
++        return true;
++    }
++
+     bool validMask[3] = { false, false, false };
+     bool connectedMask[3] = { false, false, false };
+     uint16_t validSids[3] = { 0, 0, 0 };
++    uint32_t validIndices[3] = { 0, 0, 0 };
+     uint32_t validCount = 0;
+ #if X1E_USB4_HANDOFF
+     uint32_t portMask = 0;
+@@ -1661,6 +1634,8 @@
+ 
+     // Pass 1: inspect, apply X1E80100 DWC3 host quirks, and cleanly halt all live controllers
+     // BEFORE reprogramming APPS SMMU stream routes.
++    // On QEMU (where Qualcomm DWC3 / APPS SMMU do not exist), skip MMIO probing cleanly if x1e-usb-host=0
++    // or if /chosen/compatible reports QEMU.
+     for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
+         const auto &desc = kControllers[idx];
+         bool excluded = false;
+@@ -1791,15 +1766,33 @@
+             }
+             validMask[idx] = true;
+             connectedMask[idx] = hasConnectedPort;
++            validIndices[validCount] = idx;
+             validSids[validCount++] = desc.smmuSid;
+         }
+ 
+         map->release();
+     }
+ 
+-    // Pass 2: enable Stage-1 Write-Back Inner-Shareable identity SMMU context for all halted USB controllers
+-    if (enableHost && enableSmmu && validCount > 0) {
+-        (void)setupUsbSmmuCoherency(validSids, validCount);
++    // Pass 2: enable Stage-1 Write-Back Inner-Shareable identity SMMU context for all halted USB controllers.
++    // Every SID gets an individual verified status; failed controllers stay halted and are NOT published.
++    bool readyMask[3] = { false, false, false };
++    if (enableHost && validCount > 0) {
++        if (enableSmmu) {
++            bool sidOk[3] = { false, false, false };
++            setupUsbSmmuCoherency(validSids, validIndices, validCount, sidOk);
++            for (uint32_t s = 0; s < validCount; s++) {
++                if (sidOk[s]) {
++                    readyMask[validIndices[s]] = true;
++                } else {
++                    IOLog("[x1e-usb] NOT publishing %s (SID %#x): SMMU setup/readback failed\n",
++                          kControllers[validIndices[s]].name, validSids[s]);
++                }
++            }
++        } else {
++            for (uint32_t s = 0; s < validCount; s++) {
++                readyMask[validIndices[s]] = true;
++            }
++        }
+     }
+ 
+     // Pass 2.5: optional raw xHCI probe (default off now that hardware+SMMU are verified)
+@@ -1807,24 +1800,18 @@
+     PE_parse_boot_argn("x1e-usb-probe", &runProbe, sizeof(runProbe));
+     if (enableHost && runProbe) {
+         for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
+-            if (validMask[idx] && connectedMask[idx]) {
++            if (readyMask[idx] && connectedMask[idx]) {
+                 runRawXhciProbe(kControllers[idx]);
+                 break;
+             }
+         }
+     }
+ 
+-    // Start permanent U3-resume guardian for all 3 DWC3 controllers before AppleUSBXHCI attaches
+-    if (enableHost && validCount > 0) {
+-        thread_t wth = THREAD_NULL;
+-        if (kernel_thread_start(usbU3GuardianThread, nullptr, &wth) == KERN_SUCCESS)
+-            thread_deallocate(wth);
+-    }
+-
+-    // Pass 3: publish X1EUsbXhciNub for each valid controller
++    // Pass 3: publish X1EUsbXhciNub ONLY for controllers whose SMMU route was verified
+     uint32_t published = 0;
++    uint32_t pubMask = 0;
+     for (uint32_t idx = 0; idx < (uint32_t)(sizeof(kControllers) / sizeof(kControllers[0])); idx++) {
+-        if (!validMask[idx])
++        if (!readyMask[idx])
+             continue;
+         const auto &desc = kControllers[idx];
+         X1EUsbXhciNub *nub = OSTypeAlloc(X1EUsbXhciNub);
+@@ -1832,11 +1819,20 @@
+             if (nub->attach(IOService::getPlatform())) {
+                 nub->registerService();
+                 published++;
++                pubMask |= (1u << idx);
+                 IOLog("[x1e-usb] published %s (connected=%u)\n", desc.name, connectedMask[idx] ? 1u : 0u);
+             }
+         }
+         OSSafeReleaseNULL(nub);
+     }
++    __atomic_store_n(&gPublishedMask, pubMask, __ATOMIC_RELEASE);
++
++    // Start U3-resume guardian ONLY if at least one controller was published
++    if (enableHost && published > 0) {
++        thread_t wth = THREAD_NULL;
++        if (kernel_thread_start(usbU3GuardianThread, nullptr, &wth) == KERN_SUCCESS)
++            thread_deallocate(wth);
++    }
+ 
+     IOLog("[x1e-usb] X1EUsbManager done: %u/%u controllers published\n",
+           published, (unsigned)(sizeof(kControllers) / sizeof(kControllers[0])));

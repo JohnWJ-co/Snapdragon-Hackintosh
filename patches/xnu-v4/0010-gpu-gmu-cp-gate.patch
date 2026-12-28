@@ -1,0 +1,17 @@
+--- a/X1EAdrenoGmu.cpp
++++ b/X1EAdrenoGmu.cpp
+@@ -1179,7 +1179,13 @@
+ 
+     uint32_t rbbm = rd32(gGmu.gpu.va, kRegRbbmStatus * 4u);
+     IOLog("[x1e-gpu] *** GPU GX POWERED ON! RBBM_STATUS(0x3d00840)=%#x ***\n", rbbm);
+-    x1eAdrenoCpBringup(gGmu.smmu.va, gGmu.gpu.va, gGmu.gmuCore.va);
++    uint32_t enableCp = 1u;
++    PE_parse_boot_argn("x1e-gpu-cp", &enableCp, sizeof(enableCp));
++    if (enableCp) {
++        x1eAdrenoCpBringup(gGmu.smmu.va, gGmu.gpu.va, gGmu.gmuCore.va);
++    } else {
++        IOLog("[x1e-gpu] G2 stop-before-CP active (x1e-gpu-cp=0; skipping CP/SQE/ZAP)\n");
++    }
+     return true;
+ }
+ 

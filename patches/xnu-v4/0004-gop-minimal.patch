@@ -1,0 +1,838 @@
+--- a/X1EGopDisplay.cpp
++++ b/X1EGopDisplay.cpp
+@@ -693,6 +693,7 @@
+     uint16_t *fFlushDirtyX0 = nullptr;
+     uint16_t *fFlushDirtyX1 = nullptr;
+     bool fFlushPending = false;
++    bool fForceFullFlush = true;
+     size_t fWorkerSrcLineBytes = 0;
+     const uint8_t *fStripeSrc = nullptr;
+     uint64_t fStripeRowBytes = 0;
+@@ -774,7 +775,17 @@
+     bool fDpuCursorLeftOn = false;
+     bool fDpuCursorRightOn = false;
+     IOMemoryMap *fDpuSmmuMap = nullptr;
+-    volatile uint32_t *fDpuCb = nullptr; // CB4 MMIO VA (0x15084000)
++    volatile uint32_t *fDpuSmmuBase = nullptr;  // APPS SMMU GR0 VA (0x15000000)
++    volatile uint32_t *fDpuCb = nullptr;        // Active MDSS CB MMIO VA (CB4 or Plan-B free CB)
++    volatile uint32_t *fDpuCbCbarReg = nullptr; // GR1 CBAR[activeCb]
++    volatile uint32_t *fDpuCbCba2rReg = nullptr;// GR1 CBA2R[activeCb]
++    volatile uint32_t *fDpuS2crReg = nullptr;   // GR0 S2CR[mdssSmrSlot] (when Plan-B redirected)
++    uint32_t fDpuActiveCbIdx = 4u;
++    uint32_t fDpuCbSavedCbar = 0;
++    uint32_t fDpuCbSavedCba2r = 0;
++    uint32_t fDpuSavedS2cr = 0;
++    bool fDpuCbarModified = false;
++    bool fDpuS2crModified = false;
+     IOBufferMemoryDescriptor *fDpuPtDesc = nullptr;
+     uint64_t *fDpuStagedMap = nullptr;
+     uint64_t *fDpuPtVa = nullptr;       // 67 contiguous 4K pages: page 0=L1, 1=L2, 2..65=L3 slots, 66=L3 cursor
+@@ -902,7 +913,12 @@
+     bool fLatchPending = false, fLatchCompleting = false;
+     uint64_t fGpuLateWork = 0;          // R2: main frames whose flip waited on GPU work submitted after swap_submit
+     uint64_t fGpuFrameSkips = 0;
++    uint64_t fGpuSlowFrames = 0;        // main frames held for longer than one wait slice
++    uint64_t fGpuGaveUp = 0;            // main frames completed without a flip: the GPU did not finish within the limit
++    uint32_t fGpuSlowMaxUs = 0;
+     uint32_t fLatchTicks = 0;
++    uint32_t fLatchHandledTicks = 0;    // VBLs since the copy thread handled the held swap
++    uint64_t fLatchArmed = 0;           // mach time the held swap was handed to the copy thread
+     uint64_t fLatchDone = 0, fLatchHist[4] = {}, fLatchTimeouts = 0, fLatchNoFlip = 0, fLatchMaxTicks = 0;
+     uint64_t fCopiesSkipped;
+     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
+@@ -1157,21 +1173,26 @@
+ //   debug.x1e_hb_wdog : renewable kernel thread_call watchdog (seconds; 0=off, 15..3600=arm/renew)
+ //   debug.x1e_hw_wdog : ARM SBSA GWDT hardware watchdog
+ // ============================================================================
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static constexpr uint64_t kX1EGwdtCtrlPhys    = 0x1c840000ULL;
+ static constexpr uint64_t kX1EGwdtRefreshPhys = 0x1c850000ULL;
+ static constexpr uint64_t kX1EGwdtFrameSize   = 0x1000ULL;
+ static constexpr uint32_t kX1EGwdtOffset      = 19200000u * 100u;
++#endif
+ 
+ static IOLock *gX1EWdogLock = nullptr;
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static IOMemoryMap *gX1EGwdtRefreshMap = nullptr;
+ static IOMemoryMap *gX1EGwdtCtrlMap = nullptr;
+ static volatile uint32_t *gX1EGwdtRefreshReg = nullptr;
+ static volatile uint32_t *gX1EGwdtCtrlReg = nullptr;
+ static volatile int gX1EHwWdogState = 0;
++#endif
+ static volatile int gX1EHbWdogSecs = 0;
+ static uint64_t gX1EHbWdogDeadlineAbs = 0;
+ static thread_call_t gX1EHbWdogCall = nullptr;
+ 
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static bool x1eGwdtMapLocked()
+ {
+     if (gX1EGwdtRefreshReg && gX1EGwdtCtrlReg)
+@@ -1198,6 +1219,7 @@
+     IOLog("[X1E-HW-WDOG] SBSA GWDT mapped W_IIDR=0x%08x\n", iidr);
+     return true;
+ }
++#endif
+ 
+ static void x1eHbWdogCb(thread_call_param_t, thread_call_param_t)
+ {
+@@ -1256,10 +1278,12 @@
+     }
+     __atomic_store_n(&gX1EHbWdogSecs, value, __ATOMIC_RELEASE);
+     gX1EHbWdogDeadlineAbs = dl;
++#if !defined(X1E_V4_MINIMAL_GOP)
+     if (__atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE) == 1 && gX1EGwdtRefreshReg) {
+         gX1EGwdtRefreshReg[0] = 1u;
+         __builtin_arm_dsb(0xf);
+     }
++#endif
+     if (gX1EWdogLock) IOLockUnlock(gX1EWdogLock);
+     thread_call_enter_delayed(call, dl);
+     return 0;
+@@ -1268,6 +1292,7 @@
+             nullptr, 0, x1eHbWdogSysctl, "I",
+             "X1E renewable heartbeat watchdog (seconds; write 0 to disarm, 15..3600 to arm/renew)");
+ 
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static int x1eSetHardwareWatchdogLocked(int value)
+ {
+     if (!x1eGwdtMapLocked()) return EIO;
+@@ -1316,6 +1341,7 @@
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hw_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             nullptr, 0, x1eHwWdogSysctl, "I",
+             "X1E ARM SBSA GWDT hardware watchdog (requires heartbeat, 0=off, 1=arm)");
++#endif /* !defined(X1E_V4_MINIMAL_GOP) */
+ 
+ static int gX1EEdpAuxState = 0;
+ static IOLock *gX1EEdpAuxLock = nullptr;
+@@ -1973,11 +1999,13 @@
+ // 钉页/解钉等 CPU 工作会停在 ~0.8 GHz（2026-12-21 USB4 NVMe 单流读实测）。
+ static int gX1EIoBoostLvl = 12;
+ 
++#if !defined(X1E_V4_MINIMAL_GOP) || defined(X1E_V4_ALLOW_PERF)
+ static void x1eWakeCpuGovAsync(void)
+ {
+     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_RELAXED) == 3)
+         thread_call_enter(gX1ECpuGovCall);
+ }
++#endif
+ 
+ static uint32_t x1eClusterTargetLvl(uint32_t d, const uint32_t maxU[3], const uint32_t sumU[3],
+                                       uint32_t totalBusyPct, uint32_t busiestCluster, bool uiActive,
+@@ -3997,6 +4025,7 @@
+ 
+ static X1EAmbientLightDevice *gX1EAlsDev = nullptr;
+ 
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static void x1eSnsAlsSampleCb(void *ctx, uint32_t luxCentis, uint16_t cctKelvin,
+                               uint16_t chromX10k, uint16_t chromY10k)
+ {
+@@ -4005,7 +4034,9 @@
+         (void)gX1EAlsDev->deliverSample(luxCentis, cctKelvin, chromX10k, chromY10k, 1u);
+     }
+ }
++#endif
+ 
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static void x1eAlsPublishStart()
+ {
+     if (gX1EAlsDev || !gX1EDisplay)
+@@ -4026,6 +4057,7 @@
+     }
+     dev->release();
+ }
++#endif
+ 
+ static int x1eAlsStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+@@ -4486,8 +4518,12 @@
+ }
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp_touch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             nullptr, 0, x1eDpTouchSysctl, "I", "USB display touch enumeration mode on next connection");
++#if defined(X1E_V4_MINIMAL_GOP)
++static inline void x1eSignalUsbPort(IOService *, uint32_t) {}
++#else
+ extern "C" void x1eSignalUsbPort(IOService *, uint32_t)
+     __asm("__ZN16AppleUSBHostPort15signalInterruptEj");
++#endif
+ 
+ static bool signalDisplayUsbHub(uint32_t bus, uint32_t interrupt)
+ {
+@@ -4656,10 +4692,12 @@
+ static thread_call_t gX1ELidPollCall = nullptr;
+ static IONotifier *gX1ESleepNotifier = nullptr;
+ static volatile int32_t gX1ELidOpenCached = 1;
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static bool gX1ELidPublished = false;
+ static int32_t gX1ELidReportedState = -1;
+ static int32_t gX1ELidCandState = -1;
+ static uint32_t gX1ELidCandStreak = 0u;
++#endif
+ static bool gX1ELidSysctlRegistered = false;
+ 
+ static int x1eReadLidOpenRaw()
+@@ -4688,6 +4726,7 @@
+                   nullptr, 0, x1eLidOpenSysctl, "I",
+                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
+ 
++#if !defined(X1E_V4_MINIMAL_GOP)
+ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+ {
+     const int curOpen = x1eReadLidOpenRaw();
+@@ -4816,6 +4855,7 @@
+         return kIOReturnSuccess;
+     }
+ }
++#endif /* !defined(X1E_V4_MINIMAL_GOP) */
+ 
+ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+ {
+@@ -4844,6 +4884,91 @@
+     if (!gX1EWdogLock) gX1EWdogLock = IOLockAlloc();
+     sysctl_register_oid(&sysctl__debug_x1e_boot_wdog);
+     sysctl_register_oid(&sysctl__debug_x1e_hb_wdog);
++#if defined(X1E_V4_MINIMAL_GOP)
++#if defined(X1E_V4_ALLOW_PERF)
++    // Pure MMIO CPUCP SCMI cpufreq / memlat / TSENS + lockless PlatformShared bridge (0 GWDT, 0 SMC, 0 ADSP/audio/lid).
++    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_probe);
++    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_khz);
++    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_gov);
++    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_clusters);
++    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c0_khz);
++    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c1_khz);
++    sysctl_register_oid(&sysctl__debug_x1e_cpufreq_c2_khz);
++    sysctl_register_oid(&sysctl__debug_x1e_memlat);
++    sysctl_register_oid(&sysctl__debug_x1e_memlat_status);
++    sysctl_register_oid(&sysctl__debug_x1e_memlat_ddr_min);
++    sysctl_register_oid(&sysctl__debug_x1e_tsens);
++    sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
++    sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
++    {
++        uint32_t ib = 1u;
++        PE_parse_boot_argn("x1e-input-boost", &ib, sizeof(ib));
++        __atomic_store_n(&gX1EInputBoost, (ib != 0u) ? 1 : 0, __ATOMIC_RELEASE);
++        if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
++            __atomic_store_n(&shared->inputBoostDisabled, (ib != 0u) ? 0u : 1u, __ATOMIC_RELEASE);
++            __atomic_store_n(&shared->wakeCpuGovFn, x1eWakeCpuGovAsync, __ATOMIC_RELEASE);
++        }
++    }
++    {
++        uint32_t cfMode = 0u;
++        PE_parse_boot_argn("x1e-cpufreq", &cfMode, sizeof(cfMode));
++        if (cfMode >= 1u) {
++            if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
++            if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
++            char cfBuf[384] = {};
++            int cfrc = x1eCpuFreqProbeLocked(cfBuf, sizeof(cfBuf));
++            if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
++            if (gX1EDisplay) gX1EDisplay->setProperty("X1ECpuFreqProbe", cfBuf);
++            IOLog("X1ECpuFreq: boot-init rc=%d %s\n", cfrc, cfBuf);
++            if (cfrc == 0 && (cfMode == 1u || cfMode == 2u || cfMode == 3u)) {
++                if (cfMode == 2u || cfMode == 1u)
++                    (void)x1eCpuFreqSetAllClustersKhz(gX1ECpuMaxKhz);
++                __atomic_store_n(&gX1ECpuFreqGov, static_cast<int>(cfMode), __ATOMIC_RELEASE);
++                if (!gX1ECpuGovCall)
++                    gX1ECpuGovCall = thread_call_allocate(x1eCpuGovTick, nullptr);
++                if (gX1ECpuGovCall) {
++                    uint64_t dl = 0;
++                    clock_interval_to_deadline((cfMode == 3u) ? 50u : 500u, kMillisecondScale, &dl);
++                    thread_call_enter_delayed(gX1ECpuGovCall, dl);
++                }
++            }
++        }
++    }
++    {
++        uint32_t mlMode = 0u;
++        PE_parse_boot_argn("x1e-memlat", &mlMode, sizeof(mlMode));
++        // Only touch CPUCP SCMI MMIO when x1e-memlat>=1 (keeps QEMU virt clean when x1e-memlat=0).
++        if (mlMode >= 1u) {
++            if (!gX1ECpuFreqLock) gX1ECpuFreqLock = IOLockAlloc();
++            if (gX1ECpuFreqLock) IOLockLock(gX1ECpuFreqLock);
++            int mlrc = 0;
++            char mlBuf[384] = {};
++            if (x1eCpuFreqEnsureMappedLocked()) {
++                mlrc = x1e_memlat::startHamoa(gX1ECpucpTxBase, gX1EScmiShmemBase,
++                                              gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState,
++                                              x1e_memlat::kSampleMsDefault, x1eDetectedTopology().physMask);
++                if (mlrc == 0) {
++                    (void)x1e_memlat::queryAllCurFreqs(gX1ECpucpTxBase, gX1EScmiShmemBase,
++                                                       gX1EScmiToken, x1eAuxDelayUs, gX1EMemlatState);
++                }
++            } else {
++                mlrc = ENOMEM;
++            }
++            x1eMemlatFormatStatusLocked(mlBuf, sizeof(mlBuf));
++            if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
++            if (gX1EDisplay) gX1EDisplay->setProperty("X1EMemlat", mlBuf);
++            IOLog("X1EMemlat: boot-init mode=%u rc=%d %s\n", mlMode, mlrc, mlBuf);
++        }
++    }
++    gX1ECursorSysctlsRegistered = true;
++    IOLog("XnuDisplay: V4 perf GOP mode active (SCMI cpufreq/memlat/tsens + input-boost; no GWDT/ADSP/audio/lid)\n");
++    return;
++#else
++    gX1ECursorSysctlsRegistered = true;
++    IOLog("XnuDisplay: V4 minimal GOP mode active (no GWDT, memlat, cpufreq, ADSP, audio, lid, input-boost)\n");
++    return;
++#endif
++#else
+     sysctl_register_oid(&sysctl__debug_x1e_hw_wdog);
+     sysctl_register_oid(&sysctl__debug_x1e_edp_aux);
+     sysctl_register_oid(&sysctl__debug_x1e_brightness);
+@@ -5014,6 +5139,7 @@
+     }
+     gX1ECursorSysctlsRegistered = true;
+     IOLog("XnuDisplay: R1 cursor sysctls registered (debug.x1e_cursor_model / _test / _regs / x1e_dpu_90hz)\n");
++#endif /* !defined(X1E_V4_MINIMAL_GOP) */
+ }
+ 
+ static void x1eDpu90HzThreadCall(thread_call_param_t p0, thread_call_param_t p1)
+@@ -5072,7 +5198,9 @@
+         setProperty("X1EUsb4DisplayReservedMask", (unsigned long long)gX1EDpConnectors.reservedMask, 32);
+     }
+ #endif
++#if !defined(X1E_V4_MINIMAL_GOP) || defined(X1E_V4_ALLOW_PERF)
+     (void)x1ePlatformSharedInit();
++#endif
+     fRefreshHz = 90;
+     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
+     if (fRefreshHz < 30 || fRefreshHz > 240)
+@@ -5170,18 +5298,26 @@
+     IOLog("XnuDisplay: scanout %#lx %lux%lu row %lu -> render %ux%u (scale %ux, WC + %s + sw-cursor)\n",
+           fVideo.v_baseAddr, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes,
+           fRenderWidth, fRenderHeight, fRenderScale, fShadow ? "RAM shadow dirty-span" : "direct");
+-    // Clear to a solid colour until the first frame: the boot console's text goes away and the screen shows that this mapping reaches it.
+-    for (unsigned long y = 0; y < fVideo.v_height; y++) {
+-        auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
+-        for (unsigned long x = 0; x < fVideo.v_width; x++)
+-            row[x] = 0xff203050;
++    // 纯黑 OLED 过渡：静默开机清为纯黑 0xff000000；跑码开机（-v / vc-text=1）保留控制台显存不打断，
++    // 并通过 fForceFullFlush 确保 WindowServer 首帧到达时全屏完整覆写、无残余开机文字。
++    fForceFullFlush = true;
++    uint32_t vcText = 0;
++    int verboseBoot = 0;
++    PE_parse_boot_argn("vc-text", &vcText, sizeof(vcText));
++    PE_parse_boot_argn("-v", &verboseBoot, sizeof(verboseBoot));
++    if (!vcText && !verboseBoot) {
++        for (unsigned long y = 0; y < fVideo.v_height; y++) {
++            auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
++            for (unsigned long x = 0; x < fVideo.v_width; x++)
++                row[x] = 0xff000000u;
++        }
++        __builtin_arm_dsb(0xf);
+     }
+     if (fShadow) {
+         auto *spx = reinterpret_cast<uint32_t *>(fShadow);
+         for (size_t i = 0, n = static_cast<size_t>(fRenderWidth) * fRenderHeight; i < n; i++)
+-            spx[i] = 0xff203050;
++            spx[i] = 0xff000000u;
+     }
+-    __builtin_arm_dsb(0xf);
+     unsigned useGpu = 0;   // bare-metal GOP scanout: no virtio-gpu
+     PE_parse_boot_argn("droidvm-display-virtio-gpu", &useGpu, sizeof(useGpu));
+     if (useGpu) {
+@@ -6540,6 +6676,15 @@
+                 src = reinterpret_cast<const uint8_t *>(srcLine);
+             }
+             uint8_t *shd = fShadow + static_cast<size_t>(y) * lineBytes;
++            if (fForceFullFlush) {
++                memcpy(shd, src, lineBytes);
++                if (fRowDirtyX0 && fRowDirtyX1) {
++                    fRowDirtyX0[y] = 0;
++                    fRowDirtyX1[y] = static_cast<uint16_t>(fRenderWidth);
++                }
++                dirty = true;
++                continue;
++            }
+             const uint64_t *s64 = reinterpret_cast<const uint64_t *>(src);
+             uint64_t *h64 = reinterpret_cast<uint64_t *>(shd);
+             size_t first = 0;
+@@ -6599,6 +6744,15 @@
+             for (uint32_t x = 0; x < fRenderWidth; x++)
+                 lineBuf[x] = source[fXMap[x]];
+             uint8_t *shd = fShadow + static_cast<size_t>(y) * lineBytes;
++            if (fForceFullFlush) {
++                memcpy(shd, reinterpret_cast<const uint8_t *>(lineBuf), lineBytes);
++                if (fRowDirtyX0 && fRowDirtyX1) {
++                    fRowDirtyX0[y] = 0;
++                    fRowDirtyX1[y] = static_cast<uint16_t>(fRenderWidth);
++                }
++                dirty = true;
++                continue;
++            }
+             const uint64_t *s64 = reinterpret_cast<const uint64_t *>(lineBuf);
+             uint64_t *h64 = reinterpret_cast<uint64_t *>(shd);
+             size_t first = 0;
+@@ -7161,6 +7315,12 @@
+     if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
+         if (!fFrames++ && !fPanel)
+             PE_initialize_console(nullptr, kPEDisableScreen);
++#if defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_V4_MANUAL_WDOG)
++        if (fFrames >= 10 && x1e_boot_wdog_get() != 0) {
++            IOLog("XnuDisplay: minimal GOP reached 10 frames -> auto-disarming x1e_boot_wdog\n");
++            x1e_boot_wdog_disarm();
++        }
++#endif
+         uint64_t now = mach_absolute_time(), gap = 0;
+         if (fLastFrameTime)
+             absolutetime_to_nanoseconds(now - fLastFrameTime, &gap);
+@@ -7237,6 +7397,8 @@
+                 fRefreshLeft = kRefreshTicks;
+                 fLatchPending = true;
+                 fLatchTicks = 0;
++                fLatchHandledTicks = 0;
++                fLatchArmed = mach_absolute_time();
+                 return;
+             }
+         }
+@@ -7380,23 +7542,39 @@
+                 }
+             }
+             const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
+-            const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) :
+-                                    (seq && rate > 60 ? 6000000000ULL / rate : 100000000ULL);
+-            const bool waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
+-                [requestedAt]() {
+-                    uint64_t elapsed = 0;
+-                    absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
+-                    return elapsed;
+-                },
+-                [&](uint64_t target, uint64_t remaining) {
+-                    const uint32_t before = frameGpuWaitUs;
+-                    const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
+-                    if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
+-                        ++fGpuLateWork;
+-                        frameLateWork = true;
+-                    }
+-                    return ok;
++            const auto elapsedNs = [requestedAt]() {
++                uint64_t elapsed = 0;
++                absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
++                return elapsed;
++            };
++            const auto waitFence = [&](uint64_t target, uint64_t remaining) {
++                const uint32_t before = frameGpuWaitUs;
++                const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
++                if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
++                    ++fGpuLateWork;
++                    frameLateWork = true;
++                }
++                return ok;
++            };
++            bool waitedOk = false;
++            if (queried && !seq) {
++                const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) : 100000000ULL;
++                waitedOk = x1e_gpu::waitForScanout(sf, work, budget, elapsedNs, waitFence);
++            } else if (queried) {
++                const x1e_gpu::SwapWait outcome = x1e_gpu::waitForSwap(sf, work, elapsedNs, waitFence, [&]() {
++                    return !__atomic_load_n(&fCopyStop, __ATOMIC_ACQUIRE) &&
++                           __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
+                 });
++                waitedOk = outcome == x1e_gpu::SwapWait::Ready;
++                const uint64_t heldNs = elapsedNs();
++                if (heldNs > x1e_gpu::kSwapWaitSliceNs) {
++                    fGpuSlowFrames++;
++                    if (heldNs / 1000ULL > fGpuSlowMaxUs)
++                        fGpuSlowMaxUs = static_cast<uint32_t>(heldNs / 1000ULL);
++                }
++                if (outcome == x1e_gpu::SwapWait::GaveUp && ++fGpuGaveUp <= 20u)
++                    IOLog("XnuDisplay: frame not drawn after %llu us, completed without a flip\n", heldNs / 1000ULL);
++            }
+             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
+             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
+                 fGpuFrameSkips++;
+@@ -7562,6 +7740,7 @@
+                 }
+             }
+         }
++        fForceFullFlush = false;
+     }
+     if (fRenderHeight > 0 && fRenderWidth > 0) {
+         uint32_t cpx = *reinterpret_cast<const uint32_t *>(fShadow + static_cast<size_t>(fRenderHeight / 2) * fRenderWidth * 4u + (fRenderWidth / 2) * 4u);
+@@ -7804,10 +7983,12 @@
+     setProperty("X1EDpuHwCursorUpdates", fDpuHwCursorUpdates, 64);
+     publishCursorDiag();
+     {
+-        char lb[192];
+-        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu",
++        char lb[320];
++        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu "
++                 "slow=%llu slowmax=%u gaveup=%llu",
+                  gX1EPresentLatch, fLatchDone, fLatchHist[1], fLatchHist[2], fLatchHist[3],
+-                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork);
++                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork,
++                 fGpuSlowFrames, fGpuSlowMaxUs, fGpuGaveUp);
+         setProperty("X1EPresentLatch", lb);
+         snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu",
+                  gX1ESwapWaitRelease, fWaitCalls, fWaitNonBlock, fWaitBusy, fWaitReleased,
+@@ -7898,6 +8079,10 @@
+ 
+ void XnuDisplay::initDpuVsync()
+ {
++#if defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_V4_ALLOW_DPU)
++    IOLog("XnuDisplay: V4 minimal GOP mode skips DPU 0x0AE01000 init\n");
++    return;
++#endif
+     uint32_t enable = 1;
+     PE_parse_boot_argn("x1e-dpu-vsync", &enable, sizeof(enable));
+     if (!enable)
+@@ -8441,6 +8626,20 @@
+     return false;
+ }
+ 
++static bool dpuSmmuGlobalTlbFlush(volatile uint32_t *smmu)
++{
++    if (!smmu)
++        return false;
++    smmu[0x68u / 4u] = 0xFFFFFFFFu; // TLBIALLNSNH
++    smmu[0x70u / 4u] = 0xFFFFFFFFu; // TLBGSYNC
++    __asm__ volatile("dsb sy" ::: "memory");
++    for (unsigned spin = 0; spin < 100000u; ++spin) {
++        if ((smmu[0x74u / 4u] & 1u) == 0u) // TLBGSTATUS.SACTIVE == 0
++            return true;
++    }
++    return false;
++}
++
+ void XnuDisplay::revertDpuSmmuToBypass(const char *reason, uint32_t fsr)
+ {
+     // Restore VIG_0 / VIG_1 back to boot GOP scanout and detach DMA_0/DMA_1 hw cursor first.
+@@ -8462,6 +8661,12 @@
+         fDpuMdp[(0x15000u + 0x18u) / 4u] = 0x7u | (1u << 6) | (1u << 7) | (1u << 11) | (1u << 12) | (1u << 17);
+         __asm__ volatile("dsb sy" ::: "memory");
+     }
++    if (fDpuS2crModified && fDpuS2crReg) {
++        *fDpuS2crReg = fDpuSavedS2cr;
++        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
++        (void)dpuSmmuGlobalTlbFlush(fDpuSmmuBase);
++        fDpuS2crModified = false;
++    }
+     if (fDpuCb) {
+         const uint32_t farLo  = fDpuCb[0x60u / 4u];
+         const uint32_t farHi  = fDpuCb[0x64u / 4u];
+@@ -8477,9 +8682,17 @@
+             fDpuCb[0x08u / 4u] = 1u; // RESUME (terminate stalled txn)
+         if (fsr & kDpuSmmuFaultMask)
+             fDpuCb[0x58u / 4u] = fsr;
++        if (fDpuCbarModified && fDpuCbCbarReg) {
++            *fDpuCbCbarReg = fDpuCbSavedCbar;
++            if (fDpuCbCba2rReg)
++                *fDpuCbCba2rReg = fDpuCbSavedCba2r;
++            __asm__ volatile("dsb sy\n\tisb" ::: "memory");
++            (void)dpuSmmuGlobalTlbFlush(fDpuSmmuBase);
++            fDpuCbarModified = false;
++        }
+         (void)dpuCbTlbFlush(fDpuCb);
+-        IOLog("XnuDisplay: G4b REVERTED to bypass (%s): fsr=%#x far=%#x:%08x fsynr0=%#x\n",
+-              reason, fsr, farHi, farLo, fsynr0);
++        IOLog("XnuDisplay: G4b REVERTED CB%u to bypass (%s): fsr=%#x far=%#x:%08x fsynr0=%#x\n",
++              fDpuActiveCbIdx, reason, fsr, farHi, farLo, fsynr0);
+     } else {
+         IOLog("XnuDisplay: G4b REVERTED (%s): fsr=%#x\n", reason, fsr);
+     }
+@@ -8512,8 +8725,8 @@
+     __atomic_store_n(&gX1EDpuUbwc, static_cast<int>(wantUbwc), __ATOMIC_RELEASE);
+ 
+     static constexpr IOPhysicalAddress kAppsSmmuPhys = 0x15000000ULL;
+-    // First map 0xD0000 bytes (covers GR0 + GR1 + CB0..CB73 on X1E80100: (128+74)*0x1000 = 0xCA000).
+-    IODeviceMemory *mem = IODeviceMemory::withRange(kAppsSmmuPhys, 0xD0000ULL);
++    // Map 0x100000 bytes (1 MiB): covers GR0 + GR1 + CB0..CB94 on bare-metal X1E80100 ((128+95)*0x1000 = 0xDF000).
++    IODeviceMemory *mem = IODeviceMemory::withRange(kAppsSmmuPhys, 0x100000ULL);
+     if (!mem) {
+         IOLog("XnuDisplay: G4b APPS SMMU range unavailable\n");
+         return;
+@@ -8532,7 +8745,7 @@
+     const uint32_t numPages = 1u << (((idr1 >> 28) & 7u) + 1u);
+     const uint32_t numSmrg  = idr0 & 0xFFu;
+     const uint32_t numCb    = idr1 & 0xFFu;
+-    if (stride != 0x1000u || (numPages + numCb) * stride > 0xD0000u) {
++    if (stride != 0x1000u || (numPages + numCb) * stride > 0x100000u) {
+         IOLog("XnuDisplay: G4b unexpected SMMU geometry stride=%#x pages=%u cb=%u\n", stride, numPages, numCb);
+         OSSafeReleaseNULL(fDpuSmmuMap);
+         return;
+@@ -8540,6 +8753,8 @@
+ 
+     // Locate the active MDSS stream slot (SID 0x1c00) and verify preconditions before any write.
+     uint32_t mdssCb = 0xFFFFFFFFu;
++    uint32_t mdssSmrSlot = 0xFFFFFFFFu;
++    uint32_t mdssS2cr = 0u;
+     for (uint32_t i = 0; i < numSmrg && i < 128u; i++) {
+         const uint32_t smr = smmu[(0x800u + i * 4u) / 4u];
+         if (!(smr & 0x80000000u)) continue;
+@@ -8548,6 +8763,8 @@
+             const uint32_t s2cr = smmu[(0xC00u + i * 4u) / 4u];
+             if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xFFu) < numCb) {
+                 mdssCb = s2cr & 0xFFu;
++                mdssSmrSlot = i;
++                mdssS2cr = s2cr;
+                 break;
+             }
+         }
+@@ -8562,12 +8779,26 @@
+     const uint32_t cba2r = smmu[(stride + 0x800u + mdssCb * 4u) / 4u];
+     volatile uint32_t *cb = smmu + ((numPages + mdssCb) * stride) / 4u;
+     const uint32_t oldSctlr = cb[0x00u / 4u];
+-    if (((cbar >> 16) & 3u) != 1u || (cba2r & 1u) == 0u || (oldSctlr & 1u) != 0u) {
+-        IOLog("XnuDisplay: G4b CB%u precondition failed cbar=%#x cba2r=%#x sctlr=%#x\n",
+-              mdssCb, cbar, cba2r, oldSctlr);
++    const uint32_t cbarType = (cbar >> 16) & 3u;
++    uint32_t hasMonitor = 0u;
++    PE_parse_boot_argn("x1e-monitor", &hasMonitor, sizeof(hasMonitor));
++    const bool bareMetalNested = (cbarType == 3u && hasMonitor != 0u);
++    if ((cbarType != 1u && !bareMetalNested) || (cba2r & 1u) == 0u || (oldSctlr & 1u) != 0u) {
++        IOLog("XnuDisplay: G4b CB%u precondition failed cbar=%#x cba2r=%#x sctlr=%#x mon=%u\n",
++              mdssCb, cbar, cba2r, oldSctlr, hasMonitor);
+         OSSafeReleaseNULL(fDpuSmmuMap);
+         return;
+     }
++    if (bareMetalNested) {
++        const uint32_t s2Idx = (cbar >> 8) & 0xFFu;
++        if (s2Idx < numCb) {
++            const uint32_t s2Cbar  = smmu[(stride + s2Idx * 4u) / 4u];
++            const uint32_t s2Cba2r = smmu[(stride + 0x800u + s2Idx * 4u) / 4u];
++            volatile uint32_t *s2Cb = smmu + ((numPages + s2Idx) * stride) / 4u;
++            IOLog("XnuDisplay: G4b bare-metal nested CB%u (CBAR=%#x -> S2 CB%u CBAR=%#x CBA2R=%#x SCTLR=%#x FSR=%#x)\n",
++                  mdssCb, cbar, s2Idx, s2Cbar, s2Cba2r, s2Cb[0x00u / 4u], s2Cb[0x58u / 4u]);
++        }
++    }
+ 
+     // Allocate 66 contiguous 4 KiB pages (264 KiB): page 0=L1, page 1=L2, pages 2..65=L3 (4 x 32 MiB slots).
+     const size_t ptBytes = (kDpuSmmuTotalPages + (gX1ESecondPort ? kExternalTables : 0u)) * 4096u;
+@@ -8645,44 +8876,153 @@
+     dpuCacheClean(fDpuPtVa, ptBytes);
+ 
+     // Save original CB registers for guaranteed rollback.
+-    fDpuCb = cb;
+-    fDpuCbSavedSctlr   = oldSctlr;
+-    fDpuCbSavedRegs[0] = cb[0x20u / 4u]; // TTBR0_LO
+-    fDpuCbSavedRegs[1] = cb[0x24u / 4u]; // TTBR0_HI
+-    fDpuCbSavedRegs[2] = cb[0x10u / 4u]; // TCR2
+-    fDpuCbSavedRegs[3] = cb[0x30u / 4u]; // TCR
+-    fDpuCbSavedRegs[4] = cb[0x38u / 4u]; // MAIR0
++    static constexpr uint32_t kDpuS1S2BypassCbar = 0x0001F000u; // TYPE=1 (Stage-1 + Stage-2 bypass), matches Gunyah CB4 bit-for-bit
++    fDpuSmmuBase     = smmu;
++    fDpuActiveCbIdx  = mdssCb;
++    fDpuCb           = cb;
++    fDpuCbCbarReg    = &smmu[(stride + mdssCb * 4u) / 4u];
++    fDpuCbCba2rReg   = &smmu[(stride + 0x800u + mdssCb * 4u) / 4u];
++    fDpuS2crReg      = &smmu[(0xC00u + mdssSmrSlot * 4u) / 4u];
++    fDpuCbSavedCbar  = cbar;
++    fDpuCbSavedCba2r = cba2r;
++    fDpuSavedS2cr    = mdssS2cr;
++    fDpuCbarModified = false;
++    fDpuS2crModified = false;
+ 
+     const uint32_t oas = (idr2 >> 4) & 7u;
+     const uint32_t wantTcr2 = oas | (7u << 15);    // PASIZE=OAS (40-bit), SEP=7
+     const uint32_t wantTcr  = 32u | (1u << 23);    // T0SZ=32, 4 KiB, NC table walk, EPD1=1
+ 
+-    cb[0x20u / 4u] = static_cast<uint32_t>(fDpuPtPa);
+-    cb[0x24u / 4u] = static_cast<uint32_t>(fDpuPtPa >> 32);
+-    cb[0x10u / 4u] = wantTcr2;
+-    cb[0x30u / 4u] = wantTcr;
+-    cb[0x38u / 4u] = 0x44u; // MAIR0 idx0 = Normal Non-Cacheable
+-    __asm__ volatile("dsb sy" ::: "memory");
++    auto saveAndProgramCb = [&](volatile uint32_t *targetCb) -> bool {
++        fDpuCbSavedSctlr   = targetCb[0x00u / 4u];
++        fDpuCbSavedRegs[0] = targetCb[0x20u / 4u]; // TTBR0_LO
++        fDpuCbSavedRegs[1] = targetCb[0x24u / 4u]; // TTBR0_HI
++        fDpuCbSavedRegs[2] = targetCb[0x10u / 4u]; // TCR2
++        fDpuCbSavedRegs[3] = targetCb[0x30u / 4u]; // TCR
++        fDpuCbSavedRegs[4] = targetCb[0x38u / 4u]; // MAIR0
++        targetCb[0x20u / 4u] = static_cast<uint32_t>(fDpuPtPa);
++        targetCb[0x24u / 4u] = static_cast<uint32_t>(fDpuPtPa >> 32);
++        targetCb[0x10u / 4u] = wantTcr2;
++        targetCb[0x30u / 4u] = wantTcr;
++        targetCb[0x38u / 4u] = 0x44u; // MAIR0 idx0 = Normal Non-Cacheable
++        __asm__ volatile("dsb sy" ::: "memory");
++        const uint32_t rbTtbr0 = targetCb[0x20u / 4u];
++        const uint32_t rbTcr   = targetCb[0x30u / 4u];
++        return (rbTtbr0 == static_cast<uint32_t>(fDpuPtPa) && rbTcr == wantTcr);
++    };
+ 
+-    const uint32_t rbTtbr0 = cb[0x20u / 4u];
+-    const uint32_t rbTcr   = cb[0x30u / 4u];
+-    if (rbTtbr0 != static_cast<uint32_t>(fDpuPtPa) || rbTcr != wantTcr) {
+-        revertDpuSmmuToBypass("readback-mismatch", cb[0x58u / 4u]);
+-        return;
++    bool usePlanB = false;
++    if (bareMetalNested) {
++        // Plan A: rewrite GR1 CBAR[mdssCb] in place from TYPE=3 (0x35e03) to TYPE=1 (0x0001f000) while SCTLR.M=0.
++        // Both TYPE=3 (M=0 + S2 CB94) and TYPE=1 (M=0 + S2 bypass) identity-map UEFI GOP 0xE4800000 seamlessly.
++        *fDpuCbCbarReg = kDpuS1S2BypassCbar;
++        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
++        const uint32_t rbCbar = *fDpuCbCbarReg;
++        if (rbCbar == kDpuS1S2BypassCbar) {
++            fDpuCbarModified = true;
++            (void)dpuSmmuGlobalTlbFlush(smmu);
++            IOLog("XnuDisplay: G4b Plan-A CB%u CBAR rewritten %#x -> %#x (verified)\n",
++                  mdssCb, cbar, rbCbar);
++        } else {
++            IOLog("XnuDisplay: G4b Plan-A CB%u CBAR write-protected (wrote %#x got %#x), trying Plan-B free CB\n",
++                  mdssCb, kDpuS1S2BypassCbar, rbCbar);
++            usePlanB = true;
++        }
+     }
+ 
+-    // Clear stale FSR bits and flush CB TLB before enabling M=1.
+-    cb[0x58u / 4u] = 0xFFFFFFFFu;
+-    __asm__ volatile("dsb sy" ::: "memory");
+-    if (!dpuCbTlbFlush(cb)) {
+-        revertDpuSmmuToBypass("tlb-flush-timeout", cb[0x58u / 4u]);
+-        return;
++    if (usePlanB) {
++        // Plan B: allocate an unused TYPE=2 (CBAR=0x20000, SCTLR.M=0) bank, configure Stage-1 (identity-mapping GOP),
++        // then redirect S2CR[mdssSmrSlot] atomically (same proven mechanism as X1EUsbSmmu on APPS SMMU 0x15000000).
++        uint64_t usedBanks[2] = { 0ULL, 0ULL };
++        for (uint32_t i = 0; i < numSmrg && i < 128u; i++) {
++            const uint32_t smr = smmu[(0x800u + i * 4u) / 4u];
++            if (!(smr & 0x80000000u)) continue;
++            const uint32_t s2cr = smmu[(0xC00u + i * 4u) / 4u];
++            if (((s2cr >> 16) & 3u) == 0u) {
++                const uint32_t b = s2cr & 0xFFu;
++                if (b < 128u) usedBanks[b / 64u] |= (1ULL << (b % 64u));
++            }
++        }
++        uint32_t altCb = 0xFFFFFFFFu;
++        // Scan upward from CB[16] (skipping CB[80] used by USB downward scan) to avoid any parallel-probe race.
++        for (uint32_t b = 16u; b < numCb && b < 80u; ++b) {
++            if ((usedBanks[b / 64u] >> (b % 64u)) & 1ULL) continue;
++            if (smmu[(stride + b * 4u) / 4u] != 0x00020000u) continue;
++            volatile uint32_t *cand = smmu + ((numPages + b) * stride) / 4u;
++            if ((cand[0x00u / 4u] & 1u) != 0u) continue;
++            altCb = b;
++            break;
++        }
++        if (altCb == 0xFFFFFFFFu) {
++            IOLog("XnuDisplay: G4b Plan-B no clean free CB found; staying on GOP copy\n");
++            OSSafeReleaseNULL(fDpuCursorDesc); fDpuCursorVa = nullptr; fDpuCursorPa = 0;
++            OSSafeReleaseNULL(fDpuPtDesc); fDpuPtVa = nullptr; fDpuPtPa = 0;
++            OSSafeReleaseNULL(fDpuSmmuMap); fDpuSmmuBase = nullptr; fDpuCb = nullptr;
++            return;
++        }
++        cb = smmu + ((numPages + altCb) * stride) / 4u;
++        fDpuActiveCbIdx  = altCb;
++        fDpuCb           = cb;
++        fDpuCbCbarReg    = &smmu[(stride + altCb * 4u) / 4u];
++        fDpuCbCba2rReg   = &smmu[(stride + 0x800u + altCb * 4u) / 4u];
++        fDpuCbSavedCbar  = *fDpuCbCbarReg;
++        fDpuCbSavedCba2r = *fDpuCbCba2rReg;
++        fDpuCbSavedSctlr   = cb[0x00u / 4u];
++        fDpuCbSavedRegs[0] = cb[0x20u / 4u];
++        fDpuCbSavedRegs[1] = cb[0x24u / 4u];
++        fDpuCbSavedRegs[2] = cb[0x10u / 4u];
++        fDpuCbSavedRegs[3] = cb[0x30u / 4u];
++        fDpuCbSavedRegs[4] = cb[0x38u / 4u];
++        *fDpuCbCba2rReg  = 1u; // VA64=1
++        *fDpuCbCbarReg   = kDpuS1S2BypassCbar;
++        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
++        fDpuCbarModified = true;
++        if ((*fDpuCbCba2rReg & 1u) != 1u || *fDpuCbCbarReg != kDpuS1S2BypassCbar || !saveAndProgramCb(cb)) {
++            revertDpuSmmuToBypass("plan-b-cb-readback-mismatch", cb[0x58u / 4u]);
++            return;
++        }
++        cb[0x58u / 4u] = 0xFFFFFFFFu;
++        __asm__ volatile("dsb sy" ::: "memory");
++        if (!dpuCbTlbFlush(cb)) {
++            revertDpuSmmuToBypass("plan-b-tlb-flush-timeout", cb[0x58u / 4u]);
++            return;
++        }
++        // Enable Stage-1 on altCb BEFORE redirecting MDSS S2CR (GOP 0xE4800000 is identity-mapped in L1[3]).
++        cb[0x00u / 4u] = 1u | (1u << 5) | (1u << 6);
++        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
++        if ((cb[0x00u / 4u] & 1u) == 0u) {
++            revertDpuSmmuToBypass("plan-b-sctlr-mismatch", cb[0x58u / 4u]);
++            return;
++        }
++        const uint32_t newS2cr = (mdssS2cr & ~0xFFu) | altCb;
++        *fDpuS2crReg = newS2cr;
++        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
++        fDpuS2crModified = true;
++        const uint32_t rbS2cr = *fDpuS2crReg;
++        (void)dpuSmmuGlobalTlbFlush(smmu);
++        if (rbS2cr != newS2cr) {
++            revertDpuSmmuToBypass("plan-b-s2cr-mismatch", cb[0x58u / 4u]);
++            return;
++        }
++        IOLog("XnuDisplay: G4b Plan-B redirected SMR[%u] S2CR %#x -> %#x (CB%u CBAR=%#x)\n",
++              mdssSmrSlot, mdssS2cr, rbS2cr, altCb, *fDpuCbCbarReg);
++    } else {
++        if (!saveAndProgramCb(cb)) {
++            revertDpuSmmuToBypass("readback-mismatch", cb[0x58u / 4u]);
++            return;
++        }
++        // Clear stale FSR bits and flush CB TLB before enabling M=1.
++        cb[0x58u / 4u] = 0xFFFFFFFFu;
++        __asm__ volatile("dsb sy" ::: "memory");
++        if (!dpuCbTlbFlush(cb)) {
++            revertDpuSmmuToBypass("tlb-flush-timeout", cb[0x58u / 4u]);
++            return;
++        }
++        // Enable Stage-1 translation: M | CFRE | CFIE (terminate faults cleanly instead of stalling DPU).
++        cb[0x00u / 4u] = 1u | (1u << 5) | (1u << 6);
++        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+     }
+ 
+-    // Enable Stage-1 translation: M | CFRE | CFIE (terminate faults cleanly instead of stalling DPU).
+-    cb[0x00u / 4u] = 1u | (1u << 5) | (1u << 6);
+-    __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+-
+     // Watch live 60 Hz GOP scanout for 50 ms (~3 frames); revert immediately on any fault.
+     uint32_t fsr = 0;
+     for (uint32_t us = 0; us < 50000u; us += 500u) {
+@@ -8697,8 +9037,9 @@
+     fDpuSmmuReady = true;
+     setProperty("X1EDpuSmmuReady", kOSBooleanTrue);
+     setProperty("X1EDpuFlipMode", fDpuFlipMode, 32);
+-    IOLog("XnuDisplay: *** G4b SMMU CB%u STAGE-1 ACTIVE (mode=%u pa=%#llx oas=%u fsr=%#x, 50ms clean, boot=%#x/%#x) ***\n",
+-          mdssCb, fDpuFlipMode, (unsigned long long)fDpuPtPa, oas, fsr, fDpuBootAddr, fDpuBootStride);
++    IOLog("XnuDisplay: *** G4b SMMU CB%u STAGE-1 ACTIVE (mode=%u cbar=%#x s2cr=%#x pa=%#llx oas=%u fsr=%#x gfsr=%#x, 50ms clean, boot=%#x/%#x) ***\n",
++          fDpuActiveCbIdx, fDpuFlipMode, *fDpuCbCbarReg, *fDpuS2crReg, (unsigned long long)fDpuPtPa, oas, fsr,
++          smmu[0x48u / 4u], fDpuBootAddr, fDpuBootStride);
+ 
+     if (fDpuFlipMode >= 2u && fDpuCursorVa && fDpuCursorPa) {
+         fDpuCtlLayer0Orig   = fDpuMdp[(0x15000u + 0x00u) / 4u];
+@@ -9016,10 +9357,10 @@
+ // release the previous swap's surfaces to WindowServer without it drawing into the buffer the DPU still scans out.
+ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
+ {
+-    static constexpr uint32_t kLatchTimeoutTicks = 8;   // GPU hang / lost request: never stall WindowServer for more than ~130 ms
+     fLatchTicks++;
+     bool ready = false;
+     if (__atomic_load_n(&fFlipDoneSeq, __ATOMIC_ACQUIRE) == fLatchSeq) {
++        fLatchHandledTicks++;
+         if (!__atomic_load_n(&fFlipDoneHw, __ATOMIC_RELAXED)) {
+             fLatchNoFlip++;
+             ready = true;
+@@ -9031,10 +9372,13 @@
+                 adrenoScanMark(0, 2u);   // F0-1: the previous buffer is off screen now
+         }
+     }
+-    if (!ready && fLatchTicks < kLatchTimeoutTicks)
+-        return;
+-    if (!ready)
++    if (!ready) {
++        uint64_t heldNs = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time() - fLatchArmed, &heldNs);
++        if (!x1e_gpu::presentLatchExpired(fLatchHandledTicks, heldNs))
++            return;
+         fLatchTimeouts++;
++    }
+     fLatchDone++;
+     fLatchHist[fLatchTicks < 4 ? fLatchTicks : 3]++;
+     if (fLatchTicks > fLatchMaxTicks)
+@@ -10456,6 +10800,7 @@
+                 }
+             }
+             blitSwCursorLocked();
++            fForceFullFlush = false;
+         }
+         if (fRenderHeight > 0 && fRenderWidth > 0) {
+             uint32_t cpx = *reinterpret_cast<const uint32_t *>(bytes + base + (fRenderHeight / 2) * rowBytes + (fRenderWidth / 2) * 4u);
+@@ -10501,6 +10846,7 @@
+                     }
+                 }
+                 blitSwCursorLocked();
++                fForceFullFlush = false;
+             }
+             if (!fScaledCopies++)
+                 IOLog("XnuDisplay: fast-shadow scaling %llux%llu -> %ux%u -> %lux%lu (%u stripes)\n",

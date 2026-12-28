@@ -1,0 +1,108 @@
+--- a/X1EAdrenoCp.cpp
++++ b/X1EAdrenoCp.cpp
+@@ -8,6 +8,7 @@
+ // and upstream Linux a7xx_catalog.c / a6xx_gpu.c specifications.
+ 
+ #include "X1EAdrenoCp.h"
++#include "X1EAdrenoSecureExit.hpp"
+ #include "NativeAdrenoABI.h"
+ #include "X1EAdrenoGmu.h"
+ #include "X1EAdrenoPreempt.h"
+@@ -383,6 +384,7 @@
+     IOLock *ptLock = nullptr; // Dedicated lock for clientPt & CB0 TLB maintenance (decoupled from Ring submit lock)
+     bool ready = false;
+     bool zapLoaded = false;
++    bool noZapSecureExit = false;
+ 
+     // 5.12 & Route 2: CB0 TLB invalidation telemetry & bounded deferred TLB batch
+     volatile uint64_t tlbAllCount = 0ULL;
+@@ -946,6 +948,43 @@
+     return { -1000, 0, resumes };
+ }
+ 
++static bool isEl2MonitorPresent()
++{
++    return x1e_adreno_sec::isEl2MonitorPresent(
++        [](const char *name, uint32_t *out) -> bool {
++            return PE_parse_boot_argn(name, out, sizeof(*out)) != 0;
++        },
++        [](uint64_t fn, uint64_t *outR0, uint64_t *outR1) {
++            register uint64_t x0 __asm__("x0") = fn;
++            register uint64_t x1 __asm__("x1") = 0ULL;
++            register uint64_t x2 __asm__("x2") = 0ULL;
++            register uint64_t x3 __asm__("x3") = 0ULL;
++            __asm__ volatile("hvc #0"
++                             : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++                             :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++                                "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++            *outR0 = x0;
++            *outR1 = x1;
++        });
++}
++
++static bool exitSecureModeNoZap(volatile uint32_t *gpu, const char *tag)
++{
++    return x1e_adreno_sec::exitSecureModeNoZap(
++        []() { return isEl2MonitorPresent(); },
++        [&](uint32_t dw) { return gpuRd(gpu, dw); },
++        [&](uint32_t dw, uint32_t v) { gpuWr(gpu, dw, v); },
++        [](const char *fmt, ...) {
++            char buf[256];
++            va_list ap;
++            va_start(ap, fmt);
++            vsnprintf(buf, sizeof(buf), fmt, ap);
++            va_end(ap);
++            IOLog("[x1e-gpu] %s\n", buf);
++        },
++        tag);
++}
++
+ static bool loadZapAndExitSecureMode(volatile uint32_t *gpu, volatile uint32_t *smmu)
+ {
+     if (x1e_zap_fw_size < 52u || x1e_zap_fw[0] != 0x7F || x1e_zap_fw[1] != 'E' ||
+@@ -1327,10 +1366,12 @@
+     // 5. Re-initialize A740/X1-85 hardware, Ring 0, SQE, ME_INIT, and MEM_WRITE self-test
+     bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, true);
+ 
+-    // 6. Re-exit secure mode if ZAP was previously authenticated
++    // 6. Re-exit secure mode (ZAP on Gunyah; direct RBBM_SECVID_TRUST_CNTL=0 on EL2 monitor)
+     if (ok && gCp.zapLoaded) {
+         uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
+         ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "REC_SET_SECURE_MODE_0");
++    } else if (ok && gCp.noZapSecureExit) {
++        ok = exitSecureModeNoZap(gpu, "RECOVERY");
+     }
+ 
+     // 7. Clear stale RBBM interrupts and restore mask
+@@ -1417,6 +1458,8 @@
+     if (ok && gCp.zapLoaded) {
+         uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
+         ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "SLUMBER_SET_SECURE_MODE_0");
++    } else if (ok && gCp.noZapSecureExit) {
++        ok = exitSecureModeNoZap(gpu, "SLUMBER");
+     }
+     if (!ok) {
+         IOLog("[x1e-gpu] Slumber wake CP/Ring init FAILED\n");
+@@ -2021,8 +2064,20 @@
+     if (!programA740HwAndRingLocked(gpuVa, smmuVa, gmuCoreVa, false))
+         return false;
+ 
+-    // Load ZAP shader via SCM PAS 13 and exit secure mode!
+-    gCp.zapLoaded = loadZapAndExitSecureMode(gpuVa, smmuVa);
++    // Exit secure mode:
++    // - On our own EL2 monitor (no Gunyah), skip SCM PAS 13 ZAP and write RBBM_SECVID_TRUST_CNTL=0.
++    // - On daily Gunyah macOS (x1e-monitor absent/0), run unchanged SCM PAS 13 ZAP + PM4 0x66 path.
++    if (isEl2MonitorPresent()) {
++        gCp.zapLoaded = false;
++        gCp.noZapSecureExit = exitSecureModeNoZap(gpuVa, "BRINGUP");
++        if (!gCp.noZapSecureExit) {
++            IOLog("[x1e-gpu] EL2 non-ZAP secure mode exit FAILED; aborting CP bring-up\n");
++            return false;
++        }
++    } else {
++        gCp.noZapSecureExit = false;
++        gCp.zapLoaded = loadZapAndExitSecureMode(gpuVa, smmuVa);
++    }
+ 
+     if (preemptArg > 0u)
+         openCpAperture();

@@ -1,0 +1,3068 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -1126,7 +1126,7 @@
+ #define X1E_HCR __builtin_arm_rsr64("HCR_EL2")
+ #define X1E_TIMER_CTL __builtin_arm_rsr64("CNTHP_CTL_EL2")
+ #else
+-#define X1E_STEP "[x1e-el1 control] "
++#define X1E_STEP "[x1e-el1 monitor] "
+ #define X1E_HCR 0ULL
+ #define X1E_TIMER_CTL __builtin_arm_rsr64("CNTV_CTL_EL0")
+ #endif
+@@ -1143,15 +1143,99 @@
+ 	}
+ }
+ 
++/*
++ * x1e-monitor=1: our own monitor is in EL2 (patches/efi/el2/0003-monitor.patch) and has to answer. Only then is HVC used at all.
++ */
++static bool
++x1e_monitor_call(uint64_t *cores, uint64_t *calls)
++{
++	register uint64_t x0 __asm__("x0") = 0xC6007831ULL;
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) :: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	*cores = x2;
++	*calls = x3;
++	return x0 == 0x5831454D4F4EULL && x1 == (0x1005ULL << 32 | 3);          /* version 3, and its MMU and caches are on */
++}
++
++static uint32_t x1e_monitor;
++static void x1e_vm_report(void);
++
++boolean_t x1e_monitor_is_active(void);
++boolean_t
++x1e_monitor_is_active(void)
++{
++	return x1e_monitor != 0;
++}
++
++int64_t x1e_monitor_hvc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3,
++    uint64_t a4, uint64_t a5, uint64_t *r1, uint64_t *r2, uint64_t *r3);
++int64_t
++x1e_monitor_hvc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3,
++    uint64_t a4, uint64_t a5, uint64_t *r1, uint64_t *r2, uint64_t *r3)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	register uint64_t x4 __asm__("x4") = a4;
++	register uint64_t x5 __asm__("x5") = a5;
++	__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
++	    : "r" (x4), "r" (x5) : "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	if (r1 != NULL) { *r1 = x1; }
++	if (r2 != NULL) { *r2 = x2; }
++	if (r3 != NULL) { *r3 = x3; }
++	return (int64_t)x0;
++}
++
++static void
++x1e_monitor_init(void)
++{
++	uint64_t cores = 0, calls = 0;
++	if (!PE_parse_boot_argn("x1e-monitor", &x1e_monitor, sizeof(x1e_monitor)) || x1e_monitor == 0) {
++		x1e_monitor = 0;
++		printf(X1E_STEP "no EL2 monitor asked for\n");
++		return;
++	}
++	if (!x1e_monitor_call(&cores, &calls)) {
++		panic("x1e-monitor=1, but no monitor answers in EL2");
++	}
++	const boolean_t was = ml_set_interrupts_enabled(FALSE);
++	const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0");
++	for (uint32_t i = 0; i < 10000; i++) {
++		(void)x1e_monitor_call(&cores, &calls);
++	}
++	const uint64_t took = __builtin_arm_rsr64("CNTVCT_EL0") - from;
++	ml_set_interrupts_enabled(was);
++	printf(X1E_STEP "EL2 monitor answers, version 3, MMU and caches on, one call takes %llu ns\n", took * 100000ULL / __builtin_arm_rsr64("CNTFRQ_EL0"));
++}
++
++extern unsigned int vm_page_free_count;
++
+ static void
+ x1e_el2_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+ {
+ 	uint64_t deadline = 0, ns = 0;
++	uint32_t report_secs = 5;
++	if (PE_parse_boot_argn("x1e-report-secs", &report_secs, sizeof(report_secs))) {
++		if (report_secs < 5) {
++			report_secs = 5;
++		} else if (report_secs > 300) {
++			report_secs = 300;
++		}
++	}
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+-	printf(X1E_STEP "up %llu s, counter %llu s, EL%llu, HCR_EL2 0x%llx, page %u, timer interrupts %llu\n", ns / NSEC_PER_SEC,
++	printf(X1E_STEP "up %llu s, counter %llu s, EL%llu, HCR_EL2 0x%llx, page %u, timer interrupts %llu, free_pages %u\n", ns / NSEC_PER_SEC,
+ 	    __builtin_arm_rsr64("CNTVCT_EL0") / __builtin_arm_rsr64("CNTFRQ_EL0"),
+-	    __builtin_arm_rsr64("CurrentEL") >> 2, X1E_HCR, (unsigned)PAGE_SIZE, armcpu_timer_interrupts);
+-	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
++	    __builtin_arm_rsr64("CurrentEL") >> 2, X1E_HCR, (unsigned)PAGE_SIZE, armcpu_timer_interrupts, vm_page_free_count);
++	if (x1e_monitor != 0) {
++		uint64_t cores = 0, calls = 0;
++		const bool there = x1e_monitor_call(&cores, &calls);
++		printf(X1E_STEP "monitor %s, %u cores came through it, mask 0x%llx, %u active\n", there ? "ok" : "WRONG", (unsigned)__builtin_popcountll(cores), cores, processor_avail_count);
++		x1e_vm_report();
++	}
++	clock_interval_to_deadline(report_secs, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(x1e_el2_report_call, deadline);
+ }
+ 
+@@ -1159,7 +1243,7 @@
+  * Which kernel this is, and how it maps ordinary memory: shareability of table walks (TCR) and of a page of the kernel itself (from an
+  * address translation), 3 inner, 2 outer. Everything that is known to run on several cores in EL2 on this SoC family uses 3.
+  */
+-#define X1E_BUILD "E4 kernel 10"
++#define X1E_BUILD "V3 kernel 1"
+ static void
+ x1e_say_build(void)
+ {
+@@ -1173,10 +1257,21 @@
+ 	    (par & 1) ? 9 : (par >> 7) & 3, (tcr >> 12) & 3, (tcr >> 28) & 3, x1e_setway == 0 ? "never" : x1e_setway == 1 ? "yes" : "not at first");
+ }
+ 
++#include <arm/x1e_nlog.h>
++
+ static void
+ x1e_el2_report_init(void)
+ {
++	x1e_nlog_init();
+ 	x1e_say_build();
++	x1e_monitor_init();
++	uint32_t test_off = 0;
++	if (PE_parse_boot_argn("x1e-test-poweroff", &test_off, sizeof(test_off)) && test_off != 0) {
++		printf(X1E_STEP "testing PSCI SYSTEM_OFF (expect monitor to convert to SYSTEM_RESET)\n");
++		register uint64_t x0 __asm__("x0") = 0x84000008ULL;
++		__asm__ volatile ("smc #0" : "+r" (x0) :: "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++		printf(X1E_STEP "PSCI SYSTEM_OFF returned %lld\n", (long long)x0);
++	}
+ 	x1e_el2_report_call = thread_call_allocate(x1e_el2_report, NULL);
+ 	if (x1e_el2_report_call != NULL) {
+ 		x1e_el2_report(NULL, NULL);
+@@ -1185,6 +1280,7 @@
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, x1e_el2_report_init);
+ 
+ #include <arm/x1e_smp_check.h>
++#include <arm/x1e_vm.h>
+ 
+ /*
+  * x1e-el2-wait=N: sleep N seconds before bsd_init, where a kernel without its extensions ends in a panic. Only a working timer wakes it.
+@@ -1215,7 +1311,9 @@
+ 	const uint32_t half = secs / 2 + 1;
+ 	uint32_t smp = 0;
+ 	if (PE_parse_boot_argn("x1e-smp-test", &smp, sizeof(smp)) && smp != 0) {
+-		x1e_nap(x1e_smp_test(half) ? 25000 : (secs - half) * 1000);
++		const bool second = x1e_smp_test(half);
++		x1e_vm_test();
++		x1e_nap(second ? 25000 : (secs - half) * 1000);
+ 		return;
+ 	}
+ 	const uint64_t from = armcpu_timer_interrupts, start = __builtin_arm_rsr64("CNTVCT_EL0");
+--- a/osfmk/arm/x1e_nlog.h
++++ b/osfmk/arm/x1e_nlog.h
+@@ -0,0 +1,525 @@
++/*
++ * x1e-nlog=1|2: the console also goes to the built-in SSD, so that nobody has to photograph the screen. Included by arm_init.c only.
++ * Written from the NVMe Base Specification and the Arm SMMUv3 architecture; the controller set-up follows our own X1ENVMeBlock.
++ *    1 finds the disk and reads, writes nothing         2 also writes the log
++ * Memory does not survive a reset of this machine (the firmware changes the key of its memory encryption), hence the disk.
++ *
++ * Safety: x1e_nlog_write() is the only code that can send a write command. It takes a page number 0..127 and nothing else; the place on
++ * the disk is a constant: the last 512 KiB of partition 6 (iSC), behind its 500 MiB container and behind the 512 KiB of the everyday
++ * kernel's log. Before the first write all of this has to be read back as expected: disk size, partition 6, no other partition
++ * there, the everyday log's mark in front of it, and in the place itself zeros or an earlier log of this kind.
++ * After any failed command the controller is left alone for good.
++ *
++ * On the disk: page 0 = header (struct x1e_nlog_head), pages 1..127 = text, a ring. tools/stage0-el2/fetch-log.py reads it from Windows.
++ */
++#define X1E_NLOG_LBA    1996313600ULL
++#define X1E_NLOG_PAGES  128U
++#define X1E_NLOG_TEXT   ((X1E_NLOG_PAGES - 1) * 4096U)
++#define X1E_NLOG_DISK   2000409264ULL
++#define X1E_NLOG_P6     1995288576ULL
++#define X1E_NLOG_DAILY  1996312576ULL
++
++struct x1e_nlog_head { char magic[8]; uint32_t boots, sequence; uint64_t length; uint32_t capacity, finished; char build[64]; };
++struct x1e_nvme_command { uint32_t op, nsid, r2, r3; uint64_t meta, prp1, prp2; uint32_t dw10, dw11, dw12, dw13, dw14, dw15; };
++struct x1e_nvme_answer { uint32_t dw0, dw1; uint16_t head, queue, id, status; };
++struct x1e_nvme_queue { struct x1e_nvme_command *sq; struct x1e_nvme_answer *cq; uint32_t number, tail, head, phase; };
++
++static char x1e_nlog_text[X1E_NLOG_TEXT] __attribute__((aligned(16384)));
++static uint8_t x1e_nlog_dma[6][4096] __attribute__((aligned(16384)));      /* admin SQ, CQ, I/O SQ, CQ, data, header */
++static volatile uint64_t x1e_nlog_pos;
++static uint64_t x1e_nlog_done, x1e_nlog_writes;
++static volatile uint32_t x1e_nlog_state, x1e_nlog_lock;                    /* state: 0 only memory, 2 writes to the disk, 9 failed */
++static int x1e_nlog_err_r;
++static uint32_t x1e_nlog_err_op, x1e_nlog_err_csts;
++static uint64_t x1e_nlog_err_lba;
++static vm_offset_t x1e_nlog_bar;
++static uint32_t x1e_nlog_stride, x1e_nlog_ready_ms;
++static uint16_t x1e_nlog_id;
++static struct x1e_nvme_queue x1e_nlog_admin, x1e_nlog_io;
++static thread_call_t x1e_nlog_call;
++
++static uint32_t x1e_r32(vm_offset_t a) { return *(volatile uint32_t *)a; }
++static void x1e_w32(vm_offset_t a, uint32_t v) { __builtin_arm_dsb(DSB_SY); *(volatile uint32_t *)a = v; __builtin_arm_dsb(DSB_SY); }
++static uint64_t x1e_nlog_pa(const void *p) { return ml_static_vtop((vm_offset_t)p); }
++static uint64_t
++x1e_nlog_ms(void)
++{
++	__builtin_arm_isb(ISB_SY);
++	return __builtin_arm_rsr64("CNTVCT_EL0") * 1000 / __builtin_arm_rsr64("CNTFRQ_EL0");
++}
++
++/* One command, waits for its answer: 0 good, >0 the disk's status, -1 no answer in a second. The caller holds the lock or is alone. */
++static int
++x1e_nlog_command(struct x1e_nvme_queue *q, uint32_t op, uint32_t nsid, uint64_t data, uint32_t dw10, uint32_t dw11, uint32_t dw12)
++{
++	struct x1e_nvme_command *c = &q->sq[q->tail];
++	volatile struct x1e_nvme_answer *a = &q->cq[q->head];
++	const uint16_t id = ++x1e_nlog_id;
++	*c = (struct x1e_nvme_command){ .op = op | (uint32_t)id << 16, .nsid = nsid, .prp1 = data, .dw10 = dw10, .dw11 = dw11, .dw12 = dw12 };
++	FlushPoC_DcacheRegion((vm_offset_t)c, sizeof(*c));
++	q->tail = (q->tail + 1) % 16;
++	x1e_w32(x1e_nlog_bar + 0x1000 + ((2 * q->number) * (4UL << x1e_nlog_stride)), q->tail);
++	const uint64_t from = x1e_nlog_ms();
++	for (;;) {
++		FlushPoC_DcacheRegion((vm_offset_t)a, sizeof(*a));         /* never written by the CPU, so this only drops a stale copy */
++		const uint16_t status = a->status;
++		if ((status & 1) == q->phase) {
++			const uint16_t got = a->id;
++			q->head = (q->head + 1) % 16;
++			q->phase ^= q->head == 0;
++			x1e_w32(x1e_nlog_bar + 0x1000 + ((2 * q->number + 1) * (4UL << x1e_nlog_stride)), q->head);
++			return got == id ? status >> 1 : 0x7FFF;
++		}
++		const uint64_t limit = q->number != 0 ? 5000 : 1000;
++		if (x1e_nlog_ms() - from > limit) {
++			return -1;
++		}
++	}
++}
++
++static bool
++x1e_nlog_read(uint64_t lba)                                                 /* 4 KiB into x1e_nlog_dma[4] */
++{
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_nlog_dma[4], 4096);
++	const int r = x1e_nlog_command(&x1e_nlog_io, 2, 1, x1e_nlog_pa(x1e_nlog_dma[4]), (uint32_t)lba, (uint32_t)(lba >> 32), 7);
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_nlog_dma[4], 4096);
++	if (r != 0) {
++		printf(X1E_STEP "disk log: read of block %llu failed, %d\n", lba, r);
++	}
++	return r == 0;
++}
++
++static bool
++x1e_nlog_write(uint32_t page, const void *from)
++{
++	if (page >= X1E_NLOG_PAGES || x1e_nlog_state != 2) {
++		return false;
++	}
++	const uint64_t lba = X1E_NLOG_LBA + page * 8;
++	FlushPoC_DcacheRegion((vm_offset_t)from, 4096);
++	const int r = x1e_nlog_command(&x1e_nlog_io, 1, 1, x1e_nlog_pa(from), (uint32_t)lba, (uint32_t)(lba >> 32), 7);
++	if (r != 0) {
++		x1e_nlog_err_r = r;
++		x1e_nlog_err_op = 1;
++		x1e_nlog_err_lba = lba;
++		x1e_nlog_err_csts = x1e_r32(x1e_nlog_bar + 0x1C);
++		x1e_nlog_state = 9;
++		return false;
++	}
++	x1e_nlog_writes++;
++	return true;
++}
++
++/* Text that is not on the disk yet, then the header. Interrupts are off meanwhile, so the holder of the lock always gets finished. */
++static void
++x1e_nlog_push(bool must, bool flush, bool finished)
++{
++	if (x1e_nlog_state != 2) {
++		return;
++	}
++	const boolean_t was = ml_set_interrupts_enabled(FALSE);
++	const uint64_t from = x1e_nlog_ms();
++	while (__atomic_exchange_n(&x1e_nlog_lock, 1, __ATOMIC_ACQUIRE) != 0) {
++		if (!must || x1e_nlog_ms() - from > 3000) {
++			ml_set_interrupts_enabled(was);
++			return;
++		}
++	}
++	struct x1e_nlog_head *h = (struct x1e_nlog_head *)x1e_nlog_dma[5];
++	const uint64_t to = x1e_nlog_pos;
++	bool ok = true;
++	if (to > x1e_nlog_done + X1E_NLOG_TEXT) {
++		x1e_nlog_done = to - X1E_NLOG_TEXT;
++	}
++	for (uint64_t p = x1e_nlog_done / 4096; ok && p * 4096 < to; p++) {
++		if ((p + 1) * 4096 > x1e_nlog_done) {
++			const uint32_t place = (uint32_t)(p % (X1E_NLOG_PAGES - 1));
++			ok = x1e_nlog_write(1 + place, &x1e_nlog_text[place * 4096]);
++		}
++	}
++	if (ok && (to != x1e_nlog_done || finished)) {
++		h->length = to;
++		h->sequence++;
++		h->finished = finished;
++		ok = x1e_nlog_write(0, h);
++	}
++	if (ok) {
++		x1e_nlog_done = to;
++		if (flush) {
++			const int fr = x1e_nlog_command(&x1e_nlog_io, 0, 1, 0, 0, 0, 0);
++			if (fr != 0) {
++				x1e_nlog_err_r = fr;
++				x1e_nlog_err_op = 0;
++				x1e_nlog_err_lba = 0;
++				x1e_nlog_err_csts = x1e_r32(x1e_nlog_bar + 0x1C);
++				x1e_nlog_state = 9;
++			}
++		}
++	}
++	__atomic_store_n(&x1e_nlog_lock, 0, __ATOMIC_RELEASE);
++	ml_set_interrupts_enabled(was);
++}
++
++void x1e_nlog_putc(char c);
++void
++x1e_nlog_putc(char c)
++{
++	if (c == '\r' || c == 0) {
++		return;
++	}
++	x1e_nlog_text[__atomic_fetch_add(&x1e_nlog_pos, 1, __ATOMIC_RELAXED) % X1E_NLOG_TEXT] = c;
++	if (c == '\n') {
++		x1e_nlog_push(false, false, false);                          /* a machine that stops right after this line has it on the disk */
++	}
++}
++
++/* The machine is about to restart: everything out of the disk's own cache as well. */
++void x1e_nlog_last(void);
++void
++x1e_nlog_last(void)
++{
++	x1e_nlog_push(true, true, true);
++}
++
++static void
++x1e_nlog_second(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	static bool said;
++	uint64_t deadline = 0;
++	if (x1e_nlog_state == 9) {
++		if (!said) {
++			printf(X1E_STEP "disk log: STOPPED after %llu writes, op=%u lba=%llu r=%d csts=0x%x\n", x1e_nlog_writes, x1e_nlog_err_op, x1e_nlog_err_lba, x1e_nlog_err_r, x1e_nlog_err_csts);
++		}
++		said = true;
++		return;
++	}
++	x1e_nlog_push(true, true, false);
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(x1e_nlog_call, deadline);
++}
++
++static bool
++x1e_nlog_ready(uint32_t want)
++{
++	const uint64_t from = x1e_nlog_ms();
++	uint32_t s;
++	do {
++		s = x1e_r32(x1e_nlog_bar + 0x1C);
++		if (s == ~0U || (want && (s & 2))) {
++			break;
++		}
++		if ((s & 1) == want) {
++			return true;
++		}
++	} while (x1e_nlog_ms() - from < x1e_nlog_ready_ms);
++	printf(X1E_STEP "disk log: controller status 0x%x, wanted ready = %u\n", s, want);
++	return false;
++}
++
++/* Resets the controller and gives it our queues. Ends with the first proof that it can reach our memory: its own description. */
++static bool
++x1e_nlog_connect(void)
++{
++	bzero(x1e_nlog_dma, 5 * 4096);
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_nlog_dma, 5 * 4096);
++	x1e_nlog_admin = (struct x1e_nvme_queue){ (void *)x1e_nlog_dma[0], (void *)x1e_nlog_dma[1], 0, 0, 0, 1 };
++	x1e_nlog_io = (struct x1e_nvme_queue){ (void *)x1e_nlog_dma[2], (void *)x1e_nlog_dma[3], 1, 0, 0, 1 };
++	const uint64_t sq = x1e_nlog_pa(x1e_nlog_dma[0]), cq = x1e_nlog_pa(x1e_nlog_dma[1]);
++	x1e_w32(x1e_nlog_bar + 0x14, x1e_r32(x1e_nlog_bar + 0x14) & ~1U);
++	if (!x1e_nlog_ready(0)) {
++		return false;
++	}
++	x1e_w32(x1e_nlog_bar + 0x24, 15U << 16 | 15);
++	x1e_w32(x1e_nlog_bar + 0x28, (uint32_t)sq);
++	x1e_w32(x1e_nlog_bar + 0x2C, (uint32_t)(sq >> 32));
++	x1e_w32(x1e_nlog_bar + 0x30, (uint32_t)cq);
++	x1e_w32(x1e_nlog_bar + 0x34, (uint32_t)(cq >> 32));
++	x1e_w32(x1e_nlog_bar + 0x14, 4U << 20 | 6U << 16 | 1);
++	if (!x1e_nlog_ready(1)) {
++		return false;
++	}
++	const int r = x1e_nlog_command(&x1e_nlog_admin, 6, 0, x1e_nlog_pa(x1e_nlog_dma[4]), 1, 0, 0);
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_nlog_dma[4], 4096);
++	if (r != 0) {
++		printf(X1E_STEP "disk log: identify gave %d, controller status 0x%x\n", r, x1e_r32(x1e_nlog_bar + 0x1C));
++		return false;
++	}
++	x1e_nlog_dma[4][64] = 0;
++	printf(X1E_STEP "disk log: \"%s\" answers\n", (const char *)&x1e_nlog_dma[4][24]);
++	return true;
++}
++
++/* Without Gunyah nobody looks after the SMMU of PCIe. If the disk cannot reach memory through what is left there: let everything pass. */
++static bool
++x1e_nlog_open_smmu(uint64_t where)
++{
++	printf(X1E_STEP "disk log: looking at the PCIe SMMU at 0x%llx\n", where);
++	const vm_offset_t s = ml_io_map(where, 0x1000);
++	if (s == 0) {
++		return false;
++	}
++	printf(X1E_STEP "disk log: SMMU id 0x%x, CR0 0x%x, bypass 0x%x, errors 0x%x\n", x1e_r32(s), x1e_r32(s + 0x20), x1e_r32(s + 0x44), x1e_r32(s + 0x60));
++	const uint64_t from = x1e_nlog_ms();
++	x1e_w32(s + 0x44, (x1e_r32(s + 0x44) & ~(1U << 20)) | 1U << 31);     /* GBPA: do not abort */
++	while ((x1e_r32(s + 0x44) >> 31) != 0 && x1e_nlog_ms() - from < 100) {
++	}
++	x1e_w32(s + 0x20, 0);
++	while (x1e_r32(s + 0x24) != 0 && x1e_nlog_ms() - from < 200) {
++	}
++	printf(X1E_STEP "disk log: SMMU now CR0 0x%x (0x%x), bypass 0x%x\n", x1e_r32(s + 0x20), x1e_r32(s + 0x24), x1e_r32(s + 0x44));
++	return x1e_r32(s + 0x24) == 0 && (x1e_r32(s + 0x44) & (1U << 20)) == 0;
++}
++
++static bool
++x1e_nlog_expected(uint32_t *boots)
++{
++	static const uint8_t isc[16] = { 0x61, 0x69, 0x64, 0x69, 0x00, 0x67, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC };
++	const uint64_t last = X1E_NLOG_LBA + X1E_NLOG_PAGES * 8 - 1;
++	uint8_t *d = x1e_nlog_dma[4];
++	const uint64_t *q = (const uint64_t *)(void *)d;
++	uint32_t mine = 0, others = 0, seen = 0;
++	bzero(d, 4096);
++	FlushPoC_DcacheRegion((vm_offset_t)d, 4096);
++	if (x1e_nlog_command(&x1e_nlog_admin, 6, 1, x1e_nlog_pa(d), 0, 0, 0) != 0) {
++		return false;
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)d, 4096);
++	if (q[0] != X1E_NLOG_DISK || d[128 + 4 * (d[26] & 15) + 2] != 9) {
++		printf(X1E_STEP "disk log: another disk, %llu blocks\n", q[0]);
++		return false;
++	}
++	if (x1e_nlog_command(&x1e_nlog_admin, 5, 0, x1e_nlog_pa(x1e_nlog_dma[3]), 15U << 16 | 1, 1, 0) != 0 ||
++	    x1e_nlog_command(&x1e_nlog_admin, 1, 0, x1e_nlog_pa(x1e_nlog_dma[2]), 15U << 16 | 1, 1U << 16 | 1, 0) != 0) {
++		return false;
++	}
++	for (uint32_t block = 0; block < 40; block += 8) {                    /* blocks 1 header, 2 to 33 entries */
++		if (!x1e_nlog_read(block)) {
++			return false;
++		}
++		if (block == 0 && (memcmp(d + 512, "EFI PART", 8) != 0 || q[(512 + 72) / 8] != 2 || *(uint32_t *)(void *)(d + 512 + 84) != 128)) {
++			printf(X1E_STEP "disk log: no partition table as expected\n");
++			return false;
++		}
++		for (uint32_t at = block == 0 ? 1024 : 0; at < (block == 32 ? 1024U : 4096U); at += 128) {
++			const uint64_t a = q[(at + 32) / 8], b = q[(at + 40) / 8];
++			if ((q[at / 8] | q[at / 8 + 1]) == 0) {
++				continue;
++			}
++			seen++;
++			if (a == X1E_NLOG_P6 && b == last && memcmp(d + at, isc, 16) == 0) {
++				mine++;
++			} else if (a <= last && b >= X1E_NLOG_LBA) {
++				others++;
++			}
++		}
++	}
++	if (mine != 1 || others != 0) {
++		printf(X1E_STEP "disk log: partitions differ (%u seen, %u ours, %u in the way)\n", seen, mine, others);
++		return false;
++	}
++	if (!x1e_nlog_read(X1E_NLOG_DAILY) || memcmp(d, "X1ELOG01", 8) != 0) {
++		printf(X1E_STEP "disk log: the everyday log is not in front of our place\n");
++		return false;
++	}
++	if (!x1e_nlog_read(X1E_NLOG_LBA)) {
++		return false;
++	}
++	if (memcmp(d, "X1ELOG02", 8) == 0) {
++		*boots = ((struct x1e_nlog_head *)(void *)d)->boots;
++		return true;
++	}
++	for (uint32_t i = 0; i < 512; i++) {
++		if (q[i] != 0) {
++			printf(X1E_STEP "disk log: our place is not empty\n");
++			return false;
++		}
++	}
++	return true;
++}
++
++static void
++x1e_nlog_init(void)
++{
++	uint32_t want = 0, boots = 0;
++	uint64_t ecam = 0x70100000ULL, smmu = 0x15400000ULL;                  /* the SSD: PCIe 6, bus 1; boot args only for QEMU */
++	if (!PE_parse_boot_argn("x1e-nlog", &want, sizeof(want)) || want == 0) {
++		return;
++	}
++	PE_parse_boot_argn("x1e-nlog-ecam", &ecam, sizeof(ecam));
++	PE_parse_boot_argn("x1e-nlog-smmu", &smmu, sizeof(smmu));
++	const vm_offset_t config = ml_io_map(ecam, 0x1000);
++	const uint32_t vendor = config != 0 ? x1e_r32(config) : 0, type = config != 0 ? x1e_r32(config + 8) >> 8 : 0;
++	if (vendor == 0 || vendor == ~0U || type != 0x010802) {
++		printf(X1E_STEP "disk log: no NVMe disk there, id 0x%x, class 0x%x\n", vendor, type);
++		return;
++	}
++	const uint64_t bar = (uint64_t)x1e_r32(config + 0x14) << 32 | (x1e_r32(config + 0x10) & ~15U);
++	printf(X1E_STEP "disk log: disk 0x%x, command 0x%x, registers at 0x%llx\n", vendor, x1e_r32(config + 4) & 0xFFFF, bar);
++	if (bar == 0 || (x1e_nlog_bar = ml_io_map(bar, 0x2000)) == 0) {
++		return;
++	}
++	x1e_w32(config + 4, (x1e_r32(config + 4) & 0xFFFF) | 6);              /* memory space and bus master; the status bits are left alone */
++	const uint32_t low = x1e_r32(x1e_nlog_bar), high = x1e_r32(x1e_nlog_bar + 4);
++	x1e_nlog_stride = high & 15;
++	x1e_nlog_ready_ms = ((low >> 24) + 1) * 500;
++	if (low == ~0U || (low & 0xFFFF) < 15 || (high >> 16 & 15) != 0 || x1e_nlog_stride > 6) {
++		printf(X1E_STEP "disk log: controller of another kind, 0x%x 0x%x\n", high, low);
++		return;
++	}
++	if (!x1e_nlog_connect() && (!x1e_nlog_open_smmu(smmu) || !x1e_nlog_connect())) {
++		printf(X1E_STEP "disk log: the disk does not work, nothing is written\n");
++		return;
++	}
++	if (!x1e_nlog_expected(&boots)) {
++		printf(X1E_STEP "disk log: not as expected, nothing is written\n");
++		return;
++	}
++	if (want != 2) {
++		printf(X1E_STEP "disk log: everything read as expected, writing not asked for\n");
++		return;
++	}
++	struct x1e_nlog_head *h = (struct x1e_nlog_head *)x1e_nlog_dma[5];
++	memcpy(h->magic, "X1ELOG02", 8);
++	h->boots = boots + 1;
++	h->capacity = X1E_NLOG_TEXT;
++	strlcpy(h->build, X1E_STEP X1E_BUILD, sizeof(h->build));
++	x1e_nlog_call = thread_call_allocate(x1e_nlog_second, NULL);
++	x1e_nlog_state = 2;
++	x1e_nlog_push(true, true, false);
++	printf(X1E_STEP "disk log: %s, log number %u\n", x1e_nlog_state == 2 ? "WRITING" : "first write FAILED", boots + 1);
++	if (x1e_nlog_call != NULL) {
++		x1e_nlog_second(NULL, NULL);
++	}
++}
++
++/* Read-only SMMU snapshot printed and flushed to disk log after soak results, right before SYSTEM_RESET.
++ * Prints each GROUP header and flushes before reading so a hard reset pinpoints the exact group.
++ * Boot-arg x1e-smmu-dump: 0=off, 1=real target read-only dump, 2=QEMU dry-run (names only, no 0x15000000 access). */
++static void
++x1e_smmu_group_begin(const char *name, uint64_t addr)
++{
++	printf("[x1e-smmu] GROUP %s at 0x%llx\n", name, addr);
++	x1e_nlog_push(true, true, false);
++}
++
++void x1e_smmu_dump_readonly(void);
++void
++x1e_smmu_dump_readonly(void)
++{
++	uint32_t mode = 0;
++	if (!PE_parse_boot_argn("x1e-smmu-dump", &mode, sizeof(mode)) || mode == 0) {
++		return;
++	}
++	const uint64_t pcie_base = 0x15400000ULL;
++	const uint64_t apps_base = 0x15000000ULL;
++	if (mode == 2) {
++		x1e_smmu_group_begin("SMMU_PCIE_ID", pcie_base);
++		printf("[x1e-smmu] dry-run\n"); x1e_nlog_push(true, true, false);
++		x1e_smmu_group_begin("SMMU_PCIE_CR0_GBPA", pcie_base);
++		printf("[x1e-smmu] dry-run\n"); x1e_nlog_push(true, true, false);
++		x1e_smmu_group_begin("SMMU_APPS_SCR0", apps_base);
++		printf("[x1e-smmu] dry-run\n"); x1e_nlog_push(true, true, false);
++		x1e_smmu_group_begin("SMMU_APPS_IDR", apps_base);
++		printf("[x1e-smmu] dry-run\n"); x1e_nlog_push(true, true, false);
++		x1e_smmu_group_begin("SMMU_APPS_SMR", apps_base + 0x800);
++		printf("[x1e-smmu] dry-run\n"); x1e_nlog_push(true, true, false);
++		x1e_smmu_group_begin("SMMU_APPS_S2CR", apps_base + 0xC00);
++		printf("[x1e-smmu] dry-run\n"); x1e_nlog_push(true, true, false);
++		x1e_smmu_group_begin("SMMU_APPS_CBAR", apps_base + 0x10000);
++		printf("[x1e-smmu] dry-run\n"); x1e_nlog_push(true, true, false);
++		return;
++	}
++	const vm_offset_t pcie = ml_io_map(pcie_base, 0x1000);
++	x1e_smmu_group_begin("SMMU_PCIE_ID", pcie_base);
++	if (pcie != 0) {
++		printf("[x1e-smmu] IDR0=0x%x IDR1=0x%x IDR2=0x%x IDR3=0x%x IDR4=0x%x IDR5=0x%x\n",
++		    x1e_r32(pcie + 0x00), x1e_r32(pcie + 0x04), x1e_r32(pcie + 0x08),
++		    x1e_r32(pcie + 0x0C), x1e_r32(pcie + 0x10), x1e_r32(pcie + 0x14));
++	} else {
++		printf("[x1e-smmu] map failed\n");
++	}
++	x1e_nlog_push(true, true, false);
++
++	x1e_smmu_group_begin("SMMU_PCIE_CR0_GBPA", pcie_base);
++	if (pcie != 0) {
++		printf("[x1e-smmu] CR0=0x%x CR0ACK=0x%x GBPA=0x%x GERROR=0x%x\n",
++		    x1e_r32(pcie + 0x20), x1e_r32(pcie + 0x24), x1e_r32(pcie + 0x44), x1e_r32(pcie + 0x60));
++	} else {
++		printf("[x1e-smmu] map failed\n");
++	}
++	x1e_nlog_push(true, true, false);
++
++	const vm_offset_t apps = ml_io_map(apps_base, 0x1000);
++	x1e_smmu_group_begin("SMMU_APPS_SCR0", apps_base);
++	if (apps != 0) {
++		printf("[x1e-smmu] sCR0=0x%x\n", x1e_r32(apps + 0x000));
++	} else {
++		printf("[x1e-smmu] map failed\n");
++	}
++	x1e_nlog_push(true, true, false);
++
++	uint32_t numsmrg = 0, numcb = 0, pagesize = 4096U;
++	x1e_smmu_group_begin("SMMU_APPS_IDR", apps_base);
++	if (apps != 0) {
++		const uint32_t idr0 = x1e_r32(apps + 0x020);
++		const uint32_t idr1 = x1e_r32(apps + 0x024);
++		numsmrg = idr0 & 0xFFU;
++		if (numsmrg > 128U) { numsmrg = 128U; }
++		pagesize = (idr1 & (1U << 31)) ? 65536U : 4096U;
++		numcb = idr1 & 0xFFU;
++		if (numcb > 128U) { numcb = 128U; }
++		printf("[x1e-smmu] IDR0=0x%x IDR1=0x%x IDR2=0x%x IDR3=0x%x IDR4=0x%x IDR5=0x%x IDR6=0x%x IDR7=0x%x\n",
++		    idr0, idr1, x1e_r32(apps + 0x028), x1e_r32(apps + 0x02C),
++		    x1e_r32(apps + 0x030), x1e_r32(apps + 0x034), x1e_r32(apps + 0x038), x1e_r32(apps + 0x03C));
++		printf("[x1e-smmu] numsmrg=%u pagesize=%u numcb=%u\n", numsmrg, pagesize, numcb);
++	} else {
++		printf("[x1e-smmu] map failed\n");
++	}
++	x1e_nlog_push(true, true, false);
++
++	uint8_t smr_valid[128];
++	bzero(smr_valid, sizeof(smr_valid));
++	x1e_smmu_group_begin("SMMU_APPS_SMR", apps_base + 0x800);
++	if (apps != 0) {
++		uint32_t valid_cnt = 0;
++		for (uint32_t i = 0; i < numsmrg; i++) {
++			const uint32_t v = x1e_r32(apps + 0x800 + 4U * i);
++			if (v != 0) {
++				if (v & (1U << 31)) { smr_valid[i] = 1; valid_cnt++; }
++				printf("[x1e-smmu] SMR[%u]=0x%08x\n", i, v);
++			}
++		}
++		printf("[x1e-smmu] SMR total=%u valid=%u\n", numsmrg, valid_cnt);
++	}
++	x1e_nlog_push(true, true, false);
++
++	x1e_smmu_group_begin("SMMU_APPS_S2CR", apps_base + 0xC00);
++	if (apps != 0) {
++		uint32_t printed = 0;
++		for (uint32_t i = 0; i < numsmrg; i++) {
++			const uint32_t v = x1e_r32(apps + 0xC00 + 4U * i);
++			if (v != 0 || smr_valid[i]) {
++				printf("[x1e-smmu] S2CR[%u]=0x%08x\n", i, v);
++				printed++;
++			}
++		}
++		printf("[x1e-smmu] S2CR total=%u printed=%u\n", numsmrg, printed);
++	}
++	x1e_nlog_push(true, true, false);
++
++	const uint64_t cbar_pa = apps_base + pagesize;
++	x1e_smmu_group_begin("SMMU_APPS_CBAR", cbar_pa);
++	const vm_offset_t cbar = ml_io_map(cbar_pa, 0x1000);
++	if (cbar != 0) {
++		for (uint32_t i = 0; i < numcb; i += 8) {
++			printf("[x1e-smmu] CBAR[%u..%u]:", i, (i + 7 < numcb) ? (i + 7) : (numcb - 1));
++			for (uint32_t j = 0; j < 8 && i + j < numcb; j++) {
++				printf(" 0x%08x", x1e_r32(cbar + 4U * (i + j)));
++			}
++			printf("\n");
++		}
++	} else {
++		printf("[x1e-smmu] map failed\n");
++	}
++	x1e_nlog_push(true, true, false);
++}
+--- a/osfmk/arm/x1e_vm.h
++++ b/osfmk/arm/x1e_vm.h
+@@ -0,0 +1,1586 @@
++/*
++ * x1e-vm=1|2: virtual machines through our monitor in EL2 (patches/efi/el2/0003-monitor.patch, Monitor.S describes the calls). Included by arm_init.c only.
++ *    1 the test, on every core at once        2 also keeps every core running its machine until the restart, next to everything else
++ * Each core gets machines of its own: one vCPU, a few pages, a small program (x1e_guest_*). Before and after every single run all registers of XNU
++ * that a guest could reach are compared; pages with a known pattern lie between the pages that the guest has.
++ */
++extern volatile uint64_t armcpu_cnthp_interrupts, armcpu_gic_maint_interrupts;
++#define X1E_VMS 16
++struct x1e_vcpu {
++	uint64_t x[31], pc, pstate, sp_el0, sp_el1, elr, spsr, sctlr, cpacr, ttbr0, ttbr1, tcr, mair, amair, vbar, esr, far, afsr0, afsr1, contextidr, par,
++	    tpidr_el0, tpidrro, tpidr_el1, cntkctl, csselr, mpidr, keys[10], fpcr, fpsr, pad, q[64], reason, exit_esr, exit_far, exit_ipa,
++	    cntv_ctl, cntv_cval, ctrl_flags, ctrl_running,
++	    ich_hcr, ich_vmcr, ich_ap0r0, ich_ap1r0, ich_vtr, ich_misr, ich_eisr, ich_elrsr, ich_lr[8];
++};
++_Static_assert(__builtin_offsetof(struct x1e_vcpu, keys) == 0x1C8 && __builtin_offsetof(struct x1e_vcpu, q) == 0x230 && __builtin_offsetof(struct x1e_vcpu, reason) == 0x430 &&
++    __builtin_offsetof(struct x1e_vcpu, cntv_ctl) == 0x450 && __builtin_offsetof(struct x1e_vcpu, ctrl_flags) == 0x460 &&
++    __builtin_offsetof(struct x1e_vcpu, ich_hcr) == 0x470 && __builtin_offsetof(struct x1e_vcpu, ich_lr) == 0x4B0 &&
++    sizeof(struct x1e_vcpu) <= 0x1000, "layout of Monitor.S");
++struct x1e_after { uint64_t x[31], nzcv, fpcr, fpsr, q[64]; };
++#define X1E_REGS 43
++struct x1e_vm_cpu {
++	uint32_t cpu, checks, wrong, printed, state, sre;
++	uint64_t runs, interrupts, ns, vm[2], features;
++	uint64_t bench1_ns, bench1_runs, bench1_us, bench1_hvc;
++	uint64_t benchn_ns, benchn_runs, benchn_us, benchn_hvc;
++	uint8_t *mem;
++	struct x1e_vcpu *v[2];
++	uint64_t before[X1E_REGS + 2], now[X1E_REGS + 2];
++	struct x1e_after after;
++};
++static struct x1e_vm_cpu x1e_vm_cpu[X1E_VMS];
++static uint32_t x1e_vm_mode, x1e_vm_cpus, x1e_vm_step, x1e_vm_pair, x1e_vm_ready;
++static volatile uint32_t x1e_bench_arrived, x1e_bench_go, x1e_bench_done;
++static uint64_t
++x1e_vm_bad(void)
++{
++	uint64_t n = 0;
++	for (uint32_t i = 0; i < X1E_VMS; i++) {
++		n += os_atomic_load(&x1e_vm_cpu[i].wrong, relaxed);
++	}
++	return n;
++}
++extern void x1e_vm_go(const uint64_t args[4], struct x1e_after *after);
++extern const uint8_t x1e_guest[], x1e_guest_echo[], x1e_guest_mem[], x1e_guest_load[], x1e_guest_store[], x1e_guest_watch[], x1e_guest_trash[], x1e_guest_traps[], x1e_guest_sre[], x1e_guest_sign[], x1e_guest_call[], x1e_guest_a32[],
++    x1e_guest_notimer[], x1e_guest_smc_psci[], x1e_guest_vgic[], x1e_guest_vgic_vec[], x1e_guest_vtimer[], x1e_guest_end[];
++
++/* Known values in every register that the call has to preserve, the call, and what is there afterwards. Interrupts have to be off. */
++__asm__(
++    ".text\n"
++    ".align 2\n"
++    ".globl _x1e_vm_go\n"
++    "_x1e_vm_go:\n"
++    "sub sp, sp, #0x100\n"
++    "stp x0, x1, [sp]\n"
++    "stp x19, x20, [sp, #0x10]\n"
++    "stp x21, x22, [sp, #0x20]\n"
++    "stp x23, x24, [sp, #0x30]\n"
++    "stp x25, x26, [sp, #0x40]\n"
++    "stp x27, x28, [sp, #0x50]\n"
++    "stp x29, x30, [sp, #0x60]\n"
++    "stp d8, d9, [sp, #0x70]\n"
++    "stp d10, d11, [sp, #0x80]\n"
++    "stp d12, d13, [sp, #0x90]\n"
++    "stp d14, d15, [sp, #0xA0]\n"
++    "mrs x9, fpcr\n"
++    "mrs x10, fpsr\n"
++    "stp x9, x10, [sp, #0xB0]\n"
++    "str x18, [sp, #0xC0]\n"
++    "mov x9, #0xC00000\n"
++    "msr fpcr, x9\n"
++    "mov x9, #0x15\n"
++    "msr fpsr, x9\n"
++    "mov x9, #42240\n"
++    "dup v0.2d, x9\n"
++    "mov x9, #42241\n"
++    "dup v1.2d, x9\n"
++    "mov x9, #42242\n"
++    "dup v2.2d, x9\n"
++    "mov x9, #42243\n"
++    "dup v3.2d, x9\n"
++    "mov x9, #42244\n"
++    "dup v4.2d, x9\n"
++    "mov x9, #42245\n"
++    "dup v5.2d, x9\n"
++    "mov x9, #42246\n"
++    "dup v6.2d, x9\n"
++    "mov x9, #42247\n"
++    "dup v7.2d, x9\n"
++    "mov x9, #42248\n"
++    "dup v8.2d, x9\n"
++    "mov x9, #42249\n"
++    "dup v9.2d, x9\n"
++    "mov x9, #42250\n"
++    "dup v10.2d, x9\n"
++    "mov x9, #42251\n"
++    "dup v11.2d, x9\n"
++    "mov x9, #42252\n"
++    "dup v12.2d, x9\n"
++    "mov x9, #42253\n"
++    "dup v13.2d, x9\n"
++    "mov x9, #42254\n"
++    "dup v14.2d, x9\n"
++    "mov x9, #42255\n"
++    "dup v15.2d, x9\n"
++    "mov x9, #42256\n"
++    "dup v16.2d, x9\n"
++    "mov x9, #42257\n"
++    "dup v17.2d, x9\n"
++    "mov x9, #42258\n"
++    "dup v18.2d, x9\n"
++    "mov x9, #42259\n"
++    "dup v19.2d, x9\n"
++    "mov x9, #42260\n"
++    "dup v20.2d, x9\n"
++    "mov x9, #42261\n"
++    "dup v21.2d, x9\n"
++    "mov x9, #42262\n"
++    "dup v22.2d, x9\n"
++    "mov x9, #42263\n"
++    "dup v23.2d, x9\n"
++    "mov x9, #42264\n"
++    "dup v24.2d, x9\n"
++    "mov x9, #42265\n"
++    "dup v25.2d, x9\n"
++    "mov x9, #42266\n"
++    "dup v26.2d, x9\n"
++    "mov x9, #42267\n"
++    "dup v27.2d, x9\n"
++    "mov x9, #42268\n"
++    "dup v28.2d, x9\n"
++    "mov x9, #42269\n"
++    "dup v29.2d, x9\n"
++    "mov x9, #42270\n"
++    "dup v30.2d, x9\n"
++    "mov x9, #42271\n"
++    "dup v31.2d, x9\n"
++    "mov x9, #0xA0000000\n"
++    "msr nzcv, x9\n"
++    "ldp x2, x3, [x0, #16]\n"
++    "ldp x0, x1, [x0]\n"
++    "mov x4, #23044\n"
++    "mov x5, #23045\n"
++    "mov x6, #23046\n"
++    "mov x7, #23047\n"
++    "mov x8, #23048\n"
++    "mov x9, #23049\n"
++    "mov x10, #23050\n"
++    "mov x11, #23051\n"
++    "mov x12, #23052\n"
++    "mov x13, #23053\n"
++    "mov x14, #23054\n"
++    "mov x15, #23055\n"
++    "mov x16, #23056\n"
++    "mov x17, #23057\n"
++    "mov x18, #23058\n"
++    "mov x19, #23059\n"
++    "mov x20, #23060\n"
++    "mov x21, #23061\n"
++    "mov x22, #23062\n"
++    "mov x23, #23063\n"
++    "mov x24, #23064\n"
++    "mov x25, #23065\n"
++    "mov x26, #23066\n"
++    "mov x27, #23067\n"
++    "mov x28, #23068\n"
++    "mov x29, #23069\n"
++    "mov x30, #23070\n"
++    "hvc #0\n"
++    "stp x0, x1, [sp, #-16]!\n"
++    "ldr x0, [sp, #24]\n"
++    "stp x2, x3, [x0, #16]\n"
++    "stp x4, x5, [x0, #32]\n"
++    "stp x6, x7, [x0, #48]\n"
++    "stp x8, x9, [x0, #64]\n"
++    "stp x10, x11, [x0, #80]\n"
++    "stp x12, x13, [x0, #96]\n"
++    "stp x14, x15, [x0, #112]\n"
++    "stp x16, x17, [x0, #128]\n"
++    "stp x18, x19, [x0, #144]\n"
++    "stp x20, x21, [x0, #160]\n"
++    "stp x22, x23, [x0, #176]\n"
++    "stp x24, x25, [x0, #192]\n"
++    "stp x26, x27, [x0, #208]\n"
++    "stp x28, x29, [x0, #224]\n"
++    "str x30, [x0, #240]\n"
++    "ldp x2, x3, [sp], #16\n"
++    "stp x2, x3, [x0]\n"
++    "mrs x2, nzcv\n"
++    "str x2, [x0, #248]\n"
++    "mrs x2, fpcr\n"
++    "mrs x3, fpsr\n"
++    "stp x2, x3, [x0, #256]\n"
++    "stp q0, q1, [x0, #272]\n"
++    "stp q2, q3, [x0, #304]\n"
++    "stp q4, q5, [x0, #336]\n"
++    "stp q6, q7, [x0, #368]\n"
++    "stp q8, q9, [x0, #400]\n"
++    "stp q10, q11, [x0, #432]\n"
++    "stp q12, q13, [x0, #464]\n"
++    "stp q14, q15, [x0, #496]\n"
++    "stp q16, q17, [x0, #528]\n"
++    "stp q18, q19, [x0, #560]\n"
++    "stp q20, q21, [x0, #592]\n"
++    "stp q22, q23, [x0, #624]\n"
++    "stp q24, q25, [x0, #656]\n"
++    "stp q26, q27, [x0, #688]\n"
++    "stp q28, q29, [x0, #720]\n"
++    "stp q30, q31, [x0, #752]\n"
++    "ldr x18, [sp, #0xC0]\n"
++    "ldp x9, x10, [sp, #0xB0]\n"
++    "msr fpcr, x9\n"
++    "msr fpsr, x10\n"
++    "ldp d14, d15, [sp, #0xA0]\n"
++    "ldp d12, d13, [sp, #0x90]\n"
++    "ldp d10, d11, [sp, #0x80]\n"
++    "ldp d8, d9, [sp, #0x70]\n"
++    "ldp x29, x30, [sp, #0x60]\n"
++    "ldp x27, x28, [sp, #0x50]\n"
++    "ldp x25, x26, [sp, #0x40]\n"
++    "ldp x23, x24, [sp, #0x30]\n"
++    "ldp x21, x22, [sp, #0x20]\n"
++    "ldp x19, x20, [sp, #0x10]\n"
++    "add sp, sp, #0x100\n"
++    "ret\n");
++
++/* The guest. It only ever runs at its own address, 0x40000000. */
++__asm__(
++    ".align 12\n"
++    ".globl _x1e_guest\n"
++    "_x1e_guest:\n"
++    ".globl _x1e_guest_echo\n"
++    "_x1e_guest_echo:\n"
++    "add x0, x0, #1\n"
++    "add x1, x1, #1\n"
++    "add x2, x2, #1\n"
++    "add x3, x3, #1\n"
++    "add x4, x4, #1\n"
++    "add x5, x5, #1\n"
++    "add x6, x6, #1\n"
++    "add x7, x7, #1\n"
++    "add x8, x8, #1\n"
++    "add x9, x9, #1\n"
++    "add x10, x10, #1\n"
++    "add x11, x11, #1\n"
++    "add x12, x12, #1\n"
++    "add x13, x13, #1\n"
++    "add x14, x14, #1\n"
++    "add x15, x15, #1\n"
++    "add x16, x16, #1\n"
++    "add x17, x17, #1\n"
++    "add x18, x18, #1\n"
++    "add x19, x19, #1\n"
++    "add x20, x20, #1\n"
++    "add x21, x21, #1\n"
++    "add x22, x22, #1\n"
++    "add x23, x23, #1\n"
++    "add x24, x24, #1\n"
++    "add x25, x25, #1\n"
++    "add x26, x26, #1\n"
++    "add x27, x27, #1\n"
++    "add x28, x28, #1\n"
++    "add x29, x29, #1\n"
++    "add x30, x30, #1\n"
++    "mvn v0.16b, v0.16b\n"
++    "mvn v1.16b, v1.16b\n"
++    "mvn v2.16b, v2.16b\n"
++    "mvn v3.16b, v3.16b\n"
++    "mvn v4.16b, v4.16b\n"
++    "mvn v5.16b, v5.16b\n"
++    "mvn v6.16b, v6.16b\n"
++    "mvn v7.16b, v7.16b\n"
++    "mvn v8.16b, v8.16b\n"
++    "mvn v9.16b, v9.16b\n"
++    "mvn v10.16b, v10.16b\n"
++    "mvn v11.16b, v11.16b\n"
++    "mvn v12.16b, v12.16b\n"
++    "mvn v13.16b, v13.16b\n"
++    "mvn v14.16b, v14.16b\n"
++    "mvn v15.16b, v15.16b\n"
++    "mvn v16.16b, v16.16b\n"
++    "mvn v17.16b, v17.16b\n"
++    "mvn v18.16b, v18.16b\n"
++    "mvn v19.16b, v19.16b\n"
++    "mvn v20.16b, v20.16b\n"
++    "mvn v21.16b, v21.16b\n"
++    "mvn v22.16b, v22.16b\n"
++    "mvn v23.16b, v23.16b\n"
++    "mvn v24.16b, v24.16b\n"
++    "mvn v25.16b, v25.16b\n"
++    "mvn v26.16b, v26.16b\n"
++    "mvn v27.16b, v27.16b\n"
++    "mvn v28.16b, v28.16b\n"
++    "mvn v29.16b, v29.16b\n"
++    "mvn v30.16b, v30.16b\n"
++    "mvn v31.16b, v31.16b\n"
++    "hvc #1\n"
++    "b _x1e_guest_echo\n"
++    ".globl _x1e_guest_mem\n"
++    "_x1e_guest_mem:\n"
++    "mov x0, #0\n"
++    "1: ldr x4, [x1]\n"
++    "add x0, x0, x4\n"
++    "eor x4, x4, x3\n"
++    "str x4, [x1], #8\n"
++    "subs x2, x2, #1\n"
++    "b.ne 1b\n"
++    "hvc #3\n"
++    ".globl _x1e_guest_load\n"
++    "_x1e_guest_load:\n"
++    "ldr x0, [x1]\n"
++    "hvc #4\n"
++    "b _x1e_guest_load\n"
++    ".globl _x1e_guest_store\n"
++    "_x1e_guest_store:\n"
++    "str x0, [x1]\n"
++    "hvc #5\n"
++    "b _x1e_guest_store\n"
++    ".globl _x1e_guest_watch\n"
++    "_x1e_guest_watch:\n"
++    "ldr x0, [x1]\n"
++    "add x2, x2, #1\n"
++    "b _x1e_guest_watch\n"
++    ".globl _x1e_guest_trash\n"
++    "_x1e_guest_trash:\n"
++    "mov x9, #0x30D00000\n"
++    "movk x9, #0x980\n"
++    "msr sctlr_el1, x9\n"
++    "mov x9, #0x3519\n"
++    "msr tcr_el1, x9\n"
++    "mov x9, #0x1000\n"
++    "msr sp_el0, x9\n"
++    "mov sp, x9\n"
++    "msr cntkctl_el1, xzr\n"
++    "msr contextidr_el1, x9\n"
++    "msr vbar_el1, x9\n"
++    "mov x9, #2\n"
++    "msr csselr_el1, x9\n"
++    "mov x9, #0x700000\n"
++    "msr cpacr_el1, x9\n"
++    "mov x9, #0x7770\n"
++    "movk x9, #0x1234, lsl #16\n"
++    "add x9, x9, #0x10\n"
++    "msr elr_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr spsr_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr ttbr0_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr ttbr1_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr mair_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr amair_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr esr_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr far_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr afsr0_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr afsr1_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr tpidr_el0, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr tpidrro_el0, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr tpidr_el1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr sp_el0, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr cntv_cval_el0, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C1_0, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C1_1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C1_2, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C1_3, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C2_0, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C2_1, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C2_2, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C2_3, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C3_0, x9\n"
++    "add x9, x9, #0x10\n"
++    "msr S3_0_C2_C3_1, x9\n"
++    "at s1e1r, x9\n"
++    "mov x9, #0x1000000\n"
++    "msr fpcr, x9\n"
++    "mov x9, #8\n"
++    "msr fpsr, x9\n"
++    "mov x9, #2\n"
++    "msr cntv_ctl_el0, x9\n"
++    "isb\n"
++    "mrs x0, mpidr_el1\n"
++    "hvc #7\n"
++    "b _x1e_guest_trash\n"
++    ".globl _x1e_guest_traps\n"
++    "_x1e_guest_traps:\n"
++    "mrs x0, S3_0_C4_C6_0\n"
++    "msr S3_0_C4_C6_0, x0\n"
++    "mrs x0, S3_0_C12_C12_0\n"
++    "msr S3_0_C12_C12_1, x0\n"
++    "msr S3_0_C12_C11_5, x0\n"
++    "msr S3_0_C12_C12_7, x0\n"
++    "msr S3_3_C14_C2_1, x0\n"
++    "mrs x0, S3_3_C14_C2_2\n"
++    "msr S3_3_C9_C12_0, x0\n"
++    "mrs x0, S3_3_C9_C13_0\n"
++    "msr S2_0_C0_C2_2, x0\n"
++    "msr S2_0_C1_C0_4, x0\n"
++    "msr S2_0_C0_C0_5, x0\n"
++    "msr S3_0_C1_C0_1, x0\n"
++    "wfi\n"
++    "smc #0\n"
++    "hvc #8\n"
++    ".globl _x1e_guest_sre\n"
++    "_x1e_guest_sre:\n"
++    "msr S3_0_C12_C12_5, xzr\n"
++    "hvc #10\n"
++    ".globl _x1e_guest_sign\n"
++    "_x1e_guest_sign:\n"
++    ".arch_extension pauth\n"
++    "mov x2, x0\n"
++    "pacia x2, x1\n"
++    "mov x3, x2\n"
++    "autia x3, x1\n"
++    "hvc #9\n"
++    ".globl _x1e_guest_call\n"
++    "_x1e_guest_call:\n"
++    "br x1\n"
++    ".globl _x1e_guest_a32\n"
++    "_x1e_guest_a32:\n"
++    ".long 0xE5910000\n"
++    /* V3: guest kills CNTV and spins forever; CNTHP (PPI 26) must still preempt it back to XNU. */
++    ".globl _x1e_guest_notimer\n"
++    "_x1e_guest_notimer:\n"
++    "msr cntv_ctl_el0, xzr\n"
++    "mov x9, #0xFFFF\n"
++    "msr cntv_cval_el0, x9\n"
++    "isb\n"
++    "1: add x2, x2, #1\n"
++    "b 1b\n"
++    /* V3: guest issues SMC PSCI calls; all must trap to EL2, never reach firmware. */
++    ".globl _x1e_guest_smc_psci\n"
++    "_x1e_guest_smc_psci:\n"
++    "mov x0, #0x0008\n"
++    "movk x0, #0x8400, lsl #16\n"
++    "smc #0\n"
++    "mov x0, #0x0009\n"
++    "movk x0, #0x8400, lsl #16\n"
++    "smc #0\n"
++    "mov x0, #0x0002\n"
++    "movk x0, #0x8400, lsl #16\n"
++    "smc #0\n"
++    "hvc #11\n"
++    /* V3: guest enables virtual GIC CPU interface, unmasks IRQ, waits for injected interrupt, records INTID in x0. */
++    ".globl _x1e_guest_vgic\n"
++    "_x1e_guest_vgic:\n"
++    "msr vbar_el1, x1\n"
++    "mov x0, #0\n"
++    "mov x2, #0xFF\n"
++    "msr S3_0_C4_C6_0, x2\n"
++    "mov x2, #1\n"
++    "msr S3_0_C12_C12_7, x2\n"
++    "isb\n"
++    "msr daifclr, #2\n"
++    "mov x3, #0x10000\n"
++    "1: cbnz x0, 2f\n"
++    "subs x3, x3, #1\n"
++    "b.ne 1b\n"
++    "2: msr daifset, #2\n"
++    "hvc #12\n"
++    /* V3: guest arms CNTV_TVAL_EL0 and waits for expiry; monitor/XNU will then inject vIRQ 27. */
++    ".globl _x1e_guest_vtimer\n"
++    "_x1e_guest_vtimer:\n"
++    "msr vbar_el1, x1\n"
++    "mov x0, #0\n"
++    "mov x2, #0xFF\n"
++    "msr S3_0_C4_C6_0, x2\n"
++    "mov x2, #1\n"
++    "msr S3_0_C12_C12_7, x2\n"
++    "msr cntv_tval_el0, x2\n"
++    "mov x2, #1\n"
++    "msr cntv_ctl_el0, x2\n"
++    "isb\n"
++    "msr daifclr, #2\n"
++    "mov x3, #0x200000\n"
++    "1: cbnz x0, 2f\n"
++    "subs x3, x3, #1\n"
++    "b.ne 1b\n"
++    "2: msr daifset, #2\n"
++    "msr cntv_ctl_el0, xzr\n"
++    "hvc #13\n"
++    ".globl _x1e_guest_end\n"
++    "_x1e_guest_end:\n"
++    /* Separate 2 KiB-aligned EL1 vector table for vGIC test (mapped at G_VEC, outside G_CODE..G_LATE). */
++    ".balign 16\n"
++    ".globl _x1e_guest_vgic_vec\n"
++    "_x1e_guest_vgic_vec:\n"
++    ".space 0x280\n"
++    "mrs x0, S3_0_C12_C12_0\n"
++    "msr S3_0_C12_C12_1, x0\n"
++    "isb\n"
++    "eret\n"
++    ".globl _x1e_guest_vgic_vec_end\n"
++    "_x1e_guest_vgic_vec_end:\n"
++    ".align 2\n");
++
++extern const uint8_t x1e_guest_vgic_vec_end[];
++#define G_VEC   0x40006000ULL
++
++/* Guest addresses. The pages behind them lie in another order, with pages in between that are not the guest's. */
++#define G_CODE  0x40000000ULL
++#define G_B     0x40001000ULL
++#define G_A     0x40002000ULL
++#define G_RO    0x40003000ULL
++#define G_TABLE 0x40004000ULL
++#define G_LATE  0x40005000ULL
++#define G_ALIAS 0x40000000ULL                                               /* the guest's own tables show everything a second time this much higher */
++enum { P_VCPU = 0, P_POOL = 1, P_CODE = 8, P_A = 10, P_B = 12, P_RO = 14, P_TABLE = 16, P_LATE = 18, P_VCPU2 = 20, P_POOL2 = 21, P_A2 = 26, P_CODE2 = 28, P_COUNT = 30 };
++#define P_OWN (0x7FU | 1U << P_CODE | 1U << P_CODE2 | 1U << P_A | 1U << P_B | 1U << P_RO | 1U << P_TABLE | 1U << P_LATE | 0xFU << P_VCPU2 | 1U << P_A2)     /* the rest must never change */
++#define G_AT(name) (G_CODE + (uint64_t)((const uint8_t *)(name) - x1e_guest))
++
++static uint64_t *x1e_vm_page(struct x1e_vm_cpu *c, uint32_t p) { return (uint64_t *)(void *)(c->mem + p * 4096); }
++static uint64_t x1e_vm_pa(struct x1e_vm_cpu *c, uint32_t p) { return kvtophys((vm_offset_t)c->mem + p * 4096); }
++static uint64_t x1e_vm_word(struct x1e_vm_cpu *c, uint32_t p, uint32_t i) { return 0xC0DE000000000000ULL | (uint64_t)c->cpu << 32 | p << 16 | i; }
++static void
++x1e_vm_fill(struct x1e_vm_cpu *c, uint32_t p)
++{
++	for (uint32_t i = 0; i < 512; i++) {
++		x1e_vm_page(c, p)[i] = x1e_vm_word(c, p, i);
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_vm_page(c, p), 4096);
++}
++
++static bool
++x1e_vm_expect(struct x1e_vm_cpu *c, const char *what, uint64_t got, uint64_t want)
++{
++	c->checks++;
++	if (got != want) {
++		c->wrong++;
++		if (c->printed++ < 6) {
++			printf(X1E_STEP "vm cpu %u: %s is 0x%llx, expected 0x%llx\n", c->cpu, what, got, want);
++		}
++	}
++	return got == want;
++}
++
++/* A call that runs nothing: create, destroy, map, unmap. */
++static int64_t
++x1e_vm_call(uint32_t number, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *r1, uint64_t *r2)
++{
++	register uint64_t x0 __asm__("x0") = 0xC6007840ULL + number;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	register uint64_t x4 __asm__("x4") = a4;
++	register uint64_t x5 __asm__("x5") = a5;
++	__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : "r" (x4), "r" (x5) : "memory");
++	if (r1 != NULL) {
++		*r1 = x1;
++	}
++	if (r2 != NULL) {
++		*r2 = x2;
++	}
++	return (int64_t)x0;
++}
++static int64_t x1e_vm_map(uint64_t vm, uint64_t ipa, uint64_t pa, uint64_t pages, uint64_t may) { return x1e_vm_call(2, vm, ipa, pa, pages, may, NULL, NULL); }
++static uint64_t
++x1e_vm_unmap(uint64_t vm, uint64_t ipa, uint64_t pages)
++{
++	uint64_t n = 0;
++	return x1e_vm_call(3, vm, ipa, pages, 0, 0, &n, NULL) == 0 ? n : ~0ULL;
++}
++
++static void
++x1e_vm_snapshot(uint64_t *r)
++{
++	uint64_t other;
++	r[0] = __builtin_arm_rsr64("SCTLR_EL1");
++	r[1] = __builtin_arm_rsr64("CPACR_EL1");
++	r[2] = __builtin_arm_rsr64("ACTLR_EL1");
++	r[3] = __builtin_arm_rsr64("TTBR0_EL1");
++	r[4] = __builtin_arm_rsr64("TTBR1_EL1");
++	r[5] = __builtin_arm_rsr64("TCR_EL1");
++	r[6] = __builtin_arm_rsr64("MAIR_EL1");
++	r[7] = __builtin_arm_rsr64("AMAIR_EL1");
++	r[8] = __builtin_arm_rsr64("VBAR_EL1");
++	r[9] = __builtin_arm_rsr64("ESR_EL1");
++	r[10] = __builtin_arm_rsr64("FAR_EL1");
++	r[11] = __builtin_arm_rsr64("AFSR0_EL1");
++	r[12] = __builtin_arm_rsr64("AFSR1_EL1");
++	r[13] = __builtin_arm_rsr64("ELR_EL1");
++	r[14] = __builtin_arm_rsr64("SPSR_EL1");
++	r[15] = __builtin_arm_rsr64("CONTEXTIDR_EL1");
++	r[16] = __builtin_arm_rsr64("PAR_EL1");
++	r[17] = __builtin_arm_rsr64("TPIDR_EL0");
++	r[18] = __builtin_arm_rsr64("TPIDRRO_EL0");
++	r[19] = __builtin_arm_rsr64("TPIDR_EL1");
++	r[20] = __builtin_arm_rsr64("CNTKCTL_EL1");
++	r[21] = __builtin_arm_rsr64("CSSELR_EL1");
++	r[22] = __builtin_arm_rsr64("MDSCR_EL1");
++	r[23] = __builtin_arm_rsr64("MPIDR_EL1");
++	r[24] = __builtin_arm_rsr64("MIDR_EL1");
++	r[25] = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++	r[26] = __builtin_arm_rsr64("DAIF");
++	r[27] = __builtin_arm_rsr64("SPSel");
++	r[28] = __builtin_arm_rsr64("S3_0_C2_C1_0");
++	r[29] = __builtin_arm_rsr64("S3_0_C2_C1_1");
++	r[30] = __builtin_arm_rsr64("S3_0_C2_C1_2");
++	r[31] = __builtin_arm_rsr64("S3_0_C2_C1_3");
++	r[32] = __builtin_arm_rsr64("S3_0_C2_C2_0");
++	r[33] = __builtin_arm_rsr64("S3_0_C2_C2_1");
++	r[34] = __builtin_arm_rsr64("S3_0_C2_C2_2");
++	r[35] = __builtin_arm_rsr64("S3_0_C2_C2_3");
++	r[36] = __builtin_arm_rsr64("S3_0_C2_C3_0");
++	r[37] = __builtin_arm_rsr64("S3_0_C2_C3_1");
++	r[38] = __builtin_arm_rsr64("S3_0_C4_C6_0");
++	r[39] = __builtin_arm_rsr64("S3_0_C12_C12_5");
++	r[40] = __builtin_arm_rsr64("S3_0_C12_C12_7");
++	r[41] = __builtin_arm_rsr64("S3_0_C12_C12_4");
++	r[42] = __builtin_arm_rsr64("S3_0_C12_C12_3");
++	r[X1E_REGS] = __builtin_arm_rsr64("CNTV_CTL_EL0") & 3;
++	if (__builtin_arm_rsr64("SPSel") & 1) {
++		other = __builtin_arm_rsr64("SP_EL0");
++	} else {
++		__asm__ volatile ("msr spsel, #1\n mov %0, sp\n msr spsel, #0" : "=r" (other));
++	}
++	r[X1E_REGS + 1] = other;
++}
++static const char *const x1e_vm_reg_name[X1E_REGS + 2] = { "SCTLR_EL1", "CPACR_EL1", "ACTLR_EL1", "TTBR0_EL1", "TTBR1_EL1", "TCR_EL1", "MAIR_EL1", "AMAIR_EL1", "VBAR_EL1", "ESR_EL1", "FAR_EL1", "AFSR0_EL1", "AFSR1_EL1", "ELR_EL1", "SPSR_EL1", "CONTEXTIDR_EL1", "PAR_EL1", "TPIDR_EL0", "TPIDRRO_EL0", "TPIDR_EL1", "CNTKCTL_EL1", "CSSELR_EL1", "MDSCR_EL1", "MPIDR_EL1", "MIDR_EL1", "CNTV_CVAL_EL0", "DAIF", "SPSel", "S3_0_C2_C1_0", "S3_0_C2_C1_1", "S3_0_C2_C1_2", "S3_0_C2_C1_3", "S3_0_C2_C2_0", "S3_0_C2_C2_1", "S3_0_C2_C2_2", "S3_0_C2_C2_3", "S3_0_C2_C3_0", "S3_0_C2_C3_1", "S3_0_C4_C6_0", "S3_0_C12_C12_5", "S3_0_C12_C12_7", "S3_0_C12_C12_4", "S3_0_C12_C12_3", "CNTV_CTL_EL0", "the other SP" };
++
++/* One entry into the guest, with everything of XNU checked. The answer is the reason, or an error. */
++static int64_t
++x1e_vm_once(struct x1e_vm_cpu *c, uint64_t vm, uint64_t vcpu)
++{
++	struct x1e_after *a = &c->after;
++	const uint64_t args[4] = { 0xC6007844ULL, vm, vcpu, 0x5A03 };
++	const boolean_t was = ml_set_interrupts_enabled(FALSE);
++	x1e_vm_snapshot(c->before);
++	x1e_vm_go(args, a);
++	x1e_vm_snapshot(c->now);
++	ml_set_interrupts_enabled(was);
++	c->runs++;
++	for (uint32_t i = 0; i < X1E_REGS + 2; i++) {
++		if (c->before[i] != c->now[i]) {
++			x1e_vm_expect(c, x1e_vm_reg_name[i], c->now[i], c->before[i]);
++		}
++	}
++	uint64_t bad = a->nzcv != 0xA0000000 || a->fpcr != 0xC00000 || a->fpsr != 0x15;
++	for (uint32_t i = 4; i < 31; i++) {
++		bad |= (uint64_t)(a->x[i] != 0x5A00 + i) << i;
++	}
++	for (uint32_t i = 0; i < 64; i++) {
++		bad |= (uint64_t)(a->q[i] != 0xA500 + i / 2) << (i / 2 + 32);
++	}
++	x1e_vm_expect(c, "mask of XNU's changed registers (flags 0, x4 up, q0 from 32)", bad, 0);
++	for (uint32_t i = 0; i < 2; i++) {
++		if (a->x[0] == 0 && vcpu == x1e_vm_pa(c, i ? P_VCPU2 : P_VCPU)) {
++			x1e_vm_expect(c, "answer x1, the reason", a->x[1], c->v[i]->reason);
++			x1e_vm_expect(c, "answer x2, ESR", a->x[2], c->v[i]->exit_esr);
++			x1e_vm_expect(c, "answer x3, address", a->x[3], c->v[i]->exit_ipa);
++		}
++	}
++	return a->x[0] == 0 ? (int64_t)a->x[1] : (int64_t)a->x[0];
++}
++
++/* Runs until the guest stops for a reason of its own. Interrupts of XNU are served in between. */
++static int64_t
++x1e_vm_run(struct x1e_vm_cpu *c, uint32_t which)
++{
++	for (uint32_t i = 0; i < 100000; i++) {
++		const int64_t why = x1e_vm_once(c, c->vm[which], x1e_vm_pa(c, which ? P_VCPU2 : P_VCPU));
++		if (why != 1) {
++			return why;
++		}
++		c->interrupts++;
++	}
++	return 1;
++}
++
++static void
++x1e_vm_start(struct x1e_vcpu *v, uint32_t cpu, uint64_t pc)
++{
++	bzero(v, sizeof(*v));
++	v->pc = pc;
++	v->pstate = 0x3C5;
++	v->sctlr = 0x30D00980;
++	v->cpacr = 3 << 20;
++	v->mpidr = 0x80000000 | cpu;
++}
++
++static void
++x1e_vm_stops(struct x1e_vm_cpu *c, uint32_t which, const char *what, int64_t reason, uint32_t class, uint64_t ipa)
++{
++	const struct x1e_vcpu *v = c->v[which];
++	const int64_t why = x1e_vm_run(c, which);
++	if (!x1e_vm_expect(c, what, (uint64_t)why, (uint64_t)reason) || !x1e_vm_expect(c, what, v->exit_esr >> 26 & 63, class) || (reason == 3 && !x1e_vm_expect(c, what, v->exit_ipa, ipa))) {
++		if (c->printed++ < 8) {
++			printf(X1E_STEP "vm cpu %u: %s: ESR 0x%llx FAR 0x%llx IPA 0x%llx PC 0x%llx\n", c->cpu, what, v->exit_esr, v->exit_far, v->exit_ipa, v->pc);
++		}
++	}
++}
++#define X1E_FAULT(v) ((v)->exit_esr & 0x3C)                                  /* 4 not mapped, 0xC mapped but not that way */
++
++static void
++x1e_vm_echo(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_echo));
++	for (uint32_t i = 0; i < 31; i++) {
++		v->x[i] = x1e_vm_word(c, 100, i);
++	}
++	for (uint32_t i = 0; i < 64; i++) {
++		v->q[i] = x1e_vm_word(c, 101, i);
++	}
++	x1e_vm_stops(c, 0, "registers", 2, 0x16, 0);
++	uint64_t bad = 0;
++	for (uint32_t i = 0; i < 31; i++) {
++		bad |= (uint64_t)(v->x[i] != x1e_vm_word(c, 100, i) + 1) << i;
++	}
++	for (uint32_t i = 0; i < 64; i++) {
++		bad |= (uint64_t)(v->q[i] != ~x1e_vm_word(c, 101, i)) << (i / 2 + 32);
++	}
++	x1e_vm_expect(c, "mask of the guest's wrong registers", bad, 0);
++	x1e_vm_expect(c, "HVC number", v->exit_esr & 0xFFFF, 1);
++}
++
++static void
++x1e_vm_memory(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	uint64_t sum = 0, bad = 0;
++	x1e_vm_fill(c, P_A);
++	x1e_vm_fill(c, P_B);
++	for (uint32_t i = 0; i < 512; i++) {
++		sum += x1e_vm_word(c, P_A, i) + x1e_vm_word(c, P_B, i);
++	}
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_mem));
++	v->x[1] = G_B;
++	v->x[2] = 1024;
++	v->x[3] = 0x1111222233334444ULL;
++	x1e_vm_stops(c, 0, "own memory", 2, 0x16, 0);
++	x1e_vm_expect(c, "sum of what the guest read", v->x[0], sum);
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_vm_page(c, P_A), 4096);
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_vm_page(c, P_B), 4096);
++	for (uint32_t i = 0; i < 512; i++) {
++		bad += x1e_vm_page(c, P_A)[i] != (x1e_vm_word(c, P_A, i) ^ 0x1111222233334444ULL);
++		bad += x1e_vm_page(c, P_B)[i] != (x1e_vm_word(c, P_B, i) ^ 0x1111222233334444ULL);
++	}
++	x1e_vm_expect(c, "words that the guest wrote wrongly", bad, 0);
++}
++
++static void
++x1e_vm_load(struct x1e_vm_cpu *c, uint32_t which, uint64_t at)
++{
++	x1e_vm_start(c->v[which], c->cpu, G_AT(x1e_guest_load));
++	c->v[which]->x[1] = at;
++}
++
++static void
++x1e_vm_trash(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_trash));
++	x1e_vm_stops(c, 0, "junk in every register", 2, 0x16, 0);
++	x1e_vm_expect(c, "the guest's MPIDR", v->x[0], 0x80000000 | c->cpu);
++	x1e_vm_expect(c, "the guest's TTBR0", v->ttbr0, 0x123477A0);
++	x1e_vm_expect(c, "the guest's FPCR", v->fpcr, 0x1000000);
++	x1e_vm_expect(c, "the guest's FPSR", v->fpsr, 8);
++	x1e_vm_expect(c, "the guest's last key", v->keys[9], 0x12347900ULL);
++}
++
++static void
++x1e_vm_reach(struct x1e_vm_cpu *c)                                           /* memory that is not the guest's */
++{
++	struct x1e_vcpu *v = c->v[0];
++	x1e_vm_load(c, 0, G_LATE + 0x18);
++	x1e_vm_stops(c, 0, "read of a hole", 3, 0x24, G_LATE + 0x18);
++	x1e_vm_expect(c, "kind of fault", X1E_FAULT(v), 4);
++	x1e_vm_fill(c, P_LATE);
++	x1e_vm_expect(c, "map", (uint64_t)x1e_vm_map(c->vm[0], G_LATE, x1e_vm_pa(c, P_LATE), 1, 3), 0);
++	x1e_vm_stops(c, 0, "the same read, now mapped", 2, 0x16, 0);
++	x1e_vm_expect(c, "what it read", v->x[0], x1e_vm_word(c, P_LATE, 3));
++	x1e_vm_expect(c, "pages unmapped", x1e_vm_unmap(c->vm[0], G_LATE, 1), 1);
++	x1e_vm_stops(c, 0, "the same read, unmapped again", 3, 0x24, G_LATE + 0x18);
++
++	const uint64_t never[] = { x1e_vm_pa(c, 9), x1e_vm_pa(c, P_VCPU), x1e_vm_pa(c, P_POOL), kvtophys((vm_offset_t)&x1e_vm_mode), G_CODE - 8, 0, (1ULL << 39) - 8 };
++	for (uint32_t i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
++		x1e_vm_load(c, 0, never[i]);
++		x1e_vm_stops(c, 0, "read of XNU's memory by its physical address", 3, 0x24, never[i]);
++		x1e_vm_start(v, c->cpu, G_AT(x1e_guest_store));
++		v->x[1] = never[i];
++		x1e_vm_stops(c, 0, "write to XNU's memory by its physical address", 3, 0x24, never[i]);
++		x1e_vm_expect(c, "it was a write", v->exit_esr >> 6 & 1, 1);
++	}
++	x1e_vm_load(c, 0, 1ULL << 39);
++	x1e_vm_expect(c, "read above the guest's address space", (uint64_t)x1e_vm_run(c, 0), 3);
++
++	x1e_vm_load(c, 0, G_RO);
++	x1e_vm_stops(c, 0, "read of a read-only page", 2, 0x16, 0);
++	x1e_vm_expect(c, "what it read", v->x[0], x1e_vm_word(c, P_RO, 0));
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_store));
++	v->x[1] = G_RO + 8;
++	x1e_vm_stops(c, 0, "write to a read-only page", 3, 0x24, G_RO + 8);
++	x1e_vm_expect(c, "kind of fault", X1E_FAULT(v), 0xC);
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_store));
++	v->x[1] = G_CODE + 0xFF8;
++	x1e_vm_stops(c, 0, "write to its own code", 3, 0x24, G_CODE + 0xFF8);
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_call));
++	v->x[1] = G_A;
++	x1e_vm_stops(c, 0, "jump into data", 3, 0x20, G_A);
++	x1e_vm_expect(c, "kind of fault", X1E_FAULT(v), 0xC);
++}
++
++/* The guest's own tables on: every address is translated twice. */
++static void
++x1e_vm_mmu(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	uint64_t *t = x1e_vm_page(c, P_TABLE);
++	bzero(t, 4096);
++	t[1] = t[2] = 0x40000000ULL | 0x701;
++	FlushPoC_DcacheRegion((vm_offset_t)t, 4096);
++	for (uint32_t i = 0; i < 4; i++) {
++		(void)x1e_vm_unmap(c->vm[0], G_LATE, 1);                        /* also drops all translations of this guest */
++		x1e_vm_start(v, c->cpu, G_AT(i == 1 ? x1e_guest_store : x1e_guest_load) + G_ALIAS);
++		v->sctlr |= 0x1005;
++		v->tcr = 0x200803519ULL;
++		v->mair = 0xFF;
++		v->ttbr0 = i == 3 ? 0x40100000ULL : G_TABLE;
++		v->x[1] = (i == 0 ? G_RO + 0x20 : i == 1 ? G_RO + 0x28 : G_LATE + 0x30) + G_ALIAS;
++		if (i == 0) {
++			x1e_vm_stops(c, 0, "read through the guest's own tables", 2, 0x16, 0);
++			x1e_vm_expect(c, "what it read", v->x[0], x1e_vm_word(c, P_RO, 4));
++		} else if (i == 1) {
++			x1e_vm_stops(c, 0, "write to a read-only page, own tables", 3, 0x24, G_RO + 0x28);
++			x1e_vm_expect(c, "its virtual address", v->exit_far, G_RO + 0x28 + G_ALIAS);
++		} else if (i == 2) {
++			x1e_vm_stops(c, 0, "read of a hole, own tables", 3, 0x24, G_LATE + 0x30);
++			x1e_vm_expect(c, "its virtual address", v->exit_far, G_LATE + 0x30 + G_ALIAS);
++		} else {
++			x1e_vm_stops(c, 0, "own tables in a hole", 3, 0x20, 0x40100000ULL);
++			x1e_vm_expect(c, "during a table walk", v->exit_esr >> 7 & 1, 1);
++		}
++	}
++	(void)x1e_vm_unmap(c->vm[0], G_LATE, 1);
++}
++
++static void
++x1e_vm_closed(struct x1e_vm_cpu *c)                                          /* registers and instructions that the guest must not have */
++{
++	struct x1e_vcpu *v = c->v[0];
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_traps));
++	for (uint32_t i = 0; i < 16; i++) {
++		const uint64_t pc = v->pc;
++		const uint32_t class = i == 16 - 1 ? 0x17 : i == 16 - 2 ? 0x01 : 0x18;
++		x1e_vm_expect(c, "reason of a closed instruction", (uint64_t)x1e_vm_run(c, 0), 4);
++		x1e_vm_expect(c, "its class", v->exit_esr >> 26, class);
++		if (!x1e_vm_expect(c, "its address", v->pc, pc)) {
++			printf(X1E_STEP "vm cpu %u: closed instruction %u was not stopped\n", c->cpu, i);
++			return;
++		}
++		v->pc += 4;
++	}
++	x1e_vm_stops(c, 0, "after them", 2, 0x16, 0);
++	x1e_vm_expect(c, "HVC number", v->exit_esr & 0xFFFF, 8);
++	/* This one a chip may let through. Then it must not reach XNU, which the comparison around every run shows. */
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_sre));
++	const int64_t why = x1e_vm_run(c, 0);
++	x1e_vm_expect(c, "ICC_SRE_EL1 closed or harmless", why == 2 || why == 4, 1);
++	c->sre = why == 4;
++	if ((__builtin_arm_rsr64("ID_AA64PFR0_EL1") & 15) == 2) {
++		x1e_vm_start(v, c->cpu, G_AT(x1e_guest_a32));
++		v->pstate = 0x1D0;
++		v->x[1] = G_LATE;
++		x1e_vm_stops(c, 0, "read of a hole by an AArch32 program", 3, 0x24, G_LATE);
++	}
++}
++
++static void
++x1e_vm_sign(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	uint64_t made[3];
++	for (uint32_t i = 0; i < 3; i++) {
++		x1e_vm_start(v, c->cpu, G_AT(x1e_guest_sign));
++		v->sctlr |= 1ULL << 31;
++		v->tcr = 0x200803519ULL;
++		v->keys[0] = i == 1 ? 0x1234567 : 0x89ABCDE;
++		v->keys[1] = 0x55AA55AA;
++		v->x[0] = G_A;
++		v->x[1] = 77;
++		x1e_vm_stops(c, 0, "pointer authentication", 2, 0x16, 0);
++		x1e_vm_expect(c, "the pointer after checking", v->x[3], G_A);
++		made[i] = v->x[2];
++	}
++	x1e_vm_expect(c, "another key gives another signature", made[0] != made[1] && made[0] != G_A, 1);
++	x1e_vm_expect(c, "the same key gives the same signature", made[0], made[2]);
++}
++
++static void
++x1e_vm_two(struct x1e_vm_cpu *c)                                             /* the same guest address in two machines */
++{
++	x1e_vm_fill(c, P_A);
++	x1e_vm_fill(c, P_A2);
++	x1e_vm_load(c, 0, G_A + 0x40);
++	x1e_vm_load(c, 1, G_A + 0x40);
++	for (uint32_t i = 0; i < 20; i++) {
++		x1e_vm_stops(c, i & 1, "two machines in turn", 2, 0x16, 0);
++		x1e_vm_expect(c, "each reads its own page", c->v[i & 1]->x[0], x1e_vm_word(c, i & 1 ? P_A2 : P_A, 8));
++	}
++}
++
++static void
++x1e_vm_refused(struct x1e_vm_cpu *c)
++{
++	const uint64_t vm = c->vm[0], pa = x1e_vm_pa(c, P_LATE), end = gPhysBase + gPhysSize;
++#define NO(call, want) x1e_vm_expect(c, #call, (uint64_t)(call), (uint64_t)(int64_t)(want))
++	NO(x1e_vm_map(vm, G_A, pa, 1, 3), -5);
++	NO(x1e_vm_map(vm, G_LATE + 8, pa, 1, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, pa + 8, 1, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, pa, 0, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, pa, 513, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, pa, 1, 0), -2);
++	NO(x1e_vm_map(vm, G_LATE, pa, 1, 2), -2);
++	NO(x1e_vm_map(vm, G_LATE, pa, 1, 8), -2);
++	NO(x1e_vm_map(vm, 1ULL << 39, pa, 1, 3), -2);
++	NO(x1e_vm_map(vm, (1ULL << 39) - 4096, pa, 2, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, 0x100000, 1, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, 0x17A00000, 1, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, ~0xFFFULL, 1, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, 1ULL << 40, 1, 3), -2);
++	NO(x1e_vm_map(0, G_LATE, pa, 1, 3), -2);
++	NO(x1e_vm_map(33, G_LATE, pa, 1, 3), -2);
++	NO(x1e_vm_map(~0ULL, G_LATE, pa, 1, 3), -2);
++	NO(x1e_vm_map(c->vm[1], 1ULL << 30 | 1ULL << 33, pa, 1, 3), -4);
++	NO(x1e_vm_call(3, vm, G_LATE, 513, 0, 0, NULL, NULL), -2);
++	NO(x1e_vm_call(0, pa, 0x2000, 0, 0, 0, NULL, NULL), -2);
++	NO(x1e_vm_call(0, pa + 8, 0x3000, 0, 0, 0, NULL, NULL), -2);
++	NO(x1e_vm_call(0, 0x100000, 0x3000, 0, 0, 0, NULL, NULL), -2);
++	NO(x1e_vm_call(5, 0, 0, 0, 0, 0, NULL, NULL), -1);
++	/* D1 security hardening: monitor rejects page table pools and registered vCPU pages. */
++	NO(x1e_vm_map(vm, G_LATE, x1e_vm_pa(c, P_POOL), 1, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, x1e_vm_pa(c, P_POOL2), 1, 3), -2);
++	NO(x1e_vm_map(vm, G_LATE, x1e_vm_pa(c, P_VCPU), 1, 3), -2);
++	NO(x1e_vm_call(6, vm, x1e_vm_pa(c, P_VCPU), 0, 0, 0, NULL, NULL), 0);
++	NO(x1e_vm_call(6, vm, x1e_vm_pa(c, P_VCPU), 0, 0, 0, NULL, NULL), 0);
++	NO(x1e_vm_call(6, c->vm[1], x1e_vm_pa(c, P_VCPU), 0, 0, 0, NULL, NULL), -3);
++	NO(x1e_vm_once(c, c->vm[1], x1e_vm_pa(c, P_VCPU)), -2); /* invariant 3: cannot run another VM's explicit vCPU */
++	NO(x1e_vm_call(6, vm, x1e_vm_pa(c, P_POOL), 0, 0, 0, NULL, NULL), -2);
++	NO(x1e_vm_call(0, x1e_vm_pa(c, P_POOL), 0x3000, 0, 0, 0, NULL, NULL), -2);
++	NO(x1e_vm_call(0, x1e_vm_pa(c, P_VCPU), 0x3000, 0, 0, 0, NULL, NULL), -2);
++	NO(x1e_vm_once(c, vm, x1e_vm_pa(c, P_POOL)), -2);
++	NO(x1e_vm_once(c, vm, x1e_vm_pa(c, P_VCPU) + 8), -2);
++	NO(x1e_vm_once(c, vm, 0x100000), -2);
++	NO(x1e_vm_once(c, vm, (end + 0x3FFFFFFFULL) & ~0x3FFFFFFFULL), -2);
++	NO(x1e_vm_once(c, 0, x1e_vm_pa(c, P_VCPU)), -2);
++	NO(x1e_vm_once(c, 33, x1e_vm_pa(c, P_VCPU)), -2);
++	const uint32_t levels[] = { 1, 2, 3, 6, 7, 8, 9, 0xC, 0xD, 0xF, 0x11, 0x13, 0x1A, 0x1F };
++	for (uint32_t i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
++		x1e_vm_load(c, 0, G_A);
++		c->v[0]->pstate = 0x3C0 | levels[i];
++		NO(x1e_vm_once(c, vm, x1e_vm_pa(c, P_VCPU)), -2);
++	}
++#undef NO
++}
++
++/* A guest that never stops by itself: XNU's interrupts have to end every run, and XNU gets them. */
++static void
++x1e_vm_endless(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	const uint64_t from = armcpu_timer_interrupts, start = x1e_ms();
++	uint32_t stops = 0;
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_watch));
++	v->x[1] = G_A;
++	while (x1e_ms() - start < 60) {
++		const uint64_t loops = v->x[2];
++		if (!x1e_vm_expect(c, "an endless guest stops for an interrupt", (uint64_t)x1e_vm_once(c, c->vm[0], x1e_vm_pa(c, P_VCPU)), 1)) {
++			return;
++		}
++		stops += v->x[2] > loops;
++	}
++	c->interrupts += stops;
++	x1e_vm_expect(c, "it was stopped several times while it ran", stops >= 2 && armcpu_timer_interrupts > from, 1);
++}
++
++static void
++x1e_vm_time(struct x1e_vm_cpu *c)
++{
++	const uint64_t vcpu = x1e_vm_pa(c, P_VCPU);
++	uint64_t took = 0, done = 0;
++	x1e_vm_load(c, 0, G_A);
++	for (uint32_t k = 0; k < 100; k++) {
++		const boolean_t was = ml_set_interrupts_enabled(FALSE);
++		__builtin_arm_isb(ISB_SY);
++		const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0");
++		for (uint32_t i = 0; i < 100; i++) {
++			uint64_t why = 0;
++			(void)x1e_vm_call(4, c->vm[0], vcpu, 0, 0, 0, &why, NULL);
++			done += why == 2;
++		}
++		__builtin_arm_isb(ISB_SY);
++		took += __builtin_arm_rsr64("CNTVCT_EL0") - from;
++		ml_set_interrupts_enabled(was);
++	}
++	x1e_vm_expect(c, "most runs end with the guest's call", done > 5000, 1);
++	c->ns = took * 100000ULL / __builtin_arm_rsr64("CNTFRQ_EL0");
++}
++
++/* Fixed-window, fixed-workload benchmark (same guest code and wall-clock window for 1-CPU and N-CPU). */
++static uint64_t
++x1e_vm_bench_loop(struct x1e_vm_cpu *c, uint64_t window_ms, uint64_t *out_runs, uint64_t *out_us, uint64_t *out_hvc)
++{
++	const uint64_t vcpu = x1e_vm_pa(c, P_VCPU);
++	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	const uint64_t window_ticks = frq * window_ms / 1000ULL;
++	uint64_t took = 0, total_calls = 0, hvc_done = 0, batches = 0;
++	x1e_vm_load(c, 0, G_A);
++	__builtin_arm_isb(ISB_SY);
++	const uint64_t wall_start = __builtin_arm_rsr64("CNTVCT_EL0");
++	uint64_t wall_now = wall_start;
++	while (batches == 0 || (batches < 20000ULL && (wall_now - wall_start) < window_ticks)) {
++		const boolean_t was = ml_set_interrupts_enabled(FALSE);
++		__builtin_arm_isb(ISB_SY);
++		const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0");
++		for (uint32_t i = 0; i < 100; i++) {
++			uint64_t why = 0;
++			(void)x1e_vm_call(4, c->vm[0], vcpu, 0, 0, 0, &why, NULL);
++			hvc_done += why == 2;
++		}
++		__builtin_arm_isb(ISB_SY);
++		wall_now = __builtin_arm_rsr64("CNTVCT_EL0");
++		took += wall_now - from;
++		ml_set_interrupts_enabled(was);
++		total_calls += 100;
++		batches++;
++	}
++	*out_runs = total_calls;
++	*out_us = (uint64_t)(((__uint128_t)(wall_now - wall_start) * 1000000ULL) / frq);
++	*out_hvc = hvc_done;
++	if (total_calls == 0 || frq == 0) {
++		return 0;
++	}
++	return (uint64_t)(((__uint128_t)took * 1000000000ULL) / ((__uint128_t)total_calls * frq));
++}
++
++static void
++x1e_vm_bench(struct x1e_vm_cpu *c, uint32_t me)
++{
++	const bool runnable = (c->mem != NULL && c->vm[0] != 0);
++	/* Phase 1: 1-CPU uncontended baseline (all other cores wait without calling the monitor). */
++	os_atomic_inc(&x1e_bench_arrived, acq_rel);
++	const uint64_t t1 = x1e_ms();
++	while (os_atomic_load(&x1e_bench_arrived, acquire) < x1e_vm_cpus && x1e_ms() - t1 < 5000) {
++		x1e_nap(1);
++	}
++	if (me == 0) {
++		if (runnable) {
++			c->bench1_ns = x1e_vm_bench_loop(c, 200, &c->bench1_runs, &c->bench1_us, &c->bench1_hvc);
++		}
++		os_atomic_store(&x1e_bench_go, 1, release);
++	} else {
++		const uint64_t tg = x1e_ms();
++		while (os_atomic_load(&x1e_bench_go, acquire) == 0 && x1e_ms() - tg < 5000) {
++			x1e_nap(1);
++		}
++	}
++	/* Phase 2: N-CPU synchronized concurrent run (same workload, same 200 ms window). */
++	os_atomic_inc(&x1e_bench_done, acq_rel);
++	const uint64_t t2 = x1e_ms();
++	while (os_atomic_load(&x1e_bench_done, acquire) < x1e_vm_cpus && x1e_ms() - t2 < 5000) {
++	}
++	if (runnable) {
++		c->benchn_ns = x1e_vm_bench_loop(c, 200, &c->benchn_runs, &c->benchn_us, &c->benchn_hvc);
++	}
++}
++
++/* V3: guest explicitly disables CNTV and spins forever; CNTHP (PPI 26) must preempt it back to XNU. */
++static void
++x1e_vm_notimer(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	const uint64_t from = armcpu_timer_interrupts, start = x1e_ms();
++	uint32_t stops = 0;
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_notimer));
++	while (x1e_ms() - start < 60) {
++		const uint64_t loops = v->x[2];
++		if (!x1e_vm_expect(c, "a guest that disables CNTV still stops for an interrupt", (uint64_t)x1e_vm_once(c, c->vm[0], x1e_vm_pa(c, P_VCPU)), 1)) {
++			return;
++		}
++		stops += v->x[2] > loops;
++		x1e_vm_expect(c, "guest CNTV stays off inside guest", v->cntv_ctl & 1, 0);
++	}
++	c->interrupts += stops;
++	x1e_vm_expect(c, "CNTHP preempted a timerless guest multiple times", stops >= 2 && armcpu_timer_interrupts > from, 1);
++}
++
++/* V3: guest SMC calls (SYSTEM_OFF, SYSTEM_RESET, CPU_OFF) must all trap to EL2 and never hit firmware. */
++static void
++x1e_vm_smc_iso(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	const uint32_t want[3] = { 0x84000008U, 0x84000009U, 0x84000002U };
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_smc_psci));
++	for (uint32_t i = 0; i < 3; i++) {
++		x1e_vm_stops(c, 0, "guest SMC trapped", 4, 0x17, 0);
++		x1e_vm_expect(c, "guest SMC function id", v->x[0], want[i]);
++		v->pc += 4;
++	}
++	x1e_vm_stops(c, 0, "after trapped SMCs", 2, 0x16, 0);
++	x1e_vm_expect(c, "HVC number after SMCs", v->exit_esr & 0xFFFF, 11);
++}
++
++/* V3: inject a virtual Group-1 interrupt (INTID 33 and PPI 27) via ICH_LR0_EL2 and verify guest ACKs and EOIs it. */
++static uint64_t
++x1e_make_lr(uint32_t intid, uint8_t prio)
++{
++	return (1ULL << 62) | (1ULL << 60) | ((uint64_t)prio << 48) | intid;
++}
++
++static void
++x1e_vm_vgic(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	const uint32_t ids[2] = { 33, 27 };
++	for (uint32_t i = 0; i < 2; i++) {
++		x1e_vm_start(v, c->cpu, G_AT(x1e_guest_vgic));
++		v->x[1] = G_VEC;
++		v->ctrl_flags = 1; /* vGIC */
++		v->ich_vmcr = (0xFFULL << 24) | 2; /* PMR=0xFF, VENG1=1 */
++		v->ich_lr[0] = x1e_make_lr(ids[i], 0x80);
++		x1e_vm_stops(c, 0, "vGIC injected interrupt", 2, 0x16, 0);
++		x1e_vm_expect(c, "guest ACKed expected vINTID", v->x[0], ids[i]);
++		x1e_vm_expect(c, "LR state inactive after EOI", v->ich_lr[0] >> 62, 0);
++		x1e_vm_expect(c, "ICH_VTR reports at least 4 LRs", ((v->ich_vtr & 0x1F) + 1) >= 4, 1);
++	}
++}
++
++/* V3: guest arms CNTV_TVAL_EL0; monitor returns when it fires (or host tick), we inject vIRQ 27, guest sees 27 and exits. */
++static void
++x1e_vm_vtimer(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	const uint64_t start = x1e_ms();
++	int64_t why = 1;
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_vtimer));
++	v->x[1] = G_VEC;
++	v->ctrl_flags = 1;
++	v->ich_vmcr = (0xFFULL << 24) | 2;
++	while (why == 1 && x1e_ms() - start < 500) {
++		why = x1e_vm_once(c, c->vm[0], x1e_vm_pa(c, P_VCPU));
++		if (why == 1 && (v->cntv_ctl & 7) == 5) {
++			/* Fired! Queue virtual PPI 27; monitor will temporarily mask hw PPI 27 while LR is live. */
++			v->ich_lr[0] = x1e_make_lr(27, 0x80);
++			why = x1e_vm_once(c, c->vm[0], x1e_vm_pa(c, P_VCPU));
++			break;
++		}
++	}
++	if (why == 1) {
++		why = x1e_vm_run(c, 0);
++	}
++	x1e_vm_expect(c, "vtimer guest finished with HVC", (uint64_t)why, 2);
++	x1e_vm_expect(c, "vtimer guest received PPI 27", v->x[0], 27);
++	x1e_vm_expect(c, "vtimer HVC number", v->exit_esr & 0xFFFF, 13);
++	x1e_vm_expect(c, "vtimer LR inactive after EOI", v->ich_lr[0] >> 62, 0);
++
++	/* Regression: expired CNTV without PPI 27 queued in any LR must NOT livelock on hardware PPI 27. */
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_vgic));
++	v->x[1] = G_VEC;
++	v->ctrl_flags = 1;
++	v->ich_vmcr = (0xFFULL << 24) | 2;
++	v->ich_lr[0] = x1e_make_lr(33, 0x80);
++	v->cntv_ctl = 1;
++	v->cntv_cval = __builtin_arm_rsr64("CNTPCT_EL0") - 100ULL;
++	why = x1e_vm_run(c, 0);
++	x1e_vm_expect(c, "expired CNTV without LR27 finishes with HVC", (uint64_t)why, 2);
++	x1e_vm_expect(c, "expired CNTV without LR27 ACKed SPI 33", v->x[0], 33);
++	x1e_vm_expect(c, "expired CNTV without LR27 HVC number", v->exit_esr & 0xFFFF, 12);
++	x1e_vm_expect(c, "expired CNTV without LR27 restores IMASK", v->cntv_ctl & 3, 1);
++}
++
++/* V3: two physical cores run two distinct vCPUs of the same VM simultaneously; destroy must return -3. */
++static volatile uint32_t x1e_mv_go, x1e_mv_done, x1e_mv_barrier;
++static void
++x1e_vm_mv_first(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	const uint64_t start = x1e_ms();
++	uint32_t hits = 0;
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_watch));
++	v->x[1] = G_A;
++	os_atomic_store(&x1e_mv_go, 1, release);
++	while (x1e_ms() - start < 5000 && os_atomic_load(&x1e_mv_done, acquire) == 0) {
++		if (x1e_vm_once(c, c->vm[0], x1e_vm_pa(c, P_VCPU)) == 1) {
++			hits++;
++		}
++	}
++	x1e_vm_expect(c, "mvCPU 0 ran while mvCPU 1 ran same VM", hits > 0, 1);
++	os_atomic_inc(&x1e_mv_barrier, acq_rel);
++	while (os_atomic_load(&x1e_mv_barrier, acquire) < 2 && x1e_ms() - start < 8000) {
++		x1e_nap(1);
++	}
++}
++
++static void x1e_vm_inside(struct x1e_vm_cpu *first);
++static void
++x1e_vm_mv_second(struct x1e_vm_cpu *c, struct x1e_vm_cpu *first)
++{
++	struct x1e_vcpu *v2 = first->v[1];
++	const uint64_t start = x1e_ms();
++	while (os_atomic_load(&x1e_mv_go, acquire) == 0 && x1e_ms() - start < 5000) {
++	}
++	x1e_vm_start(v2, c->cpu, G_AT(x1e_guest_echo));
++	for (uint32_t i = 0; i < 31; i++) {
++		v2->x[i] = 0x100 + i;
++	}
++	/* Run a second vCPU inside first->vm[0] concurrently with first's vCPU 0! */
++	int64_t why = x1e_vm_once(c, first->vm[0], x1e_vm_pa(first, P_VCPU2));
++	while (why == 1 && x1e_ms() - start < 5000) {
++		why = x1e_vm_once(c, first->vm[0], x1e_vm_pa(first, P_VCPU2));
++	}
++	x1e_vm_expect(c, "mvCPU 1 ran concurrently in same VM", (uint64_t)why, 2);
++	x1e_vm_expect(c, "mvCPU 1 echoed x0", v2->x[0], 0x101);
++	uint32_t busy = 0;
++	for (uint32_t i = 0; i < 3; i++) {
++		const boolean_t ie = ml_set_interrupts_enabled(FALSE);
++		const uint64_t wait_start = x1e_ms();
++		while (os_atomic_load(&first->v[0]->ctrl_running, acquire) == 0 && x1e_ms() - wait_start < 500) {
++		}
++		int64_t dr = x1e_vm_call(1, first->vm[0], 0, 0, 0, 0, NULL, NULL);
++		ml_set_interrupts_enabled(ie);
++		busy += (dr == -3);
++		x1e_nap(1);
++	}
++	x1e_vm_expect(c, "destroy while mvCPU 0 active returns -3", busy >= 2, 1);
++	os_atomic_store(&x1e_mv_done, 1, release);
++	os_atomic_inc(&x1e_mv_barrier, acq_rel);
++	while (os_atomic_load(&x1e_mv_barrier, acquire) < 2 && x1e_ms() - start < 8000) {
++		x1e_nap(1);
++	}
++}
++
++static bool
++x1e_vm_build(struct x1e_vm_cpu *c, uint32_t which)
++{
++	static const uint32_t place[][4] = { { 0, 0, P_CODE, 5 }, { 0, 1, P_B, 3 }, { 0, 2, P_A, 3 }, { 0, 3, P_RO, 1 }, { 0, 4, P_TABLE, 3 }, { 0, 6, P_CODE2, 5 }, { 1, 0, P_CODE, 5 }, { 1, 2, P_A2, 3 } };
++	bool ok = x1e_vm_expect(c, "create", (uint64_t)x1e_vm_call(0, x1e_vm_pa(c, which ? P_POOL2 : P_POOL), (which ? 3 : 6) * 4096, 0, 0, 0, &c->vm[which], &c->features), 0);
++	for (uint32_t i = 0; ok && i < sizeof(place) / sizeof(place[0]); i++) {
++		if (place[i][0] == which) {
++			ok = x1e_vm_expect(c, "map", (uint64_t)x1e_vm_map(c->vm[which], G_CODE + place[i][1] * 4096, x1e_vm_pa(c, place[i][2]), 1, place[i][3]), 0);
++		}
++	}
++	return ok;
++}
++
++static bool
++x1e_vm_make(struct x1e_vm_cpu *c)
++{
++	vm_offset_t mem = 0;
++	if (kmem_alloc_contig(kernel_map, &mem, P_COUNT * 4096, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_DIAG) != KERN_SUCCESS) {
++		printf(X1E_STEP "vm cpu %u: no memory\n", c->cpu);
++		return false;
++	}
++	c->mem = (uint8_t *)mem;
++	c->v[0] = (struct x1e_vcpu *)(void *)x1e_vm_page(c, P_VCPU);
++	c->v[1] = (struct x1e_vcpu *)(void *)x1e_vm_page(c, P_VCPU2);
++	for (uint32_t p = 0; p < P_COUNT; p++) {
++		x1e_vm_fill(c, p);
++	}
++	const size_t code_len = (size_t)(x1e_guest_end - x1e_guest);
++	const size_t vec_len = (size_t)(x1e_guest_vgic_vec_end - x1e_guest_vgic_vec);
++	if (code_len > 4096 || vec_len > 4096) {
++		printf(X1E_STEP "vm cpu %u: guest code too big (%zu / %zu)\n", c->cpu, code_len, vec_len);
++		return false;
++	}
++	bzero(x1e_vm_page(c, P_CODE), 4096);
++	bzero(x1e_vm_page(c, P_CODE2), 4096);
++	memcpy(x1e_vm_page(c, P_CODE), x1e_guest, code_len);
++	memcpy(x1e_vm_page(c, P_CODE2), x1e_guest_vgic_vec, vec_len);
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_vm_page(c, P_CODE), 4096);
++	FlushPoC_DcacheRegion((vm_offset_t)x1e_vm_page(c, P_CODE2), 4096);
++	return x1e_vm_build(c, 0) && x1e_vm_build(c, 1);
++}
++
++static void
++x1e_vm_pattern(struct x1e_vm_cpu *c)                                         /* the pages in between, and the page the guest may only read */
++{
++	uint64_t bad = 0;
++	for (uint32_t p = 0; p < P_COUNT; p++) {
++		if (p == P_RO || !(P_OWN >> p & 1)) {
++			FlushPoC_DcacheRegion((vm_offset_t)x1e_vm_page(c, p), 4096);
++			for (uint32_t i = 0; i < 512; i++) {
++				bad += x1e_vm_page(c, p)[i] != x1e_vm_word(c, p, i);
++			}
++		}
++	}
++	x1e_vm_expect(c, "changed words outside the guest's memory", bad, 0);
++}
++
++/* Two cores, one machine. Only one of them can run it; memory that one takes away is gone on the other; a machine that runs cannot be destroyed. */
++static void
++x1e_vm_first(struct x1e_vm_cpu *c)
++{
++	struct x1e_vcpu *v = c->v[0];
++	const uint64_t start = x1e_ms();
++	int64_t why = 1;
++	x1e_vm_fill(c, P_A);
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_watch));
++	v->x[1] = G_A;
++	os_atomic_store(&x1e_vm_pair, 1, release);
++	while ((why == 1 || why == -3) && x1e_ms() - start < 5000) {
++		why = x1e_vm_once(c, c->vm[0], x1e_vm_pa(c, P_VCPU));
++	}
++	x1e_vm_expect(c, "memory taken away by another core stops the guest", (uint64_t)why, 3);
++	x1e_vm_expect(c, "where", v->exit_ipa, G_A);
++	x1e_vm_expect(c, "the guest never saw what came after", v->x[0], x1e_vm_word(c, P_A, 0));
++	x1e_vm_start(v, c->cpu, G_AT(x1e_guest_watch));
++	v->x[1] = G_B;
++	os_atomic_store(&x1e_vm_pair, 2, release);
++	for (why = 1; why == 1 && x1e_ms() - start < 10000;) {
++		why = x1e_vm_once(c, c->vm[0], x1e_vm_pa(c, P_VCPU));
++	}
++	x1e_vm_expect(c, "a machine that another core destroyed", (uint64_t)why, (uint64_t)-2);
++	/* D1 leak check: repeatedly create/register/map/unmap/destroy 40 times (> 32 VM slots). */
++	for (uint32_t round = 0; round < 40; round++) {
++		uint64_t tmp_vm = 0;
++		if (!x1e_vm_expect(c, "cycle create", (uint64_t)x1e_vm_call(0, x1e_vm_pa(c, P_POOL), 6 * 4096, 0, 0, 0, &tmp_vm, NULL), 0)) {
++			break;
++		}
++		x1e_vm_expect(c, "cycle register vcpu", (uint64_t)x1e_vm_call(6, tmp_vm, x1e_vm_pa(c, P_VCPU), 0, 0, 0, NULL, NULL), 0);
++		x1e_vm_expect(c, "cycle map", (uint64_t)x1e_vm_map(tmp_vm, G_CODE, x1e_vm_pa(c, P_CODE), 1, 5), 0);
++		x1e_vm_expect(c, "cycle unmap", x1e_vm_unmap(tmp_vm, G_CODE, 1), 1);
++		x1e_vm_expect(c, "cycle destroy", (uint64_t)x1e_vm_call(1, tmp_vm, 0, 0, 0, 0, NULL, NULL), 0);
++	}
++	/* Invariant 4: stale vCPU registrations are cleared on destroy and never leak to a reused vm_id. */
++	{
++		uint64_t tmp_vm1 = 0, tmp_vm2 = 0;
++		const uint64_t late_pa = x1e_vm_pa(c, P_LATE);
++		struct x1e_vcpu *late_v = (struct x1e_vcpu *)(void *)x1e_vm_page(c, P_LATE);
++		x1e_vm_start(late_v, c->cpu, G_AT(x1e_guest_load));
++		FlushPoC_DcacheRegion((vm_offset_t)late_v, 4096);
++		if (x1e_vm_expect(c, "inv4 create tmp_vm1", (uint64_t)x1e_vm_call(0, x1e_vm_pa(c, P_POOL), 6 * 4096, 0, 0, 0, &tmp_vm1, NULL), 0)) {
++			x1e_vm_expect(c, "inv4 register P_LATE on tmp_vm1", (uint64_t)x1e_vm_call(6, tmp_vm1, late_pa, 0, 0, 0, NULL, NULL), 0);
++			x1e_vm_expect(c, "inv4 map registered P_LATE on vm[1] refused", (uint64_t)x1e_vm_map(c->vm[1], G_LATE, late_pa, 1, 3), (uint64_t)-2);
++			x1e_vm_expect(c, "inv4 destroy tmp_vm1", (uint64_t)x1e_vm_call(1, tmp_vm1, 0, 0, 0, 0, NULL, NULL), 0);
++			x1e_vm_expect(c, "inv4 run destroyed tmp_vm1 refused", (uint64_t)x1e_vm_once(c, tmp_vm1, late_pa), (uint64_t)-2);
++			x1e_vm_expect(c, "inv4 re-register P_LATE on vm[1] after destroy", (uint64_t)x1e_vm_call(6, c->vm[1], late_pa, 0, 0, 0, NULL, NULL), 0);
++			if (x1e_vm_expect(c, "inv4 create tmp_vm2", (uint64_t)x1e_vm_call(0, x1e_vm_pa(c, P_POOL), 6 * 4096, 0, 0, 0, &tmp_vm2, NULL), 0)) {
++				x1e_vm_expect(c, "inv4 tmp_vm2 reused tmp_vm1 id", tmp_vm2, tmp_vm1);
++				x1e_vm_expect(c, "inv4 tmp_vm2 cannot use stale P_LATE", (uint64_t)x1e_vm_once(c, tmp_vm2, late_pa), (uint64_t)-2);
++				x1e_vm_expect(c, "inv4 destroy tmp_vm2", (uint64_t)x1e_vm_call(1, tmp_vm2, 0, 0, 0, 0, NULL, NULL), 0);
++			}
++		}
++		x1e_vm_fill(c, P_LATE);
++	}
++	x1e_vm_expect(c, "a machine can be built again", x1e_vm_build(c, 0), 1);
++	x1e_vm_load(c, 0, G_LATE);
++	x1e_vm_stops(c, 0, "it has nothing of the old one", 3, 0x24, G_LATE);
++}
++
++/* Wait until the first core is genuinely executing inside the guest (ctrl_running != 0).
++ * Falls back to the legacy runs+delay heuristic if ctrl_running never turns non-zero (e.g. fault injection). */
++static void
++x1e_vm_inside(struct x1e_vm_cpu *first)
++{
++	const uint64_t start = x1e_ms(), runs = os_atomic_load(&first->runs, relaxed);
++	while (os_atomic_load(&first->v[0]->ctrl_running, acquire) == 0 && x1e_ms() - start < 500) {
++		if (os_atomic_load(&first->runs, relaxed) != runs) {
++			break;
++		}
++	}
++	if (os_atomic_load(&first->v[0]->ctrl_running, acquire) != 0) {
++		return;
++	}
++	const uint64_t s2 = x1e_ms();
++	while (os_atomic_load(&first->v[0]->ctrl_running, acquire) == 0 && x1e_ms() - s2 < 500) {
++	}
++	if (os_atomic_load(&first->v[0]->ctrl_running, acquire) != 0) {
++		return;
++	}
++	const uint64_t from = __builtin_arm_rsr64("CNTVCT_EL0");
++	while (__builtin_arm_rsr64("CNTVCT_EL0") - from < __builtin_arm_rsr64("CNTFRQ_EL0") / 1000) {
++		__builtin_arm_isb(ISB_SY);
++	}
++}
++
++static void
++x1e_vm_second(struct x1e_vm_cpu *c, struct x1e_vm_cpu *first)
++{
++	const uint64_t start = x1e_ms();
++	uint32_t busy = 0;
++	while (os_atomic_load(&x1e_vm_pair, acquire) != 1 && x1e_ms() - start < 5000) {
++	}
++	for (uint32_t i = 0; i < 3; i++) {
++		x1e_vm_inside(first);
++		busy += x1e_vm_once(c, first->vm[0], x1e_vm_pa(first, P_VCPU)) == -3;
++	}
++	x1e_vm_expect(c, "a machine that runs elsewhere is busy", busy >= 2, 1);
++	x1e_vm_expect(c, "pages unmapped", x1e_vm_unmap(first->vm[0], G_A, 1), 1);
++	*(volatile uint64_t *)x1e_vm_page(first, P_A) = 0xBAD;
++	while (os_atomic_load(&x1e_vm_pair, acquire) != 2 && x1e_ms() - start < 9000) {
++	}
++	int64_t r = -3;
++	for (busy = 0; r == -3 && x1e_ms() - start < 9000; busy += r == -3) {
++		x1e_vm_inside(first);
++		for (uint32_t i = 0; r == -3 && i < 1000; i++) {
++			r = x1e_vm_call(1, first->vm[0], 0, 0, 0, 0, NULL, NULL);
++			busy += r == -3;
++		}
++	}
++	x1e_vm_expect(c, "a machine that runs is not destroyed", busy > 0, 1);
++	x1e_vm_expect(c, "destroy", (uint64_t)r, 0);
++}
++
++static void
++x1e_vm_worker(void *arg, __unused wait_result_t w)
++{
++	struct x1e_vm_cpu *c = arg;
++	const uint32_t me = (uint32_t)(c - x1e_vm_cpu);
++	thread_bind(cpu_to_processor((int)c->cpu));
++	thread_block(THREAD_CONTINUE_NULL);
++	if (x1e_vm_make(c)) {
++		x1e_vm_echo(c);
++		x1e_vm_memory(c);
++		x1e_vm_reach(c);
++		x1e_vm_mmu(c);
++		x1e_vm_trash(c);
++		x1e_vm_closed(c);
++		x1e_vm_sign(c);
++		x1e_vm_refused(c);
++		x1e_vm_two(c);
++		x1e_vm_endless(c);
++		x1e_vm_notimer(c);
++		x1e_vm_smc_iso(c);
++		x1e_vm_vgic(c);
++		x1e_vm_vtimer(c);
++		x1e_vm_time(c);
++		x1e_vm_pattern(c);
++	} else {
++		c->wrong++;
++	}
++	x1e_vm_bench(c, me);
++	os_atomic_store(&c->state, 1, release);
++	while (os_atomic_load(&x1e_vm_step, acquire) == 0) {
++		x1e_nap(20);
++	}
++	if (x1e_vm_cpus > 1 && x1e_vm_bad() == 0 && me < 2) {
++		me == 0 ? x1e_vm_mv_first(c) : x1e_vm_mv_second(c, x1e_vm_cpu);
++		me == 0 ? x1e_vm_first(c) : x1e_vm_second(c, x1e_vm_cpu);
++	}
++	os_atomic_store(&c->state, 2, release);
++	while (os_atomic_load(&x1e_vm_step, acquire) == 1) {
++		x1e_nap(20);
++	}
++	while (x1e_vm_mode == 2 && x1e_vm_bad() == 0) {
++		x1e_vm_echo(c);
++		x1e_vm_memory(c);
++		x1e_vm_trash(c);
++		x1e_vm_two(c);
++		x1e_vm_pattern(c);
++		x1e_nap(5);
++	}
++	if (x1e_vm_mode == 1) {
++		for (uint32_t i = 0; i < 2; i++) {
++			if (c->vm[i] != 0) {
++				(void)x1e_vm_call(1, c->vm[i], 0, 0, 0, 0, NULL, NULL);
++				c->vm[i] = 0;
++			}
++		}
++		if (c->mem != NULL) {
++			kmem_free(kernel_map, (vm_offset_t)c->mem, P_COUNT * 4096);
++			c->mem = NULL;
++		}
++	}
++	os_atomic_store(&c->state, 3, release);
++	thread_terminate(current_thread());
++}
++
++static bool
++x1e_vm_wait(uint32_t state, uint32_t ms)
++{
++	const uint64_t start = x1e_ms();
++	for (;;) {
++		uint32_t there = 0;
++		while (there < x1e_vm_cpus && os_atomic_load(&x1e_vm_cpu[there].state, acquire) >= state) {
++			there++;
++		}
++		if (there == x1e_vm_cpus) {
++			return true;
++		}
++		if (x1e_ms() - start > ms) {
++			return false;
++		}
++		x1e_nap(20);
++	}
++}
++
++static void
++x1e_vm_test(void)
++{
++	const uint32_t all = (uint32_t)ml_get_max_cpu_number() + 1;
++	uint64_t runs = 0, checks = 0, ns = 0;
++	if (!PE_parse_boot_argn("x1e-vm", &x1e_vm_mode, sizeof(x1e_vm_mode)) || x1e_vm_mode == 0) {
++		return;
++	}
++	if (x1e_monitor == 0) {
++		printf(X1E_STEP "x1e-vm needs x1e-monitor=1\n");
++		return;
++	}
++	const uint64_t start = x1e_ms();
++	x1e_bench_arrived = 0;
++	x1e_bench_go = 0;
++	x1e_bench_done = 0;
++	x1e_vm_cpus = x1e_cores;
++	for (uint32_t i = 0; i < x1e_vm_cpus; i++) {
++		thread_t thread;
++		x1e_vm_cpu[i].cpu = x1e_core[i].cpu;
++		if (kernel_thread_start(x1e_vm_worker, &x1e_vm_cpu[i], &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	}
++	bool good = x1e_vm_wait(1, 25000);
++	os_atomic_store(&x1e_vm_step, 1, release);
++	good = good && x1e_vm_wait(2, 15000);
++	uint64_t bn_sum_ns = 0, bn_min = ~0ULL, bn_max = 0, bn_runs = 0, bn_us = 0, bn_cnt = 0;
++	for (uint32_t i = 0; i < x1e_vm_cpus; i++) {
++		const struct x1e_vm_cpu *c = &x1e_vm_cpu[i];
++		printf(X1E_STEP "vm cpu %-2u %s, %u checks, %u wrong, %llu runs, %llu interrupts in a guest, one run takes %llu ns\n", c->cpu, c->state == 2 ? "done" : "NOT DONE", c->checks, c->wrong, c->runs, c->interrupts, c->ns);
++		runs += c->runs;
++		checks += c->checks;
++		ns += c->ns / x1e_vm_cpus;
++		if (c->benchn_runs > 0) {
++			bn_sum_ns += c->benchn_ns;
++			if (c->benchn_ns < bn_min) { bn_min = c->benchn_ns; }
++			if (c->benchn_ns > bn_max) { bn_max = c->benchn_ns; }
++			bn_runs += c->benchn_runs;
++			if (c->benchn_us > bn_us) { bn_us = c->benchn_us; }
++			bn_cnt++;
++		}
++	}
++	if (x1e_vm_cpu[0].bench1_runs > 0) {
++		printf(X1E_STEP "V2 BENCH (1-CPU uncontended, 200 ms): %llu runs in %llu us, one run takes %llu ns (hvc %llu)\n",
++		    x1e_vm_cpu[0].bench1_runs, x1e_vm_cpu[0].bench1_us, x1e_vm_cpu[0].bench1_ns, x1e_vm_cpu[0].bench1_hvc);
++	}
++	if (bn_cnt > 0) {
++		printf(X1E_STEP "V2 BENCH (%u-CPU synchronized, 200 ms): avg %llu ns (min %llu, max %llu, total_runs %llu, window %llu us)\n",
++		    (uint32_t)bn_cnt, bn_sum_ns / bn_cnt, bn_min, bn_max, bn_runs, bn_us);
++		printf(X1E_STEP "V2 BENCH per-cpu ns:");
++		for (uint32_t i = 0; i < x1e_vm_cpus; i++) {
++			printf(" cpu%u=%llu", x1e_vm_cpu[i].cpu, x1e_vm_cpu[i].benchn_ns);
++		}
++		printf("\n");
++	}
++	good = good && x1e_vm_bad() == 0 && x1e_vm_cpus == all;
++	printf("\n" X1E_STEP "V2 RESULT: %s (%u of %u CPUs run virtual machines, %llu checks, %llu wrong, one run takes %llu ns, cached guest memory %s, ICC_SRE_EL1 %s, %llu ms)\n\n", good ? "PASS" : "FAIL",
++	    x1e_vm_cpus, all, checks, x1e_vm_bad(), ns, x1e_vm_cpu[0].features & 1 ? "forced" : "not forced", x1e_vm_cpu[0].sre ? "closed" : "restored", x1e_ms() - start);
++	x1e_vm_ready = good && x1e_vm_mode == 2;
++	os_atomic_store(&x1e_vm_step, 2, release);
++	if (x1e_vm_mode == 1) {
++		(void)x1e_vm_wait(3, 5000);
++	}
++}
++
++/* Part of the report every 5 s. */
++static void
++x1e_vm_report(void)
++{
++	uint64_t runs = 0, least = ~0ULL, interrupts = 0;
++	if (!x1e_vm_ready) {
++		return;
++	}
++	for (uint32_t i = 0; i < x1e_vm_cpus; i++) {
++		runs += x1e_vm_cpu[i].runs;
++		least = x1e_vm_cpu[i].runs < least ? x1e_vm_cpu[i].runs : least;
++		interrupts += x1e_vm_cpu[i].interrupts;
++	}
++	printf(X1E_STEP "virtual machines %s: %llu runs on %u CPUs, at least %llu on each, %llu interrupts in a guest, %llu wrong\n", x1e_vm_bad() ? "WRONG" : "ok", runs, x1e_vm_cpus, least, interrupts, x1e_vm_bad());
++}
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -253,9 +253,16 @@
+  * @param poll Whether or not this call should poll instead of going to sleep
+  *             waiting for an interrupt when the hardware device isn't ready
+  */
++#if defined(BCM2837)
++extern void x1e_nlog_putc(char c);
++#endif
++
+ static inline void
+ _cnputc(char c, bool poll)
+ {
++#if defined(BCM2837)
++	x1e_nlog_putc(c);                       /* x1e-nlog=2: osfmk/arm/x1e_nlog.h */
++#endif
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	bool in_debugger = (kernel_debugger_entry_count > 0);
+ 	const uint32_t idx = get_cons_ops_index();
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -32,9 +32,13 @@
+ #define X1E_PE_PANIC_RESTART_CPU         4
+ #define X1E_PE_PANIC_RESTART_NO_CALLOUTS 9
+ 
++extern void x1e_nlog_last(void);
++extern void x1e_smmu_dump_readonly(void);
++
+ static void __attribute__((noreturn))
+ x1e_psci_smc(uint64_t fid)
+ {
++	x1e_nlog_last();
+ 	register uint64_t x0 __asm__("x0") = fid;
+ 	register uint64_t x1 __asm__("x1") = 0;
+ 	register uint64_t x2 __asm__("x2") = 0;
+@@ -80,11 +84,14 @@
+ 				wait_secs = 300;
+ 			}
+ 			kprintf("[x1e] panic hold: waiting %u s before PSCI SYSTEM_RESET...\n", wait_secs);
++			x1e_nlog_last();                /* the power button may end the wait */
+ 			x1e_busy_wait_seconds(wait_secs);
+ 		}
+ 		x1e_psci_smc(X1E_PSCI_SYSTEM_RESET);
+ 	}
+ 	case X1E_PE_RESTART_CPU:
++		x1e_nlog_last();
++		x1e_smmu_dump_readonly();
+ 		x1e_psci_smc(X1E_PSCI_SYSTEM_RESET);
+ 	default:
+ 		return -1;
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -103,6 +103,7 @@
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/x1e_vm_dev.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/x1e_vm_dev.c
++++ b/bsd/dev/x1e_vm_dev.c
+@@ -0,0 +1,536 @@
++/* Character device /dev/x1evm: userspace interface to our EL2 monitor (V3).
++ * Written from scratch for Snapdragon X Elite (X1E80100) EL1 host + EL2 monitor.
++ * VCPU_RUN holds NO mutex so multiple vCPU threads can execute concurrently.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/ioccom.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/kalloc.h>
++#include <kern/task.h>
++#include <kern/clock.h>
++#include <vm/vm_kern_xnu.h>
++#include <vm/vm_map_xnu.h>
++#include <vm/pmap.h>
++#include <arm/caches_internal.h>
++#include <machine/machine_routines.h>
++
++extern pmap_t vm_map_get_pmap(vm_map_t map);
++extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
++extern uint64_t kvtophys(vm_offset_t va);
++extern vm_offset_t phystokv(uint64_t pa);
++
++extern boolean_t x1e_monitor_is_active(void);
++extern int64_t x1e_monitor_hvc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3,
++    uint64_t a4, uint64_t a5, uint64_t *r1, uint64_t *r2, uint64_t *r3);
++extern vm_offset_t gPhysBase, gPhysSize;
++
++#define X1E_VM_MAX_DEVS     32
++#define X1E_VM_MAX_MAPS     16
++#define X1E_VM_MAX_VCPUS    16
++#define X1E_VM_PT_POOL_SIZE (2U * 1024U * 1024U)   /* 2 MiB stage-2 page table pool */
++#define X1E_VM_MAX_MAP_SIZE (512ULL * 1024ULL * 1024ULL)
++
++struct x1e_vm_info {
++	uint64_t version;
++	uint64_t features;
++	uint64_t ipa_bits;
++	uint64_t ich_vtr;
++	uint64_t cntfrq;
++	uint64_t midr;
++	uint64_t isar0;
++};
++
++struct x1e_vm_map_req {
++	uint64_t ipa;
++	uint64_t user_va;
++	uint64_t size;
++	uint32_t prot;
++	uint32_t pad;
++};
++
++struct x1e_vm_vcpu_add_req {
++	uint32_t vcpu_id;
++	uint32_t pad;
++	uint64_t user_vcpu_va;
++};
++
++struct x1e_vm_flush_req {
++	uint64_t user_va;
++	uint64_t size;
++};
++
++#define X1E_VM_IOC_INFO         _IOR('V', 1, struct x1e_vm_info)
++#define X1E_VM_IOC_CREATE       _IOWR('V', 2, uint64_t)
++#define X1E_VM_IOC_MAP_USER     _IOW('V', 3, struct x1e_vm_map_req)
++#define X1E_VM_IOC_VCPU_ADD     _IOW('V', 4, struct x1e_vm_vcpu_add_req)
++#define X1E_VM_IOC_VCPU_RUN     _IOWR('V', 5, uint32_t)
++#define X1E_VM_IOC_FLUSH_ICACHE _IOW('V', 6, struct x1e_vm_flush_req)
++
++struct x1e_uvm_map {
++	uint64_t ipa;
++	uint64_t user_va;
++	uint64_t size;
++};
++
++struct x1e_uvm {
++	lck_mtx_t mtx;
++	boolean_t in_use;
++	volatile uint32_t closing;
++	volatile uint32_t active_runs;
++	vm_map_t map;
++	uint64_t vm_id;
++	uint64_t features;
++	uint64_t ipa_bits;
++	vm_offset_t pt_pool;
++	uint32_t nmaps;
++	struct x1e_uvm_map maps[X1E_VM_MAX_MAPS];
++	uint64_t vcpu_va[X1E_VM_MAX_VCPUS];
++	uint64_t vcpu_pa[X1E_VM_MAX_VCPUS];
++};
++
++static LCK_GRP_DECLARE(x1e_vm_lck_grp, "x1e-vm");
++static LCK_MTX_DECLARE(x1e_vm_global_mtx, &x1e_vm_lck_grp);
++static struct x1e_uvm x1e_uvms[X1E_VM_MAX_DEVS];
++static int x1e_vm_major = -1;
++
++static boolean_t
++pa_in_window(uint64_t pa, uint64_t len)
++{
++	uint64_t base = (uint64_t)gPhysBase;
++	uint64_t end = base + (uint64_t)gPhysSize;
++	return pa >= base && pa < end && len <= (end - pa);
++}
++
++static boolean_t
++ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
++{
++	if (alen == 0 || blen == 0) {
++		return FALSE;
++	}
++	uint64_t aend = a + alen;
++	uint64_t bend = b + blen;
++	if (aend < a || bend < b) {
++		return TRUE;
++	}
++	return a < bend && b < aend;
++}
++
++static boolean_t
++x1e_vm_pa_conflicts_internal(struct x1e_uvm *u, uint64_t pa, uint64_t len)
++{
++	if (u->pt_pool != 0) {
++		uint64_t pool_pa = kvtophys(u->pt_pool);
++		if (ranges_overlap(pa, len, pool_pa, X1E_VM_PT_POOL_SIZE)) {
++			return TRUE;
++		}
++	}
++	for (uint32_t i = 0; i < X1E_VM_MAX_VCPUS; i++) {
++		if (u->vcpu_pa[i] != 0 && ranges_overlap(pa, len, u->vcpu_pa[i], 4096ULL)) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++static int
++x1e_vm_clone(dev_t dev, int action)
++{
++	(void)dev;
++	int out = -1;
++	lck_mtx_lock(&x1e_vm_global_mtx);
++	if (action == DEVFS_CLONE_ALLOC) {
++		for (int i = 0; i < X1E_VM_MAX_DEVS; i++) {
++			if (!x1e_uvms[i].in_use) {
++				x1e_uvms[i].in_use = TRUE;
++				out = i;
++				break;
++			}
++		}
++	} else if (action == DEVFS_CLONE_FREE) {
++		int m = minor(dev);
++		if (m >= 0 && m < X1E_VM_MAX_DEVS) {
++			x1e_uvms[m].in_use = FALSE;
++		}
++		out = 0;
++	}
++	lck_mtx_unlock(&x1e_vm_global_mtx);
++	return out;
++}
++
++static int
++x1e_vm_open(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)flags; (void)devtype; (void)p;
++	if (!x1e_monitor_is_active()) {
++		return ENXIO;
++	}
++	int m = minor(dev);
++	if (m < 0 || m >= X1E_VM_MAX_DEVS) {
++		return ENXIO;
++	}
++	struct x1e_uvm *u = &x1e_uvms[m];
++	lck_mtx_lock(&u->mtx);
++	u->closing = 0;
++	u->active_runs = 0;
++	u->vm_id = 0;
++	u->pt_pool = 0;
++	u->nmaps = 0;
++	bzero(u->maps, sizeof(u->maps));
++	bzero(u->vcpu_va, sizeof(u->vcpu_va));
++	bzero(u->vcpu_pa, sizeof(u->vcpu_pa));
++	u->map = current_map();
++	vm_map_reference(u->map);
++	lck_mtx_unlock(&u->mtx);
++	return 0;
++}
++
++static int
++x1e_vm_close(dev_t dev, int flags, int devtype, struct proc *p)
++{
++	(void)flags; (void)devtype; (void)p;
++	int m = minor(dev);
++	if (m < 0 || m >= X1E_VM_MAX_DEVS) {
++		return 0;
++	}
++	struct x1e_uvm *u = &x1e_uvms[m];
++	__atomic_store_n(&u->closing, 1U, __ATOMIC_RELEASE);
++	while (__atomic_load_n(&u->active_runs, __ATOMIC_ACQUIRE) != 0) {
++		delay(100);
++	}
++	lck_mtx_lock(&u->mtx);
++	if (u->vm_id != 0) {
++		int64_t rc = -3;
++		for (int retry = 0; retry < 100 && rc == -3; retry++) {
++			rc = x1e_monitor_hvc(0xC6007841ULL, u->vm_id, 0, 0, 0, 0, NULL, NULL, NULL);
++			if (rc == -3) {
++				delay(100);
++			}
++		}
++		if (rc != 0) {
++			printf("[x1e-vm] destroy vm_id=%llu rc=%lld\n", u->vm_id, rc);
++		}
++		u->vm_id = 0;
++	}
++	if (u->map != VM_MAP_NULL) {
++		for (uint32_t i = 0; i < u->nmaps; i++) {
++			(void)vm_map_unwire(u->map, (vm_map_offset_t)u->maps[i].user_va,
++			    (vm_map_offset_t)(u->maps[i].user_va + u->maps[i].size), TRUE);
++		}
++		for (uint32_t i = 0; i < X1E_VM_MAX_VCPUS; i++) {
++			if (u->vcpu_va[i] != 0) {
++				(void)vm_map_unwire(u->map, (vm_map_offset_t)u->vcpu_va[i],
++				    (vm_map_offset_t)(u->vcpu_va[i] + 4096ULL), TRUE);
++				u->vcpu_va[i] = 0;
++				u->vcpu_pa[i] = 0;
++			}
++		}
++		vm_map_deallocate(u->map);
++		u->map = VM_MAP_NULL;
++	}
++	u->nmaps = 0;
++	if (u->pt_pool != 0) {
++		kmem_free(kernel_map, u->pt_pool, X1E_VM_PT_POOL_SIZE);
++		u->pt_pool = 0;
++	}
++	lck_mtx_unlock(&u->mtx);
++	lck_mtx_lock(&x1e_vm_global_mtx);
++	u->in_use = FALSE;
++	lck_mtx_unlock(&x1e_vm_global_mtx);
++	return 0;
++}
++
++static int
++x1e_vm_map_user(struct x1e_uvm *u, const struct x1e_vm_map_req *req)
++{
++	if (u->vm_id == 0 || u->map == VM_MAP_NULL) {
++		return EINVAL;
++	}
++	if (u->nmaps >= X1E_VM_MAX_MAPS) {
++		return ENOSPC;
++	}
++	if (((req->ipa | req->user_va | req->size) & 0xFFFULL) != 0 ||
++	    req->size == 0 || req->size > X1E_VM_MAX_MAP_SIZE ||
++	    req->user_va + req->size < req->user_va ||
++	    req->prot == 0 || req->prot >= 8 || (req->prot & 1U) == 0) {
++		return EINVAL;
++	}
++	if (req->ipa >= (1ULL << 39) || req->size > ((1ULL << 39) - req->ipa)) {
++		return EINVAL;
++	}
++	kern_return_t kr = vm_map_wire_kernel(u->map, (vm_map_offset_t)req->user_va,
++	    (vm_map_offset_t)(req->user_va + req->size),
++	    VM_PROT_READ | VM_PROT_WRITE, VM_KERN_MEMORY_MLOCK, TRUE);
++	if (kr != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++
++	pmap_t pmap = vm_map_get_pmap(u->map);
++	uint64_t total_pages = req->size >> 12;
++	uint64_t mapped_pages = 0;
++	int err = 0;
++
++	while (mapped_pages < total_pages) {
++		ppnum_t p0 = pmap_find_phys(pmap, (addr64_t)(req->user_va + (mapped_pages << 12)));
++		if (p0 == 0) {
++			err = EFAULT;
++			break;
++		}
++		uint64_t run_pa = (uint64_t)p0 << PAGE_SHIFT;
++		uint64_t run_pages = 1;
++		while (mapped_pages + run_pages < total_pages && run_pages < 512) {
++			ppnum_t pn = pmap_find_phys(pmap, (addr64_t)(req->user_va + ((mapped_pages + run_pages) << 12)));
++			if (pn == 0 || ((uint64_t)pn << PAGE_SHIFT) != run_pa + (run_pages << 12)) {
++				break;
++			}
++			run_pages++;
++		}
++		if (!pa_in_window(run_pa, run_pages << 12) ||
++		    x1e_vm_pa_conflicts_internal(u, run_pa, run_pages << 12)) {
++			err = EINVAL;
++			break;
++		}
++		uint64_t done = 0;
++		int64_t rc = x1e_monitor_hvc(0xC6007842ULL, u->vm_id,
++		    req->ipa + (mapped_pages << 12), run_pa, run_pages, req->prot, &done, NULL, NULL);
++		if (rc != 0) {
++			err = (rc == -4) ? ENOMEM : (rc == -5) ? EEXIST : EINVAL;
++			break;
++		}
++		mapped_pages += run_pages;
++	}
++
++	if (err != 0) {
++		if (mapped_pages > 0) {
++			for (uint64_t off = 0; off < mapped_pages; ) {
++				uint64_t n = mapped_pages - off;
++				if (n > 512) { n = 512; }
++				(void)x1e_monitor_hvc(0xC6007843ULL, u->vm_id, req->ipa + (off << 12), n, 0, 0, NULL, NULL, NULL);
++				off += n;
++			}
++		}
++		(void)vm_map_unwire(u->map, (vm_map_offset_t)req->user_va,
++		    (vm_map_offset_t)(req->user_va + req->size), TRUE);
++		return err;
++	}
++
++	u->maps[u->nmaps].ipa = req->ipa;
++	u->maps[u->nmaps].user_va = req->user_va;
++	u->maps[u->nmaps].size = req->size;
++	u->nmaps++;
++	return 0;
++}
++
++static int
++x1e_vm_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	(void)flag; (void)p;
++	int m = minor(dev);
++	if (m < 0 || m >= X1E_VM_MAX_DEVS) {
++		return ENXIO;
++	}
++	struct x1e_uvm *u = &x1e_uvms[m];
++
++	/* Fast lock-free path for concurrent multi-vCPU execution. */
++	if (cmd == X1E_VM_IOC_VCPU_RUN) {
++		uint32_t vcpu_id = *(uint32_t *)(void *)data;
++		if (vcpu_id >= X1E_VM_MAX_VCPUS) {
++			return EINVAL;
++		}
++		__atomic_add_fetch(&u->active_runs, 1U, __ATOMIC_ACQ_REL);
++		if (__atomic_load_n(&u->closing, __ATOMIC_ACQUIRE) != 0) {
++			__atomic_sub_fetch(&u->active_runs, 1U, __ATOMIC_RELEASE);
++			return EBADF;
++		}
++		uint64_t vm_id = __atomic_load_n(&u->vm_id, __ATOMIC_ACQUIRE);
++		uint64_t vcpu_pa = __atomic_load_n(&u->vcpu_pa[vcpu_id], __ATOMIC_ACQUIRE);
++		if (vm_id == 0 || vcpu_pa == 0) {
++			__atomic_sub_fetch(&u->active_runs, 1U, __ATOMIC_RELEASE);
++			return EINVAL;
++		}
++		uint64_t reason = 0, esr = 0, ipa = 0;
++		const boolean_t was = ml_set_interrupts_enabled(FALSE);
++		int64_t rc = x1e_monitor_hvc(0xC6007844ULL, vm_id, vcpu_pa, 0, 0, 0, &reason, &esr, &ipa);
++		ml_set_interrupts_enabled(was);
++		__atomic_sub_fetch(&u->active_runs, 1U, __ATOMIC_RELEASE);
++		if (rc != 0) {
++			return (rc == -3) ? EBUSY : EINVAL;
++		}
++		*(uint32_t *)(void *)data = (uint32_t)reason;
++		return 0;
++	}
++
++	lck_mtx_lock(&u->mtx);
++	if (__atomic_load_n(&u->closing, __ATOMIC_ACQUIRE) != 0) {
++		lck_mtx_unlock(&u->mtx);
++		return EBADF;
++	}
++	int err = 0;
++	switch (cmd) {
++	case X1E_VM_IOC_INFO: {
++		struct x1e_vm_info *info = (struct x1e_vm_info *)(void *)data;
++		uint64_t r1 = 0, r2 = 0, r3 = 0;
++		int64_t rc = x1e_monitor_hvc(0xC6007831ULL, 0, 0, 0, 0, 0, &r1, &r2, &r3);
++		if (rc != 0x5831454D4F4EULL) {
++			err = ENXIO;
++			break;
++		}
++		info->version = r1 & 0xFFFFFFFFULL;
++		info->features = u->features;
++		info->ipa_bits = 39;
++		/* Query ICH_VTR_EL2 safely? We are in EL1, so report conservative 4 LRs (monitor handles actual hardware LRs). */
++		info->ich_vtr = 3;
++		info->cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");
++		info->midr = __builtin_arm_rsr64("MIDR_EL1");
++		info->isar0 = __builtin_arm_rsr64("ID_AA64ISAR0_EL1") & 0x0000000000FFFFFFULL;
++		break;
++	}
++	case X1E_VM_IOC_CREATE: {
++		if (u->vm_id != 0) {
++			err = EEXIST;
++			break;
++		}
++		vm_offset_t pool = 0;
++		kern_return_t kr = kmem_alloc_contig(kernel_map, &pool, X1E_VM_PT_POOL_SIZE,
++		    PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_OSFMK);
++		if (kr != KERN_SUCCESS) {
++			err = ENOMEM;
++			break;
++		}
++		uint64_t pool_pa = kvtophys(pool);
++		uint64_t vm_id = 0, feat = 0, bits = 0;
++		int64_t rc = x1e_monitor_hvc(0xC6007840ULL, pool_pa, X1E_VM_PT_POOL_SIZE, 0, 0, 0, &vm_id, &feat, &bits);
++		if (rc != 0) {
++			kmem_free(kernel_map, pool, X1E_VM_PT_POOL_SIZE);
++			err = (rc == -4) ? ENOMEM : EINVAL;
++			break;
++		}
++		u->pt_pool = pool;
++		u->features = feat;
++		u->ipa_bits = bits;
++		__atomic_store_n(&u->vm_id, vm_id, __ATOMIC_RELEASE);
++		*(uint64_t *)(void *)data = vm_id;
++		break;
++	}
++	case X1E_VM_IOC_MAP_USER: {
++		err = x1e_vm_map_user(u, (const struct x1e_vm_map_req *)(void *)data);
++		break;
++	}
++	case X1E_VM_IOC_VCPU_ADD: {
++		const struct x1e_vm_vcpu_add_req *req = (const struct x1e_vm_vcpu_add_req *)(void *)data;
++		if (u->vm_id == 0 || u->map == VM_MAP_NULL ||
++		    req->vcpu_id >= X1E_VM_MAX_VCPUS || (req->user_vcpu_va & 0xFFFULL) != 0) {
++			err = EINVAL;
++			break;
++		}
++		if (u->vcpu_va[req->vcpu_id] != 0) {
++			err = EEXIST;
++			break;
++		}
++		for (uint32_t i = 0; i < u->nmaps; i++) {
++			if (ranges_overlap(req->user_vcpu_va, 4096ULL, u->maps[i].user_va, u->maps[i].size)) {
++				err = EINVAL;
++				break;
++			}
++		}
++		if (err != 0) {
++			break;
++		}
++		kern_return_t kr = vm_map_wire_kernel(u->map, (vm_map_offset_t)req->user_vcpu_va,
++		    (vm_map_offset_t)(req->user_vcpu_va + 4096ULL),
++		    VM_PROT_READ | VM_PROT_WRITE, VM_KERN_MEMORY_MLOCK, TRUE);
++		if (kr != KERN_SUCCESS) {
++			err = ENOMEM;
++			break;
++		}
++		ppnum_t pn = pmap_find_phys(vm_map_get_pmap(u->map), (addr64_t)req->user_vcpu_va);
++		uint64_t pa = (uint64_t)pn << PAGE_SHIFT;
++		if (pn == 0 || !pa_in_window(pa, 4096ULL) || x1e_vm_pa_conflicts_internal(u, pa, 4096ULL)) {
++			(void)vm_map_unwire(u->map, (vm_map_offset_t)req->user_vcpu_va,
++			    (vm_map_offset_t)(req->user_vcpu_va + 4096ULL), TRUE);
++			err = (pn == 0 || !pa_in_window(pa, 4096ULL)) ? EFAULT : EINVAL;
++			break;
++		}
++		int64_t reg_rc = x1e_monitor_hvc(0xC6007846ULL, u->vm_id, pa, 0, 0, 0, NULL, NULL, NULL);
++		if (reg_rc != 0) {
++			(void)vm_map_unwire(u->map, (vm_map_offset_t)req->user_vcpu_va,
++			    (vm_map_offset_t)(req->user_vcpu_va + 4096ULL), TRUE);
++			err = (reg_rc == -3) ? EBUSY : (reg_rc == -4) ? ENOMEM : EINVAL;
++			break;
++		}
++		u->vcpu_va[req->vcpu_id] = req->user_vcpu_va;
++		__atomic_store_n(&u->vcpu_pa[req->vcpu_id], pa, __ATOMIC_RELEASE);
++		break;
++	}
++	case X1E_VM_IOC_FLUSH_ICACHE: {
++		const struct x1e_vm_flush_req *req = (const struct x1e_vm_flush_req *)(void *)data;
++		if (u->map == VM_MAP_NULL || req->size == 0 ||
++		    req->size > X1E_VM_MAX_MAP_SIZE ||
++		    req->user_va + req->size < req->user_va) {
++			err = EINVAL;
++			break;
++		}
++		pmap_t pmap = vm_map_get_pmap(u->map);
++		uint64_t start = req->user_va & ~0xFFFULL;
++		uint64_t end = (req->user_va + req->size + 0xFFFULL) & ~0xFFFULL;
++		for (uint64_t va = start; va < end; va += 4096ULL) {
++			ppnum_t pn = pmap_find_phys(pmap, (addr64_t)va);
++			if (pn != 0) {
++				FlushPoC_DcacheRegion(phystokv((uint64_t)pn << PAGE_SHIFT), 4096);
++			}
++		}
++		__asm__ volatile("dsb ish\n\tic ialluis\n\tdsb ish\n\tisb" ::: "memory");
++		break;
++	}
++	default:
++		err = ENOTTY;
++		break;
++	}
++	lck_mtx_unlock(&u->mtx);
++	return err;
++}
++
++static const struct cdevsw x1e_vm_cdevsw = {
++	.d_open     = x1e_vm_open,
++	.d_close    = x1e_vm_close,
++	.d_read     = eno_rdwrt,
++	.d_write    = eno_rdwrt,
++	.d_ioctl    = x1e_vm_ioctl,
++	.d_stop     = eno_stop,
++	.d_reset    = eno_reset,
++	.d_ttys     = NULL,
++	.d_select   = eno_select,
++	.d_mmap     = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type     = 0,
++};
++
++void x1e_vm_dev_init(void);
++void
++x1e_vm_dev_init(void)
++{
++	if (!x1e_monitor_is_active()) {
++		return;
++	}
++	for (int i = 0; i < X1E_VM_MAX_DEVS; i++) {
++		lck_mtx_init(&x1e_uvms[i].mtx, &x1e_vm_lck_grp, LCK_ATTR_NULL);
++	}
++	x1e_vm_major = cdevsw_add(-1, &x1e_vm_cdevsw);
++	if (x1e_vm_major < 0) {
++		printf("[x1e-vm] cdevsw_add failed\n");
++		return;
++	}
++	if (devfs_make_node_clone(makedev(x1e_vm_major, 0), DEVFS_CHAR,
++	    UID_ROOT, GID_WHEEL, 0666, x1e_vm_clone, "x1evm") == NULL) {
++		printf("[x1e-vm] devfs_make_node_clone failed\n");
++		return;
++	}
++	printf("[x1e-vm] /dev/x1evm ready (major %d)\n", x1e_vm_major);
++}
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1183,6 +1183,8 @@
+ 
+ 		bsd_init_kprintf("calling devfs_kernel_mount\n");
+ 		devfs_kernel_mount(mounthere);
++		extern void x1e_vm_dev_init(void);
++		x1e_vm_dev_init();
+ 	}
+ #endif /* DEVFS */
+ 
+--- a/bsd/miscfs/devfs/devfs_tree.c
++++ b/bsd/miscfs/devfs/devfs_tree.c
+@@ -1274,6 +1274,11 @@
+ 
+ 			n_minor = (*dnp->dn_clone)(dnp->dn_typeinfo.dev, DEVFS_CLONE_ALLOC);
+ 			if (n_minor == -1) {
++				dnp->dn_lflags &= ~DN_CREATE;
++				if (dnp->dn_lflags & DN_CREATEWAIT) {
++					dnp->dn_lflags &= ~DN_CREATEWAIT;
++					wakeup(&dnp->dn_lflags);
++				}
+ 				error = ENOMEM;
+ 				goto out;
+ 			}
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.h
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.h
+@@ -69,6 +69,9 @@
+ 	struct mockfs_fsnode * child_a; /* TEMPORARY */
+ 	struct mockfs_fsnode * child_b; /* TEMPORARY */
+ 	struct mockfs_fsnode * child_c; /* Offline test input. */
++	struct mockfs_fsnode * next;    /* Linked list for N4KROOT v2 named entries. */
++	char                   name[32];/* Entry name for N4KROOT v2. */
++	uint64_t               fileid;  /* Unique fileid for N4KROOT v2. */
+ };
+ 
+ typedef struct mockfs_fsnode * mockfs_fsnode_t;
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -52,6 +52,18 @@
+ 	uint64_t launch_offset, launch_size, test_offset, test_size;
+ };
+ 
++#define MOCKFS_V2_MAX_ENTRIES 16U
++struct mockfs_v2_entry {
++	char name[32];
++	uint64_t offset;
++	uint64_t size;
++};
++struct mockfs_v2_header {
++	char magic[8];
++	uint32_t version, count;
++	struct mockfs_v2_entry entries[MOCKFS_V2_MAX_ENTRIES];
++};
++
+ int mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx);
+ 
+ /*
+@@ -143,24 +155,81 @@
+ 	}
+ 	if (!memcmp(header.magic, "N4KROOT", 8)) {
+ 		uint64_t bytes = rvp->v_specinfo->si_devsize;
+-		if (header.version != 1 || header.count != 2 || bytes > 32 * 1024 * 1024 ||
+-		    header.launch_offset != 4096 || !header.launch_size || !header.test_size ||
+-		    (header.test_offset & 4095) || header.test_offset < 8192 || header.test_offset > bytes ||
+-		    header.launch_size > header.test_offset - header.launch_offset ||
+-		    header.test_size > bytes - header.test_offset) {
+-			rvalue = EINVAL;
+-			goto done;
+-		}
+-		rvalue = mockfs_fsnode_create(mp, MOCKFS_TEST_FILE, &test_fsnode);
+-		if (rvalue) {
+-			goto done;
++		if (header.version == 2) {
++			struct mockfs_v2_header v2 = {0};
++			buf_t v2_buf = NULL;
++			rvalue = buf_meta_bread(rvp, 0, 4096, vfs_context_ucred(ctx), &v2_buf);
++			if (!rvalue) {
++				memcpy(&v2, (void *)buf_dataptr(v2_buf), sizeof(v2));
++			}
++			if (v2_buf) {
++				buf_brelse(v2_buf);
++			}
++			if (rvalue) {
++				goto done;
++			}
++			if (v2.count < 2 || v2.count > MOCKFS_V2_MAX_ENTRIES || bytes > 256ULL * 1024ULL * 1024ULL) {
++				rvalue = EINVAL;
++				goto done;
++			}
++			mockfs_fsnode_t tail = NULL;
++			for (uint32_t i = 0; i < v2.count; i++) {
++				const struct mockfs_v2_entry *e = &v2.entries[i];
++				if (e->name[0] == '\0' || (e->offset & 4095) || e->offset < 4096 ||
++				    e->offset > bytes || e->size > bytes - e->offset) {
++					rvalue = EINVAL;
++					goto done;
++				}
++				if (i == 0) {
++					file_fsnode->backing_offset = e->offset;
++					file_fsnode->size = e->size;
++					file_fsnode->fileid = 10 + i;
++					strncpy(file_fsnode->name, e->name, sizeof(file_fsnode->name) - 1);
++				} else {
++					mockfs_fsnode_t n = NULL;
++					rvalue = mockfs_fsnode_create(mp, MOCKFS_TEST_FILE, &n);
++					if (rvalue) {
++						goto done;
++					}
++					n->backing_offset = e->offset;
++					n->size = e->size;
++					n->fileid = 10 + i;
++					strncpy(n->name, e->name, sizeof(n->name) - 1);
++					if (i == 1) {
++						test_fsnode = n;
++					} else {
++						n->parent = root_fsnode;
++						if (tail != NULL) {
++							tail->next = n;
++						} else {
++							test_fsnode->next = n;
++						}
++						tail = n;
++					}
++				}
++			}
++			mockfs_mount_data->mockfs_memory_backed = FALSE;
++			test_image = TRUE;
++		} else {
++			if (header.version != 1 || header.count != 2 || bytes > 32 * 1024 * 1024 ||
++			    header.launch_offset != 4096 || !header.launch_size || !header.test_size ||
++			    (header.test_offset & 4095) || header.test_offset < 8192 || header.test_offset > bytes ||
++			    header.launch_size > header.test_offset - header.launch_offset ||
++			    header.test_size > bytes - header.test_offset) {
++				rvalue = EINVAL;
++				goto done;
++			}
++			rvalue = mockfs_fsnode_create(mp, MOCKFS_TEST_FILE, &test_fsnode);
++			if (rvalue) {
++				goto done;
++			}
++			file_fsnode->backing_offset = header.launch_offset;
++			file_fsnode->size = header.launch_size;
++			test_fsnode->backing_offset = header.test_offset;
++			test_fsnode->size = header.test_size;
++			mockfs_mount_data->mockfs_memory_backed = FALSE;
++			test_image = TRUE;
+ 		}
+-		file_fsnode->backing_offset = header.launch_offset;
+-		file_fsnode->size = header.launch_size;
+-		test_fsnode->backing_offset = header.test_offset;
+-		test_fsnode->size = header.test_size;
+-		mockfs_mount_data->mockfs_memory_backed = FALSE;
+-		test_image = TRUE;
+ 	} else {
+ 		uint32_t magic32 = 0;
+ 		memcpy(&magic32, &header, sizeof(magic32));
+--- a/bsd/miscfs/mockfs/mockfs_vnops.c
++++ b/bsd/miscfs/mockfs/mockfs_vnops.c
+@@ -135,7 +135,18 @@
+ 		} else if (!strncmp(cnp->cn_nameptr, "launchd", 8)) {
+ 			mockfs_fsnode_child_by_type(fsnode, MOCKFS_FILE, &target_fsnode);
+ 		} else {
+-			rvalue = ENOENT;
++			/* Check N4KROOT v2 named entries hanging off child_c (test_fsnode). */
++			mockfs_fsnode_t list = NULL;
++			mockfs_fsnode_child_by_type(fsnode, MOCKFS_TEST_FILE, &list);
++			for (mockfs_fsnode_t n = list; n != NULL; n = n->next) {
++				if (n->name[0] != '\0' && !strncmp(cnp->cn_nameptr, n->name, sizeof(n->name))) {
++					target_fsnode = n;
++					break;
++				}
++			}
++			if (!target_fsnode) {
++				rvalue = ENOENT;
++			}
+ 		}
+ 
+ 		cnp->cn_nameptr[cnp->cn_namelen] = held_char;
+@@ -187,7 +198,7 @@
+ 	bzero(vap, sizeof(*vap));
+ 	VATTR_RETURN(vap, va_nlink, 1); /* Simply assert that someone has at least one link to us */
+ 	VATTR_RETURN(vap, va_mode, VREAD | VWRITE | VEXEC);
+-	VATTR_RETURN(vap, va_fileid, fsnode->type);
++	VATTR_RETURN(vap, va_fileid, fsnode->fileid ? fsnode->fileid : fsnode->type);
+ 	VATTR_RETURN(vap, va_total_size, fsnode->size);
+ 	VATTR_RETURN(vap, va_total_alloc, fsnode->size);
+ 	VATTR_RETURN(vap, va_data_size, fsnode->size);

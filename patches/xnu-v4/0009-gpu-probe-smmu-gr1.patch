@@ -1,0 +1,57 @@
+--- a/X1EAdrenoProbe.cpp
++++ b/X1EAdrenoProbe.cpp
+@@ -32,7 +32,7 @@
+ static constexpr IOPhysicalAddress kGpuccPhys     = 0x03D90000ULL;
+ static constexpr uint32_t          kGpuccBytes    = 0xA000u;
+ static constexpr IOPhysicalAddress kGpuSmmuPhys   = 0x03DA0000ULL;
+-static constexpr uint32_t          kGpuSmmuGr0Len = 0x1000u;
++static constexpr uint32_t          kGpuSmmuGr0Len = 0x2000u; // GR0 (0x0000) + GR1 CBAR/CBA2R (0x1000)
+ static constexpr IOPhysicalAddress kGmuCorePhys   = 0x03D6A000ULL;
+ static constexpr uint32_t          kGmuCoreBytes  = 0x35000u;
+ static constexpr IOPhysicalAddress kGmuRsccPhys   = 0x03D50000ULL;
+@@ -411,21 +411,34 @@
+             uint32_t gfsr = rd32(smmu.va, 0x48u);
+             uint32_t numSmr = idr0 & 0xFFu;
+             uint32_t numCb  = idr1 & 0xFFu;
+-            IOLog("[x1e-gpu] GPU_SMMU(0x3da0000): SCR0=%#x IDR0=%#x(smrg=%u) IDR1=%#x(cb=%u) IDR2=%#x GFSR=%#x\n",
+-                  scr0, idr0, numSmr, idr1, numCb, idr2, gfsr);
++            IOLog("[x1e-gpu] GPU_SMMU(0x3da0000): SCR0=%#x(CLIENTPD=%u) IDR0=%#x(smrg=%u) IDR1=%#x(cb=%u pg=%u) IDR2=%#x GFSR=%#x\n",
++                  scr0, scr0 & 1u, idr0, numSmr, idr1, numCb,
++                  (idr1 & (1u << 31)) ? 65536u : 4096u, idr2, gfsr);
+             uint32_t validCnt = 0;
+-            for (uint32_t i = 0; i < numSmr && i < 128u; i++) {
+-                uint32_t smr = rd32(smmu.va, 0x800u + 4u * i);
+-                if (smr & 0x80000000u) {
+-                    uint32_t s2cr = rd32(smmu.va, 0xC00u + 4u * i);
+-                    validCnt++;
+-                    if (validCnt <= 16u) {
+-                        IOLog("[x1e-gpu]   SMR[%u]=%#x(id=%#x mask=%#x) S2CR[%u]=%#x\n",
+-                              i, smr, smr & 0x7FFFu, (smr >> 16) & 0x7FFFu, i, s2cr);
++            if (idr0 != 0xffffffffu && idr1 != 0xffffffffu) {
++                for (uint32_t i = 0; i < numSmr && i < 128u; i++) {
++                    uint32_t smr = rd32(smmu.va, 0x800u + 4u * i);
++                    if (smr & 0x80000000u) {
++                        uint32_t s2cr = rd32(smmu.va, 0xC00u + 4u * i);
++                        validCnt++;
++                        if (validCnt <= 16u) {
++                            IOLog("[x1e-gpu]   SMR[%u]=%#x(id=%#x mask=%#x) S2CR[%u]=%#x\n",
++                                  i, smr, smr & 0x7FFFu, (smr >> 16) & 0x7FFFu, i, s2cr);
++                        }
++                    }
++                }
++                IOLog("[x1e-gpu] GPU_SMMU valid SMR count: %u\n", validCnt);
++                if (!(idr1 & (1u << 31))) {
++                    uint32_t cbLimit = numCb < 32u ? numCb : 32u;
++                    for (uint32_t b = 0; b < cbLimit; b++) {
++                        uint32_t cbar = rd32(smmu.va, 0x1000u + 4u * b);
++                        uint32_t cba2r = rd32(smmu.va, 0x1800u + 4u * b);
++                        if (b < 4u || cbar != 0x00020000u || cba2r != 0u) {
++                            IOLog("[x1e-gpu]   CB[%u]: CBAR=%#x CBA2R=%#x\n", b, cbar, cba2r);
++                        }
+                     }
+                 }
+             }
+-            IOLog("[x1e-gpu] GPU_SMMU valid SMR count: %u\n", validCnt);
+         } else {
+             IOLog("[x1e-gpu] GPU_SMMU map failed\n");
+         }

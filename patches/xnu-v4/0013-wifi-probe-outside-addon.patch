@@ -1,0 +1,96 @@
+--- a/X1EWifiProbe.cpp
++++ b/X1EWifiProbe.cpp
+@@ -29,9 +29,11 @@
+ //     endpoint PM / MSI / MSI-X capabilities and the DWC internal-MSI registers (read-only), and
+ //     restores the endpoint COMMAND register.
+ 
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOService.h>
++#include <libkern/c++/OSData.h>
+ #include <libkern/libkern.h>
+ #include <mach/kmod.h>
+ #include <pexpert/pexpert.h>
+@@ -375,6 +377,73 @@
+         probeEndpointW3(dbi.va);
+ }
+ 
++static void probeDtOutsideAndAddon()
++{
++    IORegistryEntry *ch = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++    OSData *od = ch ? OSDynamicCast(OSData, ch->getProperty("darwinboot-memory-outside")) : nullptr;
++    unsigned n = od ? unsigned(od->getLength() / 16) : 0;
++    uint64_t bestBase = 0, bestLen = 0;
++    unsigned lowCount = 0;
++    IOLog("[x1e-wifi] DT darwinboot-memory-outside: %u slots\n", n);
++    for (unsigned i = 0; i < n; i++) {
++        uint64_t r[2];
++        memcpy(r, static_cast<const uint8_t *>(od->getBytesNoCopy()) + 16 * i, 16);
++        if (!r[1])
++            continue;
++        uint64_t end = r[0] + r[1];
++        bool isLow = r[0] < 0x100000000ULL;
++        IOLog("[x1e-wifi]   outside[%u]: %#llx-%#llx (%llu MiB)%s\n",
++              i, r[0], end, r[1] >> 20, isLow ? " <4G" : "");
++        if (!isLow)
++            continue;
++        lowCount++;
++        if (end > 0x100000000ULL)
++            end = 0x100000000ULL;
++        for (uint32_t m = 128; m >= 8; m /= 2) {
++            uint64_t len = uint64_t(m) << 20;
++            if (end < len)
++                continue;
++            uint64_t base = (end - len) & ~(len - 1);
++            if (base >= r[0]) {
++                if (len > bestLen || (len == bestLen && base > bestBase)) {
++                    bestBase = base;
++                    bestLen = len;
++                }
++                break;
++            }
++        }
++    }
++    IOLog("[x1e-wifi] DT <4G summary: lowRanges=%u bestPool=%#llx len=%llu MiB\n",
++          lowCount, bestBase, bestLen >> 20);
++    if (ch)
++        ch->release();
++
++    IORegistryEntry *mm = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
++    OSData *gd = mm ? OSDynamicCast(OSData, mm->getProperty("GpuAddon")) : nullptr;
++    uint64_t ga[2] = { 0, 0 };
++    if (gd && gd->getLength() == 16)
++        memcpy(ga, gd->getBytesNoCopy(), 16);
++    if (mm)
++        mm->release();
++    IOLog("[x1e-wifi] DT GpuAddon: pa=%#llx len=%#llx (%llu KiB)\n", ga[0], ga[1], ga[1] >> 10);
++    if (ga[0] && ga[1] >= 24) {
++        MmioMap hdr;
++        if (hdr.open(ga[0], 0x1000, false)) {
++            const volatile uint8_t *p = reinterpret_cast<const volatile uint8_t *>(hdr.va);
++            char magic[13];
++            for (int k = 0; k < 12; k++)
++                magic[k] = (p[k] >= 0x20 && p[k] < 0x7f) ? char(p[k]) : '.';
++            magic[12] = 0;
++            uint32_t count = rd32(hdr.va, 12);
++            uint64_t total = uint64_t(rd32(hdr.va, 16)) | (uint64_t(rd32(hdr.va, 20)) << 32);
++            IOLog("[x1e-wifi] GpuAddon header: magic=\"%s\" count=%u total=%#llx (%s)\n",
++                  magic, count, total, (total == ga[1]) ? "MATCH" : "MISMATCH");
++        } else {
++            IOLog("[x1e-wifi] GpuAddon header map failed\n");
++        }
++    }
++}
++
+ } // namespace
+ 
+ class X1EWifiProbe : public IOService {
+@@ -392,6 +461,7 @@
+     PE_parse_boot_argn("x1e-wifi-probe", &enable, sizeof(enable));
+     IOLog("[x1e-wifi] X1EWifiProbe starting, mode=%u (1=W0 read-only, 3=W3)\n", enable);
+     if (enable) {
++        probeDtOutsideAndAddon();
+         probeTlmm();
+         GccState g;
+         probeGcc(g);

@@ -1,0 +1,118 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 7cee41f..071ae9f 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -62,12 +62,41 @@ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
++VOID EFIAPI DarwinReset (VOID);
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+ 
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+ 
++// After ExitBootServices: the kernel must start at the exception level it was built for. "x1e-el2=1" asks for EL2,
++// anything else for EL1. On a mismatch a red block stays on the screen for 15 s and the machine restarts.
++// No boot service may be called here.
++STATIC
++VOID
++RequireLevel (CONST CHAR8 *CommandLine, CONST UINT64 Video[6])
++{
++  UINT64           Want;
++  UINT64           Start;
++  UINT64           X;
++  UINT64           Y;
++  volatile UINT32  *Row;
++
++  Want = (AsciiStrStr (CommandLine, "x1e-el2=1") != NULL) ? 8 : 4;
++  if (DarwinCurrentEl () == Want) { return; }
++  if ((Video[0] != 0) && (Video[3] >= 480) && (Video[4] >= 480)) {
++    for (Y = 40; Y < 360; Y++) {
++      Row = (volatile UINT32 *)(UINTN)(Video[0] + Y * Video[2]);
++      for (X = 40; X < 360; X++) { Row[X] = 0xFFFF0000; }
++    }
++    DarwinFlush (Video[0], Video[2] * 360);
++  }
++  Start = READ_SYSREG (cntvct_el0);
++  while (READ_SYSREG (cntvct_el0) - Start < 15 * READ_SYSREG (cntfrq_el0)) {}
++  DarwinReset ();
++  CpuDeadLoop ();
++}
++
+ STATIC
+ EFI_STATUS
+ ReadBootVideo (UINT64 Video[6])
+@@ -1031,7 +1060,7 @@ Boot (
+   (VOID)This;
+   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
+   if ((Request->KextCount != 0) || (Request->DeviceTree != NULL) || (Request->DeviceTreeSize != 0) ||
+-      (DarwinCurrentEl () != 4)) {
++      ((DarwinCurrentEl () != 4) && (DarwinCurrentEl () != 8))) {
+     Print (L"DARWINBOOT: unsupported inputs or exception level; firmware retained\n");
+     return EFI_UNSUPPORTED;
+   }
+@@ -1451,6 +1480,7 @@ Boot (
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
++      RequireLevel (CommandLine, Video);
+       if (Excluded == NULL) {
+         DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+         CpuDeadLoop ();
+diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
+index b026de5..b66ea78 100644
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -25,7 +25,8 @@ ASM_FUNC(DarwinFlush)
+   ret
+ 
+ // x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size, x4=frame buffer
+-// PA (0 for none), x5=its size in bytes. EL1 only.
++// PA (0 for none), x5=its size in bytes. Runs in EL1, or in EL2 after the switch.
++// In EL2 the kernel starts with the MMU and caches off, HCR_EL2 = RW | TGE | E2H and the EL2 timers off.
+ ASM_FUNC(DarwinEnter)
+   msr daifset, #15
+   mrs x6, ctr_el0
+@@ -81,6 +82,9 @@ ASM_FUNC(DarwinEnter)
+   ic iallu
+   dsb sy
+   isb
++  mrs x4, CurrentEL
++  cmp x4, #8
++  b.eq 6f
+   mrs x4, sctlr_el1
+   bic x4, x4, #1
+   bic x4, x4, #4
+@@ -91,3 +95,30 @@ ASM_FUNC(DarwinEnter)
+   dsb sy
+   isb
+   br x1
++6:
++  // MMU off before E2H: the meaning of TCR_EL2 changes with it, so it must not change while translation is on.
++  mrs x4, sctlr_el2
++  bic x4, x4, #1
++  bic x4, x4, #4
++  bic x4, x4, #0x1000
++  msr sctlr_el2, x4
++  isb
++  mov x4, #0x80000000         // RW
++  orr x4, x4, #0x8000000      // TGE
++  orr x4, x4, #0x400000000    // E2H
++  msr hcr_el2, x4
++  isb
++  msr S3_4_C14_C2_1, xzr      // CNTHP_CTL_EL2
++  msr S3_4_C14_C3_1, xzr      // CNTHV_CTL_EL2
++  isb
++  tlbi alle2
++  dsb sy
++  isb
++  br x1
++
++// PSCI SYSTEM_RESET through the secure monitor.
++ASM_FUNC(DarwinReset)
++  mov w0, #0x84000000
++  add w0, w0, #9
++  smc #0
++  ret
