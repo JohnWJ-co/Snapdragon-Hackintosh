@@ -94,10 +94,9 @@ struct EspressoCpuApi {
 
     bool ok_syms = false;
 
-    bool ensure_locked() {
+    bool load_symbols() {
         if (!loaded) {
             loaded = true;
-            ensure_daemon_no_ane_for_espresso();
             dl = dlopen("/System/Library/PrivateFrameworks/Espresso.framework/Espresso", RTLD_LAZY | RTLD_LOCAL);
             if (!dl) return false;
             create_context = reinterpret_cast<decltype(create_context)>(dlsym(dl, "espresso_create_context"));
@@ -118,7 +117,12 @@ struct EspressoCpuApi {
                       plan_destroy && context_destroy && get_input_blob_name && get_output_blob_name &&
                       declare_input && declare_output && query_blob_dimensions && bind_buffer;
         }
-        if (ok_syms && !shared_cpu_ctx) {
+        return ok_syms;
+    }
+
+    bool ensure_locked() {
+        ensure_daemon_no_ane_for_espresso();
+        if (load_symbols() && !shared_cpu_ctx) {
             const char *gpu_env = getenv("X1E_ESPRESSO_GPU");
             if (gpu_env && atoi(gpu_env) > 0) {
                 shared_cpu_ctx = create_context(5 /* ESPRESSO_ENGINE_METAL */, -1);
