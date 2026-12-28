@@ -46,6 +46,7 @@ static bool offline_write(uint32_t id, const uint8_t *bytes, size_t n, size_t *c
 
 @interface TestModel : NSObject
 @property(nonatomic, strong) NSURL *modelURL;
+@property(nonatomic, strong) NSURL *sourceURL;
 @property(nonatomic, copy) NSString *key;
 @property(nonatomic, copy) NSString *cacheURLIdentifier;
 @property(nonatomic) uint64_t programHandle;
@@ -247,7 +248,11 @@ static void test_mil() {
     assert(load_or_compile_model(m, nil, true) == loaded);
     NSString *bad = [source stringByReplacingOccurrencesOfString:@"relu" withString:@"unimplemented_op"];
     assert([bad writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-    assert(!program_is_ready(load_or_compile_model(m, nil, false)));
+    m.sourceURL = [NSURL fileURLWithPath:@(kCacheDirPath)];
+    auto failed = load_or_compile_model(m, nil, false);
+    assert(!program_is_ready(failed));
+    assert(failed->fail_reason.find("NPU=") == 0 && failed->fail_reason.find(" CPU=") != std::string::npos);
+    assert(failed->fail_reason.find("unimplemented_op") != std::string::npos);
     printf("MIL cold restore, DSP fallback, hot reuse and unsupported op rejection passed\n");
 }
 
@@ -563,6 +568,21 @@ static void test_bnns(const char *source) {
             printf("apple cos=%.10f max=%.9g rel=%.9g ok=%d %s\n", diff.min_cos, diff.worst_max_abs,
                    diff.worst_rel_l2, diff.ok, diff.note.c_str());
             if (getenv("ANED_REQUIRE_MATCH")) assert(diff.ok);
+        }
+        if (round == 0 && getenv("ANED_STRESS")) {
+            auto worker = [&] {
+                @autoreleasepool {
+                    for (int i = 0; i < 3; ++i) {
+                        assert(load_or_compile_model(m, nil, true) == p);
+                        assert(bnns_request(m, proc, index) == first);
+                        graphs().reclaim(std::chrono::seconds(0));
+                    }
+                }
+            };
+            std::thread a(worker), b(worker);
+            a.join();
+            b.join();
+            puts("concurrent BNNS load, evaluation and eviction passed");
         }
         [server unloadModel:m options:nil qos:0 withReply:nil];
         const char *error = nullptr;
