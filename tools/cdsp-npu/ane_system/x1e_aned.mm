@@ -2350,10 +2350,10 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
     }
     if (!ok) log_backend_event(prog.get(), reqMode, errMsg ?: "execution failed", true, numInputs, numOutputs);
 
-    /* ANEReqCallbackData (64B): cb[0]=progHandle, cb[1]=transHandle, cb[4]=err, cb[5]=4 (success) */
+    // syncFrameDone compares the transaction first, then the program.
     uint64_t cb[8] = {0};
-    cb[0] = progHandle;
-    cb[1] = transHandle;
+    cb[0] = transHandle;
+    cb[1] = progHandle;
     cb[4] = ok ? 0ULL : 0xe00002bcULL;
     cb[5] = ok ? 4ULL : 0ULL;
     const uint32_t outSz = (req.structOutCap >= 64u) ? 64u : req.structOutCap;
@@ -2370,7 +2370,9 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
         resp.sendAsync = 1u;
         resp.asyncStatus = ok ? KERN_SUCCESS : kIOReturnAborted;
         resp.asyncRefCnt = 13u;
-        resp.asyncRefs[0] = ok ? 0ULL : 1ULL;
+        // FrameDone reserves 1 for a hardware overflow. Propagate the
+        // ordinary execution status without setting that flag on the request.
+        resp.asyncRefs[0] = static_cast<uint32_t>(resp.asyncStatus);
         resp.asyncRefs[1] = static_cast<uint64_t>(transHandle & 0xffffffffULL);
         resp.asyncRefs[2] = static_cast<uint64_t>(transHandle >> 32);
         resp.asyncRefs[3] = static_cast<uint64_t>(progHandle >> 32);

@@ -118,12 +118,39 @@ static void load_handle(TestModel *model) {
         }];
 }
 
+// syncFrameDone consumes 64-bit identifiers. FrameDone combines two pairs
+// in opposite orders and reserves error 1 for an overflow report.
+static void check_callbacks(X1ECdspAneReq &req, bool ok) {
+    uint64_t handle = 0;
+    memcpy(&handle, req.structIn, 8);
+    const uint64_t transaction = 0x12345678abcdef01ULL;
+    memcpy(req.structIn + 8, &transaction, 8);
+    for (bool sync : {false, true}) {
+        req.scalarInCnt = 1;
+        req.scalarIn[0] = sync;
+        req.isAsync = !sync;
+        X1ECdspAneResp resp{};
+        handle_ane_send_request(req, resp);
+        assert(!resp.kr && resp.structOutSz == 64 && resp.sendAsync == !sync);
+        uint64_t cb[8];
+        memcpy(cb, resp.structOut, sizeof(cb));
+        assert(cb[0] == transaction && cb[1] == handle);
+        assert(!cb[2] && !cb[3] && !cb[6] && !cb[7]);
+        assert((cb[4] == 0) == ok && cb[5] == (ok ? 4 : 0));
+        if (sync) continue;
+        const auto *r = resp.asyncRefs;
+        assert(resp.asyncRefCnt == 13 && (resp.asyncStatus == 0) == ok);
+        assert((r[0] == 0) == ok && r[0] != 1 && r[7] == (ok ? 4 : 0));
+        assert(r[1] == uint32_t(transaction) && r[2] == transaction >> 32);
+        assert(r[3] == handle >> 32 && r[4] == uint32_t(handle));
+        for (int i : {5, 6, 8, 9, 10, 11, 12}) assert(r[i] == 0);
+    }
+}
+
 static std::vector<Bytes> evaluate(TestModel *model, const x1e_ane::EspressoCpuPlan &ep) {
     X1ECdspAneReq req{};
-    X1ECdspAneResp resp{};
     req.structInSz = 3152;
     req.structOutCap = 64;
-    req.isAsync = 1;
     uint64_t handle = model.programHandle;
     uint32_t ni = ep.inputs.size(), no = ep.outputs.size();
     memcpy(req.structIn, &handle, 8);
@@ -139,8 +166,7 @@ static std::vector<Bytes> evaluate(TestModel *model, const x1e_ane::EspressoCpuP
         memcpy(req.structIn + 0x024 + 4 * i, &sid, 4);
         memcpy(req.structIn + 0x420 + 4 * i, &slot, 4);
     }
-    handle_ane_send_request(req, resp);
-    assert(!resp.kr && resp.sendAsync && !resp.asyncStatus && resp.asyncRefs[7] == 4);
+    check_callbacks(req, true);
     std::vector<Bytes> result;
     for (uint32_t j = 0; j < no; ++j) {
         auto s = surfaces[ni + no - 1 - j];
@@ -601,6 +627,12 @@ int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     assert(argc > 1);
     @autoreleasepool {
+        X1ECdspAneReq invalid{};
+        invalid.structInSz = 3152;
+        invalid.structOutCap = 64;
+        const uint64_t handle = 0x58314500eeee0001ULL;
+        memcpy(invalid.structIn, &handle, 8);
+        check_callbacks(invalid, false);
         if (getenv("ANED_BNNS")) {
             test_bnns_layouts();
             test_bnns(argv[1]);
