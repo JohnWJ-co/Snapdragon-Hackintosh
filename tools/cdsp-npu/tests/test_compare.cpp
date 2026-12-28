@@ -175,6 +175,17 @@ int main() {
               false);
     }
 
+    /* 11b. The same tensor within 1% of its peak passes, in fp16 as well. */
+    {
+        std::vector<float> a(256u, 20.0f), b(256u, 20.0f);
+        a[17] = 20.1875f;
+        check("high_mag_below_1pct_passed", {pack_f32(a)}, {pack_f32(b)}, {{256u, 256u, 1u, true}}, true);
+        /* A drift of every element fails even though each one is below 1%. */
+        b.assign(256u, 0.0f);
+        for (size_t i = 0; i < 256; ++i) { b[i] = i ? 1.0f : 20.0f; a[i] = b[i] + (i ? 0.15f : 0.0f); }
+        check("high_mag_spread_error_rejected", {pack_f32(a)}, {pack_f32(b)}, {{256u, 256u, 1u, true}}, false);
+    }
+
     /* 12. Low-magnitude global scale drift (20261216-1143 counterexample):
      *     CPU=0.0625, NPU=0.0703125 -> cos=1.0, max_abs=0.0078125 <= 0.01, but +12.5% norm_ratio=1.125 -> MUST be rejected.
      *     Matching CPU=0.0625, NPU=0.0625 -> MUST pass. */

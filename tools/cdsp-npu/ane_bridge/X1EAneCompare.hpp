@@ -215,13 +215,15 @@ static inline CompareSummary compare_surface_bytes_strict(
             const bool low_mag_compat = (peak < 0.15 && cos_v > 0.99 && max_abs <= 0.01);
             const bool sparse_compat = (peak <= 2.5 && cos_v > 0.99 && max_abs <= 0.02 * peak && rel_l2 <= 0.05);
             const bool hdr_compat = (allow_whitelisted_hdr && peak > 2.5 && cos_v >= 0.999 && rel_l2 <= 0.03 && max_abs <= 0.02 * peak);
+            /* fp16 steps grow with the value: near 39 they are 1/32, so a fixed 0.05 leaves no room. */
+            const bool large_acc = (cos_v >= 0.9999 && rel_l2 <= 0.01 && max_abs <= 0.01 * peak);
             const double over_005_ratio = static_cast<double>(over_005) / static_cast<double>(sp.elms);
             const bool prob_compat = (sp.elms >= 65536u &&
                                       min_a >= -1e-3 && min_b >= -1e-3 && peak <= 1.01 &&
                                       norm_ratio >= 0.98 && norm_ratio <= 1.02 &&
                                       cos_v >= 0.9999 && rel_l2 <= 0.01 &&
                                       max_abs <= 0.20 && over_005_ratio < 0.001);
-            pass = scale_ok && (strict_acc || low_mag_compat || sparse_compat || hdr_compat || prob_compat);
+            pass = scale_ok && (strict_acc || large_acc || low_mag_compat || sparse_compat || hdr_compat || prob_compat);
         }
 
         if (!pass) {
