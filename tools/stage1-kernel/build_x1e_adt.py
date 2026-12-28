@@ -160,6 +160,17 @@ SOC_PROFILES = {
         "dram_size": 0x380000000,
         "ecore_count": 3,
     },
+    # Lenovo Yoga Air 14s Q8X9 / Yoga Slim 7x (83ED) X1P-64-100 32 GiB (10 cores 4+3+3, 7P+3E, 30 GiB high DRAM).
+    "x1p-64-100-32g": {
+        "mpidrs": (
+            0x00000, 0x00100, 0x00200, 0x00300,
+            0x10000, 0x10100, 0x10200,
+            0x20000, 0x20100, 0x20200,
+        ),
+        "dram_base": 0x880000000,
+        "dram_size": 0x780000000,
+        "ecore_count": 3,
+    },
 }
 _DEFAULT_PROFILE = SOC_PROFILES[DEFAULT_SOC]
 # Guardrail: X1EWifi.cpp allocates its 32-bit coherent DMA pool from un-adopted < 4 GiB free runs.
