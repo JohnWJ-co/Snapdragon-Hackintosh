@@ -425,6 +425,20 @@ static inline NSString *resolve_espresso_net_path(NSURL *url) {
         if (isDir) {
             NSString *cand = [p stringByAppendingPathComponent:@"model.espresso.net"];
             if ([fm fileExistsAtPath:cand isDirectory:&isDir] && !isDir) return cand;
+            // Some clients hand over the segment's input directory or its parent.
+            NSString *inputs = p;
+            if ([p.lastPathComponent isEqual:@"segment_0__ane"]) inputs = [p stringByAppendingPathComponent:@"inputs"];
+            else if (![p.lastPathComponent isEqual:@"inputs"])
+                inputs = [p stringByAppendingPathComponent:@"segment_0__ane/inputs"];
+            NSString *found = nil;
+            for (NSString *name in [fm contentsOfDirectoryAtPath:inputs error:nil]) {
+                if (![name hasSuffix:@".espresso.net"]) continue;
+                NSString *path = [inputs stringByAppendingPathComponent:name];
+                if (![fm fileExistsAtPath:path isDirectory:&isDir] || isDir) continue;
+                if (found) return nil;
+                found = path;
+            }
+            return found;
         }
     }
     return nil;

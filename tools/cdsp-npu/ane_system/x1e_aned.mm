@@ -238,8 +238,10 @@ static x1e_ane::MilSourceStore &mil_sources() {
 static bool persist_tmp_mil_dir(DaemonProgram &prog) {
     if (!prog.cpu_plan || prog.bnns || prog.stored_mil) return true;
     NSString *path = @(prog.url_str.c_str());
+    NSString *store = [@(kCacheDirPath) stringByAppendingPathComponent:@"mil-sources-v1"];
     if (![path containsString:@".tmp."] && ![path containsString:@"e5bundle"] &&
-        ![path.lastPathComponent isEqual:@"ane_mil_model"]) return true;
+        ![path.lastPathComponent isEqual:@"ane_mil_model"] &&
+        ![path.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent isEqual:store]) return true;
     BOOL directory = NO;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:path isDirectory:&directory]) return false;
@@ -1392,13 +1394,14 @@ static std::shared_ptr<DaemonProgram> lookup_cached_program(id model, bool loadi
         if (it != c.byId.end() && matches(it->second.request_path, it->second.seg_key)) {
             const auto &e = it->second;
             struct stat st{};
-            if (stat(e.program->url_str.c_str(), &st) == 0 && st.st_ino == e.source_stat.st_ino &&
+            const bool resubmit = !loading && url && (e.program->bnns || e.program->stored_mil);
+            if (!resubmit && stat(e.program->url_str.c_str(), &st) == 0 && st.st_ino == e.source_stat.st_ino &&
                 st.st_size == e.source_stat.st_size && st.st_mtimespec.tv_sec == e.source_stat.st_mtimespec.tv_sec &&
                 st.st_mtimespec.tv_nsec == e.source_stat.st_mtimespec.tv_nsec) {
                 it->second.last_used_ms = steady_now_ms();
                 return e.program;
             }
-            erase_cached_program_locked(cid);
+            if (!resubmit) erase_cached_program_locked(cid);
         }
     }
     NSDictionary *r = cid.empty() ? nil : read_cache_record(cid);
@@ -1414,7 +1417,10 @@ static std::shared_ptr<DaemonProgram> lookup_cached_program(id model, bool loadi
         prog->fail_reason = "cache requires fresh compile";
         return prog;
     }
-    if (r && matches([r[@"request"] UTF8String], [r[@"segment"] UTF8String])) {
+    // An explicit compilation may reuse a temporary pathname for new weights.
+    // Only load is allowed to substitute a persisted snapshot for that path.
+    const bool newSource = !loading && url && [r[@"source"] containsString:@"/mil-sources-v1/"];
+    if (!newSource && r && matches([r[@"request"] UTF8String], [r[@"segment"] UTF8String])) {
         const bool needsStoredIdentity = !url || (loading && key.empty());
         request = [r[@"request"] UTF8String];
         key = [r[@"segment"] UTF8String];
@@ -1433,7 +1439,7 @@ static std::shared_ptr<DaemonProgram> lookup_cached_program(id model, bool loadi
         if (other->fail_reason.empty() || (prog->fail_reason.rfind("NPU=", 0) != 0 &&
             other->fail_reason.rfind("NPU=", 0) == 0)) prog = std::move(other);
     };
-    if (!prog->fail_reason.empty() && url && r && ![url.path isEqual:r[@"source"]]) retry(url);
+    if (!prog->fail_reason.empty() && !newSource && url && r && ![url.path isEqual:r[@"source"]]) retry(url);
     if (!prog->fail_reason.empty() && url) {
         SEL source = sel_registerName("sourceURL");
         if ([model respondsToSelector:source]) {

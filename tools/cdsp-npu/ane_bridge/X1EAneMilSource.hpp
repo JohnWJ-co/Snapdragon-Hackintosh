@@ -26,7 +26,7 @@ class MilSourceStore {
         if (!text.length) return false;
         files.emplace(file.lastPathComponent.UTF8String);
         NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:
-            @"BLOBFILE\\s*\\(\\s*(?:path\\s*=\\s*)?string\\s*\\(\\s*\"([^\"]+)\"" options:0 error:nil];
+            @"BLOBFILE\\s*\\(\\s*(?:path\\s*=\\s*)?(?:string|tensor<string,\\s*\\[\\]>)\\s*\\(\\s*\"([^\"]+)\"" options:0 error:nil];
         auto range = NSMakeRange(0, text.length);
         auto matches = [pattern matchesInString:text options:0 range:range];
         if (matches.count != [text componentsSeparatedByString:@"BLOBFILE"].count - 1) return false;
