@@ -1270,7 +1270,7 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         fail_reason = "cannot read espresso net json";
         return false;
     }
-    NSDictionary *netDict = [NSJSONSerialization JSONObjectWithData:netData options:0 error:nil];
+    NSDictionary *netDict = [NSJSONSerialization JSONObjectWithData:netData options:NSJSONReadingJSON5Allowed error:nil];
     if (![netDict isKindOfClass:NSDictionary.class]) {
         fail_reason = "non-JSON Espresso network";
         return false;
@@ -1321,7 +1321,7 @@ static inline bool compile_espresso_npu_from_plan(const std::shared_ptr<Espresso
         std::string shpStr = ep->net_path.substr(0, ep->net_path.size() - 13) + ".espresso.shape";
         NSData *shpData = decode_espresso_file_data([NSString stringWithUTF8String:shpStr.c_str()]);
         if (shpData) {
-            NSDictionary *shpDict = [NSJSONSerialization JSONObjectWithData:shpData options:0 error:nil];
+            NSDictionary *shpDict = [NSJSONSerialization JSONObjectWithData:shpData options:NSJSONReadingJSON5Allowed error:nil];
             NSDictionary *ls = [shpDict isKindOfClass:[NSDictionary class]] ? shpDict[@"layer_shapes"] : nil;
             if ([ls isKindOfClass:[NSDictionary class]]) {
                 for (NSString *k in ls) {

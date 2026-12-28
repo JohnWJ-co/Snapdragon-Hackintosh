@@ -4,6 +4,7 @@
 #error Use run-aned-cache.sh
 #endif
 #ifdef X1E_ANED_MOCK_SURFACES
+#include <dlfcn.h>
 #import <IOSurface/IOSurface.h>
 #include <vector>
 #include <cassert>
@@ -213,7 +214,9 @@ static void replay_configurations(TestModel *m, TestModel *byId, DaemonProgram &
     for (uint32_t i = 0; i < ep.config_names.size(); ++i) {
         if (i) load_handle(byId);
         const auto &name = ep.config_names[i];
-        NSString *symbol = [NSString stringWithFormat:@"%d@%s", ep.segment, name.c_str()];
+        // The client asks for the shapes of the network itself as "default".
+        const bool unnamed = !i && ep.config_names.size() > 1;
+        NSString *symbol = [NSString stringWithFormat:@"%d@%s", ep.segment, unnamed ? "default" : name.c_str()];
         assert([ids[symbol] isEqual:@(i)]);
         auto *sp = ep.find_or_build_subplan(name);
         assert(sp);
@@ -692,6 +695,90 @@ static void test_bnns(const char *source) {
     puts("BNNS hot loads, pinned eviction, cold cid and byte comparison passed");
 }
 
+// "pbze": blocks of LZFSE.
+static NSData *packed(NSData *plain, size_t block = 1u << 30) {
+    void *dl = dlopen("/usr/lib/libcompression.dylib", RTLD_LAZY);
+    auto encode = (size_t (*)(uint8_t *, size_t, const uint8_t *, size_t, void *, int))dlsym(dl, "compression_encode_buffer");
+    assert(encode);
+    NSMutableData *out = [NSMutableData dataWithBytes:"pbze" length:4];
+    auto number = [&](uint64_t v) { v = CFSwapInt64HostToBig(v); [out appendBytes:&v length:8]; };
+    number(block);
+    for (size_t at = 0; at < plain.length; at += block) {
+        const size_t size = std::min<size_t>(block, plain.length - at);
+        const auto *src = (const uint8_t *)plain.bytes + at;
+        std::vector<uint8_t> buf(size + 4096);
+        const size_t n = encode(buf.data(), buf.size(), src, size, nullptr, 0x801);
+        assert(n);
+        number(size);
+        number(n);
+        [out appendBytes:buf.data() length:n];
+    }
+    return out;
+}
+
+// x = relu(a), y = x + b. A segment that ends at x must not keep the shape of b in its configurations, and the file has
+// either the trailing commas or the container that some system networks have. Espresso itself reads no commas in a container.
+static TestModel *synthetic(NSString *dir, NSString *name, bool container, const char *pixels, NSDictionary *key) {
+    NSMutableString *net = [NSMutableString stringWithFormat:
+        @"{\"storage\":\"w.espresso.weights\",\"format_version\":200,\"analyses\":{},\"properties\":{},"
+        "\"numerical_parameters\":{%s},\"configurations\":{", pixels];
+    for (int w = 16; w <= 48; w += 16)
+        [net appendFormat:@"\"w%d\":{\"input_shapes\":{\"a\":{\"n\":1,\"k\":2,\"h\":4,\"w\":%d},"
+                           "\"b\":{\"n\":1,\"k\":2,\"h\":4,\"w\":%d}}},", w, w, w];
+    [net appendString:@"},\"layers\":["
+        "{\"type\":\"activation\",\"name\":\"x\",\"bottom\":\"a\",\"top\":\"x\",\"mode\":0,\"weights\":{}},"
+        "{\"type\":\"elementwise\",\"name\":\"y\",\"bottom\":\"x,b\",\"top\":\"y\",\"operation\":0,"
+        "\"alpha\":1,\"beta\":0,\"weights\":{},\"attributes\":{\"is_output\":1}},]}"];
+    NSMutableDictionary *shapes = [NSMutableDictionary dictionary];
+    for (NSString *blob in @[@"a", @"b", @"x", @"y"]) shapes[blob] = @{@"n":@1, @"k":@2, @"h":@4, @"w":@8, @"_rank":@4};
+    if (container) {
+        for (NSString *end in @[@"}", @"]"])
+            [net replaceOccurrencesOfString:[@"," stringByAppendingString:end] withString:end options:0 range:NSMakeRange(0, net.length)];
+    }
+    NSData *data = [net dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *shape = [NSJSONSerialization dataWithJSONObject:@{@"layer_shapes":shapes} options:0 error:nil];
+    const uint64_t none = 0;
+    NSString *path = [dir stringByAppendingPathComponent:name];
+    assert([container ? packed(data) : data writeToFile:[path stringByAppendingString:@".espresso.net"] atomically:YES]);
+    assert([container ? packed(shape) : shape writeToFile:[path stringByAppendingString:@".espresso.shape"] atomically:YES]);
+    assert([[NSData dataWithBytes:&none length:8] writeToFile:[dir stringByAppendingPathComponent:@"w.espresso.weights"] atomically:YES]);
+    TestModel *m = model_for([path stringByAppendingString:@".espresso.net"].UTF8String);
+    if (key) {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:key options:0 error:nil];
+        m.key = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    }
+    return m;
+}
+
+static void test_synthetic(const char *root) {
+    setenv("ANED_KEYS", "1", 1);
+    NSString *dir = @(root);
+    NSDictionary *first = @{@"isegment":@0, @"inputs":@{@"a":@{}}, @"outputs":@{@"x":@{}}};
+    NSDictionary *second = @{@"isegment":@1, @"inputs":@{@"x_ctx_tx_default__0":@{}, @"b":@{}}, @"outputs":@{@"y":@{}}};
+    for (bool container : {false, true}) {
+        NSString *name = container ? @"packed" : @"plain";
+        regression(synthetic(dir, name, container, "", first));
+        regression(synthetic(dir, name, container, "", second));
+        regression(synthetic(dir, name, container, "", nil));
+    }
+    const char *pixels = "\"b\":{\"supported_4cc_formats\":\"420YpCbCr8BiPlanarVideoRange\"}";
+    regression(synthetic(dir, @"pixels", false, pixels, first));
+    regression(synthetic(dir, @"bgra", false, "\"b\":{\"supported_4cc_formats\":\"32BGRA\"}", second));
+    for (NSDictionary *key in @[second, @{}]) {
+        auto p = load_or_compile_model(synthetic(dir, @"pixels", false, pixels, key.count ? key : nil), nil, false);
+        assert(!program_is_ready(p) && p->fail_reason == "Espresso network exchanges two-plane video");
+    }
+    NSData *plain = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"plain.espresso.net"]];
+    NSData *blocks = packed(plain, 100);
+    NSString *file = [dir stringByAppendingPathComponent:@"blocks"];
+    for (size_t size : {size_t(blocks.length), size_t(blocks.length - 1), size_t(30)}) {
+        assert([[blocks subdataWithRange:NSMakeRange(0, size)] writeToFile:file atomically:YES]);
+        NSData *back = x1e_ane::decode_espresso_file_data(file);
+        assert(size == blocks.length ? [back isEqual:plain] : !back);
+    }
+    puts("synthetic segments, containers and pixel buffers passed");
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     assert(argc > 1);
@@ -705,6 +792,8 @@ int main(int argc, char **argv) {
         if (getenv("ANED_BNNS")) {
             test_bnns_layouts();
             test_bnns(argv[1]);
+        } else if (getenv("ANED_SYNTHETIC")) {
+            test_synthetic(argv[1]);
         } else if (getenv("ANED_KEYS")) {
             for (int i = 1; i < argc; ++i) @autoreleasepool {
                 NSDictionary *capture = [NSDictionary dictionaryWithContentsOfFile:@(argv[i])];

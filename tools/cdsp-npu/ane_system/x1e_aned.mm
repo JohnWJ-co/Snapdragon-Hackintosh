@@ -1119,13 +1119,15 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
          * So the map must be a bijection onto the procedures (aliases would overwrite
          * names[id]) and NetworkStatusList needs one entry per procedure. Otherwise only one
          * name gets registered, and a request for any other configuration comes out empty
-         * ("No input or output buffers", Vision Code=11). Procedure zero is the unnamed
-         * default. Both backends use this same ordered list. */
+         * ("No input or output buffers", Vision Code=11). Procedure zero is the network's own
+         * shapes, which a client of a network with configurations asks for as "default" (measured
+         * on an M4); without configurations any single name is accepted. */
         const int sg = prog.esp_plan->segment;
         const auto &cfgs = prog.esp_plan->config_names;
         for (size_t ci = 0; ci < cfgs.size(); ++ci) {
             if (ci > 0) [procsArr addObject:make_proc_dict((uint32_t)ci, inNames, outNames)];
-            nameToId[[NSString stringWithFormat:@"%d@%s", sg, cfgs[ci].c_str()]] = @(ci);
+            const char *name = ci || cfgs.size() == 1u ? cfgs[ci].c_str() : "default";
+            nameToId[[NSString stringWithFormat:@"%d@%s", sg, name]] = @(ci);
         }
         NSMutableArray *nsl = [NSMutableArray arrayWithCapacity:procsArr.count];
         for (NSUInteger pi = 0; pi < procsArr.count; ++pi) [nsl addObject:@{}];

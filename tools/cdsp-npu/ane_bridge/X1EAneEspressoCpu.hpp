@@ -436,38 +436,73 @@ struct EspressoSegmentSpec {
     bool empty() const { return inputs.empty() && outputs.empty(); }
 };
 
+// Espresso files can be stored in Apple's block container: "pbz" plus a letter for the algorithm, the block size, then per
+// block its expanded size, its stored size (both big endian) and the data. A block that did not shrink is stored as it is.
 static inline NSData *decode_espresso_file_data(NSString *path) {
-    if (!path) return nil;
-    NSData *raw = [NSData dataWithContentsOfFile:path];
-    if (!raw || raw.length == 0) return nil;
+    NSData *raw = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (!raw.length) return nil;
     const uint8_t *bytes = static_cast<const uint8_t *>(raw.bytes);
-    if (bytes[0] == '{' || bytes[0] == '[' || raw.length < 28u || memcmp(bytes, "pbze", 4) != 0) {
-        return raw;
+    const size_t size = raw.length;
+    if (size < 28u || memcmp(bytes, "pbz", 3) != 0) return raw;
+    int algorithm = 0;
+    switch (bytes[3]) {
+    case 'e': algorithm = 0x801; break; // COMPRESSION_LZFSE
+    case 'x': algorithm = 0x306; break; // COMPRESSION_LZMA
+    case 'z': algorithm = 0x205; break; // COMPRESSION_ZLIB
+    case '4': algorithm = 0x100; break; // COMPRESSION_LZ4
+    default: return nil;
     }
     using DecodeFn = size_t (*)(uint8_t *, size_t, const uint8_t *, size_t, void *, int);
-    static DecodeFn s_decode = nullptr;
-    static std::once_flag once;
-    std::call_once(once, []() {
+    static const DecodeFn decode = [] {
         void *dl = dlopen("/usr/lib/libcompression.dylib", RTLD_LAZY | RTLD_LOCAL);
-        if (dl) s_decode = reinterpret_cast<DecodeFn>(dlsym(dl, "compression_decode_buffer"));
-    });
-    if (!s_decode) return nil;
-    size_t bvx_off = raw.length;
-    for (size_t i = 4u; i + 4u <= raw.length; ++i) {
-        if (bytes[i] == 'b' && bytes[i + 1] == 'v' && bytes[i + 2] == 'x') {
-            bvx_off = i;
-            break;
+        return dl ? reinterpret_cast<DecodeFn>(dlsym(dl, "compression_decode_buffer")) : nullptr;
+    }();
+    auto be64 = [&](size_t at) {
+        uint64_t v = 0;
+        for (size_t i = 0; i < 8u; ++i) v = v << 8 | bytes[at + i];
+        return v;
+    };
+    constexpr uint64_t limit = 256u * 1024u * 1024u;
+    NSMutableData *out = [NSMutableData data];
+    for (size_t at = 12u; at < size;) {
+        if (size - at < 16u) return nil;
+        const uint64_t expanded = be64(at), stored = be64(at + 8u);
+        at += 16u;
+        if (!expanded || !stored || stored > size - at || expanded > limit - out.length) return nil;
+        const size_t base = out.length;
+        out.length = base + expanded;
+        auto *dst = static_cast<uint8_t *>(out.mutableBytes) + base;
+        if (!decode || decode(dst, expanded, bytes + at, stored, nullptr, algorithm) != expanded) {
+            if (stored != expanded) return nil;
+            memcpy(dst, bytes + at, expanded);
+        }
+        at += stored;
+    }
+    return out.length ? out : nil;
+}
+
+// Some system networks have a trailing comma, which only the JSON5 reader accepts.
+static inline NSDictionary *read_espresso_json(NSString *path) {
+    NSData *data = decode_espresso_file_data(path);
+    id d = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingJSON5Allowed error:nil] : nil;
+    return [d isKindOfClass:NSDictionary.class] ? d : nil;
+}
+
+// The blobs of video networks are exchanged as two-plane pixel buffers. Espresso lays the data out by the strides of that
+// format whatever our reply says, so accepting such a network would let it write past a tensor surface.
+static inline bool espresso_uses_planar_video(NSDictionary *net, const EspressoSegmentSpec *seg) {
+    NSDictionary *params = net[@"numerical_parameters"];
+    if (![params isKindOfClass:NSDictionary.class]) return false;
+    for (NSString *blob in params) {
+        NSDictionary *p = params[blob];
+        NSString *formats = [p isKindOfClass:NSDictionary.class] ? p[@"supported_4cc_formats"] : nil;
+        if (![formats isKindOfClass:NSString.class] || ![formats containsString:@"BiPlanar"]) continue;
+        if (!seg || seg->empty()) return true;
+        for (const auto *names : {&seg->inputs, &seg->outputs}) {
+            if (std::find(names->begin(), names->end(), blob.UTF8String) != names->end()) return true;
         }
     }
-    if (bvx_off >= raw.length) return nil;
-    for (size_t cap = 4u * 1024u * 1024u; cap <= 32u * 1024u * 1024u; cap *= 2u) {
-        std::vector<uint8_t> dst(cap);
-        size_t n = s_decode(dst.data(), dst.size(), bytes + bvx_off, raw.length - bvx_off, nullptr, 0x801 /* LZFSE */);
-        if (n > 0u && n < cap) {
-            return [NSData dataWithBytes:dst.data() length:n];
-        }
-    }
-    return nil;
+    return false;
 }
 
 static inline uint64_t esp_fnv1a_64(const void *data, size_t len) {
@@ -497,11 +532,8 @@ static inline NSDictionary *segment_configurations(NSString *path, NSDictionary 
         for (NSString *blob in boundary) {
             if (!sources[blob]) probe.outputs.emplace_back().name = blob.UTF8String;
         }
-        if (probe.outputs.empty()) {
-            result[name] = cfg;
-            continue;
-        }
-        if (!probe.rebuild(name.UTF8String)) return nil;
+        // A configuration may list only inputs of the segment: Espresso refuses the shape of any other blob.
+        if (!probe.outputs.empty() && !probe.rebuild(name.UTF8String)) return nil;
         NSMutableDictionary *inputs = [NSMutableDictionary dictionary];
         for (NSString *blob in boundary) {
             if (sources[blob]) inputs[boundary[blob]] = sources[blob];
@@ -520,15 +552,11 @@ static inline NSDictionary *segment_configurations(NSString *path, NSDictionary 
     return result;
 }
 
-static inline NSString *maybe_materialize_espresso_subnetwork(NSString *origNetPath,
+static inline NSString *maybe_materialize_espresso_subnetwork(NSString *origNetPath, NSDictionary *netDict,
                                                               const EspressoSegmentSpec *seg,
                                                               std::vector<std::string> &outConfigs) {
     outConfigs = {""}; // Procedure zero selects the default network, including when named variants exist.
-    if (!origNetPath) return nil;
-    NSData *netData = decode_espresso_file_data(origNetPath);
-    if (!netData) return nil;
-    NSDictionary *netDict = [NSJSONSerialization JSONObjectWithData:netData options:0 error:nil];
-    if (![netDict isKindOfClass:[NSDictionary class]]) return nil;
+    if (!origNetPath || !netDict) return nil;
 
     NSDictionary *cfgs = netDict[@"configurations"];
     if ([cfgs isKindOfClass:[NSDictionary class]]) {
@@ -657,7 +685,7 @@ static inline NSString *maybe_materialize_espresso_subnetwork(NSString *origNetP
     }
 
     if (keptCount == layers.count) return origNetPath;
-    std::string sig = std::string([origNetPath UTF8String]) + "|cut2|seg=" + std::to_string(seg->segment) + "|in=";
+    std::string sig = std::string([origNetPath UTF8String]) + "|cut3|seg=" + std::to_string(seg->segment) + "|in=";
     for (const auto &s : seg->inputs) sig += s + ",";
     sig += "|out=";
     for (const auto &s : seg->outputs) sig += s + ",";
@@ -697,9 +725,7 @@ static inline NSString *maybe_materialize_espresso_subnetwork(NSString *origNetP
     }
     NSDictionary *layerShapes = nil;
     if (origShpPath && [fm fileExistsAtPath:origShpPath]) {
-        NSData *shpData = decode_espresso_file_data(origShpPath);
-        NSDictionary *shpDict = shpData ? [NSJSONSerialization JSONObjectWithData:shpData options:0 error:nil] : nil;
-        layerShapes = [shpDict isKindOfClass:[NSDictionary class]] ? shpDict[@"layer_shapes"] : nil;
+        layerShapes = read_espresso_json(origShpPath)[@"layer_shapes"];
         if ([layerShapes isKindOfClass:[NSDictionary class]]) {
             NSMutableDictionary *subLayerShapes = [NSMutableDictionary dictionary];
             for (const auto &bn : usedBlobs) {
@@ -730,8 +756,13 @@ static inline std::shared_ptr<EspressoCpuPlan> compile_espresso_cpu_from_url(NSU
     if (!netPath) return nullptr;
     auto ep = std::make_shared<EspressoCpuPlan>();
     if (seg) ep->segment = seg->segment;
-    NSString *slicedPath = maybe_materialize_espresso_subnetwork(netPath, seg, ep->config_names);
     ep->orig_net_path = [netPath UTF8String];
+    NSDictionary *net = read_espresso_json(netPath);
+    if (espresso_uses_planar_video(net, seg)) {
+        ep->fail_reason = "Espresso network exchanges two-plane video";
+        return ep;
+    }
+    NSString *slicedPath = maybe_materialize_espresso_subnetwork(netPath, net, seg, ep->config_names);
     if (seg && !slicedPath) {
         // Opaque Espresso files can still expose the entire requested boundary.
         // Accept only a name-for-name match, never silently run a larger graph.
