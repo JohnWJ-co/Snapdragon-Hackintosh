@@ -366,13 +366,21 @@ static std::vector<Bytes> bnns_request(TestModel *model, const x1e_ane::bnns_mil
         uint32_t slot = input ? ni - 1 - i : ni + no - 1 - i;
         size_t pos = input ? no + slot : slot;
         auto &arg = proc.args[pos];
+        slot = arg.symbol;
+        size_t width = x1e_ane::bnns_mil::element_bytes(arg.tensor.data_type);
         NSDictionary *attrs = @{(id)kIOSurfaceAllocSize:@(arg.bytes)};
+        if (!input && !arg.tensor_buffer && arg.tensor.rank >= 2 && getenv("ANED_PADDED")) {
+            size_t cols = arg.tensor.shape[arg.tensor.rank - 1];
+            size_t rows = arg.bytes / (width * cols);
+            size_t pitch = (width * cols + 63) & ~size_t(63);
+            attrs = @{(id)kIOSurfaceWidth:@(cols), (id)kIOSurfaceHeight:@(rows),
+                      (id)kIOSurfaceBytesPerElement:@(width), (id)kIOSurfaceBytesPerRow:@(pitch)};
+        }
         IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
         assert(s && IOSurfaceGetAllocSize(s) >= arg.bytes);
         surfaces[pos] = s;
         IOSurfaceLock(s, 0, nullptr);
         void *data = IOSurfaceGetBaseAddress(s);
-        size_t width = x1e_ane::bnns_mil::element_bytes(arg.tensor.data_type);
         assert(width == 2 || width == 4);
         for (size_t j = 0; j < arg.bytes / width; j++) {
             float value = input ? float(int((37 * j + 19 + slot * 23) % 251) - 125) / 128.f : NAN;
@@ -392,7 +400,15 @@ static std::vector<Bytes> bnns_request(TestModel *model, const x1e_ane::bnns_mil
         auto s = surfaces[i];
         IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr);
         auto p = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s));
-        output.emplace_back(p, p + proc.args[i].bytes);
+        auto &arg = proc.args[i];
+        size_t pitch = IOSurfaceGetBytesPerRow(s);
+        if (!arg.tensor_buffer && IOSurfaceGetHeight(s) > 1 && pitch) {
+            size_t row = IOSurfaceGetWidth(s) * IOSurfaceGetBytesPerElement(s);
+            auto &dense = output.emplace_back(arg.bytes);
+            for (size_t j = 0; j < arg.bytes / row; ++j) memcpy(dense.data() + j * row, p + j * pitch, row);
+        } else {
+            output.emplace_back(p, p + arg.bytes);
+        }
         IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
     }
     for (auto s : surfaces) CFRelease(s);
@@ -529,14 +545,24 @@ static void test_bnns(const char *source) {
         if (round == 0 && getenv("ANED_REFERENCE")) {
             std::vector<Bytes> expected;
             for (size_t j = 0; j < proc.outputs; j++) {
-                NSData *ref = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s.out%zu", getenv("ANED_REFERENCE"), j]];
+                NSData *ref = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s.out%u", getenv("ANED_REFERENCE"), proc.args[j].symbol]];
                 assert(ref.length >= proc.args[j].bytes);
                 auto ptr = static_cast<const uint8_t *>(ref.bytes);
-                expected.emplace_back(ptr, ptr + proc.args[j].bytes);
+                auto &arg = proc.args[j];
+                if (!arg.tensor_buffer && arg.tensor.rank >= 2 && getenv("ANED_PADDED")) {
+                    size_t row = arg.tensor.shape[arg.tensor.rank - 1] * element_bytes(arg.tensor.data_type);
+                    size_t pitch = (row + 63) & ~size_t(63);
+                    assert(ref.length >= pitch * (arg.bytes / row));
+                    auto &dense = expected.emplace_back(arg.bytes);
+                    for (size_t y = 0; y < arg.bytes / row; ++y) memcpy(dense.data() + y * row, ptr + y * pitch, row);
+                } else {
+                    expected.emplace_back(ptr, ptr + arg.bytes);
+                }
             }
             auto diff = compare(proc, expected, result);
             printf("apple cos=%.10f max=%.9g rel=%.9g ok=%d %s\n", diff.min_cos, diff.worst_max_abs,
                    diff.worst_rel_l2, diff.ok, diff.note.c_str());
+            if (getenv("ANED_REQUIRE_MATCH")) assert(diff.ok);
         }
         [server unloadModel:m options:nil qos:0 withReply:nil];
         const char *error = nullptr;

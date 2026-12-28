@@ -1163,7 +1163,7 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
         if (!nameToId[@"main_ane"] && procsArr.count > 0) nameToId[@"main_ane"] = @0;
     }
 
-    if (procsArr.count > 0 && (prog.esp_plan || !attrs[@"ANEFModelDescription"])) {
+    if (procsArr.count > 0 && (prog.esp_plan || prog.bnns || !attrs[@"ANEFModelDescription"])) {
         attrs[@"ANEFModelDescription"] = @{
             @"ANEFModelProcedures": procsArr,
             @"kANEFModelProcedureNameToIDMapKey": nameToId,
@@ -1974,6 +1974,15 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
             const bool validOrder = order_surfaces(surfIds, symIds, numInputs, orderedIn) &&
                                     order_surfaces(surfIds + numInputs, symIds + numInputs, numOutputs, orderedOut, numInputs);
 
+            if (validOrder && prog->bnns && procIdx < prog->bnns->procedures.size()) {
+                const auto &proc = prog->bnns->procedures[procIdx];
+                if (numInputs == proc.inputs && numOutputs == proc.outputs) {
+                    const std::vector<uint32_t> inputs(orderedIn, orderedIn + numInputs);
+                    const std::vector<uint32_t> outputs(orderedOut, orderedOut + numOutputs);
+                    for (size_t i = 0; i < numInputs; ++i) orderedIn[i] = inputs[proc.args[numOutputs + i].symbol];
+                    for (size_t i = 0; i < numOutputs; ++i) orderedOut[i] = outputs[proc.args[i].symbol];
+                }
+            }
             const bool isEsp = (prog->esp_plan && prog->esp_plan->ready && (!prog->cpu_plan || !prog->cpu_plan->valid));
             const bool isMulti = !isEsp && is_multiproc_npu(*prog);
             const bool mappedNpu = isMulti && procIdx < prog->cpu_to_npu_proc.size() &&

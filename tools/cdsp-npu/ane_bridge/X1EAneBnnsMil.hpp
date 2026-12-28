@@ -98,6 +98,7 @@ struct Argument {
     size_t bytes = 0;
     bool bgra = false;
     bool tensor_buffer = false;
+    uint32_t symbol = 0;
 };
 
 struct Procedure {
@@ -189,6 +190,7 @@ inline const char *describe(bnns_graph_t graph, const ParsedMilFunc &fn, const M
     symbols.name = job.name;
     symbols.aliases = job.aliases;
     symbols.return_names = fn.return_names;
+    std::vector<std::string> input_names;
     for (size_t i = 0; i < count; ++i) {
         if (!names[i] || BNNSGraphGetArgumentPosition(graph, name, names[i]) != i)
             return "BNNS invalid argument position";
@@ -220,7 +222,24 @@ inline const char *describe(bnns_graph_t graph, const ParsedMilFunc &fn, const M
             if (t.shape[d] <= 0 || t.shape[d] > UINT32_MAX) return "BNNS unresolved input shape";
             input.default_shape.push_back(uint32_t(t.shape[d]));
         }
+        input_names.push_back(input.name);
         symbols.inputs.push_back(std::move(input));
+    }
+    // ANE publishes lexical symbol tables. MIL return order (and therefore
+    // BNNS argument order) can be a different permutation of the same names.
+    for (auto &output : symbols.return_names) output += "@output";
+    std::sort(symbols.return_names.begin(), symbols.return_names.end());
+    std::sort(symbols.inputs.begin(), symbols.inputs.end(), [](auto &a, auto &b) { return a.name < b.name; });
+    for (size_t i = 0; i < count; ++i) {
+        auto &arg = proc.args[i];
+        if (i < proc.outputs) {
+            auto &names = symbols.return_names;
+            arg.symbol = std::lower_bound(names.begin(), names.end(), arg.name + "@output") - names.begin();
+        } else {
+            const auto &input = input_names[i - proc.outputs];
+            arg.symbol = std::lower_bound(symbols.inputs.begin(), symbols.inputs.end(), input,
+                [](const auto &spec, const auto &name) { return spec.name < name; }) - symbols.inputs.begin();
+        }
     }
     if (!set_shapes(ctx.value, proc)) return "BNNS dynamic shape not exact";
     proc.workspace = BNNSGraphContextGetWorkspaceSize(ctx.value, name);
