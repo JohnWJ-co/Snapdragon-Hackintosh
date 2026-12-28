@@ -6,6 +6,8 @@
 #include "X1ECdspService.h"
 #include "X1ECdspPas.h"
 #include "X1ECdspIdlePolicy.h"
+#include "X1ECdspSleep.h"
+#include "X1EPowerContract.h"
 
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -24,6 +26,7 @@ extern "C" {
 #include "X1ECdspCore.h"
 #include "../native-display/X1EFastRpcCore.h"
 void thread_set_thread_name(thread_t th, const char *name);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router);
 }
@@ -62,7 +65,8 @@ static constexpr const char *kDspSearchDirs[] = {
 struct PendingInvoke {
     volatile uint32_t used;
     volatile uint32_t done;
-    int32_t           ownerClientId;
+    bool              abandoned;
+    uint8_t          *ctrlVa;
     uint64_t          ctx;
     X1ECdspRsp        rsp;
 };
@@ -262,13 +266,50 @@ static X1ECdspNpu   *gPublishedSvc = nullptr;
 static bool          gSysctlsRegistered = false;
 static uint32_t      gBootMode = 0u;
 
+using x1e_cdsp::SleepState;
+static SleepState gSleep{};
+
+// Sleep callbacks never wait on a lock held by a caller doing DMA or copyin.
+// The event is armed before rechecking the gate to cover an intervening kOn.
+class DeviceAccess {
+    bool held = false;
+public:
+    DeviceAccess() = default;
+    DeviceAccess(const DeviceAccess &) = delete;
+    DeviceAccess &operator=(const DeviceAccess &) = delete;
+    ~DeviceAccess() { release(); }
+    void release() {
+        if (held) gSleep.calls.leave();
+        held = false;
+    }
+    bool tryAcquire() {
+        if (!held) held = gSleep.calls.enter();
+        return held;
+    }
+    IOReturn acquire() {
+        if (tryAcquire()) return kIOReturnSuccess;
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(10000u, NSEC_PER_MSEC, &deadline);
+        while (gSleep.state() != SleepState::Offline) {
+            if (mach_absolute_time() >= deadline) return kIOReturnTimeout;
+            assert_wait_deadline(reinterpret_cast<event_t>(&gSleep.calls), THREAD_UNINT, deadline);
+            if (!gSleep.calls.blocked() || gSleep.state() == SleepState::Offline)
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            else
+                thread_block(THREAD_CONTINUE_NULL);
+            if (tryAcquire()) return kIOReturnSuccess;
+        }
+        return kIOReturnOffline;
+    }
+};
+
 static void kickPoller()
 {
     __atomic_fetch_add(&gMux.pollEpoch, 1u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)));
 }
 
-static void cdspIpccIrqHandler(void *)
+static void drainIpcc()
 {
     const uint32_t cdspGlinkId = x1e_cdsp_pas::ipccId(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
     bool gotGlink = false;
@@ -298,6 +339,13 @@ static void cdspIpccIrqHandler(void *)
         }
     }
     if (gotGlink) kickPoller();
+}
+
+static void cdspIpccIrqHandler(void *)
+{
+    if (!gSleep.transport.enter()) return;
+    drainIpcc();
+    gSleep.transport.leave();
 }
 
 static int setCdspIrqEnabled(bool enable)
@@ -335,9 +383,119 @@ static int setCdspIrqEnabled(bool enable)
     return 0;
 }
 
+static x1e_cdsp::WakePlan gWake{};
+static uint32_t gVetoes = 0;
+
+static void vetoSleep(const char *reason)
+{
+    gSleep.veto();
+    thread_wakeup(reinterpret_cast<event_t>(&gSleep.transport));
+    kickPoller();
+    __atomic_fetch_add(&gVetoes, 1u, __ATOMIC_RELAXED);
+    const IOReturn rc = x1epower::cancelSystemSleep("X1ECdspNpu", reason);
+    IOLog("[x1e-cdsp] sleep veto %s rc=%#x\n", reason, rc);
+}
+
+static void prepareSleep()
+{
+    if (!gSleep.begin()) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1500u, NSEC_PER_MSEC, &deadline);
+    while (!gSleep.drained()) {
+        if (mach_absolute_time() >= deadline) return vetoSleep("rpc-in-flight");
+        IOSleep(2);
+    }
+
+    gSleep.transport.close();
+    const bool started = __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE);
+    if (started) kickPoller();
+    while (!gSleep.transportIdle(started)) {
+        if (mach_absolute_time() >= deadline) return vetoSleep("transport-busy");
+        IOSleep(1);
+    }
+
+    // No PAS or IRQ setup means just a software gate, including on kOn.
+    const int stage = x1e_cdsp_pas::gPas.stage;
+    x1e_cdsp::WakePlan plan;
+    plan.capture(stage != x1e_cdsp_pas::StIdle, stage == x1e_cdsp_pas::StGlinkUp,
+                  __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE),
+                  __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0);
+    if (plan.probe) {
+        // No more host writers. Even the passive receive descriptors must
+        // have reached the peer before we mask its doorbell.
+        const auto &link = x1e_cdsp_pas::gPas.link->glink;
+        plan.txHead = *link.tx.head;
+        while (*link.tx.tail != plan.txHead) {
+            if (mach_absolute_time() >= deadline) return vetoSleep("glink-tx-busy");
+            IOSleep(1);
+        }
+    }
+    if (plan.maskSpi) {
+        if (armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false) != kIOReturnSuccess) {
+            return vetoSleep("ipcc-mask");
+        }
+        if (plan.restoreIrq && setCdspIrqEnabled(false) != 0) {
+            (void)armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, true);
+            return vetoSleep("ipcc-disable");
+        }
+    }
+    gWake = plan;
+    if (!gSleep.park(started)) vetoSleep("park-raced");
+}
+
+static bool linkSurvived()
+{
+    using namespace x1e_cdsp_pas;
+    if (!channelUp() || !gPas.link || !slaveReady()) return false;
+    QcomGlink &link = gPas.link->glink;
+    // A cached READY bit can outlive the peer. A fresh READ_NOTIF must be
+    // consumed by the remote while we are the sole FIFO writer.
+    if (*link.tx.head != gWake.txHead || *link.tx.tail != gWake.txHead ||
+        qcom_glink_request_read(&link) != QcomGlinkOk) return false;
+    const uint32_t goal = *link.tx.head;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(250u, NSEC_PER_MSEC, &deadline);
+    while (*link.tx.tail != goal) {
+        if (mach_absolute_time() >= deadline) return false;
+        IOSleep(1);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return slaveReady() && qcom_glink_poll(&link) >= 0 && channelUp() &&
+           x1e_cdsp_smmu::CdspSmmuContext::mappingsRetained();
+}
+
+static void resumeDevice()
+{
+    const uint32_t phase = gSleep.state();
+    if (phase == SleepState::Running || phase == SleepState::Offline) return;
+    // A veto returns via normal kOn without freezing or losing link ownership.
+    bool alive = phase == SleepState::Draining || !gWake.probe || linkSurvived();
+    if (alive && gWake.maskSpi) {
+        if (gWake.restoreIrq) alive = setCdspIrqEnabled(true) == 0;
+        if (alive && armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, true) != kIOReturnSuccess) {
+            if (gWake.restoreIrq) (void)setCdspIrqEnabled(false);
+            alive = false;
+        }
+    }
+    gWake = {};
+    if (!alive) {
+        __atomic_store_n(&gMux.stopPoller, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&x1e_cdsp_pas::gPas.glinkChanUp, false, __ATOMIC_RELEASE);
+        IOLog("[x1e-cdsp] resume failed, offline until reboot\n");
+    }
+    gSleep.resume(alive);
+    thread_wakeup(reinterpret_cast<event_t>(&gSleep.transport));
+    if (!alive) {
+        for (auto &slot : gMux.slots)
+            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)));
+    }
+    if (__atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE)) kickPoller();
+    thread_wakeup(reinterpret_cast<event_t>(&gSleep.calls));
+}
+
 static void onGlinkState(void *, QcomGlinkChannel *, int up)
 {
-    x1e_cdsp_pas::gPas.glinkChanUp = (up != 0);
+    __atomic_store_n(&x1e_cdsp_pas::gPas.glinkChanUp, up != 0, __ATOMIC_RELEASE);
     IOLog("[x1e-cdsp] GLINK channel fastrpcglink-apps-dsp -> %s\n", up ? "UP" : "DOWN");
     kickPoller();
 }
@@ -352,6 +510,12 @@ static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t 
     for (uint32_t i = 0; i < kMaxPendingRpcs; ++i) {
         PendingInvoke &s = gMux.slots[i];
         if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && s.ctx == rsp.ctx) {
+            if (s.abandoned) {
+                s.abandoned = false;
+                __atomic_store_n(&s.used, 0u, __ATOMIC_RELEASE);
+                gSleep.dmaReplied();
+                return;
+            }
             s.rsp = rsp;
             __atomic_store_n(&s.done, 1u, __ATOMIC_RELEASE);
             thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&s.done)));
@@ -375,8 +539,20 @@ static void glinkPollerThread(void *, wait_result_t)
     while (!__atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
         // Both waits must cover the gap between the FIFO read and assert_wait.
         const uint32_t seenEpoch = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
+        if (!gSleep.transport.enter()) {
+            activeLoops = idleIters = 0u;
+            __atomic_store_n(&gSleep.pollerParked, true, __ATOMIC_RELEASE);
+            assert_wait(reinterpret_cast<event_t>(&gSleep.transport), THREAD_UNINT);
+            if (!gSleep.transport.blocked() || __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE))
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            else
+                thread_block(THREAD_CONTINUE_NULL);
+            __atomic_store_n(&gSleep.pollerParked, false, __ATOMIC_RELEASE);
+            continue;
+        }
         bool pumped = false;
-        if (x1e_cdsp_pas::gPas.glinkChanUp && gMux.lock) {
+        if (!__atomic_load_n(&x1e_cdsp_pas::gPas.running, __ATOMIC_ACQUIRE) &&
+            x1e_cdsp_pas::channelUp() && gMux.lock) {
             IOLockLock(gMux.lock);
             int did = 0;
             for (int i = 0; i < 16; ++i) {
@@ -388,6 +564,7 @@ static void glinkPollerThread(void *, wait_result_t)
             pumped = (did > 0);
         }
 
+        gSleep.transport.leave();
         const uint32_t fg = __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE);
         if (fg > 0u) {
             idleIters = 0u;
@@ -476,15 +653,87 @@ static inline int32_t currentFastRpcTid()
     return (tid != 0) ? tid : 1;
 }
 
+static int awaitReply(int slotIdx, bool stopOnRootExit, uint32_t timeoutMs,
+                      uint8_t *ctrlVa, const X1ECdspPackLayout &layout,
+                      const X1ECdspPackArg *args, int32_t *outDspRet, int *listenerRpc)
+{
+    PendingInvoke &slot = gMux.slots[slotIdx];
+    uint64_t endAbs = 0ULL;
+    if (timeoutMs > 0u) {
+        uint64_t waitNs = static_cast<uint64_t>(timeoutMs) * 1000000ULL;
+        uint64_t ticks = 0;
+        nanoseconds_to_absolutetime(waitNs, &ticks);
+        endAbs = mach_absolute_time() + ticks;
+    }
+
+    bool timedOut = false;
+    for (;;) {
+        if (gSleep.state() == SleepState::Offline || __atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u)
+            break;
+        if (stopOnRootExit && !__atomic_load_n(&gListener.running, __ATOMIC_ACQUIRE)) {
+            timedOut = true;
+            break;
+        }
+        if (timeoutMs > 0u && mach_absolute_time() >= endAbs) {
+            timedOut = true;
+            break;
+        }
+
+        uint64_t dl = 0;
+        if (timeoutMs > 0u) {
+            dl = endAbs;
+        } else {
+            clock_interval_to_deadline(200u, NSEC_PER_MSEC, &dl);
+        }
+        assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)),
+                             THREAD_UNINT, dl);
+        if (gSleep.state() == SleepState::Offline || __atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            break;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+
+    if (gSleep.state() == SleepState::Offline) return -ENXIO;
+    if (timedOut) {
+        IOLockLock(gMux.lock);
+        if (!__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE)) {
+            // A timeout is not a DMA fence. Keep the slot and mapping until
+            // the actual reply. UserPD NEXT2 resumes this exact ctx on retry.
+            if (!listenerRpc) {
+                slot.abandoned = true;
+                gSleep.dmaTimedOut();
+            }
+            IOLockUnlock(gMux.lock);
+            __atomic_fetch_add(&gMux.invokeTimeout, 1ULL, __ATOMIC_RELAXED);
+            return -ETIMEDOUT;
+        }
+        IOLockUnlock(gMux.lock);
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    x1e_cdsp_unpack_outputs(ctrlVa, &layout, args);
+    if (outDspRet) *outDspRet = slot.rsp.retval;
+    __atomic_fetch_add(&gMux.invokeOk, 1ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot.used, 0u, __ATOMIC_RELEASE);
+    if (listenerRpc) *listenerRpc = -1;
+    return 0;
+}
+
 static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
                            uint32_t pdMode, int32_t tid,
                            uint8_t *ctrlVa, uint64_t ctrlIova, uint32_t ctrlCap,
                            int32_t clientId, uint32_t handle, uint32_t sc,
                            const X1ECdspPackArg *args,
                            uint32_t timeoutMs,
-                           int32_t *outDspRet)
+                           int32_t *outDspRet, DeviceAccess *passive = nullptr,
+                           int *listenerRpc = nullptr, X1ECdspPackLayout *listenerLayout = nullptr)
 {
-    if (!gMux.lock || !x1e_cdsp_pas::gPas.glinkChanUp || !x1e_cdsp_pas::gPas.frpcChan)
+    if (listenerRpc && *listenerRpc >= 0) {
+        passive->release();
+        return awaitReply(*listenerRpc, false, timeoutMs, ctrlVa, *listenerLayout,
+                          args, outDspRet, listenerRpc);
+    }
+    if (!gMux.lock || !x1e_cdsp_pas::channelUp() || !x1e_cdsp_pas::gPas.frpcChan)
         return -ENOTCONN;
 
     if (isForeground)
@@ -494,6 +743,15 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
     int slotIdx = -1;
     uint64_t ctx = 0ULL;
     IOLockLock(gMux.lock);
+    if (gSleep.pendingDma()) {
+        for (const auto &s : gMux.slots) {
+            if (s.abandoned && s.ctrlVa == ctrlVa) {
+                IOLockUnlock(gMux.lock);
+                if (isForeground) __atomic_fetch_sub(&gMux.activeForeground, 1u, __ATOMIC_RELEASE);
+                return -EBUSY;
+            }
+        }
+    }
     for (uint32_t i = 0; i < kMaxPendingRpcs; ++i) {
         if (__atomic_load_n(&gMux.slots[i].used, __ATOMIC_ACQUIRE) == 0u) {
             slotIdx = static_cast<int>(i);
@@ -502,7 +760,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
                 | ((static_cast<uint64_t>(i + 1u) & 0xFFULL) << 8)
                 | (static_cast<uint64_t>(pdMode) & 0xFFULL);
             gMux.slots[i].ctx = ctx;
-            gMux.slots[i].ownerClientId = clientId;
+            gMux.slots[i].ctrlVa = ctrlVa;
             __atomic_store_n(&gMux.slots[i].done, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gMux.slots[i].used, 1u, __ATOMIC_RELEASE);
             break;
@@ -543,7 +801,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
         (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
         IOLockUnlock(gMux.lock);
         IOSleep(2);
-        if (!x1e_cdsp_pas::gPas.glinkChanUp) {
+        if (!x1e_cdsp_pas::channelUp()) {
             IOLockLock(gMux.lock);
             break;
         }
@@ -565,55 +823,13 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
 
     kickPoller();
 
-    PendingInvoke &slot = gMux.slots[slotIdx];
-    uint64_t endAbs = 0ULL;
-    if (timeoutMs > 0u) {
-        uint64_t waitNs = static_cast<uint64_t>(timeoutMs) * 1000000ULL;
-        uint64_t ticks = 0;
-        nanoseconds_to_absolutetime(waitNs, &ticks);
-        endAbs = mach_absolute_time() + ticks;
+    if (listenerRpc) {
+        *listenerRpc = slotIdx;
+        *listenerLayout = layout;
     }
-
-    bool timedOut = false;
-    for (;;) {
-        if (__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u)
-            break;
-        if (stopOnRootExit && !__atomic_load_n(&gListener.running, __ATOMIC_ACQUIRE)) {
-            timedOut = true;
-            break;
-        }
-        if (timeoutMs > 0u && mach_absolute_time() >= endAbs) {
-            timedOut = true;
-            break;
-        }
-
-        uint64_t dl = 0;
-        if (timeoutMs > 0u) {
-            dl = endAbs;
-        } else {
-            clock_interval_to_deadline(200u, NSEC_PER_MSEC, &dl);
-        }
-        assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)),
-                             THREAD_UNINT, dl);
-        if (__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u) {
-            clear_wait(current_thread(), THREAD_AWAKENED);
-            break;
-        }
-        thread_block(THREAD_CONTINUE_NULL);
-    }
-
-    int rc = 0;
-    if (!timedOut) {
-        __asm__ volatile("dsb sy" ::: "memory");
-        x1e_cdsp_unpack_outputs(ctrlVa, &layout, args);
-        if (outDspRet) *outDspRet = slot.rsp.retval;
-        __atomic_fetch_add(&gMux.invokeOk, 1ULL, __ATOMIC_RELAXED);
-    } else {
-        rc = -ETIMEDOUT;
-        __atomic_fetch_add(&gMux.invokeTimeout, 1ULL, __ATOMIC_RELAXED);
-    }
-
-    __atomic_store_n(&slot.used, 0u, __ATOMIC_RELEASE);
+    if (passive) passive->release();
+    const int rc = awaitReply(slotIdx, stopOnRootExit, timeoutMs, ctrlVa, layout, args,
+                              outDspRet, listenerRpc);
     if (isForeground)
         __atomic_fetch_sub(&gMux.activeForeground, 1u, __ATOMIC_RELEASE);
     return rc;
@@ -806,6 +1022,12 @@ static void rootPdListenerThread(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "x1e-cdsp-rootpd");
     IOLog("[x1e-cdsp] Root PD reverse listener starting\n");
 
+    DeviceAccess access;
+    if (access.acquire() != kIOReturnSuccess) {
+        gListener.running = false;
+        gListener.started = false;
+        return;
+    }
     if (!gListener.inWire)  gListener.inWire  = static_cast<uint8_t *>(IOMallocZero(kListenerInWireCap));
     if (!gListener.outWire) gListener.outWire = static_cast<uint8_t *>(IOMallocZero(kListenerOutWireCap));
     if (!gListener.fds)     gListener.fds     = static_cast<ListenerOpenFd *>(IOMallocZero(sizeof(ListenerOpenFd) * kListenerMaxFds));
@@ -959,7 +1181,8 @@ static void rootPdListenerThread(void *, wait_result_t)
     gListener.stage = 5;
     IOLog("[x1e-cdsp] *** ROOT PD LISTENER LOOP ACTIVE (apps_std ready) ***\n");
 
-    while (gListener.running && x1e_cdsp_pas::gPas.glinkChanUp) {
+    while (gListener.running && x1e_cdsp_pas::channelUp()) {
+        if (access.acquire() != kIOReturnSuccess) break;
         uint32_t nextIn0[4]  = { retRctx, retRes, retOutLen, kListenerInWireCap };
         uint32_t nextOut0[4] = { 0u, 0u, 0u, 0u };
         X1ECdspPackArg nextArgs[4]{};
@@ -972,7 +1195,7 @@ static void rootPdListenerThread(void *, wait_result_t)
                              gListener.ctrlVa, gListener.ctrlIova, kListenerDmaBytes,
                              kRootPdClientId, X1E_CDSP_HANDLE_LISTENER,
                              x1e_cdsp_scalars(0u, X1E_FRPC_LISTENER_NEXT2, 2u, 2u, 0u, 0u),
-                             nextArgs, 0u, &dspRet);
+                             nextArgs, 0u, &dspRet, &access);
         if (rc != 0 || dspRet != 0) {
             gListener.lastErr = rc ? rc : dspRet;
             break;
@@ -1020,10 +1243,16 @@ static int performBringup()
     if (__atomic_exchange_n(&x1e_cdsp_pas::gPas.running, 1, __ATOMIC_ACQ_REL) != 0)
         return EBUSY;
     ensurePollerStarted();
+    if (!__atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&x1e_cdsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
+        return EIO;
+    }
     int rc = x1e_cdsp_pas::bringupSync(&kCdspGlinkClient, nullptr);
     __atomic_store_n(&x1e_cdsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
-    if (rc == 0)
+    if (rc == 0) {
+        kickPoller();
         startRootPdListener();
+    }
     return rc;
 }
 
@@ -1035,10 +1264,19 @@ static int cdspPasSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
     int err = sysctl_handle_int(nullptr, &value, 0, req);
     if (err || !req->newptr) return err;
 
+    DeviceAccess access;
+    if (access.acquire() != kIOReturnSuccess) return ENXIO;
     if (value == 1) {
-        return x1e_cdsp_pas::runSurveyOnly();
+        auto &pas = x1e_cdsp_pas::gPas;
+        if (__atomic_exchange_n(&pas.running, 1, __ATOMIC_ACQ_REL)) return EBUSY;
+        const int rc = pas.stage == x1e_cdsp_pas::StGlinkUp ? EBUSY : x1e_cdsp_pas::runSurveyOnly();
+        __atomic_store_n(&pas.running, 0, __ATOMIC_RELEASE);
+        return rc;
     }
     if (value == 2) {
+        // The diagnostic boot override disables the only safe timeout path.
+        uint32_t cancel = 1;
+        if (PE_parse_boot_argn("x1e-sleep-cancel", &cancel, sizeof(cancel)) && !cancel) return ENOTSUP;
         return performBringup();
     }
     return EINVAL;
@@ -1083,6 +1321,8 @@ static int cdspIrqSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
     int err = sysctl_handle_int(nullptr, &value, 0, req);
     if (err || !req->newptr) return err;
     if (value != 0 && value != 1) return EINVAL;
+    DeviceAccess access;
+    if (access.acquire() != kIOReturnSuccess) return ENXIO;
     return setCdspIrqEnabled(value != 0);
 }
 
@@ -1094,14 +1334,16 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
     uint32_t activeCnt = shared ? __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) : 0u;
     int n = snprintf(
         buf, sizeof(buf),
-        "stage=%d glinkUp=%d poller=%d tx=%llu rx=%llu invOk=%llu invErr=%llu invTo=%llu "
+        "stage=%d glinkUp=%d poller=%d pm=%u veto=%u pendingDma=%u tx=%llu rx=%llu invOk=%llu invErr=%llu invTo=%llu "
         "rootPdStage=%d calls=%u opensOk=%u opensMiss=%u activeNpu=%u cbMask=0x%x last=\"%s\" miss=\"%s\" "
         "iosurfImports=%llu aneOpens=%u aneCalls=%u "
         "planCleanNs=%llu planCount=%llu wtCleanNs=%llu wtCount=%llu scratchCleanNs=%llu scratchCount=%llu "
         "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqOk=%llu irqOther=%llu irqStray=%llu",
         static_cast<int>(__atomic_load_n(&x1e_cdsp_pas::gPas.stage, __ATOMIC_ACQUIRE)),
-        x1e_cdsp_pas::gPas.glinkChanUp ? 1 : 0,
+        x1e_cdsp_pas::channelUp() ? 1 : 0,
         __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE) ? 1 : 0,
+        gSleep.state(), __atomic_load_n(&gVetoes, __ATOMIC_RELAXED),
+        gSleep.pendingDma(),
         static_cast<unsigned long long>(__atomic_load_n(&gMux.txCount, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gMux.rxCount, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gMux.invokeOk, __ATOMIC_RELAXED)),
@@ -1286,6 +1528,11 @@ bool X1ECdspNpu::start(IOService *provider)
 
     if (!gMux.lock) gMux.lock = IOLockAlloc();
     x1e_cdsp_smmu::initGlobal();
+    if (!gMux.lock) return false;
+    if (x1epower::join(this) != kIOReturnSuccess) {
+        PMstop();
+        return false;
+    }
 
     PE_parse_boot_argn("x1e-cdsp", &gBootMode, sizeof(gBootMode));
     uint32_t fwArg = 0u;
@@ -1320,8 +1567,16 @@ bool X1ECdspNpu::start(IOService *provider)
     return true;
 }
 
+IOReturn X1ECdspNpu::setPowerState(unsigned long state, IOService *)
+{
+    if (state == x1epower::kOff) prepareSleep();
+    else if (state == x1epower::kOn) resumeDevice();
+    return kIOPMAckImplied;
+}
+
 void X1ECdspNpu::stop(IOService *provider)
 {
+    PMstop();
     if (gPublishedSvc == this) gPublishedSvc = nullptr;
     IOService::stop(provider);
 }
@@ -1331,6 +1586,9 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
 {
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
+    DeviceAccess access;
+    const IOReturn rc = access.acquire();
+    if (rc != kIOReturnSuccess) return rc;
     auto *uc = new X1ECdspUserClient;
     if (!uc) return kIOReturnNoMemory;
     if (!uc->initWithTask(owningTask, securityID, type, properties)) {
@@ -1342,6 +1600,7 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
         return kIOReturnError;
     }
     if (!uc->start(this)) {
+        uc->cleanupClient();
         uc->detach(this);
         uc->release();
         return kIOReturnError;
@@ -1393,8 +1652,12 @@ bool X1ECdspUserClient::start(IOService *provider)
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryKernelUserShared,
         kCtrlDmaBytes, 4096ULL);
-    if (!fCtrlMd || fCtrlMd->prepare(kIODirectionInOut) != kIOReturnSuccess)
+    if (!fCtrlMd) return false;
+    if (fCtrlMd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        fCtrlMd->release();
+        fCtrlMd = nullptr;
         return false;
+    }
     fCtrlVa = static_cast<uint8_t *>(fCtrlMd->getBytesNoCopy());
     if (!fCtrlVa)
         return false;
@@ -1478,65 +1741,48 @@ void X1ECdspUserClient::releaseCtrlSlot(int slotIdx)
 {
     if (!fLock || slotIdx < 0 || static_cast<uint32_t>(slotIdx) >= kCtrlSlotCount) return;
     IOLockLock(fLock);
+    bzero(fPinned[slotIdx], sizeof(fPinned[slotIdx]));
     fCtrlSlotMask &= ~(1u << static_cast<uint32_t>(slotIdx));
     IOLockUnlock(fLock);
 }
 
 void X1ECdspUserClient::cleanupClient()
 {
+    if (__atomic_exchange_n(&fClosing, true, __ATOMIC_ACQ_REL)) return;
+    fMethods.close();
+    detachWorker();
+    // stop() can run on a PM path. Never wait there for the matching wake.
+    // Retain the SMMU context, descriptors and IOSurfaces as a unit until
+    // hardware is accessible and no method can still own a buffer.
+    retain();
+    DeviceAccess access;
+    if (fMethods.idle() && access.tryAcquire()) {
+        if (releaseResources()) release();
+        return;
+    }
+    thread_t th = THREAD_NULL;
+    if (kernel_thread_start(deferredCleanup, this, &th) == KERN_SUCCESS && th != THREAD_NULL)
+        thread_deallocate(th);
+    else
+        IOLog("[x1e-cdsp] deferred close unavailable, retaining DMA mappings\n");
+}
+
+void X1ECdspUserClient::deferredCleanup(void *context, wait_result_t)
+{
+    auto *self = static_cast<X1ECdspUserClient *>(context);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(16000u, NSEC_PER_MSEC, &deadline);
+    while (!self->fMethods.idle() && mach_absolute_time() < deadline) IOSleep(10);
+    DeviceAccess access;
+    if (self->fMethods.idle() && access.acquire() == kIOReturnSuccess && self->releaseResources())
+        self->release();
+    else
+        IOLog("[x1e-cdsp] close without DMA fence, retaining mappings until reboot\n");
+}
+
+void X1ECdspUserClient::detachWorker()
+{
     __atomic_store_n(&fWorkerClosed, true, __ATOMIC_RELEASE);
-    if (fPerfVoted) {
-        if (X1EPlatformShared *shared = x1ePlatformShared()) {
-            uint32_t prev = __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_ACQUIRE);
-            while (prev > 0u) {
-                if (__atomic_compare_exchange_n(&shared->cdspActiveCount, &prev, prev - 1u,
-                                                true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    if (prev == 1u)
-                        x1e_cdsp_pas::voteNspPerf(false, 0u);
-                    break;
-                }
-            }
-        }
-        fPerfVoted = false;
-    }
-
-    if (fHasPd && fClientId != 0 && x1e_cdsp_pas::gPas.glinkChanUp && fCtrlVa && fCtrlIova) {
-        const int32_t relCid = fClientId;
-        uint8_t *slotVa = nullptr;
-        uint64_t slotIova = 0ULL;
-        const int cslot = acquireCtrlSlot(&slotVa, &slotIova);
-        if (cslot >= 0) {
-            int32_t relArgVal = relCid;
-            int32_t dspRet = 0;
-            X1ECdspPackArg relArg = { &relArgVal, sizeof(relArgVal), 0, 0, 0, 0, 0 };
-            const int rc = muxSubmitInvoke(true, false, fPdMode, currentFastRpcTid(),
-                                           slotVa, slotIova, kCtrlSlotBytes,
-                                           0, X1E_CDSP_HANDLE_INIT,
-                                           x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_RELEASE, 1u, 0u, 0u, 0u),
-                                           &relArg, 2000u, &dspRet);
-            IOLog("[x1e-cdsp] INIT_RELEASE cid=%d pd=%u rc=%d dsp=%d (0x%x)\n",
-                  relCid, fPdMode, rc, dspRet, static_cast<uint32_t>(dspRet));
-            releaseCtrlSlot(cslot);
-        }
-        if (gMux.lock) {
-            IOLockLock(gMux.lock);
-            for (uint32_t i = 0; i < kMaxPendingRpcs; ++i) {
-                PendingInvoke &s = gMux.slots[i];
-                if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) != 0u &&
-                    __atomic_load_n(&s.done, __ATOMIC_ACQUIRE) == 0u &&
-                    s.ownerClientId == relCid) {
-                    s.rsp.ctx = s.ctx;
-                    s.rsp.retval = -ECONNRESET;
-                    __atomic_store_n(&s.done, 1u, __ATOMIC_RELEASE);
-                    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&s.done)));
-                }
-            }
-            IOLockUnlock(gMux.lock);
-        }
-        fHasPd = false;
-        fClientId = 0;
-    }
-
     if (__atomic_load_n(&gAneBridgeInit, __ATOMIC_ACQUIRE) == 2u) {
         AneBridgeState *br = gAneBridge;
         IOLockLock(br->lock);
@@ -1563,15 +1809,73 @@ void X1ECdspUserClient::cleanupClient()
         }
         IOLockUnlock(br->lock);
     }
+}
 
-    if (fLock) {
-        for (unsigned w = 0; w < 100u; ++w) {
-            IOLockLock(fLock);
-            const uint32_t mask = fCtrlSlotMask;
-            IOLockUnlock(fLock);
-            if (mask == 0u) break;
-            IOSleep(5);
+bool X1ECdspUserClient::hasUnconfirmedDma() const
+{
+    if (!gSleep.pendingDma()) return false;
+    bool found = false;
+    IOLockLock(gMux.lock);
+    for (const auto &s : gMux.slots) {
+        if (s.abandoned && reinterpret_cast<uintptr_t>(s.ctrlVa) -
+                           reinterpret_cast<uintptr_t>(fCtrlVa) < kCtrlDmaBytes) {
+            found = true;
+            break;
         }
+    }
+    IOLockUnlock(gMux.lock);
+    return found;
+}
+
+bool X1ECdspUserClient::releaseResources()
+{
+    if (hasUnconfirmedDma()) return false;
+    if (fPerfVoted) {
+        if (X1EPlatformShared *shared = x1ePlatformShared()) {
+            uint32_t prev = __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_ACQUIRE);
+            while (prev > 0u) {
+                if (__atomic_compare_exchange_n(&shared->cdspActiveCount, &prev, prev - 1u,
+                                                true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (prev == 1u)
+                        x1e_cdsp_pas::voteNspPerf(false, 0u);
+                    break;
+                }
+            }
+        }
+        fPerfVoted = false;
+    }
+
+    if ((fHasPd || fInitMd) && fClientId != 0) {
+        if (!x1e_cdsp_pas::channelUp() || !fCtrlVa || !fCtrlIova) return false;
+        const int32_t relCid = fClientId;
+        uint8_t *slotVa = nullptr;
+        uint64_t slotIova = 0ULL;
+        const int cslot = acquireCtrlSlot(&slotVa, &slotIova);
+        if (cslot >= 0) {
+            int32_t relArgVal = relCid;
+            int32_t dspRet = 0;
+            X1ECdspPackArg relArg = { &relArgVal, sizeof(relArgVal), 0, 0, 0, 0, 0 };
+            const int rc = muxSubmitInvoke(true, false, fPdMode, currentFastRpcTid(),
+                                           slotVa, slotIova, kCtrlSlotBytes,
+                                           0, X1E_CDSP_HANDLE_INIT,
+                                           x1e_cdsp_scalars(0u, X1E_CDSP_RMID_INIT_RELEASE, 1u, 0u, 0u, 0u),
+                                           &relArg, 2000u, &dspRet);
+            IOLog("[x1e-cdsp] INIT_RELEASE cid=%d pd=%u rc=%d dsp=%d (0x%x)\n",
+                  relCid, fPdMode, rc, dspRet, static_cast<uint32_t>(dspRet));
+            releaseCtrlSlot(cslot);
+            if (rc || dspRet) return false;
+        } else {
+            return false;
+        }
+        // INIT_RELEASE acknowledged teardown of this PD, including its
+        // passive NEXT2. No active waiter remains once fMethods is idle.
+        if (fListenerRpc >= 0) {
+            IOLockLock(gMux.lock);
+            __atomic_store_n(&gMux.slots[fListenerRpc].used, 0u, __ATOMIC_RELEASE);
+            IOLockUnlock(gMux.lock);
+        }
+        fHasPd = false;
+        fClientId = 0;
     }
 
     if (fLock && fBufs) {
@@ -1597,13 +1901,14 @@ void X1ECdspUserClient::cleanupClient()
     fCtrlVa = nullptr;
 
     fSmmu.teardown();
+    if (fBufs) { IOFree(fBufs, sizeof(ClientBuf) * kMaxClientBufs); fBufs = nullptr; }
+    if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+    return true;
 }
 
 void X1ECdspUserClient::stop(IOService *provider)
 {
     cleanupClient();
-    if (fBufs) { IOFree(fBufs, sizeof(ClientBuf) * kMaxClientBufs); fBufs = nullptr; }
-    if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOUserClient::stop(provider);
 }
 
@@ -1617,6 +1922,11 @@ IOReturn X1ECdspUserClient::clientClose()
 IOReturn X1ECdspUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
                                                  IOMemoryDescriptor **memory)
 {
+    x1e_cdsp::MethodRef method(fMethods);
+    if (!method.active) return kIOReturnNotOpen;
+    DeviceAccess access;
+    const IOReturn rc = access.acquire();
+    if (rc != kIOReturnSuccess) return rc;
     if (!options || !memory) return kIOReturnBadArgument;
     *memory = nullptr;
     if (!fLock || !fBufs) return kIOReturnNotReady;
@@ -1642,7 +1952,7 @@ IOReturn X1ECdspUserClient::handleGetInfo(IOExternalMethodArguments *args)
     bzero(out, sizeof(*out));
     out->abiVersion  = X1E_CDSP_ABI_VERSION;
     out->cdspReady   = (x1e_cdsp_pas::gPas.stage == x1e_cdsp_pas::StGlinkUp) ? 1u : 0u;
-    out->glinkUp     = x1e_cdsp_pas::gPas.glinkChanUp ? 1u : 0u;
+    out->glinkUp     = x1e_cdsp_pas::channelUp() ? 1u : 0u;
     out->cbReg       = fSmmu.cbReg;
     out->smmuBank    = fSmmu.bank;
     out->sid         = fSmmu.sid;
@@ -1660,8 +1970,8 @@ IOReturn X1ECdspUserClient::handleInitAttach(IOExternalMethodArguments *args)
         args->structureOutputSize < sizeof(X1ECdspAttachArgs) ||
         !args->structureInput || !args->structureOutput)
         return kIOReturnBadArgument;
-    if (fHasPd) return kIOReturnBusy;
-    if (!x1e_cdsp_pas::gPas.glinkChanUp) return kIOReturnNotReady;
+    if (fHasPd || fInitMd) return kIOReturnBusy;
+    if (!x1e_cdsp_pas::channelUp()) return kIOReturnNotReady;
 
     const auto *in = static_cast<const X1ECdspAttachArgs *>(args->structureInput);
     auto *out = static_cast<X1ECdspAttachArgs *>(args->structureOutput);
@@ -1687,8 +1997,8 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
         args->structureOutputSize < sizeof(X1ECdspCreateArgs) ||
         !args->structureInput || !args->structureOutput)
         return kIOReturnBadArgument;
-    if (fHasPd) return kIOReturnBusy;
-    if (!x1e_cdsp_pas::gPas.glinkChanUp) return kIOReturnNotReady;
+    if (fHasPd || fInitMd) return kIOReturnBusy;
+    if (!x1e_cdsp_pas::channelUp()) return kIOReturnNotReady;
 
     const auto *in = static_cast<const X1ECdspCreateArgs *>(args->structureInput);
     auto *out = static_cast<X1ECdspCreateArgs *>(args->structureOutput);
@@ -1805,7 +2115,7 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
         releaseCtrlSlot(cslot);
     }
 
-    if (rc != 0 || dspRet != 0) {
+    if (rc != -ETIMEDOUT && (rc != 0 || dspRet != 0)) {
         IOLog("[x1e-cdsp] INIT_CREATE_ATTR failed cid=%d comm=%s rc=%d dsp=0x%x fsr=0x%x\n",
               cid, commBuf, rc, static_cast<uint32_t>(dspRet), fSmmu.readFsr());
         fSmmu.unmapIova(iIova, iAl);
@@ -1827,9 +2137,11 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
     fInitMd       = imd;
     fInitIova     = iIova;
     fInitAligned  = iAl;
-    fHasPd        = true;
     fPdMode       = X1ECdspPdUser;
     fClientId     = cid;
+    // On a lost create response both mappings may still belong to the DSP.
+    if (rc == -ETIMEDOUT) return kIOReturnTimeout;
+    fHasPd = true;
 
     out->dspRet   = 0;
     out->clientId = cid;
@@ -2080,6 +2392,18 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
         IOLockUnlock(fLock);
         return kIOReturnNotFound;
     }
+    for (const auto &slot : fPinned) {
+        for (uint32_t id : slot) {
+            if (id == buf->bufId) {
+                IOLockUnlock(fLock);
+                return kIOReturnBusy;
+            }
+        }
+    }
+    if (hasUnconfirmedDma()) {
+        IOLockUnlock(fLock);
+        return kIOReturnBusy;
+    }
     releaseBufLocked(buf);
     IOLockUnlock(fLock);
     return kIOReturnSuccess;
@@ -2087,11 +2411,15 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
 
 IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
 {
+    DeviceAccess access;
+    const IOReturn admitted = access.acquire();
+    if (admitted != kIOReturnSuccess) return admitted;
+    if (hasUnconfirmedDma()) return kIOReturnBusy;
     if (args->structureInputSize != sizeof(X1ECdspInvokeIn) ||
         args->structureOutputSize < sizeof(X1ECdspInvokeOut) ||
         !args->structureInput || !args->structureOutput)
         return kIOReturnBadArgument;
-    if (!fHasPd || !x1e_cdsp_pas::gPas.glinkChanUp)
+    if (!fHasPd || !x1e_cdsp_pas::channelUp())
         return kIOReturnNotReady;
 
     const auto *in = static_cast<const X1ECdspInvokeIn *>(args->structureInput);
@@ -2105,6 +2433,28 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
     const uint32_t total      = nbufs + inHandles + outHandles;
     if (total > X1E_CDSP_MAX_INVOKE_ARGS)
         return kIOReturnBadArgument;
+
+    // Only the two listener ABIs can post a passive receive. They have no
+    // compute work outstanding once their associated foreground RPC drains.
+    const bool isLst = (in->handle == X1E_CDSP_HANDLE_LISTENER &&
+                        in->sc == x1e_cdsp_scalars(0, X1E_FRPC_LISTENER_NEXT2, 2, 2, 0, 0)) ||
+                       (in->handle == 7u && in->sc == x1e_cdsp_scalars(0, 6, 2, 2, 0, 0));
+    if (isLst && __atomic_exchange_n(&fListenerBusy, true, __ATOMIC_ACQ_REL)) return kIOReturnBusy;
+    struct ListenerGuard {
+        bool *busy;
+        ~ListenerGuard() { if (busy) __atomic_store_n(busy, false, __ATOMIC_RELEASE); }
+    } listenerGuard{isLst ? &fListenerBusy : nullptr};
+    const bool retry = isLst && fListenerRpc >= 0;
+    if (retry) {
+        if (in->handle != fListenerRequest.handle || in->sc != fListenerRequest.sc)
+            return kIOReturnBusy;
+        for (uint32_t i = 0; i < total; ++i) {
+            const auto &a = in->args[i];
+            const auto &saved = fListenerRequest.args[i];
+            if (a.length != saved.length || a.bufId != saved.bufId || (a.bufId && a.ptr != saved.ptr))
+                return kIOReturnBusy;
+        }
+    }
 
     // Stage inline payloads in temporary bounce storage
     uint32_t inlineNeed = 0u;
@@ -2194,7 +2544,7 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
         __asm__ volatile("dsb ish" ::: "memory");
     } else {
         for (uint32_t i = 0; i < nbufs; ++i) {
-            if (!zcMds[i] || zcNeedCleanOut[i]) continue;
+            if (retry || !zcMds[i] || zcNeedCleanOut[i]) continue;
             const bool measure = mid == 10u && inBufs >= 3u && i < 3u;
             const uint64_t start = mach_absolute_time();
             if (!cleanMdCacheRange(zcMds[i], zcOffs[i], zcArgLens[i])) {
@@ -2229,21 +2579,49 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
 
     uint8_t *slotVa = nullptr;
     uint64_t slotIova = 0ULL;
-    const int cslot = acquireCtrlSlot(&slotVa, &slotIova);
-    if (cslot < 0) {
-        releaseZcMds();
-        if (bounce) IOFree(bounce, inlineNeed);
-        return kIOReturnBusy;
+    int cslot;
+    if (retry) {
+        cslot = fListenerCtrl;
+        const uint64_t off = static_cast<uint64_t>(cslot) * kCtrlSlotBytes;
+        slotVa = fCtrlVa + off;
+        slotIova = fCtrlIova + off;
+    } else {
+        cslot = acquireCtrlSlot(&slotVa, &slotIova);
+        if (cslot < 0) {
+            releaseZcMds();
+            if (bounce) IOFree(bounce, inlineNeed);
+            return kIOReturnBusy;
+        }
+        // Revalidate after cache maintenance and pin even coherent/DSP-only
+        // buffers that have no temporary descriptor reference.
+        IOLockLock(fLock);
+        for (uint32_t i = 0; i < total; ++i) {
+            const uint32_t id = in->args[i].bufId;
+            if (!id) continue;
+            const ClientBuf *buf = findBufLocked(id);
+            if (!buf || buf->dspIova != packArgs[i].mapped_iova) {
+                IOLockUnlock(fLock);
+                releaseCtrlSlot(cslot);
+                releaseZcMds();
+                if (bounce) IOFree(bounce, inlineNeed);
+                return kIOReturnNotFound;
+            }
+            fPinned[cslot][i] = id;
+        }
+        IOLockUnlock(fLock);
+        if (isLst) {
+            fListenerCtrl = cslot;
+            fListenerRequest = *in;
+        }
     }
-
-    const bool isLst = ((in->handle == X1E_CDSP_HANDLE_LISTENER && mid == 4u) ||
-                        (in->handle == 7u && mid == 6u));
     int32_t dspRet = -1;
     const uint32_t tout = in->timeoutMs ? in->timeoutMs : 15000u;
     const int rc = muxSubmitInvoke(!isLst, false, fPdMode, currentFastRpcTid(),
                                    slotVa, slotIova, kCtrlSlotBytes,
-                                   fClientId, in->handle, in->sc, packArgs, tout, &dspRet);
-    releaseCtrlSlot(cslot);
+                                   fClientId, in->handle, in->sc, packArgs, tout, &dspRet,
+                                   isLst ? &access : nullptr, isLst ? &fListenerRpc : nullptr,
+                                   isLst ? &fListenerLayout : nullptr);
+    if (!isLst || fListenerRpc < 0) releaseCtrlSlot(cslot);
 
     IOReturn ret = kIOReturnSuccess;
     if (rc != 0) {
@@ -2509,7 +2887,21 @@ IOReturn X1ECdspUserClient::handleSurfaceRW(IOExternalMethodArguments *args)
 IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                            IOExternalMethodDispatch *, OSObject *, void *)
 {
+    x1e_cdsp::MethodRef method(fMethods);
+    if (!method.active) return kIOReturnNotOpen;
     if (!args) return kIOReturnBadArgument;
+    // The software ANE tunnel and CPU IOSurface copies never access CDSP
+    // hardware. Keep them usable for CPU inference after a failed wake.
+    switch (selector) {
+    case X1ECdspMethodInvoke:      return handleInvoke(args);
+    case X1ECdspMethodAneDequeue:  return handleAneDequeue(args);
+    case X1ECdspMethodAneComplete: return handleAneComplete(args);
+    case X1ECdspMethodSurfaceRW:   return handleSurfaceRW(args);
+    default: break;
+    }
+    DeviceAccess access;
+    const IOReturn rc = access.acquire();
+    if (rc != kIOReturnSuccess) return rc;
     switch (selector) {
     case X1ECdspMethodGetInfo:     return handleGetInfo(args);
     case X1ECdspMethodInitAttach:  return handleInitAttach(args);
@@ -2517,11 +2909,7 @@ IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
     case X1ECdspMethodBufAlloc:    return handleBufAlloc(args);
     case X1ECdspMethodBufImport:   return handleBufImport(args);
     case X1ECdspMethodBufFree:     return handleBufFree(args);
-    case X1ECdspMethodInvoke:      return handleInvoke(args);
     case X1ECdspMethodPerfVote:    return handlePerfVote(args);
-    case X1ECdspMethodAneDequeue:  return handleAneDequeue(args);
-    case X1ECdspMethodAneComplete: return handleAneComplete(args);
-    case X1ECdspMethodSurfaceRW:   return handleSurfaceRW(args);
     default:                       return kIOReturnUnsupported;
     }
 }

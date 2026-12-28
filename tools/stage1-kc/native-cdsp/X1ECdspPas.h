@@ -191,6 +191,8 @@ struct PasState {
     GlinkMemory *link = nullptr; // taken once at bring-up and kept; set before glinkChanUp
     QcomGlinkChannel *frpcChan = nullptr;
     volatile bool glinkChanUp = false;
+    volatile uint32_t *slaveState = nullptr;
+    uint32_t restartDone = 0;
     volatile uint32_t nspBoostRefs = 0;
 };
 
@@ -210,6 +212,11 @@ static inline uint32_t ipccId(uint32_t client, uint32_t sig)
 static inline void kickIpcc(uint32_t client, uint32_t sig)
 {
     if (gIpccW.va) gIpccW.wr32(kIpccSendOff, ipccId(client, sig));
+}
+
+static inline bool channelUp()
+{
+    return __atomic_load_n(&gPas.glinkChanUp, __ATOMIC_ACQUIRE);
 }
 
 static inline bool ipccReady()
@@ -868,6 +875,9 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
         (void)sendQmpLoadState(false);
         return EIO;
     }
+    // Retain the negotiated SMEM view, never a cached ready bit.
+    gPas.slaveState = p2p.in;
+    gPas.restartDone = p2p.in[4] & QCOM_SMP2P_FLAG_RESTART_DONE;
     gPas.stage = StReady;
 
     // Bind GLINK APPS(0) <-> CDSP(5) FIFOs (wait up to 1s for CDSP to allocate rx item 480 if missing)
@@ -906,10 +916,10 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
             if (gRx) qcom_glink_set_rx(&gPas.link->glink, gRx, rxSz);
         }
         while (qcom_glink_poll(&gPas.link->glink) > 0) {}
-        if (gPas.glinkChanUp) break;
+        if (channelUp()) break;
         IOSleep(10);
     }
-    if (!gPas.glinkChanUp) {
+    if (!channelUp()) {
         setFail(StGlinkUp, -60, "GLINK_OPEN_TIMEOUT", "fastrpcglink-apps-dsp not UP");
         return ETIMEDOUT;
     }
@@ -921,6 +931,18 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
     gPas.stage = StGlinkUp;
     IOLog("[x1e-cdsp-pas] *** CDSP BRINGUP COMPLETE: %s ***\n", gPas.detail);
     return 0;
+}
+
+static bool slaveReady()
+{
+    QcomSmp2p view{};
+    view.in = gPas.slaveState;
+    if (!view.in || qcom_smp2p_check_in(view.in, 0, kRemotePid) != 0 ||
+        (view.in[4] & QCOM_SMP2P_FLAG_RESTART_DONE) != gPas.restartDone) return false;
+    const int index = qcom_smp2p_find_in(&view, "slave-kernel");
+    if (index < 0) return false;
+    const uint32_t value = qcom_smp2p_in_value(&view, index);
+    return (value & (kBitFatal | kBitReady)) == kBitReady;
 }
 
 static inline size_t formatStatus(char *buf, size_t cap)
@@ -948,7 +970,7 @@ static inline size_t formatStatus(char *buf, size_t cap)
         gPas.voteDone,
         gPas.readyMs,
         gPas.handedOver,
-        gPas.glinkChanUp ? 1 : 0,
+        channelUp() ? 1 : 0,
         static_cast<long long>(gPas.pasSupX0[0]), static_cast<unsigned long long>(gPas.pasSupX1[0]),
         static_cast<long long>(gPas.pasSupX0[1]), static_cast<unsigned long long>(gPas.pasSupX1[1]),
         gPas.detail,

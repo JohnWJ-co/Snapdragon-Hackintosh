@@ -15,12 +15,14 @@
 
 #include "X1ECdspAbi.h"
 #include "X1ECdspSmmu.h"
+#include "X1ECdspSleep.h"
 
 class X1ECdspNpu : public IOService {
     OSDeclareDefaultStructors(X1ECdspNpu)
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long state, IOService *device) override;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            OSDictionary *properties, IOUserClient **handler) override;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
@@ -73,7 +75,12 @@ private:
     IOReturn handleAneComplete(IOExternalMethodArguments *args);
     IOReturn handleSurfaceRW(IOExternalMethodArguments *args);
 
+    friend class X1ECdspNpu;
     void cleanupClient();
+    bool releaseResources();
+    void detachWorker();
+    static void deferredCleanup(void *context, wait_result_t);
+    bool hasUnconfirmedDma() const;
     int acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova);
     void releaseCtrlSlot(int slotIdx);
     ClientBuf *allocBufSlotLocked();
@@ -88,6 +95,14 @@ private:
     uint32_t               fNextCpuToken = 0x4E500001u;
     uint64_t               fMappedBytes  = 0ULL;
     uint32_t               fCtrlSlotMask = 0u;
+    uint32_t               fPinned[kCtrlSlotCount][X1E_CDSP_MAX_INVOKE_ARGS]{};
+    x1e_cdsp::Gate         fMethods{};
+    bool                   fClosing = false;
+    bool                   fListenerBusy = false;
+    int                    fListenerCtrl = -1;
+    int                    fListenerRpc = -1;
+    X1ECdspPackLayout      fListenerLayout{};
+    X1ECdspInvokeIn        fListenerRequest{};
 
     x1e_cdsp_smmu::CdspSmmuContext fSmmu{};
     IOBufferMemoryDescriptor *fCtrlMd    = nullptr;

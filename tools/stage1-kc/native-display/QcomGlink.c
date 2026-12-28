@@ -113,6 +113,18 @@ static int command(QcomGlink *g, uint16_t cmd, uint16_t param1, uint32_t param2)
     return tx(g, m, 8, 0, 0);
 }
 
+int qcom_glink_request_read(QcomGlink *g)
+{
+    if (!g || !g->kick || !g->version_agreed || g->broken) return QcomGlinkNotOpen;
+    if (qcom_glink_tx_avail(&g->tx) < 8u) return QcomGlinkAgain;
+    const int rc = command(g, QCOM_GLINK_READ_NOTIF, 0, 0);
+    if (rc == QcomGlinkOk) {
+        g->kick_pending = 0;
+        g->kick(g->kick_context);
+    }
+    return rc;
+}
+
 void qcom_glink_init(QcomGlink *g, QcomGlinkFifo txf, QcomGlinkFifo rxf, void (*kick)(void *), void *kick_context)
 {
     for (size_t i = 0; i < sizeof *g; ++i) ((uint8_t *)g)[i] = 0;

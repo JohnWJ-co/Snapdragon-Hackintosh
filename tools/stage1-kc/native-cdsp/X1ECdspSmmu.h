@@ -70,7 +70,9 @@ static inline void mmioWr32(volatile uint32_t *base, uint32_t off, uint32_t val)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+class CdspSmmuContext;
 struct GlobalSmmuState {
+    CdspSmmuContext *contexts[12]{};
     IOLock *lock = nullptr;
     uint32_t cbUsedMask = 0u; // bit i = kComputeCbs[i] in use
 };
@@ -307,6 +309,7 @@ public:
         mmioWr32(smmu, 0x800u + 4u * slot, 0x80000000u | (static_cast<uint32_t>(sidMask) << 16) | sid);
         tlbSyncGlobalLocked();
 
+        gSmmuGlobal.contexts[specIdx] = this;
         active = true;
         IOLockUnlock(gSmmuGlobal.lock);
         IOLog("[x1e-cdsp-smmu] CB[%u] ready for compute-cb@%u SID=0x%x/0x%x slot=%u (oas=%u)\n",
@@ -376,6 +379,24 @@ public:
         x1e_cdsp_iova_free(&iovaAlloc, iova32);
     }
 
+    // kOn only, after the live GLINK handshake and before opening admission.
+    // No concurrent setup/teardown while both gates are closed.
+    static bool mappingsRetained()
+    {
+        for (const auto *cb : gSmmuGlobal.contexts) {
+            if (!cb) continue;
+            const auto base = cb->smmu;
+            const uint32_t asid = cb->bank & 0xffu;
+            const uint32_t smr = 0x80000000u | (static_cast<uint32_t>(cb->sidMask) << 16) | cb->sid;
+            if (!(mmioRd32(base, cb->cbOff) & 1u) ||
+                mmioRd32(base, cb->cbOff + 0x20u) != static_cast<uint32_t>(cb->pt.l1_pa) ||
+                mmioRd32(base, cb->cbOff + 0x24u) != (static_cast<uint32_t>(cb->pt.l1_pa >> 32) | (asid << 16)) ||
+                mmioRd32(base, 0x800u + 4u * cb->smrSlot) != smr ||
+                (mmioRd32(base, 0xc00u + 4u * cb->smrSlot) & 0x300ffu) != asid) return false;
+        }
+        return true;
+    }
+
     uint32_t readFsr()
     {
         return (smmu && bank != 0xFFFFFFFFu) ? mmioRd32(smmu, cbOff + 0x58u) : 0u;
@@ -395,6 +416,7 @@ public:
             smrSlot = 0xFFFFFFFFu;
         }
         if (specIdx < 12u) {
+            gSmmuGlobal.contexts[specIdx] = nullptr;
             gSmmuGlobal.cbUsedMask &= ~(1u << specIdx);
             specIdx = 0xFFFFFFFFu;
         }

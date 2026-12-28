@@ -125,6 +125,9 @@ void qcom_glink_channel_rx_ready(QcomGlink *g, QcomGlinkChannel *channel);
 /* Sends VERSION (once) and any channel OPEN that is due, then handles every complete message in the receive FIFO. Returns the number of
  * messages handled or QcomGlinkCorrupt. Rings the remote when anything was written. */
 int qcom_glink_poll(QcomGlink *g);
+/* With the link owner parked, ring READ_NOTIF and wait for the remote to
+ * advance tx.tail to the new tx.head before issuing any further writes. */
+int qcom_glink_request_read(QcomGlink *g);
 /* Queues one message on an open channel (single chunk, up to the remote intent size). */
 int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *channel, const void *data, uint32_t length);
 
