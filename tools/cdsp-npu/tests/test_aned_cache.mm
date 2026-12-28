@@ -312,11 +312,117 @@ static void memory_test(int count, char **paths) {
     puts("50 hot loads reused one program, evicted ID restored");
 }
 
+static std::vector<Bytes> bnns_request(TestModel *model, const x1e_ane::bnns_mil::Procedure &proc, uint32_t index) {
+    X1ECdspAneReq req{};
+    X1ECdspAneResp resp{};
+    req.structInSz = 3152;
+    req.structOutCap = 64;
+    req.isAsync = 1;
+    uint64_t handle = model.programHandle;
+    uint32_t ni = proc.inputs, no = proc.outputs;
+    memcpy(req.structIn, &handle, 8);
+    memcpy(req.structIn + 0x01c, &index, 4);
+    memcpy(req.structIn + 0x020, &ni, 4);
+    memcpy(req.structIn + 0x81c, &no, 4);
+    std::vector<IOSurfaceRef> surfaces(ni + no);
+    for (uint32_t i = 0; i < ni + no; i++) {
+        bool input = i < ni;
+        uint32_t slot = input ? ni - 1 - i : ni + no - 1 - i;
+        size_t pos = input ? no + slot : slot;
+        auto &arg = proc.args[pos];
+        NSDictionary *attrs = @{(id)kIOSurfaceAllocSize:@(arg.bytes)};
+        IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
+        assert(s && IOSurfaceGetAllocSize(s) >= arg.bytes);
+        surfaces[pos] = s;
+        IOSurfaceLock(s, 0, nullptr);
+        auto data = static_cast<__fp16 *>(IOSurfaceGetBaseAddress(s));
+        for (size_t j = 0; j < arg.bytes / 2; j++) {
+            data[j] = input ? float(int((37 * j + 19 + slot * 23) % 251) - 125) / 128.f : NAN;
+        }
+        IOSurfaceUnlock(s, 0, nullptr);
+        uint32_t sid = IOSurfaceGetID(s);
+        if (!input) slot += ni; // Also exercise indices continuing after inputs.
+        memcpy(req.structIn + 0x024 + 4 * i, &sid, 4);
+        memcpy(req.structIn + 0x420 + 4 * i, &slot, 4);
+    }
+    handle_ane_send_request(req, resp);
+    assert(!resp.kr && resp.sendAsync && !resp.asyncStatus && resp.asyncRefs[7] == 4);
+    std::vector<Bytes> output;
+    for (uint32_t i = 0; i < no; i++) {
+        auto s = surfaces[i];
+        IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr);
+        auto p = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s));
+        output.emplace_back(p, p + proc.args[i].bytes);
+        IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
+    }
+    for (auto s : surfaces) CFRelease(s);
+    return output;
+}
+
+static void test_bnns(const char *source) {
+    using namespace x1e_ane::bnns_mil;
+    NSString *dir = [@(kCacheDirPath) stringByAppendingPathComponent:@"e5bundle/ane_mil_model"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    assert([fm createDirectoryAtPath:dir.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+                         attributes:nil error:nil]);
+    assert([fm copyItemAtPath:@(source) toPath:dir error:nil]);
+    auto m = model_for(dir.UTF8String);
+    auto server = [X1EAneDaemonServer new];
+    [server compileModel:m sandboxExtension:nil options:nil qos:0
+        withReply:^(BOOL ok, NSDictionary *attrs, NSString *cid, NSError *error) {
+            printf("compile=%d cid=%d code=%ld\n", ok, cid.length > 0, (long)error.code);
+            assert(ok && attrs && cid.length);
+            m.cacheURLIdentifier = cid;
+        }];
+    assert([fm removeItemAtPath:dir error:nil]);
+    m.modelURL = nil;
+    std::vector<Bytes> first;
+    uint32_t index = getenv("ANED_PROC") ? atoi(getenv("ANED_PROC")) : 0;
+    for (unsigned round = 0; round < 3; round++) @autoreleasepool {
+        load_handle(m);
+        auto p = g_programs().map.at(m.programHandle);
+        assert(p->bnns && p->cache_id == m.cacheURLIdentifier.UTF8String);
+        for (int i = 0; i < 10; i++) assert(load_or_compile_model(m, nil, true) == p);
+        auto &proc = p->bnns->procedures.at(index);
+        printf("round=%u procedures=%zu index=%u io=%zu+%zu sizes", round, p->bnns->procedures.size(),
+               index, proc.inputs, proc.outputs);
+        for (auto &arg : proc.args) printf(" %zu", arg.bytes);
+        puts("");
+        auto result = bnns_request(m, proc, index);
+        if (round) assert(result == first);
+        else first = result;
+        if (round == 0 && getenv("ANED_REFERENCE")) {
+            std::vector<Bytes> expected;
+            for (size_t j = 0; j < proc.outputs; j++) {
+                NSData *ref = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s.out%zu", getenv("ANED_REFERENCE"), j]];
+                assert(ref.length >= proc.args[j].bytes);
+                auto ptr = static_cast<const uint8_t *>(ref.bytes);
+                expected.emplace_back(ptr, ptr + proc.args[j].bytes);
+            }
+            auto diff = compare(proc, expected, result);
+            printf("apple cos=%.10f max=%.9g rel=%.9g ok=%d %s\n", diff.min_cos, diff.worst_max_abs,
+                   diff.worst_rel_l2, diff.ok, diff.note.c_str());
+        }
+        [server unloadModel:m options:nil qos:0 withReply:nil];
+        const char *error = nullptr;
+        auto held = graphs().acquire(*p->bnns->source, error);
+        assert(held && !graphs().reclaim(std::chrono::seconds(0)));
+        const size_t bytes = held->value.size;
+        held.reset();
+        clear_memory();
+        assert(graphs().reclaim(std::chrono::seconds(0)) == bytes);
+        printf("reclaimed=%zu\n", bytes);
+    }
+    puts("BNNS hot loads, pinned eviction, cold cid and byte comparison passed");
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     assert(argc > 1);
     @autoreleasepool {
-        if (getenv("ANED_STRESS")) {
+        if (getenv("ANED_BNNS")) {
+            test_bnns(argv[1]);
+        } else if (getenv("ANED_STRESS")) {
             test_legacy(argv[1]);
             test_mil();
             stress(argv[1]);
