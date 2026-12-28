@@ -24,9 +24,17 @@ static unsigned half_lane(unsigned r, unsigned c) {
     return (r / 2) * 64 + c * 2 + r % 2;
 }
 
+/* What the hardware does not forgive. Low address bits are ignored and a
+ * read across a 4 MiB bank is a bus error. scratch is 4 MiB aligned. */
+static int bad_region(const void *p, unsigned range, unsigned tile) {
+    unsigned first = (unsigned)(uintptr_t)p;
+    return first % tile || (first >> 22) != ((first + range) >> 22);
+}
+
 static void fp_packet(const void *a, const void *b, uint32_t range) {
     const __fp16 *x = a, *y = b;
-    if (range > 65535 || (range & 2047) != 2047) { ++packet_errors; return; }
+    if (range > 65535 || (range & 2047) != 2047 ||
+        bad_region(a, range, 2048) || bad_region(b, range, 2048)) { ++packet_errors; return; }
     for (unsigned off = 0; off <= range / 2; off += 1024) {
         for (unsigned r = 0; r < 32; ++r) {
             for (unsigned k = 0; k < 32; ++k) {
@@ -41,6 +49,7 @@ static void fp_packet(const void *a, const void *b, uint32_t range) {
 
 static void fp_store(void *out, unsigned relu) {
     __fp16 *tile = out;
+    if (bad_region(out, 2047, 2048)) { ++packet_errors; return; }
     for (unsigned r = 0; r < 32; ++r) {
         for (unsigned c = 0; c < 32; ++c) {
             float v = fp_acc[r][c];
@@ -54,7 +63,8 @@ static unsigned byte_lane(unsigned r, unsigned c) {
 }
 
 static void int_packet(const uint8_t *a, unsigned ar, const int8_t *b, unsigned br) {
-    if (ar > 65535 || (ar & 2047) != 2047 || br != ar / 2) { ++packet_errors; return; }
+    if (ar > 65535 || (ar & 2047) != 2047 || br != ar / 2 ||
+        bad_region(a, ar, 2048) || bad_region(b, br, 1024)) { ++packet_errors; return; }
     for (unsigned off = 0; off <= ar; off += 2048)
         for (unsigned r = 0; r < 32; ++r)
             for (unsigned k = 0; k < 32; ++k)
@@ -63,6 +73,7 @@ static void int_packet(const uint8_t *a, unsigned ar, const int8_t *b, unsigned 
 }
 
 static void int_store(uint8_t *out) {
+    if (bad_region(out, 2047, 2048)) { ++packet_errors; return; }
     unsigned shift = 24 - ((unsigned)bias_regs[0] >> 10);
     if (shift > 22) { ++packet_errors; return; }
     for (unsigned r = 0; r < 32; ++r)

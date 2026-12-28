@@ -135,6 +135,19 @@ static void execute(test_case *t, uint32_t method, void *params, size_t bytes) {
         int rc = x1e_npu_invoke(session, module, X1E_NPU_SCALARS_MAKE(method, 3, 1), t->args, 5000);
         record("%s 用时 %.3f ms", step, milliseconds() - t0);
         checked(step, rc);
+        /* Kernels before the page address fix drop arg.offset and still
+         * report success. The zero inputs then give zeros at the start. */
+        if (pad) {
+            size_t start = 0, untouched = 0;
+            for (size_t i = 0; i < used; ++i) {
+                start += base[i] == 0;
+                untouched += base[pad + i] == 0xff;
+            }
+            if (start == used && untouched == used) {
+                record("%s 驱动忽略了偏移，结果写在缓冲区开头", step);
+                break;
+            }
+        }
         record("%s 比对开始", step);
         for (unsigned i = 0; i < t->count; ++i) {
             float got = method == X1E_NPU_SKEL_METHOD_GEMM_Q4_0 ? ((float *)out)[i] : (float)((__fp16 *)out)[i];
@@ -359,7 +372,9 @@ int main(int argc, char **argv) {
     repeats = 50;
     gemm("GEMM_FP16 连续", 1024, 1024, 1024, 0);
     repeats = 0;
+    tolerance = 0.001f; /* qf32 accumulation rounds the last bits */
     q4();
+    tolerance = 0;
     conv();
     w8a8();
     graph(32, 0);

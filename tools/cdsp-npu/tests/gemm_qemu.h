@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #define VTCM_BYTES (8u << 20)
-static uint8_t scratch[VTCM_BYTES + 128] __attribute__((aligned(4096)));
+static uint8_t scratch[VTCM_BYTES + 128] __attribute__((aligned(4u << 20)));
 static __fp16 weights[1024 * 1024] __attribute__((aligned(128)));
 
 static int gemm_result(const char *name, unsigned n, unsigned flags, int rc, unsigned bad) {
@@ -92,10 +92,11 @@ static int run_q4(void) {
     return gemm_result("GEMM_Q4_0", N, 0, 0, bad);
 }
 
-static int run_w8(unsigned trans) {
-    enum { M = 35, N = 39, K = 64 };
-    static uint8_t a[M * K];
-    static int8_t b[K * N];
+/* 32x32 weights are a single 1 KiB tile, an odd number. */
+static int run_w8(unsigned trans, unsigned N, unsigned K) {
+    enum { M = 35 };
+    static uint8_t a[M * 64];
+    static int8_t b[64 * 39];
     unsigned flags = trans | (1u << 6);
     for (unsigned i = 0; i < M * K; ++i) a[i] = ((i + i / K) % 4) * 64;
     for (unsigned i = 0; i < K * N; ++i) b[i] = (int)(i % 23) - 11;
@@ -121,7 +122,8 @@ static int run_gemms(void) {
         for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
             fails += run_fp16(sizes[i], trans, X1E_VTCM_ARENA_BASE_OFF);
         fails += run_fp16(1024, trans, VTCM_BYTES);
-        fails += run_w8(trans);
+        fails += run_w8(trans, 39, 64);
+        fails += run_w8(trans, 32, 32);
     }
     return fails;
 }
