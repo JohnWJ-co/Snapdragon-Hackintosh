@@ -10,9 +10,9 @@ check_idle
 check_pas
 if exists "$db/x1e-npu-runtime.previous"; then fail '已有运行库备份，请先核查。'; fi
 
-# npu3 与本包只有安装校验脚本和 x1e-aned 不同。用已校验的新清单还原旧清单，
+# npu4r 的旧清单未包含启动入口和临时切换脚本。先还原旧清单，
 # 逐项确认固件、主机组件和其余脚本均来自同一套包。
-check_npu3() {
+check_npu4r() {
     local file
     for file in manifest backup.sha256 dsp runtime/complete; do
         [[ -f $state/$file && ! -L $state/$file ]] || fail "安装记录不完整 $file"
@@ -20,11 +20,12 @@ check_npu3() {
     [[ ! -L $state/runtime ]] || fail '备份目录异常。'
     if exists "$state/restoring"; then fail '撤销尚未完成。'; fi
     awk -v old="$old_aned" '
+        $2 == "go.command" || $2 == "ane/up.sh" || $2 == "ane/switch.sh" || $2 == "ane/unswitch.sh" { next }
         $2 == "build/cdsp-npu/x1e-aned" { sub($1, old) }
-        $2 == "common.sh" { sub($1, "4b69f8dfa2f1c3a752f7e3cb40df70d4f5add73a0514763cfcad9a57518cfedc") }
-        $2 == "install.sh" { sub($1, "df68c88c74efd18534f0cd07f7bd77c60e2ca8b96890692075875fc89a073f8e") }
+        $2 == "common.sh" { sub($1, "f36dc752ad82989ae7cfb0cf4ba0b4be85a41393fbefeaff34b2b7f516b9e99c") }
+        $2 == "install.sh" { sub($1, "f634f4d4bd95a118ec066cb79ff7672c7fdef0bd2d636bf5885b7359a253f730") }
         { print }
-    ' SHA256SUMS | cmp -s - "$state/manifest" || fail '需要完整的 npu3 安装记录。'
+    ' SHA256SUMS | cmp -s - "$state/manifest" || fail '需要完整的 npu4r 安装记录。'
     backup_sums | cmp -s - "$state/backup.sha256" || fail '原始备份校验失败。'
     verify_installed "$old_aned"
     check_dsp_files
@@ -37,7 +38,7 @@ finish_upgrade() {
     trap - EXIT
     trap '' HUP INT TERM
     if [[ $rc != 0 ]]; then
-        echo '升级中断，正在还原 npu3。' >&2
+        echo '升级中断，正在还原 npu4r。' >&2
         for ((i=staged-1; i>=0; --i)); do
             if [[ ! -e ${stage[i]}/new ]]; then
                 mv -f "${stage[i]}/old" "${dest[i]}" || fail '回滚失败，保留暂存目录和锁。'
@@ -53,8 +54,8 @@ finish_upgrade() {
 }
 
 if exists "$state"; then
-    old_aned=4016db77e84196890259f6bec13c4daefcd20f5222a626ab3f857385df546077
-    check_npu3
+    old_aned=eec3ba4890e157293420a55febe28b14abb7852b305ba72d15fd0ed1a03cd44c
+    check_npu4r
     dest=("${targets[3]}" "$state/manifest")
     stage=()
     staged=0
@@ -77,7 +78,7 @@ if exists "$state"; then
         mv -f "${stage[i]}/new" "${dest[i]}"
     done
     verify_installed
-    echo '已从 npu3 升级到 npu4，保留首次安装前的备份。'
+    echo '已从 npu4r 升级到 npu5，保留首次安装前的备份。'
     exit 0
 fi
 if exists "$fw/dsp"; then fail '目标 dsp/ 已存在，拒绝覆盖。'; fi

@@ -32,7 +32,8 @@ targets=("$localdir/lib/libcdsprpc.dylib" "$localdir/bin/x1e-npud" "$localdir/bi
 verify_package() {
     local file
     [[ -f SHA256SUMS && ! -L SHA256SUMS ]] || fail '缺少总清单。'
-    printf '%s\n' common.sh install.sh start.sh undo.sh fw/{BASE.SHA256SUMS,SHA256SUMS,dsp/*} \
+    printf '%s\n' common.sh install.sh start.sh undo.sh go.command ane/{up,switch,unswitch}.sh \
+        fw/{BASE.SHA256SUMS,SHA256SUMS,dsp/*} \
         "$out"/{libcdsprpc.dylib,libx1e_npu_skel.so,x1e-npud,x1e-aned,x1e-ane-stat,live-text} \
         tools/cdsp-npu/runtime.sh tools/cdsp-npu/tests/{live-text.swift,measure.py} \
         tools/cdsp-npu/ane_system/{install-aned.sh,rollback-aned.sh,com.x1e.aned.plist} |
