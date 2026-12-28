@@ -10,8 +10,8 @@ check_idle
 check_pas
 if exists "$db/x1e-npu-runtime.previous"; then fail '已有运行库备份，请先核查。'; fi
 
-# 用已发布的摘要还原 npu5 清单，校验升级来源和首次安装时的备份。
-check_npu5() {
+# 用已发布的摘要还原 npu6 清单，校验升级来源和首次安装时的备份。
+check_npu6() {
     local file
     for file in manifest backup.sha256 dsp runtime/complete; do
         [[ -f $state/$file && ! -L $state/$file ]] || fail "安装记录不完整 $file"
@@ -20,11 +20,11 @@ check_npu5() {
     if exists "$state/restoring"; then fail '撤销尚未完成。'; fi
     awk -v old="$old_aned" '
         $2 == "build/cdsp-npu/x1e-aned" { sub($1, old) }
-        $2 == "go.command" { sub($1, "1f38b1ce1c0383e47e87557bbfe4c142656a175bbaaf419457798f7694c87a7d") }
-        $2 == "ane/switch.sh" { sub($1, "b6f9e96b93e2580fc01d5ab03f7bb272bef3f6d46ca0f90a16ff852793337fe4") }
-        $2 == "install.sh" { sub($1, "113c5f765b4932a37a752a40b82888a8a5319b239c3dda8f8dea8f77b7850a78") }
+        $2 == "go.command" { sub($1, "b165dc755784b68600ff582430b320e5bfdd62c1fef0737297e50860d8a656de") }
+        $2 == "ane/switch.sh" { sub($1, "d1338cb7ed832e4cd60dec6d896e76ac00d06d2224f7edbf5c6f895330540a79") }
+        $2 == "install.sh" { sub($1, "b81ad1a2951bff0ac07fba6b821188d6c71d63ff483edc5541f568ee5677eacd") }
         { print }
-    ' SHA256SUMS | cmp -s - "$state/manifest" || fail '需要完整的 npu5 安装记录。'
+    ' SHA256SUMS | cmp -s - "$state/manifest" || fail '需要完整的 npu6 安装记录。'
     backup_sums | cmp -s - "$state/backup.sha256" || fail '原始备份校验失败。'
     verify_installed "$old_aned"
     check_dsp_files
@@ -37,7 +37,7 @@ finish_upgrade() {
     trap - EXIT
     trap '' HUP INT TERM
     if [[ $rc != 0 ]]; then
-        echo '升级中断，正在还原 npu5。' >&2
+        echo '升级中断，正在还原 npu6。' >&2
         for ((i=staged-1; i>=0; --i)); do
             if [[ ! -e ${stage[i]}/new ]]; then
                 mv -f "${stage[i]}/old" "${dest[i]}" || fail '回滚失败，保留暂存目录和锁。'
@@ -53,8 +53,8 @@ finish_upgrade() {
 }
 
 if exists "$state"; then
-    old_aned=375847797dbbf660764fe4ab48bad87dfb568da8d8f44d46e242cf3855fda880
-    check_npu5
+    old_aned=08b0dfc43646250f51e8b0114df656aedcfbd88d39d5ffb78ab5ddbc1cf3e8f7
+    check_npu6
     dest=("${targets[3]}" "$state/manifest")
     stage=()
     staged=0
@@ -77,7 +77,7 @@ if exists "$state"; then
         mv -f "${stage[i]}/new" "${dest[i]}"
     done
     verify_installed
-    echo '已从 npu5 升级到 npu6，保留首次安装前的备份。'
+    echo '已从 npu6 升级到 npu7，保留首次安装前的备份。'
     exit 0
 fi
 if exists "$fw/dsp"; then fail '目标 dsp/ 已存在，拒绝覆盖。'; fi
