@@ -1,0 +1,189 @@
+diff --git a/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp b/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp
+--- a/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp
++++ b/tools/stage1-kc/native-gpu/test_gpu_ring_deps.cpp
+@@ -96,6 +96,9 @@
+         ledger.record(r, writer, 0xffffffffULL);
+         ledger.record(r, writer, 0x100000000ULL);
+         assert(!ledger.room(r, writer) && ledger.room(r, reader));
++        // A full table drops the new entry only: no overwrite, no extra reference.
++        const uint32_t refs = m->refs;
++        assert(!ledger.record(r, writer, 0x100000001ULL) && m->refs == refs);
+         uint64_t target = 0;
+         assert(ledger.dependency(r, reader, target) && !target);
+         assert(ledger.dependency(r ^ 1, reader, target) && target == 0x100000000ULL);
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+@@ -262,10 +262,12 @@
+     }
+ };
+ 
+-// Experimental cross-ring dependency waits can time out under load,
+-// rejecting otherwise valid submissions. Require x1e-gpu-raw=1 to opt in.
+-// Explicit submit fences and scanout synchronization remain independent.
+-static bool gRawEnabled = false;
++// WindowServer owns ring 0 and can preempt a client between two of its
++// submissions, so a read of an imported page must wait for the other ring's
++// pending write or it composites a recycled surface. The wait is bounded: when
++// it runs out, the submission proceeds and is counted, never rejected.
++// x1e-gpu-raw=0 turns the tracking off.
++static bool gRawEnabled = true;
+ static uint64_t gRawBatches = 0, gRawWaits[2]{}, gRawUs = 0, gRawErrors = 0, gRawIncomplete = 0;
+ static uint64_t gR1Lease = 0;
+ static X1ER1Stats gR1Stats{};
+@@ -2013,7 +2015,7 @@
+                         volatile uint32_t *gmuCoreVa)
+ {
+     uint32_t rawArg = 0u;
+-    gRawEnabled = PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) && rawArg == 1u;
++    gRawEnabled = !PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) || rawArg != 0u;
+     uint32_t preemptArg = 0u;
+     PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
+     if (preemptArg > 3u)
+@@ -2079,7 +2081,7 @@
+         gCp.zapLoaded = loadZapAndExitSecureMode(gpuVa, smmuVa);
+     }
+ 
+-    if (preemptArg > 0u)
++    if (preemptArg > 0u && !isEl2MonitorPresent())
+         openCpAperture();
+ 
+     gCp.smmu    = smmuVa;
+@@ -2468,6 +2470,7 @@
+     out->diag.extensions = load(&gRawDiag.extensions);
+     out->diag.extendedSuccess = load(&gRawDiag.extendedSuccess);
+     out->diag.waitPeakUs = load(&gRawDiag.waitPeakUs);
++    out->diag.proceeded = load(&gRawDiag.proceeded);
+ }
+ 
+ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t knownRing, uint64_t rawLimit);
+@@ -2484,6 +2487,12 @@
+     uint64_t previousRawTarget = 0;
+     uint64_t fallbackEndUs = 0, fallbackLimit = 0;
+     bool chased = false;
++    bool stopWaiting = false; // Dependency wait given up: submit as if untracked.
++    auto giveUp = [&](uint64_t &reason) {
++        rawCount(reason);
++        rawCount(gRawDiag.proceeded);
++        stopWaiting = true;
++    };
+     if (!gCp.ready || !iovas || !dwords || !count || !outFence)
+         return kIOReturnBadArgument;
+ 
+@@ -2539,16 +2548,13 @@
+             const uint32_t other = r ^ 1u;
+             batch->ledger->retire(0, gCp.memptrs[0].cpu[1], reap);
+             batch->ledger->retire(1, gCp.memptrs[1].cpu[1], reap);
++            if (stopWaiting) break;
+             uint64_t target = 0;
+-            if (!batch->ledger->room(r,*batch)) {
+-                IOLockUnlock(gCp.lock);
+-                return rawReject(gRawDiag.ledgerFull,kIOReturnNoResources);
+-            }
+             bool conservative = false;
+             if (!batch->ledger->dependency(r,*batch,target,&conservative) ||
+                 (conservative && (!target || target > gCp.seqno))) {
+-                IOLockUnlock(gCp.lock);
+-                return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
++                giveUp(gRawDiag.compareLimit);
++                break;
+             }
+             if (!target) break;
+             // Sample scheduler state while locked. Progress is observed on
+@@ -2579,10 +2585,19 @@
+             }
+             const uint64_t endUs = conservative && fallbackEndUs < rawDeadlineUs ?
+                                    fallbackEndUs : rawDeadlineUs;
+-            if (start >= endUs)
+-                return rawReject(gRawDiag.chaseBudget,kIOReturnTimeout);
+-            if (spin >= 2000u)
+-                return rawReject(gRawDiag.spinLimit,kIOReturnTimeout);
++            if (start >= endUs || spin >= 2000u) {
++                giveUp(start >= endUs ? gRawDiag.chaseBudget : gRawDiag.spinLimit);
++                IOLockLock(gCp.lock);
++                if (!gCp.ready || __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
++                    __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
++                    __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) ||
++                    __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != epoch ||
++                    usePreempt != (gCp.preemptReady && !gCp.preempt.dead)) {
++                    IOLockUnlock(gCp.lock);
++                    return rawReject(gRawDiag.stateChanged,kIOReturnNotReady);
++                }
++                continue;
++            }
+             uint64_t windowStart = start;
+             for (unsigned attempt = 0; ; ++attempt) {
+                 const uint64_t end = endUs + windowUs * attempt;
+@@ -2624,8 +2639,8 @@
+                     uint64_t latest = 0;
+                     bool uncertain = false;
+                     if (!batch->ledger->dependency(r,*batch,latest,&uncertain)) {
+-                        IOLockUnlock(gCp.lock);
+-                        return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
++                        giveUp(gRawDiag.compareLimit);
++                        break;
+                     }
+                     if (!uncertain && latest == target) {
+                         windowStart = nowUs();
+@@ -2638,14 +2653,14 @@
+                         }
+                     }
+                 }
+-                IOLockUnlock(gCp.lock);
+                 if (chased) rawCount(gRawDiag.timeoutChased);
+                 if (wasLoaded) rawCount(gRawDiag.timeoutLoaded);
+                 if (wasArmed) rawCount(gRawDiag.timeoutArmed);
+                 if (progress) rawCount(gRawDiag.timeoutProgress);
+-                return rawReject(gRawDiag.waitTimeout,kIOReturnTimeout);
++                giveUp(gRawDiag.waitTimeout);
++                break; // Lock held, state checked above.
+             }
+-            // A writer could have submitted while unlocked. Recheck room,
++            // A writer could have submitted while unlocked. Recheck ring space,
+             // ring selection and the live dependency set before emitting PM4.
+             continue;
+         }
+@@ -2775,7 +2790,8 @@
+             IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
+         }
+     }
+-    if (batch) batch->ledger->record(r,*batch,fence);
++    if (batch && !batch->ledger->record(r,*batch,fence))
++        rawCount(gRawDiag.ledgerFull);
+     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
+     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
+     if (usePreempt) {
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
+@@ -61,6 +61,7 @@
+     uint64_t extensions;
+     uint64_t extendedSuccess;
+     uint64_t waitPeakUs;
++    uint64_t proceeded;
+ };
+ struct X1ERawStats {
+     uint64_t batches, fromR0, fromR1, us, errors, incomplete;
+diff --git a/tools/stage1-kc/native-gpu/X1ERingDeps.h b/tools/stage1-kc/native-gpu/X1ERingDeps.h
+--- a/tools/stage1-kc/native-gpu/X1ERingDeps.h
++++ b/tools/stage1-kc/native-gpu/X1ERingDeps.h
+@@ -268,7 +268,10 @@
+         }
+         return true;
+     }
+-    void record(uint32_t r, const Batch &batch, uint64_t fence) {
++    // Returns false and records nothing when the ring's table is full. Later
++    // readers then miss this writer, but the submission itself must still go on.
++    bool record(uint32_t r, const Batch &batch, uint64_t fence) {
++        if (!room(r, batch)) return false;
+         Ring &q = rings[r];
+         for (uint32_t i = 0; i < batch.count; ++i) {
+             const Access &a = batch.items[i];
+@@ -278,6 +281,7 @@
+             q.runs += a.view.map->count;
+             ++q.count;
+         }
++        return true;
+     }
+ };
+ // Most calls take one of the service-owned scratch slots. No 4 KiB

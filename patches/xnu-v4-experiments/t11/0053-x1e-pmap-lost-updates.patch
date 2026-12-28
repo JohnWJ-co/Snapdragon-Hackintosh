@@ -1,0 +1,53 @@
+Subject: [PATCH] x1e: keep two pmap races from losing an update
+
+Both are in the original.
+
+pmap_unnest_options_internal() reads an entry, waits for the PVH lock of its
+page and then sets the nG bit in it. If pmap_page_protect() cleared the entry
+meanwhile, what it writes is neither empty nor valid. Check that it is valid.
+
+pmap_enter_options_internal() drops the pmap lock to get a PV entry and has to
+look at the entry again afterwards (PV_ALLOC_RETRY). A second call that finds
+one at once overwrites that. Should the shared region be unnested in between,
+the page is mapped global in a pmap of its own. Remember that the locks were
+dropped.
+---
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -6484,6 +6484,7 @@
+ 			if (__improbable(allocation_required && (local_pv_free->count < 2))) {
+ 				pv_entry_t *new_pve_p[2] = {PV_ENTRY_NULL};
+ 				int new_allocated_pves = 0;
++				bool dropped_locks = false;
+ 
+ 				while (new_allocated_pves < 2) {
+ 					local_pv_free = &pmap_get_cpu_data()->pv_free;
+@@ -6498,6 +6499,7 @@
+ 						 * be on a different CPU now.
+ 						 */
+ 						local_pv_free = &pmap_get_cpu_data()->pv_free;
++						dropped_locks = true;
+ 					} else {
+ 						/* If we've gotten this far then a node should've been allocated. */
+ 						assert(new_pve_p[new_allocated_pves] != PV_ENTRY_NULL);
+@@ -6509,6 +6511,10 @@
+ 				for (int i = 0; i < new_allocated_pves; i++) {
+ 					pv_free(new_pve_p[i]);
+ 				}
++				/* The region may have been unnested meanwhile, and then the PTE built above lacks nG. */
++				if (dropped_locks && pv_status != PV_ALLOC_FAIL) {
++					pv_status = PV_ALLOC_RETRY;
++				}
+ 			}
+ 
+ 			if (pv_status == PV_ALLOC_FAIL) {
+@@ -10464,7 +10470,8 @@
+ 							pvh_unlock(pai);
+ 						}
+ 
+-						if (((spte & ARM_PTE_NG) != ARM_PTE_NG)) {
++						/* pmap_page_protect() may have emptied the PTE while this waited for the PVH lock. */
++						if (pte_is_valid(spte) && ((spte & ARM_PTE_NG) != ARM_PTE_NG)) {
+ 							write_pte_fast(cpte, (spte | ARM_PTE_NG));
+ 							flush_tlb = true;
+ 						}

@@ -1,0 +1,11 @@
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+@@ -2079,7 +2079,7 @@
+         gCp.zapLoaded = loadZapAndExitSecureMode(gpuVa, smmuVa);
+     }
+ 
+-    if (preemptArg > 0u)
++    if (preemptArg > 0u && !isEl2MonitorPresent())
+         openCpAperture();
+ 
+     gCp.smmu    = smmuVa;

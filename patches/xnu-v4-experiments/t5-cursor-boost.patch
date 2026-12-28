@@ -1,0 +1,79 @@
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -58,6 +58,7 @@
+ #include "X1EFastRpcStd.h"
+ #include "X1EAdspPas.h"
+ #include "X1EPlatformShared.h"
++#include "X1ECursorBoostPolicy.h"
+ #include "X1EIomfbSwapCompat.h"
+ #include "../native-audio/X1EAudioEngine.h"
+ #include "../native-video/X1EVpu33Engine.h"
+@@ -480,6 +481,8 @@
+     // R1 cursor diagnostics: the two position sources are kept apart. A swap's layer-1 words (+97/+101) are where the cursor
+     // surface's pixel (0, 0) goes; set_parameter(-1) carries its own x/y (semantics measured with debug.x1e_cursor_model).
+     uint64_t fCursorParamCount = 0, fCursorSwapPosCount = 0;
++    X1ECursorBoostState fCursorBoostParam{};
++    X1ECursorBoostState fCursorBoostSwap{};
+     int32_t fCursorDeltaX = 0, fCursorDeltaY = 0;   // swap origin minus the latest set_parameter position, learned at each swap
+     bool fCursorDeltaValid = false;
+     uint8_t fCursorLastSrc = 0;                     // 0: the latest position came with a swap, 1: with set_parameter
+@@ -6570,8 +6573,10 @@
+         fCursorParamCount++;
+         fCursorLastSrc = 1;
+         blitSwCursorLocked();
++        bool boost = x1eShouldBoostCursorUpdate(fCursorBoostParam, fCursorX, fCursorY, fCursorVisible);
+         IOLockUnlock(fScanoutLock);
+-        x1eNoteUserInteraction();
++        if (boost)
++            x1eNoteUserInteraction();
+         return kIOReturnSuccess;
+     }
+     fCursorX = static_cast<int16_t>(values[1]);
+@@ -6579,7 +6584,8 @@
+     bool changed = fCursorVisible != !!values[3];
+     fCursorVisible = !!values[3];
+     fCursorMoves++;
+-    x1eNoteUserInteraction();
++    if (x1eShouldBoostCursorUpdate(fCursorBoostParam, fCursorX, fCursorY, fCursorVisible))
++        x1eNoteUserInteraction();
+     return moveCursor(changed);
+ }
+ 
+@@ -6942,6 +6948,15 @@
+              fCursorLastCx, fCursorLastCy, fDpuCursorLeftOn ? 1 : 0, fDpuCursorRightOn ? 1 : 0,
+              r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], fDpuCtlFlushes);
+     setProperty("X1ECursorDiag", buf);
++    {
++        char cbbuf[128];
++        snprintf(cbbuf, sizeof(cbbuf), "paramReal=%llu paramSkip=%llu swapReal=%llu swapSkip=%llu",
++                 static_cast<unsigned long long>(fCursorBoostParam.realChanges),
++                 static_cast<unsigned long long>(fCursorBoostParam.redundantSkips),
++                 static_cast<unsigned long long>(fCursorBoostSwap.realChanges),
++                 static_cast<unsigned long long>(fCursorBoostSwap.redundantSkips));
++        setProperty("X1ECursorBoost", cbbuf);
++    }
+     setProperty("X1ECursorSwapRaw", fCursorSwapRaw, sizeof(fCursorSwapRaw));
+     setProperty("X1ECursorSurfSize", (static_cast<uint64_t>(fCursorSurfW) << 32) | fCursorSurfH, 64);
+ }
+@@ -7117,8 +7132,10 @@
+             fCursorVisible = true;
+             fCursorMoves++;
+             blitSwCursorLocked();
++            bool boost = x1eShouldBoostCursorUpdate(fCursorBoostSwap, x, y, true);
+             IOLockUnlock(fScanoutLock);
+-            x1eNoteUserInteraction();
++            if (boost)
++                x1eNoteUserInteraction();
+             return;
+         }
+         fCursorOffsetX = x;
+@@ -7126,7 +7143,8 @@
+         bool hidden = !fCursorVisible;
+         fCursorVisible = true;
+         fCursorMoves++;
+-        x1eNoteUserInteraction();
++        if (x1eShouldBoostCursorUpdate(fCursorBoostSwap, x, y, true))
++            x1eNoteUserInteraction();
+         moveCursor(hidden);
+         return;
+     }

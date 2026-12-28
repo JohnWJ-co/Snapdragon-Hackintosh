@@ -1,0 +1,35 @@
+Subject: [PATCH] x1e: a panic does not wait for the console lock
+
+Origin: nwjq/Snapdragon-Hackintosh ac967063 (APSL-2.0); regenerated cleanly
+against EL2 V5 video_console.c for --fuzz=0.
+---
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1233,7 +1233,15 @@
+ {
+ 	if (boot_progress_active()) { boot_progress_putc(c); return; }
+ 	if (gc_initialized && gc_enabled) {
+-		VCPUTC_LOCK_LOCK();
++#if defined(BCM2837)
++		/* A CPU that the panic stopped may hold the lock, and then never gives it back. */
++		const bool locked = !panic_active();
++#else
++		const bool locked = true;
++#endif
++		if (locked) {
++			VCPUTC_LOCK_LOCK();
++		}
+ 		if (gc_enabled) {
+ 			gc_hide_cursor(gc_x, gc_y);
+ 			gc_putchar(c);
+@@ -1242,7 +1250,9 @@
+ #if SCHED_HYGIENE_DEBUG
+ 		abandon_preemption_disable_measurement();
+ #endif /* SCHED_HYGIENE_DEBUG */
+-		VCPUTC_LOCK_UNLOCK();
++		if (locked) {
++			VCPUTC_LOCK_UNLOCK();
++		}
+ 	}
+ }
+ 

@@ -1,0 +1,35 @@
+## SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = X1ePil
+  FILE_GUID      = 9C3D5A7E-1B42-48F7-A012-88D3E6B4F920
+  MODULE_TYPE    = UEFI_DRIVER
+  VERSION_STRING = 0.1
+  ENTRY_POINT    = X1ePilEntry
+
+[Sources]
+  X1ePil.c
+  X1ePilSmc.S
+  x1epil_policy.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  X1ePilPkg/X1ePilPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid ## CONSUMES
+  gEfiLoadedImageProtocolGuid      ## CONSUMES
+
+[Guids]
+  gEfiFileInfoGuid
+  gEfiEventExitBootServicesGuid
