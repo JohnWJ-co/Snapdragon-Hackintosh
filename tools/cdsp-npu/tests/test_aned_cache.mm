@@ -1,0 +1,330 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+// Offline only. run-aned-cache.sh redirects the daemon paths and disables DSP preparation.
+#ifndef X1E_ANED_OFFLINE
+#error Use run-aned-cache.sh
+#endif
+#define main aned_main
+#include "../ane_system/x1e_aned.mm"
+#undef main
+#include <cassert>
+
+@interface TestModel : NSObject
+@property(nonatomic, strong) NSURL *modelURL;
+@property(nonatomic, copy) NSString *key;
+@property(nonatomic, copy) NSString *cacheURLIdentifier;
+@property(nonatomic) uint64_t programHandle;
+@end
+@implementation TestModel
+@end
+
+using Blob = x1e_ane::EspressoCpuPlan::BlobSpec;
+using Bytes = std::vector<uint8_t>;
+
+static TestModel *model_for(const char *path) {
+    TestModel *model = [TestModel new];
+    model.modelURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+    return model;
+}
+
+static void clear_memory() {
+    std::lock_guard<std::mutex> lk(g_cache().mu);
+    g_cache().byId.clear();
+    g_cache().byUrlSeg.clear();
+}
+
+static float sample(size_t i) {
+    return float(int((37 * i + 19) % 251) - 125) / 128.f;
+}
+
+// Fill the native Espresso buffers directly. No IOSurface conversion in this reference.
+static Bytes native_buffer(const Blob &b, bool input) {
+    const auto &buf = *b.bound;
+    const size_t sw = buf.stride_width ?: 1;
+    const size_t sh = buf.stride_height ?: b.w * sw;
+    const size_t sc = buf.stride_channels ?: b.h * sh;
+    const size_t sn = buf.stride_batch_number ?: b.c * sc;
+    Bytes result(b.elms() * sizeof(float));
+    for (size_t i = 0; i < b.elms(); ++i) {
+        const size_t offset = (i % b.w) * sw + (i / b.w % b.h) * sh +
+                              (i / b.w / b.h % b.c) * sc + (i / b.w / b.h / b.c) * sn;
+        float &v = static_cast<float *>(buf.data)[offset];
+        if (input) v = sample(i);
+        else memcpy(result.data() + i * sizeof(float), &v, sizeof(float));
+    }
+    return result;
+}
+
+static IOSurfaceRef make_surface(const Blob &b, bool input) {
+    const size_t rows = b.elms() / b.w;
+    NSDictionary *attrs = @{(id)kIOSurfaceWidth: @(b.w), (id)kIOSurfaceHeight: @(rows),
+                            (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(4 * b.w)};
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)attrs);
+    assert(s && IOSurfaceGetBytesPerRow(s) == 4 * b.w);
+    IOSurfaceLock(s, 0, nullptr);
+    float *ptr = static_cast<float *>(IOSurfaceGetBaseAddress(s));
+    for (size_t i = 0; i < b.elms(); ++i) ptr[i] = input ? sample(i) : NAN;
+    IOSurfaceUnlock(s, 0, nullptr);
+    IOSurfaceRef check = IOSurfaceLookup(IOSurfaceGetID(s));
+    assert(check);
+    CFRelease(check);
+    return s;
+}
+
+static void load_handle(TestModel *model) {
+    [[X1EAneDaemonServer new] loadModel:model sandboxExtension:nil options:nil qos:0
+        withReply:^(BOOL ok, NSDictionary *attrs, uint64_t handle, uint64_t, int8_t, uint32_t ni, uint32_t no,
+                    NSString *cid, NSError *) {
+            assert(ok && handle && [cid isEqual:model.cacheURLIdentifier]);
+            assert([attrs[@"ANEFModelNumInputs"] unsignedIntValue] == ni);
+            assert([attrs[@"ANEFModelNumOutputs"] unsignedIntValue] == no);
+            model.programHandle = handle;
+        }];
+}
+
+static std::vector<Bytes> evaluate(TestModel *model, const x1e_ane::EspressoCpuPlan &ep) {
+    X1ECdspAneReq req{};
+    X1ECdspAneResp resp{};
+    req.structInSz = 3152;
+    req.structOutCap = 64;
+    req.isAsync = 1;
+    uint64_t handle = model.programHandle;
+    uint32_t ni = ep.inputs.size(), no = ep.outputs.size();
+    memcpy(req.structIn, &handle, 8);
+    memcpy(req.structIn + 0x020, &ni, 4);
+    memcpy(req.structIn + 0x81c, &no, 4);
+    std::vector<IOSurfaceRef> surfaces;
+    for (uint32_t i = 0; i < ni + no; ++i) {
+        const bool input = i < ni;
+        const uint32_t slot = input ? ni - i - 1 : no + ni - i - 1;
+        auto s = make_surface(input ? ep.inputs[slot] : ep.outputs[slot], input);
+        surfaces.push_back(s);
+        uint32_t sid = IOSurfaceGetID(s);
+        memcpy(req.structIn + 0x024 + 4 * i, &sid, 4);
+        memcpy(req.structIn + 0x420 + 4 * i, &slot, 4);
+    }
+    handle_ane_send_request(req, resp);
+    assert(!resp.kr && resp.sendAsync && !resp.asyncStatus && resp.asyncRefs[7] == 4);
+    std::vector<Bytes> result;
+    for (uint32_t j = 0; j < no; ++j) {
+        auto s = surfaces[ni + no - 1 - j];
+        IOSurfaceLock(s, kIOSurfaceLockReadOnly, nullptr);
+        auto p = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s));
+        result.emplace_back(p, p + ep.outputs[j].elms() * sizeof(float));
+        IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, nullptr);
+    }
+    for (auto s : surfaces) CFRelease(s);
+    [[X1EAneDaemonServer new] unloadModel:model options:nil qos:0 withReply:nil];
+    return result;
+}
+
+static void regression(TestModel *model) {
+    clear_memory();
+    [[X1EAneDaemonServer new] compileModel:model sandboxExtension:nil options:nil qos:0
+        withReply:^(BOOL ok, NSDictionary *attrs, NSString *cid, NSError *) {
+            assert(ok && attrs && cid.length);
+            model.cacheURLIdentifier = cid;
+        }];
+    auto first = load_or_compile_model(model, nil, false);
+    assert(program_is_ready(first) && first->esp_plan && first->esp_plan->ready);
+    assert(load_or_compile_model(model, nil, false) == first);
+    if (!x1e_ane::graph_io_fits(first->esp_plan->inputs.size(), first->esp_plan->outputs.size())) {
+        assert(first->mode == BackendMode::EspressoCpu && !first->npu_plan);
+    }
+    const std::string hash = first->model_hash;
+    const auto mode = first->mode;
+    auto &plan = *first->esp_plan->shape_cache.front();
+    for (const auto &b : plan.inputs) native_buffer(b, true);
+    assert(x1e_ane::g_espresso_cpu_api().plan_execute_sync(plan.plan) == 0);
+    std::vector<Bytes> expected;
+    std::vector<x1e_ane::CompareTensorSpec> specs;
+    for (const auto &b : plan.outputs) {
+        expected.push_back(native_buffer(b, false));
+        specs.push_back({uint32_t(b.elms()), 0, 0, true});
+    }
+    model.cacheURLIdentifier = [NSString stringWithUTF8String:first->cache_id.c_str()];
+    const bool dynamic = first->esp_dyn && first->esp_dyn->has_dynamic_width;
+    const int segment = first->esp_plan->segment;
+    const auto configs = first->esp_plan->config_names;
+    const auto name = model.modelURL.lastPathComponent;
+    first.reset();
+    clear_memory();
+    TestModel *byId = [TestModel new];
+    byId.cacheURLIdentifier = model.cacheURLIdentifier;
+    auto restored = lookup_cached_program(byId, true);
+    assert(program_is_ready(restored) && restored->mode == mode && restored->model_hash == hash);
+    assert(restored->esp_plan && restored->esp_plan->segment == segment && restored->esp_plan->config_names == configs);
+    assert(dynamic == bool(restored->esp_dyn && restored->esp_dyn->has_dynamic_width));
+    assert(load_or_compile_model(model, nil, false) == restored);
+    restored.reset();
+    clear_memory();
+    load_handle(byId);
+    auto loaded = g_programs().map.at(byId.programHandle);
+    assert(loaded->model_hash == hash && loaded->mode == BackendMode::EspressoCpu);
+    auto actual = evaluate(byId, *loaded->esp_plan);
+    auto cmp = x1e_ane::compare_surface_bytes_strict(actual, expected, specs);
+    printf("%s seg=%d %s %s dyn=%d io=%zu+%zu cos=%.9f max=%.8g rel=%.8g ok=%d %s\n",
+           name.UTF8String, segment, hash.c_str(), backend_mode_name(mode), dynamic, loaded->esp_plan->inputs.size(),
+           specs.size(), cmp.min_cos, cmp.worst_max_abs, cmp.worst_rel_l2, cmp.ok, cmp.note.c_str());
+    assert(cmp.ok);
+}
+
+static void test_segment(const char *path) {
+    TestModel *m = model_for(path);
+    auto ep = x1e_ane::compile_espresso_cpu_from_url(m.modelURL);
+    assert(ep && ep->ready && ep->inputs.size() == 1 && ep->outputs.size() > 1);
+    NSString *inName = [NSString stringWithUTF8String:ep->inputs.front().name.c_str()];
+    NSString *outName = [NSString stringWithUTF8String:ep->outputs.front().name.c_str()];
+    NSDictionary *spec = @{@"isegment": @7, @"inputs": @{inName:@{}}, @"outputs": @{outName:@{}}};
+    NSData *key = [NSJSONSerialization dataWithJSONObject:spec options:0 error:nil];
+    m.key = [[NSString alloc] initWithData:key encoding:NSUTF8StringEncoding];
+    regression(m);
+    auto full = load_or_compile_model(model_for(path), nil, false);
+    assert(full->esp_plan->outputs.size() == ep->outputs.size());
+    assert(full->cache_id != m.cacheURLIdentifier.UTF8String);
+    NSString *recordPath = cache_record_path(m.cacheURLIdentifier.UTF8String);
+    NSMutableDictionary *record = [read_cache_record(m.cacheURLIdentifier.UTF8String) mutableCopy];
+    record[@"segment"] = @"";
+    assert([record writeToFile:recordPath atomically:YES]);
+    clear_memory();
+    NSString *origKey = m.key;
+    m.key = nil;
+    assert(!program_is_ready(load_or_compile_model(m, nil, true)));
+    assert(!program_is_ready(load_or_compile_model(m, nil, true)));
+    m.key = origKey;
+    assert(load_or_compile_model(m, nil, false)->esp_plan->segment == 7);
+    m.key = @"{\"isegment\":7}";
+    assert(!program_is_ready(load_or_compile_model(m, nil, false)));
+    printf("segment and whole network isolated\n");
+}
+
+static void test_mil() {
+    NSString *path = [NSString stringWithFormat:@"%s/tiny.mil", kCacheDirPath];
+    NSString *source = @"func main(tensor<fp16, [1, 1, 1, 8]> x) { tensor<fp16, [1, 1, 1, 8]> y = relu(x=x); } -> (y);";
+    assert([source writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    auto m = model_for(path.UTF8String);
+    auto first = load_or_compile_model(m, nil, false);
+    assert(program_is_ready(first) && has_mil_reference(first->cpu_plan));
+    m.cacheURLIdentifier = [NSString stringWithUTF8String:first->cache_id.c_str()];
+    clear_memory();
+    auto loaded = load_or_compile_model(m, nil, true);
+    assert(loaded->model_hash == first->model_hash && loaded->mode == BackendMode::CpuMil);
+    assert(load_or_compile_model(m, nil, true) == loaded);
+    NSString *bad = [source stringByReplacingOccurrencesOfString:@"relu" withString:@"unimplemented_op"];
+    assert([bad writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert(!program_is_ready(load_or_compile_model(m, nil, false)));
+    printf("MIL cold restore, DSP fallback, hot reuse and unsupported op rejection passed\n");
+}
+
+static void test_legacy(const char *path) {
+    clear_memory();
+    auto model = model_for(path);
+    model.cacheURLIdentifier = @"old";
+    NSString *base = [NSString stringWithFormat:@"%s/old", kCacheDirPath];
+    assert([model.modelURL.path writeToFile:[base stringByAppendingString:@".url"] atomically:YES
+                                    encoding:NSUTF8StringEncoding error:nil]);
+    assert(!cache_exists_for_id("old"));
+    assert(!program_is_ready(load_or_compile_model(model, nil, true)));
+    auto old = load_or_compile_model(model, nil, false);
+    assert(old->esp_plan && cache_exists_for_id("old"));
+    remove_cached_id("old");
+    assert(!cache_exists_for_id("old") && g_cache().byUrlSeg.empty());
+    auto fake = std::make_shared<DaemonProgram>();
+    fake->url_str = path;
+    fake->npu_plan = std::make_shared<x1e_ane::CompiledModelPlan>();
+    fake->npu_plan->supported = true;
+    for (auto mode : {BackendMode::DualProbe, BackendMode::NpuOnly, BackendMode::CpuMil, BackendMode::EspressoCpu}) {
+        fake->mode = mode;
+        assert(!program_is_ready(fake));
+    }
+    select_mode_from_gate(fake, true);
+    assert(fake->mode == BackendMode::Unavailable);
+    assert(x1e_ane::graph_io_fits(1,12) && !x1e_ane::graph_io_fits(1,13));
+    uint32_t ids[] = {3,5,7}, duplicate[] = {1,1,2}, ordered[3] = {};
+    assert(!order_surfaces(ids, duplicate, 3, ordered));
+    printf("legacy, invalid fallback, symbol and argument limits passed\n");
+}
+
+static void check_indices() {
+    auto &cache = g_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    trim_cache_locked();
+    assert(cache.byId.size() <= CacheRegistry::kMaxCacheEntries);
+    for (const auto &kv : cache.byId) {
+        assert(cache.byUrlSeg.count(url_segment_index(kv.second.request_path, kv.second.seg_key)));
+    }
+    for (const auto &kv : cache.byUrlSeg) {
+        const auto &entry = cache.byId.at(kv.second);
+        assert(kv.first == url_segment_index(entry.request_path, entry.seg_key));
+    }
+}
+
+static void stress(const char *path) {
+    std::vector<std::thread> workers;
+    for (int tid = 0; tid < 4; ++tid) {
+        workers.emplace_back([=]() {
+            for (int i = 0; i < 24; ++i) @autoreleasepool {
+                TestModel *model = model_for(path);
+                model.cacheURLIdentifier = i % 2 ? @"shared" : [NSString stringWithFormat:@"test-%d-%d", tid, i];
+                auto prog = load_or_compile_model(model, nil, false);
+                load_handle(model);
+                if (i % 7 == 0) remove_cached_id(prog->cache_id);
+                evaluate(model, *prog->esp_plan);
+            }
+        });
+    }
+    for (auto &worker : workers) worker.join();
+    check_indices();
+    assert(g_programs().map.empty());
+    printf("4 workers, 96 load/evaluate/unload cycles, cache=%zu\n", g_cache().byId.size());
+}
+
+static void memory_sample(int count) {
+    struct rusage_info_v4 ri{};
+    assert(proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0);
+    printf("compiled=%d cache=%zu rss=%.1f footprint=%.1f peak=%.1f MiB\n", count, g_cache().byId.size(),
+           ri.ri_resident_size / 1048576., ri.ri_phys_footprint / 1048576., ri.ri_lifetime_max_phys_footprint / 1048576.);
+}
+
+static void memory_test(int count, char **paths) {
+    memory_sample(0);
+    for (int i = 0; i < 30; ++i) {
+        @autoreleasepool {
+            auto model = model_for(paths[i % count]);
+            model.cacheURLIdentifier = [NSString stringWithFormat:@"memory-%d", i];
+            auto p = load_or_compile_model(model, nil, false);
+            assert(program_is_ready(p));
+            if (i == 0) {
+                for (int j = 0; j < 50; ++j) assert(load_or_compile_model(model, nil, true) == p);
+            }
+        }
+        if ((i + 1) % 3 == 0) memory_sample(i + 1);
+    }
+    check_indices();
+    assert(!g_cache().byId.count("memory-0"));
+    TestModel *model = [TestModel new];
+    model.cacheURLIdentifier = @"memory-0";
+    assert(program_is_ready(load_or_compile_model(model, nil, true)));
+    check_indices();
+    puts("50 hot loads reused one program, evicted ID restored");
+}
+
+int main(int argc, char **argv) {
+    setbuf(stdout, nullptr);
+    assert(argc > 1);
+    @autoreleasepool {
+        if (getenv("ANED_STRESS")) {
+            test_legacy(argv[1]);
+            test_mil();
+            stress(argv[1]);
+        } else if (getenv("ANED_MEMORY")) {
+            memory_test(argc - 1, argv + 1);
+        } else if (getenv("ANED_SEGMENT")) {
+            test_segment(argv[1]);
+        } else {
+            for (int i = 1; i < argc; ++i) @autoreleasepool {
+                regression(model_for(argv[i]));
+            }
+        }
+    }
+    return 0;
+}
