@@ -241,6 +241,10 @@ static void test_legacy(const char *path) {
     assert(x1e_ane::graph_io_fits(1,12) && !x1e_ane::graph_io_fits(1,13));
     uint32_t ids[] = {3,5,7}, duplicate[] = {1,1,2}, ordered[3] = {};
     assert(!order_surfaces(ids, duplicate, 3, ordered));
+    uint32_t follow[] = {4,2,3}, seq[3] = {}, swapped[] = {2,0,1}, own[3] = {}, gap[] = {2,3,5}, bad[3] = {};
+    assert(order_surfaces(ids, follow, 3, seq, 2) && seq[0] == 5 && seq[1] == 7 && seq[2] == 3);
+    assert(order_surfaces(ids, swapped, 3, own, 2) && own[0] == 5 && own[1] == 7 && own[2] == 3);
+    assert(!order_surfaces(ids, gap, 3, bad, 2));
     printf("legacy, invalid fallback, symbol and argument limits passed\n");
 }
 

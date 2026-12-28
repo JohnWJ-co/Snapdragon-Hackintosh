@@ -1852,11 +1852,14 @@ static void memory_reaper_loop() {
 /* ==================== ANEDriver / H11ANEIn IOKit Tunnel Worker ==================== */
 
 // make_proc_dict publishes independent, zero-based input and output indices.
-// Older clients may omit the index array (all zero), meaning positional I/O.
-static bool order_surfaces(const uint32_t *ids, const uint32_t *symbols, uint32_t count, uint32_t *ordered) {
+// Older clients may omit the index array (all zero), meaning positional I/O, or
+// number the outputs on from the inputs: then every index is at least `base`.
+static bool order_surfaces(const uint32_t *ids, const uint32_t *symbols, uint32_t count, uint32_t *ordered,
+                           uint32_t base = 0u) {
     const bool positional = std::all_of(symbols, symbols + count, [](uint32_t idx) { return idx == 0; });
+    if (!std::all_of(symbols, symbols + count, [=](uint32_t idx) { return idx >= base && idx - base < count; })) base = 0u;
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t slot = positional ? i : symbols[i];
+        const uint32_t slot = positional ? i : symbols[i] - base;
         if (!ids[i] || slot >= count || ordered[slot]) return false;
         ordered[slot] = ids[i];
     }
@@ -1934,7 +1937,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
             if (numInputs > 16u) { orderedInVec.assign(numInputs, 0u); orderedIn = orderedInVec.data(); }
             if (numOutputs > 16u) { orderedOutVec.assign(numOutputs, 0u); orderedOut = orderedOutVec.data(); }
             const bool validOrder = order_surfaces(surfIds, symIds, numInputs, orderedIn) &&
-                                    order_surfaces(surfIds + numInputs, symIds + numInputs, numOutputs, orderedOut);
+                                    order_surfaces(surfIds + numInputs, symIds + numInputs, numOutputs, orderedOut, numInputs);
 
             const bool isEsp = (prog->esp_plan && prog->esp_plan->ready && (!prog->cpu_plan || !prog->cpu_plan->valid));
             const bool isMulti = !isEsp && is_multiproc_npu(*prog);
