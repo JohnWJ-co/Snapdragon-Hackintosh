@@ -126,6 +126,8 @@ struct x1e_hv_vcpu {
     uint64_t cval_guest;
     bool cval_valid;
     uint32_t os_lock;
+    bool trap_debug_exceptions;
+    bool trap_debug_reg_accesses;
     uint64_t dbg_exits;
     uint64_t dbg_sysreg_abs;
     uint64_t dbg_vtimer_act;
@@ -142,6 +144,8 @@ extern void x1e_hv_gic_vcpu_sync(uint32_t vcpu_id, struct x1e_uapi_vcpu *vc);
 extern bool x1e_hv_gic_handle_mmio(uint32_t vcpu_id, struct x1e_uapi_vcpu *vc, uint64_t ipa, uint64_t esr);
 extern bool x1e_hv_gic_handle_sgi(uint32_t src_vcpu_id, uint64_t val);
 extern void x1e_hv_gic_reset_internal(void);
+extern bool x1e_hv_gic_has_pending(uint32_t vcpu_id, const struct x1e_uapi_vcpu *vc);
+extern bool x1e_hv_gic_vtimer_wakes(uint32_t vcpu_id, const struct x1e_uapi_vcpu *vc);
 
 #ifndef X1E_HV_FRAMEWORK
 static struct hv_vm_config_s g_vm_cfgs[HV_MAX_CFGS];
@@ -152,6 +156,36 @@ static struct x1e_vm_info g_vm_info;
 static uint32_t g_vm_lock = 0;
 static struct x1e_hv_vcpu g_vcpus[HV_MAX_VCPUS];
 static struct x1e_hv_region g_regions[HV_MAX_REGIONS];
+
+#ifndef X1E_FREESTANDING
+/* Where a vCPU sleeps in WFI while the in-library GIC is on. Outside struct x1e_hv_vcpu,
+ * which is wiped when a vCPU is created. */
+static struct x1e_hv_park {
+    pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    bool parked;
+    bool woken;
+} g_park[HV_MAX_VCPUS] = {
+    [0 ... HV_MAX_VCPUS - 1] = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, false, false },
+};
+
+/* Wake a vCPU that sleeps in WFI. False: it is not sleeping, the caller has to interrupt it. */
+static bool x1e_unpark(uint32_t id) {
+    struct x1e_hv_park *k = &g_park[id];
+    pthread_mutex_lock(&k->mtx);
+    bool was = k->parked;
+    if (was) {
+        k->woken = true;
+        pthread_cond_signal(&k->cv);
+    }
+    pthread_mutex_unlock(&k->mtx);
+    return was;
+}
+#endif
+
+struct x1e_uapi_vcpu *x1e_hv_vcpu_state(uint32_t id) {
+    return id < HV_MAX_VCPUS && g_vcpus[id].active ? g_vcpus[id].state : NULL;
+}
 
 #ifndef X1E_FREESTANDING
 /* Host mach_absolute_time() (24 MHz on macOS arm64) <-> Guest CNTPCT_EL0 (19.2 MHz on X1E80100)
@@ -821,7 +855,9 @@ hv_return_t hv_vcpu_create(hv_vcpu_t *vcpu, hv_vcpu_exit_t **exit, hv_vcpu_confi
     hv_zero(page, 4096);
     page->pstate = 0x3c5ULL; /* EL1h, DAIF masked */
     page->ich_vtr = g_vm_info.ich_vtr ? g_vm_info.ich_vtr : 3;
-    page->ich_vmcr = (0xFFULL << 24) | (1ULL << 1); /* VPMR=0xFF, VENG1=1 */
+    /* Reset values of the CPU interface: everything masked and off, smallest binary points. */
+    page->ich_vmcr = x1e_hv_gic_is_enabled() ? (2ULL << 21) | (3ULL << 18)
+                                             : (0xFFULL << 24) | (1ULL << 1);
 
     hv_lock(&g_vm_lock);
     uint32_t slot = HV_MAX_VCPUS;
@@ -883,6 +919,9 @@ hv_return_t hv_vcpus_exit(hv_vcpu_t *vcpus, uint32_t vcpu_count) {
         __atomic_store_n(&g_vcpus[id].external_cancel, 1u, __ATOMIC_RELEASE);
         int rc = hv_ioctl(g_vm_fd, X1E_VM_IOC_VCPU_EXIT, &id);
         if (rc != 0) return errno_to_hv(hv_err_code(rc));
+#ifndef X1E_FREESTANDING
+        (void)x1e_unpark(id);
+#endif
     }
     return HV_SUCCESS;
 }
@@ -892,6 +931,9 @@ void x1e_hv_kick_aff0(uint32_t aff0) {
     for (uint32_t i = 0; i < HV_MAX_VCPUS; i++) {
         if (g_vcpus[i].active && (uint32_t)(g_vcpus[i].mpidr & 0xffu) == aff0) {
             uint32_t id = g_vcpus[i].id;
+#ifndef X1E_FREESTANDING
+            if (x1e_unpark(id)) return;
+#endif
             __atomic_store_n(&g_vcpus[id].internal_kick, 1u, __ATOMIC_RELEASE);
             (void)hv_ioctl(g_vm_fd, X1E_VM_IOC_VCPU_EXIT, &id);
             return;
@@ -1053,6 +1095,40 @@ static bool x1e_hv_handle_trapped_sysreg(struct x1e_hv_vcpu *v, uint64_t esr) {
     return false;
 }
 
+#ifndef X1E_FREESTANDING
+/* WFI with the in-library GIC: like Hypervisor.framework, sleep here instead of returning to the
+ * VMM. Ends on an interrupt, on the virtual timer, or on a request to stop. */
+static void x1e_wfi_park(struct x1e_hv_vcpu *v) {
+    struct x1e_hv_park *k = &g_park[v->id];
+    const struct x1e_uapi_vcpu *vc = v->state;
+    mach_timebase_info_data_t tb = { 125, 3 };
+    (void)mach_timebase_info(&tb);
+    pthread_mutex_lock(&k->mtx);
+    k->woken = false;
+    k->parked = true;
+    for (;;) {
+        /* internal_kick stays set: the kernel has latched the same request for the next run. */
+        if (k->woken || __atomic_load_n(&v->external_cancel, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&v->internal_kick, __ATOMIC_ACQUIRE) || x1e_hv_gic_has_pending(v->id, vc)) break;
+        uint64_t ns = 1000000000ULL;
+        if (x1e_hv_gic_vtimer_wakes(v->id, vc)) {
+            uint64_t now = mach_absolute_time(), at = x1e_guest_cval_to_host(vc->cntv_cval);
+            if (!g_clk_calibrated) ns = 1000000ULL;
+            else if (at <= now) break;
+            else {
+                uint64_t left = at - now;
+                if (left < 48000000ULL) ns = left * tb.numer / tb.denom;
+            }
+        }
+        struct timespec ts = { (time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL) };
+        (void)pthread_cond_timedwait_relative_np(&k->cv, &k->mtx, &ts);
+        if (!g_clk_calibrated) break;
+    }
+    k->parked = false;
+    pthread_mutex_unlock(&k->mtx);
+}
+#endif
+
 hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
     if (g_vm_fd < 0) return HV_NO_DEVICE;
     if (vcpu >= HV_MAX_VCPUS || !g_vcpus[vcpu].active) return HV_BAD_ARGUMENT;
@@ -1197,33 +1273,28 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
                 vc->pc += 4;
                 continue;
             }
-            /* TID3 ID registers: op0=3, op1=0, crn=0, is_read=1 */
-            if (is_read && op0 == 3 && op1 == 0 && crn == 0) {
-                uint64_t val = 0;
-                if (crm == 0 && op2 == 0)      val = g_vm_info.midr;
-                else if (crm == 4 && op2 == 0) val = 0x01000011ULL;
-                else if (crm == 5 && op2 == 0) val = 0x00000006ULL;
-                else if (crm == 6 && op2 == 0) val = g_vm_info.isar0;
-                else if (crm == 7 && op2 == 0) val = 0x000000000F000022ULL;
-                else if (crm == 0 && op2 == 5) val = vc->mpidr;
-                if (rt != 31) vc->x[rt] = val;
-                vc->pc += 4;
-                continue;
-            }
         }
+#ifndef X1E_FREESTANDING
+        if (gic_on && ec == 0x01ULL) {
+            vc->pc += 4;
+            if (!(esr & 1ULL)) x1e_wfi_park(v);   /* WFE just goes round again */
+            continue;
+        }
+#endif
         /* A stage-2 permission fault whose guest translation changed before EL2 could look it
          * up carries no address: run the instruction again. */
         if (id_or_reason == 3U && vc->exit_ipa == ~0ULL) {
             continue;
         }
-        /* ID registers trapped by TID3 with a userspace GIC: op0=3 op1=0 CRn=0, reads only */
-        if (!gic_on && ec == 0x18ULL && (esr & 1ULL) &&
+        /* ID registers trapped by TID3: op0=3 op1=0 CRn=0, reads only */
+        if (ec == 0x18ULL && (esr & 1ULL) &&
             ((esr >> 20) & 3ULL) == 3 && ((esr >> 14) & 7ULL) == 0 &&
             ((esr >> 10) & 15ULL) == 0 && ((esr >> 1) & 15ULL) < 8) {
             unsigned rt = (unsigned)((esr >> 5) & 31ULL);
             uint64_t val = 0;
             (void)hv_vcpu_get_sys_reg(vcpu, (hv_sys_reg_t)(0xc000U |
                 (((unsigned)(esr >> 1) & 15U) << 3) | ((unsigned)(esr >> 17) & 7U)), &val);
+            if (gic_on && ((esr >> 1) & 15ULL) == 4 && ((esr >> 17) & 7ULL) == 0) val |= 1ULL << 24;
             if (rt != 31) vc->x[rt] = val;
             vc->pc += 4;
             v->dbg_sysreg_abs++;
@@ -1472,5 +1543,32 @@ hv_return_t hv_vcpu_set_vtimer_offset(hv_vcpu_t vcpu, uint64_t vtimer_offset) {
     g_vcpus[vcpu].vtimer_offset = vtimer_offset;
     if (vtimer_offset != 0) hv_dbg("hv_vcpu_set_vtimer_offset(%llu, 0x%llx)",
                                    (unsigned long long)vcpu, (unsigned long long)vtimer_offset);
+    return HV_SUCCESS;
+}
+
+/* The monitor always traps the debug registers and never the debug exceptions, so these only
+ * remember what the VMM asked for. */
+hv_return_t hv_vcpu_get_trap_debug_exceptions(hv_vcpu_t vcpu, bool *value) {
+    if (!value || vcpu >= HV_MAX_VCPUS || !g_vcpus[vcpu].active) return HV_BAD_ARGUMENT;
+    *value = g_vcpus[vcpu].trap_debug_exceptions;
+    return HV_SUCCESS;
+}
+
+hv_return_t hv_vcpu_set_trap_debug_exceptions(hv_vcpu_t vcpu, bool value) {
+    if (vcpu >= HV_MAX_VCPUS || !g_vcpus[vcpu].active) return HV_BAD_ARGUMENT;
+    g_vcpus[vcpu].trap_debug_exceptions = value;
+    if (value) hv_dbg("vcpu%u: debug exceptions are not trapped by this monitor", (unsigned)vcpu);
+    return HV_SUCCESS;
+}
+
+hv_return_t hv_vcpu_get_trap_debug_reg_accesses(hv_vcpu_t vcpu, bool *value) {
+    if (!value || vcpu >= HV_MAX_VCPUS || !g_vcpus[vcpu].active) return HV_BAD_ARGUMENT;
+    *value = g_vcpus[vcpu].trap_debug_reg_accesses;
+    return HV_SUCCESS;
+}
+
+hv_return_t hv_vcpu_set_trap_debug_reg_accesses(hv_vcpu_t vcpu, bool value) {
+    if (vcpu >= HV_MAX_VCPUS || !g_vcpus[vcpu].active) return HV_BAD_ARGUMENT;
+    g_vcpus[vcpu].trap_debug_reg_accesses = value;
     return HV_SUCCESS;
 }

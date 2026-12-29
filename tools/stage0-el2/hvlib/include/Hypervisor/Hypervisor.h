@@ -28,6 +28,7 @@ typedef int32_t  hv_return_t;
 typedef struct hv_vm_config_s *hv_vm_config_t;
 typedef struct hv_vcpu_config_s *hv_vcpu_config_t;
 typedef struct hv_gic_config_s *hv_gic_config_t;
+typedef struct hv_gic_state_s *hv_gic_state_t;
 
 /* Error codes matching Hypervisor.framework public constants. */
 enum {
@@ -295,6 +296,50 @@ hv_return_t     hv_gic_set_distributor_reg(hv_gic_distributor_reg_t reg, uint64_
 hv_return_t     hv_gic_get_redistributor_reg(hv_vcpu_t vcpu, hv_gic_redistributor_reg_t reg, uint64_t *value);
 hv_return_t     hv_gic_set_redistributor_reg(hv_vcpu_t vcpu, hv_gic_redistributor_reg_t reg, uint64_t value);
 hv_return_t     hv_gic_reset(void);
+
+typedef uint16_t hv_gic_icc_reg_t;
+enum {
+    HV_GIC_ICC_REG_PMR_EL1 = 0xc230,
+    HV_GIC_ICC_REG_BPR0_EL1 = 0xc643,
+    HV_GIC_ICC_REG_AP0R0_EL1 = 0xc644,
+    HV_GIC_ICC_REG_AP1R0_EL1 = 0xc648,
+    HV_GIC_ICC_REG_RPR_EL1 = 0xc65b,
+    HV_GIC_ICC_REG_BPR1_EL1 = 0xc663,
+    HV_GIC_ICC_REG_CTLR_EL1 = 0xc664,
+    HV_GIC_ICC_REG_SRE_EL1 = 0xc665,
+    HV_GIC_ICC_REG_IGRPEN0_EL1 = 0xc666,
+    HV_GIC_ICC_REG_IGRPEN1_EL1 = 0xc667,
+    HV_GIC_ICC_REG_SRE_EL2 = 0xe64d,
+};
+typedef uint16_t hv_gic_ich_reg_t;
+typedef uint16_t hv_gic_icv_reg_t;
+typedef uint16_t hv_gic_msi_reg_t;
+enum {
+    HV_GIC_REG_GICM_TYPER       = 0x0008,
+    HV_GIC_REG_GICM_SET_SPI_NSR = 0x0040,
+};
+hv_return_t     hv_gic_get_msi_region_size(size_t *msi_region_size);
+hv_return_t     hv_gic_get_msi_region_base_alignment(size_t *msi_region_base_alignment);
+hv_return_t     hv_gic_config_set_msi_region_base(hv_gic_config_t config, hv_ipa_t msi_region_base_address);
+hv_return_t     hv_gic_config_set_msi_interrupt_range(hv_gic_config_t config, uint32_t msi_intid_base, uint32_t msi_intid_count);
+hv_return_t     hv_gic_send_msi(hv_ipa_t address, uint32_t intid);
+hv_return_t     hv_gic_get_msi_reg(hv_gic_msi_reg_t reg, uint64_t *value);
+hv_return_t     hv_gic_set_msi_reg(hv_gic_msi_reg_t reg, uint64_t value);
+hv_return_t     hv_gic_get_redistributor_base(hv_vcpu_t vcpu, hv_ipa_t *redistributor_base_address);
+hv_return_t     hv_gic_get_icc_reg(hv_vcpu_t vcpu, hv_gic_icc_reg_t reg, uint64_t *value);
+hv_return_t     hv_gic_set_icc_reg(hv_vcpu_t vcpu, hv_gic_icc_reg_t reg, uint64_t value);
+hv_return_t     hv_gic_get_ich_reg(hv_vcpu_t vcpu, hv_gic_ich_reg_t reg, uint64_t *value);
+hv_return_t     hv_gic_set_ich_reg(hv_vcpu_t vcpu, hv_gic_ich_reg_t reg, uint64_t value);
+hv_return_t     hv_gic_get_icv_reg(hv_vcpu_t vcpu, hv_gic_icv_reg_t reg, uint64_t *value);
+hv_return_t     hv_gic_set_icv_reg(hv_vcpu_t vcpu, hv_gic_icv_reg_t reg, uint64_t value);
+hv_gic_state_t  hv_gic_state_create(void);
+hv_return_t     hv_gic_state_get_size(hv_gic_state_t state, size_t *gic_state_size);
+hv_return_t     hv_gic_state_get_data(hv_gic_state_t state, void *gic_state_data);
+hv_return_t     hv_gic_set_state(const void *gic_state_data, size_t gic_state_size);
+hv_return_t     hv_vcpu_get_trap_debug_exceptions(hv_vcpu_t vcpu, bool *value);
+hv_return_t     hv_vcpu_set_trap_debug_exceptions(hv_vcpu_t vcpu, bool value);
+hv_return_t     hv_vcpu_get_trap_debug_reg_accesses(hv_vcpu_t vcpu, bool *value);
+hv_return_t     hv_vcpu_set_trap_debug_reg_accesses(hv_vcpu_t vcpu, bool value);
 
 #ifdef __cplusplus
 }
