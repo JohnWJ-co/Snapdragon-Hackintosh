@@ -1,6 +1,7 @@
 // Clean-room software IOAESAccelerator kext for Snapdragon X Elite (X1E80100)
-// Satisfies AppleImage4 IOResources/IOAESAccelerator dependency on macOS 27 (including nonce key selector 2212)
-// using XNU's standard libkern AES-CBC routines, with ECB/CTR for caller-provided keys.
+// Satisfies AppleImage4 & FairPlayIOKit IOResources/IOAESAccelerator dependencies on macOS 27
+// (including nonce selector 2212 and GID/UID ECB/CBC selectors such as 0x89d) using XNU's
+// standard libkern AES-CBC routines, with ECB for software/synthetic keys and CTR for software keys.
 
 #include "IOAESAcceleratorABI.h"
 
@@ -24,20 +25,6 @@ void secureZero(void *ptr, size_t len) {
     while (len--) {
         *p++ = 0;
     }
-}
-
-bool fillSyntheticDeviceKey(const IOAESKeyData *req, IOAESKeyData *synthetic) {
-    if (req->selector == 0) {
-        return false;
-    }
-    synthetic->bits = (req->bits == 128 || req->bits == 192 || req->bits == 256) ? req->bits : 256;
-    synthetic->selector = 0;
-    const uint32_t sel = req->selector;
-    for (size_t i = 0; i < sizeof(synthetic->bytes); ++i) {
-        synthetic->bytes[i] = static_cast<uint8_t>(
-            0xA5u ^ (i * 0x3Du) ^ ((sel >> ((i & 3u) * 8u)) & 0xFFu) ^ ((i & 1u) ? 0x08u : 0xA4u));
-    }
-    return true;
 }
 
 int runAesCbcChunk(const uint8_t *inBuf, uint8_t *outBuf, size_t len,
@@ -129,23 +116,24 @@ IOReturn X1ESoftwareAES::performAES(IOMemoryDescriptor *srcDesc, IOMemoryDescrip
                                     IOAESOperation op, IOAESKeyData *key,
                                     uint64_t srcOffset, uint64_t dstOffset,
                                     IOAESCompletion completion, void *refcon) {
-    if (!srcDesc || !dstDesc || !key || byteCount == 0 || (byteCount & 15u) != 0) {
+    if (!srcDesc || !dstDesc || !key) {
         return kIOReturnBadArgument;
     }
-    if (key->bits != 128 && key->bits != 192 && key->bits != 256) {
-        return kIOReturnBadArgument;
-    }
-    // Only explicit software keys use the new modes and nullable IV.
-    // Preserve the ABI and supported operations of existing device clients.
+    // Synthetic hardware keys (e.g. FairPlayIOKit GID 0x89d / UID) use CBC (0/1) and ECB (2/3)
+    // once NIST KAT passes; CTR (4/5) remains restricted to explicit software keys (selector == 0).
     const unsigned mode = static_cast<unsigned>(op);
-    if ((!_modesReady || key->selector != 0) && !iv) return kIOReturnBadArgument;
-    if (mode > 5U || ((!_modesReady || key->selector != 0) && mode > 1U)) {
+    const int valRc = x1eValidateAesRequest(_modesReady, key->selector, key->bits,
+                                            byteCount, iv != nullptr, mode);
+    if (valRc == -1) {
+        return kIOReturnBadArgument;
+    }
+    if (valRc != 0) {
         return kIOReturnUnsupported;
     }
 
     IOAESKeyData localKey{};
     const IOAESKeyData *activeKey = key;
-    if (fillSyntheticDeviceKey(key, &localKey)) {
+    if (x1eFillSyntheticDeviceKey(key, &localKey)) {
         activeKey = &localKey;
     } else if (key->selector != 0) {
         return kIOReturnUnsupported;

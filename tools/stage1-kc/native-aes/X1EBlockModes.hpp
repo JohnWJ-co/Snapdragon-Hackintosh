@@ -56,6 +56,54 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 */
 
+static inline bool x1eFillSyntheticDeviceKey(const IOAESKeyData *req, IOAESKeyData *synthetic)
+{
+  if (!req || !synthetic || req->selector == 0) {
+    return false;
+  }
+  synthetic->bits = (req->bits == 128 || req->bits == 192 || req->bits == 256) ? req->bits : 256;
+  synthetic->selector = 0;
+  const uint32_t sel = req->selector;
+  for (size_t i = 0; i < sizeof(synthetic->bytes); ++i) {
+    synthetic->bytes[i] = static_cast<uint8_t>(
+        0xA5u ^ (i * 0x3Du) ^ ((sel >> ((i & 3u) * 8u)) & 0xFFu) ^ ((i & 1u) ? 0x08u : 0xA4u));
+  }
+  return true;
+}
+
+// Validate IOAESAccelerator::performAES parameters.
+// Returns 0 (kIOReturnSuccess), -1 (kIOReturnBadArgument), or -2 (kIOReturnUnsupported).
+// Policy:
+//   - When !modesReady (KAT failed): restrict all callers to CBC (op 0/1) with non-null IV.
+//   - When modesReady && selector != 0 (synthetic hardware keys such as FairPlayIOKit GID 0x89d / UID):
+//     allow CBC (op 0/1) and ECB (op 2/3, nullable IV), while keeping CTR (op 4/5) software-key only.
+//   - When modesReady && selector == 0 (caller-provided software keys):
+//     allow CBC (0/1), ECB (2/3, nullable IV), and CTR (4/5, non-null IV).
+static inline int x1eValidateAesRequest(bool modesReady, uint32_t selector, uint32_t bits,
+                                        uint64_t byteCount, bool hasIv, unsigned mode)
+{
+  if (byteCount == 0 || (byteCount & 15u) != 0) {
+    return -1;
+  }
+  if (bits != 128u && bits != 192u && bits != 256u) {
+    return -1;
+  }
+  if (mode > 5U) {
+    return -2;
+  }
+  if (!modesReady && mode > 1U) {
+    return -2;
+  }
+  if (selector != 0u && mode > 3U) {
+    return -2;
+  }
+  const bool isEcb = (mode == 2U || mode == 3U);
+  if (!isEcb && !hasIv) {
+    return -1;
+  }
+  return 0;
+}
+
 static int runAES(const unsigned char *input, unsigned char *output, size_t bytes,
                   unsigned char iv[16], const IOAESKeyData &key, unsigned op)
 {
