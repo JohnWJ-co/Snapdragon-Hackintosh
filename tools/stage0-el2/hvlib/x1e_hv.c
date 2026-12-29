@@ -48,6 +48,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <mach-o/dyld.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -116,6 +117,14 @@ struct x1e_hv_vcpu {
     uint64_t cntp_cval_el0;
     uint64_t scxtnum_el0;
     uint64_t scxtnum_el1;
+    /* ID registers op0=3 op1=0 CRn=0 CRm=0..7: values written by the VMM. */
+    uint64_t id_val[64];
+    uint64_t id_set;
+    /* Last CNTV_CVAL handed to the VMM and the guest value it stands for, so that
+     * a plain save/restore of the register does not move the deadline. */
+    uint64_t cval_host;
+    uint64_t cval_guest;
+    bool cval_valid;
     uint32_t os_lock;
     uint64_t dbg_exits;
     uint64_t dbg_sysreg_abs;
@@ -353,6 +362,54 @@ static uint64_t x1e_host_cval_to_guest(uint64_t host_cval) {
 }
 #endif
 
+#ifndef X1E_FREESTANDING
+/* QEMU converts timer ticks with CNTFRQ_EL0 (19.2 MHz here) instead of mach_timebase_info(),
+ * and places devices by PARange, so report 36 bits like the M1 does. Recognized by the name of
+ * a loaded image (libqemu-aarch64-softmmu.dylib, qemu-system-aarch64, ...); X1E_HV_PROFILE
+ * overrides that ("qemu", anything else = generic). */
+static bool x1e_profile_qemu(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("X1E_HV_PROFILE");
+        int found = 0;
+        if (e && e[0]) {
+            found = strcmp(e, "qemu") == 0;
+        } else {
+            uint32_t n = _dyld_image_count();
+            for (uint32_t i = 0; i < n && !found; i++) {
+                const char *name = _dyld_get_image_name(i);
+                const char *base = name ? strrchr(name, '/') : NULL;
+                base = base ? base + 1 : name;
+                if (base && (strncmp(base, "libqemu-", 8) == 0 || strncmp(base, "qemu-", 5) == 0)) found = 1;
+            }
+        }
+        cached = found;
+    }
+    return cached == 1;
+}
+
+/* QEMU: value = (mach_absolute_time() - vtimer_offset) + ticks left in CNTFRQ_EL0 units. */
+static uint64_t x1e_qemu_cval_get(struct x1e_hv_vcpu *v, uint64_t guest_cval) {
+    uint64_t m = mach_absolute_time();
+    int64_t left = (int64_t)(guest_cval - x1e_host_cval_to_guest(m));
+    if (left > (1LL << 56)) left = 1LL << 56;
+    if (left < -(1LL << 56)) left = -(1LL << 56);
+    v->cval_host = m - v->vtimer_offset + (uint64_t)left;
+    v->cval_guest = guest_cval;
+    v->cval_valid = true;
+    return v->cval_host;
+}
+
+static uint64_t x1e_qemu_cval_set(struct x1e_hv_vcpu *v, uint64_t value) {
+    if (v->cval_valid && value == v->cval_host) return v->cval_guest;
+    if (value == 0) return 0;
+    uint64_t m = mach_absolute_time();
+    return x1e_host_cval_to_guest(m) + (value - (m - v->vtimer_offset));
+}
+#else
+static bool x1e_profile_qemu(void) { return false; }
+#endif
+
 static hv_return_t errno_to_hv(int e) {
     if (e == 0) return HV_SUCCESS;
     if (e == EBUSY) return HV_BUSY;
@@ -383,7 +440,7 @@ static uint64_t x1e_synth_feature_reg(hv_feature_reg_t reg) {
         return 0ULL;
     case HV_FEATURE_REG_ID_AA64MMFR0_EL1:
         /* PARange=2 (40-bit), ASIDBits=2 (16-bit), TGran4=0 (supported), TGran64=0xf (unsupported), TGran16=0 (unsupported) */
-        return 0x000000000F000022ULL;
+        return x1e_profile_qemu() ? 0x000000000F000021ULL : 0x000000000F000022ULL;
     case HV_FEATURE_REG_ID_AA64MMFR1_EL1:
         /* HAFDBS=2, VMIDBits=2, VH=0, HPDS=1, LO=0, PAN=2, SpecSEI=0, XNX=0 */
         return 0x0000000000201022ULL;
@@ -1011,6 +1068,7 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
             flags |= X1E_VCPU_FLAG_VGIC | X1E_VCPU_FLAG_TID3;
             x1e_hv_gic_vcpu_prepare(v->id, vc);
         } else {
+            flags |= X1E_VCPU_FLAG_TID3;
             irq_gen = __atomic_load_n(&v->pending_irq, __ATOMIC_ACQUIRE);
             fiq_gen = __atomic_load_n(&v->pending_fiq, __ATOMIC_ACQUIRE);
             if (irq_gen) flags |= X1E_VCPU_FLAG_VIRQ;
@@ -1153,6 +1211,24 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
                 continue;
             }
         }
+        /* A stage-2 permission fault whose guest translation changed before EL2 could look it
+         * up carries no address: run the instruction again. */
+        if (id_or_reason == 3U && vc->exit_ipa == ~0ULL) {
+            continue;
+        }
+        /* ID registers trapped by TID3 with a userspace GIC: op0=3 op1=0 CRn=0, reads only */
+        if (!gic_on && ec == 0x18ULL && (esr & 1ULL) &&
+            ((esr >> 20) & 3ULL) == 3 && ((esr >> 14) & 7ULL) == 0 &&
+            ((esr >> 10) & 15ULL) == 0 && ((esr >> 1) & 15ULL) < 8) {
+            unsigned rt = (unsigned)((esr >> 5) & 31ULL);
+            uint64_t val = 0;
+            (void)hv_vcpu_get_sys_reg(vcpu, (hv_sys_reg_t)(0xc000U |
+                (((unsigned)(esr >> 1) & 15U) << 3) | ((unsigned)(esr >> 17) & 7U)), &val);
+            if (rt != 31) vc->x[rt] = val;
+            vc->pc += 4;
+            v->dbg_sysreg_abs++;
+            continue;
+        }
         /* Emulate EL2-trapped debug / PMU / SPE / trace / AMU sysregs transparently */
         if (ec == 0x18ULL && x1e_hv_handle_trapped_sysreg(v, esr)) {
             v->dbg_sysreg_abs++;
@@ -1294,11 +1370,19 @@ hv_return_t hv_vcpu_get_sys_reg(hv_vcpu_t vcpu, hv_sys_reg_t reg, uint64_t *valu
     if (p) {
 #ifndef X1E_FREESTANDING
         if (reg == HV_SYS_REG_CNTV_CVAL_EL0) {
+            if (x1e_profile_qemu()) {
+                *value = x1e_qemu_cval_get(v, *p);
+                return HV_SUCCESS;
+            }
             *value = x1e_guest_cval_to_host(*p);
             return HV_SUCCESS;
         }
 #endif
         *value = *p;
+        return HV_SUCCESS;
+    }
+    if ((uint32_t)reg >= 0xc008U && (uint32_t)reg < 0xc040U && ((v->id_set >> (reg & 63U)) & 1ULL)) {
+        *value = v->id_val[reg & 63U];
         return HV_SUCCESS;
     }
     switch (reg) {
@@ -1340,12 +1424,21 @@ hv_return_t hv_vcpu_set_sys_reg(hv_vcpu_t vcpu, hv_sys_reg_t reg, uint64_t value
         }
         /* Allow harmless writes to MIDR/ID registers used during VMM setup if any */
         if (reg == HV_SYS_REG_MIDR_EL1) return HV_SUCCESS;
+        /* ID registers are writable per vCPU, as in Hypervisor.framework; guests see the
+         * value through the TID3 trap. QEMU adds the GIC field to ID_AA64PFR0_EL1 this way. */
+        if ((uint32_t)reg >= 0xc008U && (uint32_t)reg < 0xc040U) {
+            v->id_val[reg & 63U] = value;
+            v->id_set |= 1ULL << (reg & 63U);
+            return HV_SUCCESS;
+        }
         hv_dbg("hv_vcpu_set_sys_reg UNSUPPORTED reg=0x%x val=0x%llx",
                (unsigned)reg, (unsigned long long)value);
         return HV_BAD_ARGUMENT;
     }
 #ifndef X1E_FREESTANDING
-    if (reg == HV_SYS_REG_CNTV_CVAL_EL0 && value != 0) {
+    if (reg == HV_SYS_REG_CNTV_CVAL_EL0 && x1e_profile_qemu()) {
+        value = x1e_qemu_cval_set(v, value);
+    } else if (reg == HV_SYS_REG_CNTV_CVAL_EL0 && value != 0) {
         value = x1e_host_cval_to_guest(value);
     }
 #endif
