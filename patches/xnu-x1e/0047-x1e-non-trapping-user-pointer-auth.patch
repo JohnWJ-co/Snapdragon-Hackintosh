@@ -1,0 +1,37 @@
+Subject: [PATCH] x1e: authenticate user pointers without a trap on FPAC CPUs
+
+ml_auth_ptr_unchecked() is for callers that must survive a bad pointer, such
+as pmap_auth_user_ptr() on the thread state that arm64e user space hands to
+bsdthread_register(). XNU has two versions: AUT* for CPUs that only poison the
+result, and strip + sign + compare for CPUs with FPAC, where AUT* traps. The
+choice is made at compile time from __ARM_ARCH_8_6__. BCM2837 builds with
+-march=armv8.5a, so it got AUT*, and an unsigned pointer from any arm64e
+process was a kernel panic. Take the FPAC version on this board; it is also
+correct on CPUs without FPAC.
+
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index d4bb03e..6295766 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1350,7 +1350,11 @@ void ml_thread_set_jop_pid(thread_t thread, task_t task);
+ void *
+ ml_poison_ptr(void *ptr, ptrauth_key key);
+ 
+-#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM
++/*
++ * X1E: this kernel is built for ARMv8.5, so __ARM_ARCH_8_6__ is not set, but the Oryon CPUs have FPAC: AUT* itself traps on a bad
++ * pointer. Without the slower path, any arm64e process that hands the kernel an unsigned pointer panics the machine.
++ */
++#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837)
+ /*
+  * ptrauth_sign_unauthenticated() reimplemented using asm volatile, forcing the
+  * compiler to assume this operation has side-effects and cannot be reordered
+@@ -1382,7 +1386,7 @@ ml_poison_ptr(void *ptr, ptrauth_key key);
+ #else
+ #define _ml_auth_ptr_unchecked(_ptr, _suffix, _modifier) \
+ 	asm volatile ("aut" #_suffix " %[ptr], %[modifier]" : [ptr] "+r"(_ptr) : [modifier] "r"(_modifier));
+-#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM */
++#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(ARM64_BOARD_CONFIG_BCM2837) */
+ 
+ /**
+  * Authenticates a signed pointer without trapping on failure.

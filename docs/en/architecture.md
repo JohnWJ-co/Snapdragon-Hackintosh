@@ -27,7 +27,7 @@ The baseline is macOS-DroidVM's k27 tree (xnu-12377, commit `2681bf7`); patches 
 | CPU bring-up and SMP | 0001 (16 CPUs, 3 clusters via Aff2), 0008, 0031 (cache geometry), 0032 (SSBS) |
 | Console and diagnostics | 0003, 0004, 0011–0014, 0018, 0019 (NVMe log ring) |
 | Memory | 0005, 0027 (16K user VA alignment), 0035 (memory outside DRAM, 48-bit page tables) |
-| macOS 27 compatibility | 0015, 0016, 0017, 0022, 0030, 0036, 0039, 0040 (ANE), 0041 (26C60), 0042 (VOLFS), 0043 (no-assert), 0044 (mockfs=24) |
+| macOS 27 compatibility | 0015, 0016, 0017, 0022, 0030, 0036, 0039, 0040 (ANE), 0041 (26C60), 0042 (VOLFS), 0043 (no-assert), 0044 (mockfs=24), 0047 (a bad user pointer no longer panics the kernel) |
 | Power | 0002, 0020 (reset trace), 0028, 0029 (boot-hang watchdog), 0038 (S2Idle) |
 | Performance | 0024 (UI-critical thread groups), 0025 (hot-path caching and idle), 0033, 0037 |
 
