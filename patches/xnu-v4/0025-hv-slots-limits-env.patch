@@ -1,0 +1,232 @@
+--- a/bsd/dev/x1e_vm_dev.c
++++ b/bsd/dev/x1e_vm_dev.c
+@@ -39,6 +39,8 @@
+     uint64_t a4, uint64_t a5, uint64_t *r1, uint64_t *r2, uint64_t *r3);
+ extern vm_offset_t gPhysBase, gPhysSize;
+ extern uint64_t max_mem;
++extern vm_map_size_t vm_global_user_wire_limit;
++extern vm_map_size_t vm_per_task_user_wire_limit;
+ extern bool arm_vm_outside_range(unsigned int index, uint64_t *base, uint64_t *end);
+ 
+ #define X1E_VM_MAX_DEVS        32
+@@ -50,7 +52,7 @@
+ #define X1E_VM_EXIT_CANCELED   100U
+ 
+ static uint32_t x1e_vm_max_per_vm_mib = 8192U;
+-static uint32_t x1e_vm_max_total_mib  = 12288U;
++static uint32_t x1e_vm_max_total_mib  = 14336U;
+ 
+ SYSCTL_INT(_debug, OID_AUTO, x1e_vm_max_per_vm_mib, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &x1e_vm_max_per_vm_mib, 0, "X1E /dev/x1evm per-VM wired memory cap (MiB)");
+@@ -179,6 +181,12 @@
+ static LCK_GRP_DECLARE(x1e_vm_lck_grp, "x1e-vm");
+ static LCK_MTX_DECLARE(x1e_vm_global_mtx, &x1e_vm_lck_grp);
+ static struct x1e_uvm *x1e_uvms[X1E_VM_MAX_DEVS];
++/* Minor number each slot is open under, 0 = free. Slots are bound in d_open, not in the
++ * clone callback: devfs clones on every path lookup, and a lookup that is never opened
++ * (stat, ls /dev) would keep its slot forever. Guarded by x1e_vm_global_mtx for writes. */
++static volatile uint32_t x1e_vm_slot_minor[X1E_VM_MAX_DEVS];
++static uint32_t x1e_vm_next_minor = 0;
++#define X1E_VM_MINOR_MAX       0xFFFFFEU
+ static uint64_t x1e_vm_total_pinned = 0;
+ static int x1e_vm_major = -1;
+ 
+@@ -343,26 +351,33 @@
+ }
+ 
+ static int
++x1e_vm_slot(dev_t dev)
++{
++	uint32_t m = (uint32_t)minor(dev);
++	if (m == 0) {
++		return -1;
++	}
++	for (int i = 0; i < X1E_VM_MAX_DEVS; i++) {
++		if (__atomic_load_n(&x1e_vm_slot_minor[i], __ATOMIC_ACQUIRE) == m) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static int
+ x1e_vm_clone(dev_t dev, int action)
+ {
+ 	(void)dev;
+-	int out = -1;
+-	lck_mtx_lock(&x1e_vm_global_mtx);
+-	if (action == DEVFS_CLONE_ALLOC) {
+-		for (int i = 0; i < X1E_VM_MAX_DEVS; i++) {
+-			if (x1e_uvms[i] != NULL && !x1e_uvms[i]->in_use) {
+-				x1e_uvms[i]->in_use = TRUE;
+-				out = i;
+-				break;
+-			}
+-		}
+-	} else if (action == DEVFS_CLONE_FREE) {
+-		int m = minor(dev);
+-		if (m >= 0 && m < X1E_VM_MAX_DEVS && x1e_uvms[m] != NULL) {
+-			x1e_uvms[m]->in_use = FALSE;
+-		}
+-		out = 0;
++	if (action != DEVFS_CLONE_ALLOC) {
++		return 0;
+ 	}
++	/* Only hand out a minor nobody has open; it holds no resources until d_open. */
++	lck_mtx_lock(&x1e_vm_global_mtx);
++	do {
++		x1e_vm_next_minor = (x1e_vm_next_minor >= X1E_VM_MINOR_MAX) ? 1U : x1e_vm_next_minor + 1U;
++	} while (x1e_vm_slot(makedev(0, x1e_vm_next_minor)) >= 0);
++	int out = (int)x1e_vm_next_minor;
+ 	lck_mtx_unlock(&x1e_vm_global_mtx);
+ 	return out;
+ }
+@@ -378,10 +393,26 @@
+ 	    !IOCurrentTaskHasEntitlement("com.apple.security.hypervisor")) {
+ 		return EPERM;
+ 	}
+-	int m = minor(dev);
+-	if (m < 0 || m >= X1E_VM_MAX_DEVS || x1e_uvms[m] == NULL) {
++	if (minor(dev) == 0) {
+ 		return ENXIO;
+ 	}
++	int m = -1;
++	lck_mtx_lock(&x1e_vm_global_mtx);
++	if (x1e_vm_slot(dev) >= 0) {
++		lck_mtx_unlock(&x1e_vm_global_mtx);
++		return EBUSY;
++	}
++	for (int i = 0; i < X1E_VM_MAX_DEVS; i++) {
++		if (x1e_uvms[i] != NULL && !x1e_uvms[i]->in_use) {
++			x1e_uvms[i]->in_use = TRUE;
++			m = i;
++			break;
++		}
++	}
++	lck_mtx_unlock(&x1e_vm_global_mtx);
++	if (m < 0) {
++		return EMFILE;
++	}
+ 	struct x1e_uvm *u = x1e_uvms[m];
+ 	lck_mtx_lock(&u->mtx);
+ 	u->closing = 0;
+@@ -401,6 +432,7 @@
+ 	u->map = current_map();
+ 	vm_map_reference(u->map);
+ 	lck_mtx_unlock(&u->mtx);
++	__atomic_store_n(&x1e_vm_slot_minor[m], (uint32_t)minor(dev), __ATOMIC_RELEASE);
+ 	return 0;
+ }
+ 
+@@ -408,7 +440,7 @@
+ x1e_vm_close(dev_t dev, int flags, int devtype, struct proc *p)
+ {
+ 	(void)flags; (void)devtype; (void)p;
+-	int m = minor(dev);
++	int m = x1e_vm_slot(dev);
+ 	if (m < 0 || m >= X1E_VM_MAX_DEVS || x1e_uvms[m] == NULL) {
+ 		return 0;
+ 	}
+@@ -425,6 +457,7 @@
+ 	}
+ 	lck_mtx_unlock(&u->mtx);
+ 	lck_mtx_lock(&x1e_vm_global_mtx);
++	__atomic_store_n(&x1e_vm_slot_minor[m], 0U, __ATOMIC_RELEASE);
+ 	u->in_use = FALSE;
+ 	lck_mtx_unlock(&x1e_vm_global_mtx);
+ 	return 0;
+@@ -600,7 +633,7 @@
+ x1e_vm_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ {
+ 	(void)flag; (void)p;
+-	int m = minor(dev);
++	int m = x1e_vm_slot(dev);
+ 	if (m < 0 || m >= X1E_VM_MAX_DEVS || x1e_uvms[m] == NULL) {
+ 		return ENXIO;
+ 	}
+@@ -908,6 +941,15 @@
+ 		printf("[x1e-vm] cdevsw_add failed\n");
+ 		return;
+ 	}
++	/* Guest memory is wired as user memory, on top of what the system wires itself. The stock
++	 * limit (20% of RAM here) refuses one 6 GiB guest, so allow half of RAM. */
++	uint64_t half = x1e_vm_effective_ram_bytes() / 2ULL;
++	if (vm_global_user_wire_limit < half) {
++		vm_global_user_wire_limit = half;
++	}
++	if (vm_per_task_user_wire_limit < half) {
++		vm_per_task_user_wire_limit = half;
++	}
+ 	if (devfs_make_node_clone(makedev(x1e_vm_major, 0), DEVFS_CHAR,
+ 	    UID_ROOT, GID_WHEEL, 0666, x1e_vm_clone, "x1evm") == NULL) {
+ 		printf("[x1e-vm] devfs_make_node_clone failed\n");
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7205,6 +7205,55 @@
+ 
+ _Atomic uint64_t libmalloc_experiment_factors = 0;
+ 
++extern boolean_t x1e_monitor_is_active(void);
++
++/*
++ * Apple's Hypervisor.framework needs a kernel interface we do not have, so programs that carry
++ * com.apple.security.hypervisor get dyld's search path for the /dev/x1evm based replacement.
++ * dyld falls back to the system framework when the directory is missing, and ignores the
++ * variable for restricted processes. An existing setting wins.
++ */
++#define X1E_HV_ENV_KEY "DYLD_FRAMEWORK_PATH="
++#define X1E_HV_ENV X1E_HV_ENV_KEY "/usr/local/lib/x1ehv"
++
++static int
++exec_add_x1e_hv_env(struct image_params *imgp, const load_result_t *load_result)
++{
++	const int ptr_size = 8;
++	char *end = imgp->ip_endargv;
++	int error;
++
++	if (!x1e_monitor_is_active() || !(imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ||
++	    load_result->platform_binary ||
++	    !IOVnodeHasEntitlement(imgp->ip_vp, (int64_t)imgp->ip_arch_offset,
++	    "com.apple.security.hypervisor")) {
++		return 0;
++	}
++	for (int i = 0; i < imgp->ip_envc; i++) {
++		if (strncmp(end, X1E_HV_ENV_KEY, sizeof(X1E_HV_ENV_KEY) - 1) == 0) {
++			return 0;
++		}
++		end += strlen(end) + 1;
++	}
++	if (end > imgp->ip_strendp) {
++		return EINVAL;
++	}
++	/* Take back the padding behind the last variable: the strings must be contiguous. */
++	imgp->ip_strspace += (int)(imgp->ip_strendp - end);
++	imgp->ip_strendp = end;
++	error = exec_add_user_string(imgp, CAST_USER_ADDR_T(X1E_HV_ENV), UIO_SYSSPACE, FALSE);
++	if (error) {
++		return error;
++	}
++	imgp->ip_envc++;
++	while (imgp->ip_strspace % ptr_size != 0) {
++		*imgp->ip_strendp++ = '\0';
++		imgp->ip_strspace--;
++	}
++	imgp->ip_endenvv = imgp->ip_strendp;
++	return 0;
++}
++
+ static int
+ exec_add_apple_strings(struct image_params *imgp,
+     const load_result_t *load_result, task_t task)
+@@ -7218,6 +7267,11 @@
+ 	/* exec_save_path stored the first string */
+ 	imgp->ip_applec = 1;
+ 
++	error = exec_add_x1e_hv_env(imgp, load_result);
++	if (error) {
++		goto bad;
++	}
++
+ 	/* adding the pfz string */
+ 	{
+ 		char pfz_string[strlen(PFZ_KEY) + HEX_STR_LEN + 1];
