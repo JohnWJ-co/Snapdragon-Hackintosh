@@ -1,0 +1,151 @@
+--- a/bsd/dev/x1e_vm_dev.c
++++ b/bsd/dev/x1e_vm_dev.c
+@@ -527,6 +527,8 @@
+ 	}
+ 	return FALSE;
+ }
++
++static void x1e_vm_pool_put(vm_offset_t pool, uint32_t sz);
+ 
+ static void
+ x1e_vm_teardown_locked(struct x1e_uvm *u)
+@@ -569,7 +571,7 @@
+ 		}
+ 	}
+ 	if (u->pt_pool != 0) {
+-		kmem_free(kernel_map, u->pt_pool, u->pt_pool_size);
++		x1e_vm_pool_put(u->pt_pool, u->pt_pool_size);
+ 		u->pt_pool = 0;
+ 		u->pt_pool_size = 0;
+ 	}
+@@ -693,7 +695,74 @@
+ 	lck_mtx_lock(&x1e_vm_global_mtx);
+ 	__atomic_store_n(&x1e_vm_slot_minor[m], 0U, __ATOMIC_RELEASE);
+ 	u->in_use = FALSE;
++	lck_mtx_unlock(&x1e_vm_global_mtx);
++	return 0;
++}
++
++/*
++ * The memory of the stage 2 tables has to be contiguous, and a machine that has been up for a while has little
++ * of that. So one full pool is set aside at boot and used again and again. Only a second VM that runs at the
++ * same time has to find its own.
++ */
++static vm_offset_t x1e_vm_kept_pool;
++static uint32_t x1e_vm_kept_size;
++static bool x1e_vm_kept_busy;
++
++/* 1/512 of the memory they map: enough for a guest with as much memory as the machine has. */
++static uint32_t
++x1e_vm_pool_full_size(void)
++{
++	return (uint32_t)((x1e_vm_effective_ram_bytes() / 512ULL + 0x3FFFFFULL) & ~0x1FFFFFULL);
++}
++
++static bool
++x1e_vm_pool_alloc(vm_offset_t *pool, uint32_t sz)
++{
++	return kmem_alloc_contig(kernel_map, pool, sz, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO,
++	           VM_KERN_MEMORY_OSFMK) == KERN_SUCCESS;
++}
++
++static void
++x1e_vm_pool_put(vm_offset_t pool, uint32_t sz)
++{
++	if (pool == x1e_vm_kept_pool) {
++		bzero((void *)pool, sz);
++		lck_mtx_lock(&x1e_vm_global_mtx);
++		x1e_vm_kept_busy = false;
++		lck_mtx_unlock(&x1e_vm_global_mtx);
++	} else {
++		kmem_free(kernel_map, pool, sz);
++	}
++}
++
++/* Accounts for the pool as well. Returns its size, or 0. */
++static uint32_t
++x1e_vm_pool_get(struct x1e_uvm *u, vm_offset_t *pool)
++{
++	bool kept = false;
++	lck_mtx_lock(&x1e_vm_global_mtx);
++	if (x1e_vm_kept_pool != 0 && !x1e_vm_kept_busy) {
++		x1e_vm_kept_busy = kept = true;
++	}
+ 	lck_mtx_unlock(&x1e_vm_global_mtx);
++	if (kept) {
++		if (x1e_vm_account_add(u, x1e_vm_kept_size) == 0) {
++			*pool = x1e_vm_kept_pool;
++			return x1e_vm_kept_size;
++		}
++		lck_mtx_lock(&x1e_vm_global_mtx);
++		x1e_vm_kept_busy = false;
++		lck_mtx_unlock(&x1e_vm_global_mtx);
++	}
++	for (uint32_t sz = x1e_vm_pool_full_size(); sz >= X1E_VM_PT_POOL_MIN; sz = (sz - sz / 4U - 1U) & ~0x1FFFFFU) {
++		if (x1e_vm_account_add(u, sz) != 0) {
++			continue;
++		}
++		if (x1e_vm_pool_alloc(pool, sz)) {
++			return sz;
++		}
++		x1e_vm_account_sub(u, sz);
++	}
+ 	return 0;
+ }
+ 
+@@ -1118,30 +1187,13 @@
+ 			err = EEXIST;
+ 			break;
+ 		}
+-		/*
+-		 * The tables. 1/512 of the memory they map, and the monitor cannot be given more later, so take
+-		 * enough for a guest with as much memory as the machine has. What a smaller pool cannot map,
+-		 * x1e_vm_map_user() refuses.
+-		 */
++		/* The monitor cannot be given more tables later. What a smaller pool cannot map, x1e_vm_map_user() refuses. */
+ 		vm_offset_t pool = 0;
+-		uint32_t chosen_size = 0;
+-		uint32_t sz = (uint32_t)((x1e_vm_effective_ram_bytes() / 512ULL + 0x3FFFFFULL) & ~0x1FFFFFULL);
+-		for (; sz >= X1E_VM_PT_POOL_MIN; sz = (sz / 2U) & ~0x1FFFFFU) {
+-			if (x1e_vm_account_add(u, sz) != 0) {
+-				continue;
+-			}
+-			kern_return_t kr = kmem_alloc_contig(kernel_map, &pool, sz,
+-			    PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO, VM_KERN_MEMORY_OSFMK);
+-			if (kr == KERN_SUCCESS) {
+-				chosen_size = sz;
+-				break;
+-			}
+-			x1e_vm_account_sub(u, sz);
+-		}
++		uint32_t chosen_size = x1e_vm_pool_get(u, &pool);
+ 		struct x1e_uvm_map *maps = kalloc_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, Z_WAITOK | Z_ZERO);
+ 		if (chosen_size == 0 || maps == NULL) {
+ 			if (chosen_size != 0) {
+-				kmem_free(kernel_map, pool, chosen_size);
++				x1e_vm_pool_put(pool, chosen_size);
+ 				x1e_vm_account_sub(u, chosen_size);
+ 			}
+ 			if (maps != NULL) {
+@@ -1155,7 +1207,7 @@
+ 		int64_t rc = x1e_monitor_hvc(0xC6007840ULL, pool_pa, chosen_size, 0, 0, 0, &vm_id, &feat, &bits);
+ 		if (rc != 0) {
+ 			kfree_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, maps);
+-			kmem_free(kernel_map, pool, chosen_size);
++			x1e_vm_pool_put(pool, chosen_size);
+ 			x1e_vm_account_sub(u, chosen_size);
+ 			err = (rc == -4) ? ENOMEM : EINVAL;
+ 			break;
+@@ -1355,6 +1407,12 @@
+ 		lck_spin_init(&x1e_uvms[i]->slock, &x1e_vm_lck_grp, LCK_ATTR_NULL);
+ 		x1e_uvms[i]->slot = (uint32_t)i;
+ 	}
++	if (x1e_vm_pool_alloc(&x1e_vm_kept_pool, x1e_vm_pool_full_size())) {
++		x1e_vm_kept_size = x1e_vm_pool_full_size();
++	} else {
++		x1e_vm_kept_pool = 0;
++		printf("[x1e-vm] no memory to set aside for stage 2 tables\n");
++	}
+ 	x1e_vm_major = cdevsw_add(-1, &x1e_vm_cdevsw);
+ 	if (x1e_vm_major < 0) {
+ 		printf("[x1e-vm] cdevsw_add failed\n");
