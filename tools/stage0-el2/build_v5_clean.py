@@ -62,7 +62,23 @@ REQUIRED_ENV_KEYS = (
     "X1E_NVME_LOG_RING_LBA",
 )
 
-EXPECTED_89_MEMBERS = frozenset({
+# Apple's own modules that X1E_KC_GROUPS adds, separated by commas. None by default.
+KC_GROUPS = {
+    "USB": ["com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice",
+            "com.apple.iokit.IOSCSIReducedBlockCommandsDevice", "com.apple.iokit.IOSCSIMultimediaCommandsDevice",
+            "com.apple.iokit.IOCDStorageFamily", "com.apple.iokit.IODVDStorageFamily", "com.apple.iokit.IOBDStorageFamily",
+            "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.driver.AppleUSBMassStorageInterfaceNub"],
+    "DMG": ["com.apple.driver.AppleDiskImages2", "com.apple.driver.DiskImages", "com.apple.driver.DiskImages.FileBackingStore",
+            "com.apple.driver.DiskImages.KernelBacked", "com.apple.driver.DiskImages.RAMBackingStore",
+            "com.apple.driver.DiskImages.ReadWriteDiskImage", "com.apple.driver.DiskImages.UDIFDiskImage", "com.apple.kec.Compression"],
+    "NET": ["com.apple.kec.Compression", "com.apple.kext.triggers", "com.apple.filesystems.smbfs", "com.apple.filesystems.nfs"],
+    # Two of Apple's dexts (IOUserDockChannelSerial, IOUserBluetoothSerialDriver) need it. Without it IOUserResources stays busy,
+    # the registry never goes quiet, and IOKit keeps external IOMedia hidden from user space.
+    "SER": ["com.apple.driver.driverkit.serial"],
+}
+EXTRA_KEEP = list(dict.fromkeys(m for g in os.environ.get("X1E_KC_GROUPS", "").split(",") if g for m in KC_GROUPS[g]))
+
+EXPECTED_89_MEMBERS = frozenset(EXTRA_KEEP) | frozenset({
     "com.apple.AppleFSCompression.AppleFSCompressionTypeDataless",
     "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
     "com.apple.AppleSystemPolicy",
@@ -400,6 +416,11 @@ def link_kernel(v4_dir: pathlib.Path, out_dir: pathlib.Path, dvm_dir: pathlib.Pa
             stdout=sp.PIPE,
             text=True,
         )
+        # The layout tool leaves 64 KiB behind __TEXT_EXEC and does not know EXTRA_KEEP;
+        # com.apple.kext.triggers ends 0x6c4 bytes past the start it picks. Use half of the spare room.
+        if EXTRA_KEEP:
+            t = seg.read_text(); m = re.search(r"a __TEXT_EXEC (0x[0-9a-f]+);", t)
+            seg.write_text(t.replace(m.group(0), f"a __TEXT_EXEC {int(m.group(1), 16) + 0x8000:#x};"))
 
     run_layout(seed)
     for attempt in range(4):
@@ -609,6 +630,7 @@ def main() -> None:
         "com.apple.iokit.IOBluetoothFamily",
         "com.apple.IOTextEncryptionFamily",
         "com.apple.security.AppleVPBootPolicy",
+        *EXTRA_KEEP,
     ]
     p4.GOP_EXTRA_DEFINES = ["-DX1E_V4_ALLOW_DPU=1", "-DX1E_V4_ALLOW_PERF=1"]
     base_compile = p4.make_compiler()
@@ -641,19 +663,20 @@ def main() -> None:
     svc_strs = sp.check_output(["strings", str(out_dir / "native/X1EAdrenoProbe/X1EAdrenoService.o")], text=True)
     assert "X1EGpuManifestTooMany" in svc_strs and "X1EGpuManifestUnresolved" in svc_strs, "PR 145 strings missing!"
 
-    print("==> [4/5] Building 89-member EL2 V5 kernel collection, .gpuaddon, and .adt...")
+    print("==> [4/5] Building the EL2 V5 kernel collection, .gpuaddon, and .adt...")
     kc_out = out_dir / "kc-el2-v5.macho"
     p4.build_kc(image, seg, manifests, kc_out)
+    sp.run([sys.executable, str(ROOT / "tools/stage0-el2/check_kc_overlap.py"), str(kc_out)], check=True)
     have = set(p4.members(kc_out.read_bytes()))
     if have != EXPECTED_89_MEMBERS:
         sys.exit(
-            f"ERROR: KC member mismatch ({len(have)} vs expected 89):\n"
+            f"ERROR: KC member mismatch ({len(have)} vs expected {len(EXPECTED_89_MEMBERS)}):\n"
             f"  +{sorted(have - EXPECTED_89_MEMBERS)}\n"
             f"  -{sorted(EXPECTED_89_MEMBERS - have)}"
         )
     got_native = {x for x in have if x.startswith("com.x1e.")}
     assert got_native == bt.ALLOWED_NATIVE, f"native kext mismatch: {sorted(got_native)}"
-    bad = [x for x in have if x not in p4.ALLOWED_APPLE_DEP_LIBS and any(s in x for s in bt.FORBIDDEN_MEMBER_SUBSTRINGS)]
+    bad = [x for x in have if x not in p4.ALLOWED_APPLE_DEP_LIBS and x not in EXTRA_KEEP and any(s in x for s in bt.FORBIDDEN_MEMBER_SUBSTRINGS)]
     assert not bad, f"FORBIDDEN hardware kexts in KC: {bad}"
 
     shutil.copyfile(tc_path, f"{kc_out}.trustcache")

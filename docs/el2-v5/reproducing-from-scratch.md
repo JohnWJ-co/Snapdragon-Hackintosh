@@ -115,7 +115,7 @@ bash tools/stage0-el2/build-efi-m1-p7b.sh
 bash tools/stage0-el2/prepare_v4_tree.sh
 ```
 
-该脚本自动从 `6861d82`（去掉 `0038`）生成 `xnu` 与 `platform` 树，并严格以 `--fuzz=0` 应用 `patches/xnu-v4/` 全部 24 个补丁。
+该脚本自动从 `6861d82`（去掉 `0038`）生成 `xnu` 与 `platform` 树，并严格以 `--fuzz=0` 应用 `patches/xnu-v4/` 的全部补丁。`0025`–`0027` 是之后对 `/dev/x1evm` 的改动，每个文件一项功能。
 
 ### 第 6 步：运行 `build_v5_clean.py` 生成 89 成员内核集合与 stage
 
@@ -132,6 +132,8 @@ python3 tools/stage0-el2/build_v5_clean.py \
 ```
 
 如需保留你现有的 `unixnu.toml` 并插入 `el2-v5` 菜单项，可追加 `--live-menu /path/to/your/unixnu.toml`（默认不修改原 `default`，加 `--set-default` 才会切换默认项）。如只想做只读 NVMe 试探，可追加 `--readonly-nvme`。
+
+环境变量 `X1E_KC_GROUPS` 可以再加入苹果自己的几组模块，默认一个都不加：`USB`（U 盘）、`DMG`（磁盘映像）、`NET`（SMB 和 NFS）、`SER`（DriverKit 串口；缺了它，外接磁盘不会出现在用户态）。例：`X1E_KC_GROUPS=USB,DMG,NET,SER`（`实测`）。脚本最后用 `check_kc_overlap.py` 核对各成员的地址没有重叠；重叠的内核能启动，但会随机死机（`实测`）。
 
 ### 第 7 步：解释正式版 `el2.toml` 与哈希 `331447f5…`
 
