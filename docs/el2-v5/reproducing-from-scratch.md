@@ -27,14 +27,16 @@
   `885c62b80b14567c7b67aa547fe8bee1a09dc5214bf3f7c995fdcd1d45b76564`（`实测`）。
 - **为何只能用早期版本**：`slbounce` 依赖 `tcblaunch.exe` 初始化失败时的错误处理路径；微软在后续版本中移除了这段逻辑（`上游文档`：`TravMurav/slbounce` README）。我们实测过的新版（如 `26100.9711` / `9974`）不能直接使用；`26100.2` 也未在靶机测通 EL2，仅 `26100.1` 实测出现绿条并稳定运行（`实测`）。
 - **我们的实测来源**：从另一台出厂未联网更新的 Yoga Slim 7x（`10.0.26100.2`）的 `C:\Windows\WinSxS\*_10.0.26100.1_*\tcblaunch.exe` 提取（`实测`）。
-- **推荐自行提取途径**（`上游文档` / `推断`）：
-  1. 微软官方发布的 **Windows 11 24H2 RTM（26100.1 / 26100.1742 前初版）ARM64 ISO**，或通过 **UUP dump** 仅拉取 `26100.1` ARM64 基准包；注意 `26100.1742` 之后已有用户报告失败（`上游文档`）。
-  2. 若手头有联想 Yoga Slim 7x 早期出厂恢复镜像，可只读挂载其 `install.wim` / `install.swm` 检查 `Windows\System32\tcblaunch.exe` 与 `Windows\WinSxS\*10.0.26100.1*\tcblaunch.exe`。
-  3. 使用 `7z` 或 `wimlib-imagex` 从 `install.wim` 提取 `tcblaunch.exe` 后，务必校验：
+- **推荐获取途径（零风险，不入库）**：
+  1. **首选：直接从微软官方公开符号服务器（`msdl.microsoft.com`）下载（`实测`）**
+     依据 PE 头索引（`TimeDateStamp=0x85536BB3`、`SizeOfImage=0xF4000`），可一行命令拉取与本地提取版逐字节一致的文件：
      ```bash
-     sha256sum tcblaunch-1.exe
-     # 期望: 885c62b80b14567c7b67aa547fe8bee1a09dc5214bf3f7c995fdcd1d45b76564
+     mkdir -p build
+     curl -fsSL "https://msdl.microsoft.com/download/symbols/tcblaunch.exe/85536BB3f4000/tcblaunch.exe" -o build/tcblaunch-1.exe
+     echo "885c62b80b14567c7b67aa547fe8bee1a09dc5214bf3f7c995fdcd1d45b76564  build/tcblaunch-1.exe" | sha256sum -c -
      ```
+     也可以直接给 `tools/stage0-el2/build_v5_clean.py` 加 `--fetch-tcblaunch`，脚本会自动下载到 git 忽略的 `build/tcblaunch-1.exe`（或 `--tcblaunch` 指定路径）并强校验 SHA-256 与文件大小。
+  2. **备选（`上游文档` / `推断`）**：从微软官方发布的 **Windows 11 24H2 RTM（26100.1 / 26100.1742 前初版）ARM64 ISO**、**UUP dump** `26100.1` ARM64 基准包，或联想 Yoga Slim 7x 早期出厂恢复镜像的 `install.wim` / `install.swm` 中用 `7z` / `wimlib-imagex` 提取 `Windows\System32\tcblaunch.exe` 或 `Windows\WinSxS\*10.0.26100.1*\tcblaunch.exe`；注意 `26100.1742` 之后已有用户报告失败（`上游文档`），提取后请务必核对上述 SHA-256。
 - 请勿将 `tcblaunch.exe` 提交到 git 或公开分发。
 
 ---
@@ -118,14 +120,14 @@ bash tools/stage0-el2/prepare_v4_tree.sh
 ### 第 6 步：运行 `build_v5_clean.py` 生成 89 成员内核集合与 stage
 
 ```bash
-# 先做前置依赖与菜单干跑校验
+# 先做前置依赖与菜单干跑校验（可选 --fetch-tcblaunch 自动从微软官方符号服务器拉取并校验 SHA-256）
 python3 tools/stage0-el2/build_v5_clean.py \
-  --tcblaunch /path/to/tcblaunch-1.exe \
+  --fetch-tcblaunch \
   --check
 
 # 正式构建（完全不依赖任何历史 el2-* / k8k9-stage 目录）
 python3 tools/stage0-el2/build_v5_clean.py \
-  --tcblaunch /path/to/tcblaunch-1.exe \
+  --fetch-tcblaunch \
   --trustcache /path/to/kc-x1e.macho.trustcache
 ```
 

@@ -20,12 +20,17 @@ import shutil
 import struct
 import subprocess as sp
 import sys
+import tempfile
 import tomllib
+import urllib.error
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = pathlib.Path(__file__).resolve().parent
 
 PIN_TCBLAUNCH_SHA256 = "885c62b80b14567c7b67aa547fe8bee1a09dc5214bf3f7c995fdcd1d45b76564"
+PIN_TCBLAUNCH_SIZE = 884888
+TCBLAUNCH_MSDL_URL = "https://msdl.microsoft.com/download/symbols/tcblaunch.exe/85536BB3f4000/tcblaunch.exe"
 PIN_APPLE_KC_SHA256 = "96d4d0ca6f528aebf92d6ed4cd6c0abce454d044f85d0c89cb117187ff771c3c"
 
 EL2_V5_ARGS = (
@@ -173,6 +178,44 @@ def sha256_file(p: pathlib.Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def fetch_tcblaunch(dest: pathlib.Path) -> None:
+    """Download tcblaunch.exe 10.0.26100.1 from Microsoft's public symbol server and verify SHA-256."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Downloading tcblaunch.exe 10.0.26100.1 from {TCBLAUNCH_MSDL_URL} -> {dest}")
+    req = urllib.request.Request(
+        TCBLAUNCH_MSDL_URL,
+        headers={"User-Agent": "Microsoft-Symbol-Server/10.0.0.0"},
+    )
+    tmp_path = None
+    h = hashlib.sha256()
+    total = 0
+    try:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".tcblaunch-", suffix=".tmp", delete=False) as tmp:
+            tmp_path = pathlib.Path(tmp.name)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    tmp.write(chunk)
+                    h.update(chunk)
+                    total += len(chunk)
+        digest = h.hexdigest()
+        if total != PIN_TCBLAUNCH_SIZE or digest != PIN_TCBLAUNCH_SHA256:
+            sys.exit(
+                f"ERROR: downloaded tcblaunch failed verification: "
+                f"size={total} (want {PIN_TCBLAUNCH_SIZE}), sha256={digest} (want {PIN_TCBLAUNCH_SHA256})"
+            )
+        tmp_path.replace(dest)
+        tmp_path = None
+        print(f"Downloaded & verified tcblaunch.exe 10.0.26100.1 ({total} B, sha256={digest})")
+    except urllib.error.URLError as exc:
+        sys.exit(f"ERROR: failed to download tcblaunch.exe from msdl.microsoft.com: {exc}")
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 def verify_pe_efi(p: pathlib.Path) -> None:
@@ -388,7 +431,8 @@ def main() -> None:
     ap.add_argument("--efi", type=pathlib.Path, default=ROOT / "build/el2-orb-awdl/darwinboot-el2-m1-p7b.efi")
     ap.add_argument("--el2boot", type=pathlib.Path, default=ROOT / "build/el2-linux/el2boot.efi")
     ap.add_argument("--dtb", type=pathlib.Path, default=ROOT / "build/el2-e0a/e0a.dtb")
-    ap.add_argument("--tcblaunch", type=pathlib.Path, default=None, help="Path to Microsoft tcblaunch.exe 26100.1")
+    ap.add_argument("--tcblaunch", type=pathlib.Path, default=None, help="Path to Microsoft tcblaunch.exe 26100.1 (default: build/tcblaunch-1.exe if present)")
+    ap.add_argument("--fetch-tcblaunch", action="store_true", help="Download tcblaunch.exe 26100.1 from Microsoft public symbol server (msdl.microsoft.com) and verify SHA-256")
     ap.add_argument("--allow-other-tcblaunch", action="store_true", help="Allow tcblaunch.exe with a different SHA-256 (prints warning)")
     ap.add_argument("--live-menu", type=pathlib.Path, default=None, help="Optional existing unixnu.toml to merge el2-v5 into -> stage/el2.toml")
     ap.add_argument("--set-default", action="store_true", help="With --live-menu, set default='el2-v5' in stage/el2.toml")
@@ -404,6 +448,10 @@ def main() -> None:
     dvm_dir = args.dvm_dir.resolve()
     apple_kc = args.apple_kc.resolve()
     tc_path = args.trustcache.resolve() if args.trustcache else default_trustcache()
+    tcb_candidate = args.tcblaunch.resolve() if args.tcblaunch else (ROOT / "build/tcblaunch-1.exe")
+    if args.fetch_tcblaunch and not tcb_candidate.is_file():
+        fetch_tcblaunch(tcb_candidate)
+    tcb_path = tcb_candidate if tcb_candidate.is_file() else None
 
     env_vals = parse_machine_env(args.machine_env.resolve())
     laa_prefix = format_laa_prefix(env_vals["X1E_MAC_PREFIX"])
@@ -432,7 +480,7 @@ def main() -> None:
         ("darwinboot-el2-m1-p7b.efi", args.efi.is_file(), "bash tools/stage0-el2/build-efi-m1-p7b.sh"),
         ("el2boot.efi", args.el2boot.is_file(), "bash tools/stage0-el2/switch/build_el2boot.sh"),
         ("e0a.dtb", args.dtb.is_file(), "bash tools/stage0-el2/dtb/build_e0a_dtb.sh"),
-        ("tcblaunch.exe 26100.1", bool(args.tcblaunch and args.tcblaunch.is_file()), "pass --tcblaunch /path/to/tcblaunch-1.exe"),
+        ("tcblaunch.exe 26100.1", bool(tcb_path and tcb_path.is_file()), "pass --tcblaunch /path/to/tcblaunch-1.exe or --fetch-tcblaunch"),
         ("IONetworkingFamily-188", net_hdrs.is_file(), "git clone --depth 1 --branch IONetworkingFamily-188 https://github.com/apple-oss-distributions/IONetworkingFamily.git build/IONetworkingFamily-188"),
         ("USB xHCI ABI source", existing_usb_abi.is_file() or (xhci_abi_py.is_file() and xhci_abi_json.is_file()), "bash tools/fetch-refs.sh"),
         ("Ath12kWifi objects", ath_objs_json.is_file(), "auto-built via: python3 -I tools/stage5-wifi/build-ath12k-objs.py --incremental-awdl"),
@@ -462,9 +510,9 @@ def main() -> None:
         return
 
     # Full build mode: enforce all required inputs
-    if not args.tcblaunch or not args.tcblaunch.is_file():
-        sys.exit("ERROR: --tcblaunch /path/to/tcblaunch-1.exe is required for full build")
-    tcb_sha = sha256_file(args.tcblaunch)
+    if not (tcb_path and tcb_path.is_file()):
+        sys.exit("ERROR: missing tcblaunch.exe 26100.1 (pass --tcblaunch /path/to/tcblaunch-1.exe or --fetch-tcblaunch)")
+    tcb_sha = sha256_file(tcb_path)
     if tcb_sha != PIN_TCBLAUNCH_SHA256:
         if not args.allow_other_tcblaunch:
             sys.exit(
@@ -643,7 +691,7 @@ def main() -> None:
     stage.mkdir(parents=True)
 
     shutil.copyfile(args.el2boot, stage / "el2boot.efi")
-    shutil.copyfile(args.tcblaunch, stage / "tcblaunch-1.exe")
+    shutil.copyfile(tcb_path, stage / "tcblaunch-1.exe")
     shutil.copyfile(args.dtb, stage / "e0a.dtb")
     shutil.copyfile(args.efi, stage / "darwinboot-el2.efi")
     shutil.copyfile(kc_out, stage / "xnu-el2.macho")
