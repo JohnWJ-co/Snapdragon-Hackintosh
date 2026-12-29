@@ -110,5 +110,6 @@ apply_patch 0023-xnu-patch-0051-batched-refmod.patch "$V4/patches/xnu-x1e"
 apply_patch 0024-xnu-patch-0052-mmap-align.patch     "$V4/patches/xnu-x1e"
 # Later changes to the same tree, one file each. save-v4-patches.sh would fold them into 0001; drop them here if you run it.
 apply_patch 0025-hv-slots-limits-env.patch      "$V4/build/xnu-x1e/xnu"
+apply_patch 0026-hv-demand-memory.patch         "$V4/build/xnu-x1e/xnu"
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"

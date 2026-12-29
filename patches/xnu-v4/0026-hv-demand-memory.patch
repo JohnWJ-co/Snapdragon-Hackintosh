@@ -1,0 +1,1136 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -634,8 +634,24 @@
+ }
+ 
+ #endif /* HAS_FEAT_XS */
++
++/*
++ * Guest memory of /dev/x1evm (bsd/dev/x1e_vm_dev.c) is ordinary pageable memory of the process that runs the virtual
++ * machine. The EL2 monitor maps a page into the guest only while this pmap maps it with the same or more access, so
++ * everything that takes access away from a user PTE has to say so: after the PTE is written, and before the page can
++ * be used for something else. A PTE that is changed together with a TLB flush is covered by PMAP_UPDATE_TLBS();
++ * pmap_page_protect() and arm_force_fast_fault(), which walk a page's PV list, call it for each PTE.
++ */
++extern volatile uint32_t x1e_vm_pmap_count;
++extern void x1e_vm_pmap_inval(pmap_t pmap, vm_map_address_t start, vm_map_address_t end);
++#define X1E_VM_PMAP_INVAL(pmap, s, e) {                                                                       \
++	if (__improbable(x1e_vm_pmap_count != 0)) {                                                           \
++	        x1e_vm_pmap_inval(pmap, s, e);                                                                \
++	}                                                                                                     \
++}
+ 
+ #define PMAP_UPDATE_TLBS(pmap, s, e, strong, last_level_only) {                                               \
++	X1E_VM_PMAP_INVAL(pmap, s, e);                                                                        \
+ 	pmap_get_pt_ops(pmap)->flush_tlb_region_async(s, (size_t)((e) - (s)), pmap, last_level_only, strong); \
+ 	arm64_sync_tlb(strong);                                                                               \
+ }
+@@ -5209,6 +5225,10 @@
+ 			}
+ 		}
+ 
++		if (update) {
++			X1E_VM_PMAP_INVAL(pmap, va, va + pt_attr_page_size(pmap_get_pt_attr(pmap)) * PAGE_RATIO);
++		}
++
+ 		if (!issue_tlbi && update && !(options & PMAP_OPTIONS_NOFLUSH)) {
+ 			tlb_flush_needed = true;
+ 			if (remove || !flush_range || (flush_range->ptfr_pmap != pmap) ||
+@@ -6935,6 +6955,46 @@
+ 	return pa;
+ }
+ 
++/*
++ * The physical pages behind npages of user memory from va, for the stage 2 tables of a guest: 0 where the PTE does not
++ * allow the access right now. "write" asks for a PTE that is writable as it is, which means that the page is already
++ * marked modified, and that a PTE has to lose its write access (X1E_VM_PMAP_INVAL) before the mark can be cleared.
++ */
++void x1e_pmap_guest_pages(pmap_t pmap, vm_map_address_t va, uint32_t npages, bool write, pmap_paddr_t *pa);
++void
++x1e_pmap_guest_pages(pmap_t pmap, vm_map_address_t va, uint32_t npages, bool write, pmap_paddr_t *pa)
++{
++	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
++	const uint64_t size = pt_attr_page_size(pt_attr) * PAGE_RATIO;
++
++	validate_pmap(pmap);
++	pmap_lock(pmap, PMAP_LOCK_SHARED);
++	for (uint32_t i = 0; i < npages; i++, va += size) {
++		pa[i] = 0;
++		if (va < pmap->min || va >= pmap->max) {
++			continue;
++		}
++		pt_entry_t *pte_p = pmap_pte(pmap, va);
++		if (pte_p == PT_ENTRY_NULL) {
++			continue;
++		}
++		const pt_entry_t spte = os_atomic_load(pte_p, acquire);
++		if (!pte_is_valid(spte) || ARM_PTE_IS_COMPRESSED(spte, pte_p) || !(spte & ARM_PTE_AF)) {
++			continue;
++		}
++		const pt_entry_t ap = spte & ARM_PTE_APMASK;
++		if (ap != pt_attr_leaf_rw(pt_attr) && (write || ap != pt_attr_leaf_ro(pt_attr))) {
++			continue;
++		}
++		/* The PV list of a page in a nested pmap (the shared region) does not lead back to this pmap. */
++		if (!pa_valid(pte_to_pa(spte)) || ptep_get_pmap(pte_p) != pmap) {
++			continue;
++		}
++		pa[i] = pte_to_pa(spte);
++	}
++	pmap_unlock(pmap, PMAP_LOCK_SHARED);
++}
++
+ pmap_paddr_t
+ pmap_find_pa_nofault(pmap_t pmap, addr64_t va)
+ {
+@@ -8322,6 +8382,7 @@
+ 				}
+ 			}
+ 			write_pte_fast(pte_p, tmplate);
++			X1E_VM_PMAP_INVAL(pmap, va, va + amount);
+ 		}
+ 
+ fff_skip_pve_pass1:
+--- a/bsd/dev/x1e_vm_dev.c
++++ b/bsd/dev/x1e_vm_dev.c
+@@ -1,8 +1,13 @@
+ /* Character device /dev/x1evm: userspace interface to our EL2 monitor (V3 + P7-A).
+  * Written from scratch for Snapdragon X Elite (X1E80100) EL1 host + EL2 monitor.
+  * VCPU_RUN holds NO mutex so multiple vCPU threads can execute concurrently.
+- * Note: Guest memory is currently wired (mlocked) in full via vm_map_wire_kernel(),
+- * unlike Apple Hypervisor.framework which faults pages in on demand.
++ *
++ * Guest memory is ordinary pageable memory of the process that runs the machine, as with Apple's
++ * Hypervisor.framework. MAP_USER only notes the range. A page enters the guest's stage 2 tables when
++ * the guest first touches it (x1e_vm_fault), and leaves them whenever the kernel takes access away
++ * from the process's own mapping of it: munmap, madvise, copy on write, compression, swap
++ * (x1e_vm_pmap_inval, called from pmap.c). So the guest never has a page that the process does not
++ * have, and nothing but the vCPU pages and the tables is wired.
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -10,6 +15,7 @@
+ #include <sys/errno.h>
+ #include <sys/ioccom.h>
+ #include <sys/proc.h>
++#include <sys/buf.h>
+ #include <sys/kauth.h>
+ #include <sys/sysctl.h>
+ #include <miscfs/devfs/devfs.h>
+@@ -19,6 +25,7 @@
+ #include <kern/clock.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_map_xnu.h>
++#include <vm/vm_fault.h>
+ #include <vm/pmap.h>
+ #include <arm/caches_internal.h>
+ #include <machine/machine_routines.h>
+@@ -39,26 +46,35 @@
+     uint64_t a4, uint64_t a5, uint64_t *r1, uint64_t *r2, uint64_t *r3);
+ extern vm_offset_t gPhysBase, gPhysSize;
+ extern uint64_t max_mem;
+-extern vm_map_size_t vm_global_user_wire_limit;
+-extern vm_map_size_t vm_per_task_user_wire_limit;
++extern unsigned int vm_page_free_count, vm_page_free_target;
++extern int useracc(user_addr_t addr, user_size_t len, int prot);
++extern kern_return_t arm_fast_fault(pmap_t pmap, vm_map_offset_t va, vm_prot_t fault_type, bool was_af_fault, bool from_user);
++extern void x1e_pmap_guest_pages(pmap_t pmap, vm_map_offset_t va, uint32_t npages, bool write, uint64_t *pa);
+ extern bool arm_vm_outside_range(unsigned int index, uint64_t *base, uint64_t *end);
+ 
+ #define X1E_VM_MAX_DEVS        32
+-#define X1E_VM_MAX_MAPS        256
++#define X1E_VM_MAX_MAPS        1024
+ #define X1E_VM_MAX_VCPUS       16
+-#define X1E_VM_PT_POOL_MAX     (16U * 1024U * 1024U) /* 16 MiB stage-2 page table pool (~8 GiB 4K IPA) */
+-#define X1E_VM_PT_POOL_MIN     (2U * 1024U * 1024U)  /* 2 MiB fallback for small-RAM / QEMU hosts */
+-#define X1E_VM_MAX_MAP_SIZE    (8ULL * 1024ULL * 1024ULL * 1024ULL)
++#define X1E_VM_PT_POOL_MIN     (2U * 1024U * 1024U)
++#define X1E_VM_FAULT_PAGES     16U     /* 64 KiB: what one fault brings in while memory is plentiful */
++#define X1E_VM_HVC_PAGES       512U    /* the monitor's limit for one call */
+ #define X1E_VM_EXIT_CANCELED   100U
++#define X1E_VM_VCPU_REASON     0x430U  /* in the vCPU page; Monitor.S, V_EXIT */
+ 
+ static uint32_t x1e_vm_max_per_vm_mib = 8192U;
+ static uint32_t x1e_vm_max_total_mib  = 14336U;
+ 
+ SYSCTL_INT(_debug, OID_AUTO, x1e_vm_max_per_vm_mib, CTLFLAG_RW | CTLFLAG_LOCKED,
+-    &x1e_vm_max_per_vm_mib, 0, "X1E /dev/x1evm per-VM wired memory cap (MiB)");
++    &x1e_vm_max_per_vm_mib, 0, "X1E /dev/x1evm cap of what one VM wires: tables and vCPU pages (MiB)");
+ SYSCTL_INT(_debug, OID_AUTO, x1e_vm_max_total_mib, CTLFLAG_RW | CTLFLAG_LOCKED,
+-    &x1e_vm_max_total_mib, 0, "X1E /dev/x1evm total wired memory cap (MiB)");
++    &x1e_vm_max_total_mib, 0, "X1E /dev/x1evm cap of what all VMs wire: tables and vCPU pages (MiB)");
+ 
++/* Guest pages that are mapped right now, faults served, pages taken back. */
++static uint64_t x1e_vm_stat_resident, x1e_vm_stat_faults, x1e_vm_stat_taken;
++SYSCTL_QUAD(_debug, OID_AUTO, x1e_vm_guest_pages, CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_vm_stat_resident, "X1E guest pages mapped now (4 KiB)");
++SYSCTL_QUAD(_debug, OID_AUTO, x1e_vm_guest_faults, CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_vm_stat_faults, "X1E guest faults served by the kernel");
++SYSCTL_QUAD(_debug, OID_AUTO, x1e_vm_guest_taken, CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_vm_stat_taken, "X1E guest pages unmapped because the host took them");
++
+ #if !HYPERVISOR
+ static int
+ x1e_hv_support_sysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+@@ -152,26 +168,55 @@
+ #define X1E_VM_IOC_VCPU_EXIT    _IOW('V', 10, uint32_t)
+ #define X1E_VM_IOC_DESTROY      _IO('V', 11)
+ 
++/* One bit for each page that is in the stage 2 tables. Regions that were cut out of one share it. */
++struct x1e_vm_bits {
++	uint32_t refs;          /* regions; under x1e_uvm.mtx */
++	uint64_t npages;
++	uint64_t *word;
++};
++
+ struct x1e_uvm_map {
+ 	uint64_t ipa;
+ 	uint64_t user_va;
+ 	uint64_t size;
++	uint32_t prot;          /* 1 read, 2 write, 4 execute; 0 while the region goes away */
++	struct x1e_vm_bits *bits;
++	uint64_t bit0;          /* the region's first page in bits */
++};
++
++/* A vCPU's fault between looking at the PTEs and filling the stage 2 tables. */
++struct x1e_uvm_pf {
++	uint64_t start, end;    /* user addresses; 0, 0: none */
++	bool stale;             /* a PTE in the range lost access meanwhile */
+ };
+ 
++/*
++ * mtx (a mutex) keeps the list of regions as it is. slock (a spin lock) guards the regions' contents, the bits and pf,
++ * and is held for every change of the stage 2 tables; changing the list takes both. slock is taken with a pmap lock or
++ * a PV head lock held, so nothing under it may touch the pmap or fault.
++ */
+ struct x1e_uvm {
+ 	lck_mtx_t mtx;
++	lck_spin_t slock;
++	uint32_t slot;
+ 	boolean_t in_use;
+ 	volatile uint32_t closing;
+ 	volatile uint32_t active_runs;
+ 	vm_map_t map;
++	pmap_t pmap;
++	bool live;              /* the monitor has the machine; under slock */
+ 	uint64_t vm_id;
+ 	uint64_t features;
+ 	uint64_t ipa_bits;
+ 	uint64_t pinned_bytes;
++	uint64_t resident;
+ 	vm_offset_t pt_pool;
+ 	uint32_t pt_pool_size;
+ 	uint32_t nmaps;
+-	struct x1e_uvm_map maps[X1E_VM_MAX_MAPS];
++	struct x1e_uvm_map *maps;
++	struct x1e_uvm_pf pf[X1E_VM_MAX_VCPUS];
++	uint32_t again[X1E_VM_MAX_VCPUS];
++	volatile uint32_t vcpu_busy[X1E_VM_MAX_VCPUS];
+ 	uint64_t vcpu_va[X1E_VM_MAX_VCPUS];
+ 	uint64_t vcpu_pa[X1E_VM_MAX_VCPUS];
+ 	volatile uint32_t vcpu_cancel[X1E_VM_MAX_VCPUS];
+@@ -188,6 +233,11 @@
+ static uint32_t x1e_vm_next_minor = 0;
+ #define X1E_VM_MINOR_MAX       0xFFFFFEU
+ static uint64_t x1e_vm_total_pinned = 0;
++/* The pmap of each slot with a machine, and how many slots x1e_vm_pmap_inval() has to look at. Written under x1e_vm_global_mtx. */
++static pmap_t volatile x1e_vm_pmaps[X1E_VM_MAX_DEVS];
++extern volatile uint32_t x1e_vm_pmap_count;
++volatile uint32_t x1e_vm_pmap_count = 0;
++void x1e_vm_pmap_inval(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end);
+ static int x1e_vm_major = -1;
+ 
+ static uint64_t
+@@ -286,8 +336,181 @@
+ 		return TRUE;
+ 	}
+ 	return a < bend && b < aend;
++}
++
++/* Takes the pages [first, first + npages) of a region out of the guest, as far as they are in. slock held. */
++static uint64_t
++x1e_vm_take_locked(struct x1e_uvm *u, const struct x1e_uvm_map *m, uint64_t first, uint64_t npages)
++{
++	uint64_t *word = m->bits->word, taken = 0;
++	uint64_t p = m->bit0 + first;
++	const uint64_t end = p + npages;
++
++	while (p < end) {
++		if (word[p >> 6] == 0) {
++			p = (p | 63) + 1;
++			continue;
++		}
++		if (!(word[p >> 6] >> (p & 63) & 1)) {
++			p++;
++			continue;
++		}
++		const uint64_t from = p;
++		uint64_t last = p, stop = p + X1E_VM_HVC_PAGES;
++		stop = stop < end ? stop : end;
++		while (p < stop) {
++			if (word[p >> 6] == 0) {
++				p = (p | 63) + 1;
++				continue;
++			}
++			if (word[p >> 6] >> (p & 63) & 1) {
++				word[p >> 6] &= ~(1ULL << (p & 63));
++				last = p;
++				taken++;
++			}
++			p++;
++		}
++		p = p < stop ? p : stop;
++		int64_t rc = x1e_monitor_hvc(0xC6007843ULL, u->vm_id, m->ipa + ((from - m->bit0) << 12), last - from + 1, 0, 0, NULL, NULL, NULL);
++		if (rc != 0) {
++			panic("x1e-vm: cannot unmap guest pages, rc=%lld vm=%llu ipa=0x%llx pages=%llu", rc, u->vm_id,
++			    m->ipa + ((from - m->bit0) << 12), last - from + 1);
++		}
++	}
++	u->resident -= taken;
++	__atomic_fetch_sub(&x1e_vm_stat_resident, taken, __ATOMIC_RELAXED);
++	return taken;
++}
++
++/* The process's mapping of [start, end) has lost access. Called by pmap.c with its locks held, after it wrote the PTEs. */
++void
++x1e_vm_pmap_inval(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end)
++{
++	const uint32_t n = __atomic_load_n(&x1e_vm_pmap_count, __ATOMIC_ACQUIRE);
++	for (uint32_t i = 0; i < n; i++) {
++		if (__probable(x1e_vm_pmaps[i] != pmap)) {
++			continue;
++		}
++		struct x1e_uvm *u = x1e_uvms[i];
++		uint64_t taken = 0;
++		lck_spin_lock(&u->slock);
++		if (u->live && u->pmap == pmap) {
++			for (uint32_t v = 0; v < X1E_VM_MAX_VCPUS; v++) {
++				if (u->pf[v].start < end && start < u->pf[v].end) {
++					u->pf[v].stale = true;
++				}
++			}
++			for (uint32_t j = 0; j < u->nmaps; j++) {
++				const struct x1e_uvm_map *m = &u->maps[j];
++				const uint64_t a = start > m->user_va ? start : m->user_va;
++				const uint64_t b = end < m->user_va + m->size ? end : m->user_va + m->size;
++				if (a < b) {
++					taken += x1e_vm_take_locked(u, m, (a - m->user_va) >> 12, (b - a) >> 12);
++				}
++			}
++		}
++		lck_spin_unlock(&u->slock);
++		if (taken != 0) {
++			__atomic_fetch_add(&x1e_vm_stat_taken, taken, __ATOMIC_RELAXED);
++		}
++	}
++}
++
++/* Makes x1e_vm_pmap_inval() look at this slot, or no longer. */
++static void
++x1e_vm_publish(struct x1e_uvm *u, bool live)
++{
++	lck_mtx_lock(&x1e_vm_global_mtx);
++	lck_spin_lock(&u->slock);
++	u->live = live;
++	lck_spin_unlock(&u->slock);
++	x1e_vm_pmaps[u->slot] = live ? u->pmap : NULL;
++	uint32_t n = X1E_VM_MAX_DEVS;
++	while (n > 0 && x1e_vm_pmaps[n - 1] == NULL) {
++		n--;
++	}
++	__atomic_store_n(&x1e_vm_pmap_count, n, __ATOMIC_SEQ_CST);
++	lck_mtx_unlock(&x1e_vm_global_mtx);
++}
++
++static struct x1e_vm_bits *
++x1e_vm_bits_alloc(uint64_t npages)
++{
++	struct x1e_vm_bits *b = kalloc_type(struct x1e_vm_bits, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	b->refs = 1;
++	b->npages = npages;
++	b->word = kalloc_data((vm_size_t)((npages + 63) / 64 * 8), Z_WAITOK | Z_ZERO);
++	if (b->word == NULL) {
++		kfree_type(struct x1e_vm_bits, b);
++		return NULL;
++	}
++	return b;
++}
++
++static void
++x1e_vm_bits_release(struct x1e_vm_bits *b)
++{
++	if (--b->refs == 0) {
++		kfree_data(b->word, (vm_size_t)((b->npages + 63) / 64 * 8));
++		kfree_type(struct x1e_vm_bits, b);
++	}
++}
++
++/* The region with the guest address, or NULL. mtx or slock held. */
++static struct x1e_uvm_map *
++x1e_vm_region(struct x1e_uvm *u, uint64_t ipa)
++{
++	for (uint32_t i = 0; i < u->nmaps; i++) {
++		if (ipa - u->maps[i].ipa < u->maps[i].size) {
++			return &u->maps[i];
++		}
++	}
++	return NULL;
+ }
+ 
++/* Makes ipa the start of a region if it is inside one. mtx held. */
++static int
++x1e_vm_split(struct x1e_uvm *u, uint64_t ipa)
++{
++	struct x1e_uvm_map *m = x1e_vm_region(u, ipa);
++	if (m == NULL || m->ipa == ipa) {
++		return 0;
++	}
++	if (u->nmaps >= X1E_VM_MAX_MAPS) {
++		return ENOSPC;
++	}
++	const uint64_t head = ipa - m->ipa;
++	lck_spin_lock(&u->slock);
++	struct x1e_uvm_map *t = &u->maps[u->nmaps];
++	*t = *m;
++	t->ipa += head;
++	t->user_va += head;
++	t->size -= head;
++	t->bit0 += head >> 12;
++	t->bits->refs++;
++	m->size = head;
++	u->nmaps++;
++	lck_spin_unlock(&u->slock);
++	return 0;
++}
++
++/* Joins neighbours that x1e_vm_split() cut apart and that are alike again. mtx held. */
++static void
++x1e_vm_join(struct x1e_uvm *u, uint64_t ipa)
++{
++	struct x1e_uvm_map *b = x1e_vm_region(u, ipa);
++	struct x1e_uvm_map *a = ipa != 0 ? x1e_vm_region(u, ipa - 1) : NULL;
++	if (a == NULL || b == NULL || a == b || a->bits != b->bits || a->prot != b->prot ||
++	    a->user_va + a->size != b->user_va || a->bit0 + (a->size >> 12) != b->bit0) {
++		return;
++	}
++	lck_spin_lock(&u->slock);
++	a->size += b->size;
++	b->bits->refs--;
++	*b = u->maps[--u->nmaps];
++	lck_spin_unlock(&u->slock);
++}
++
+ static boolean_t
+ x1e_vm_pa_conflicts_internal(struct x1e_uvm *u, uint64_t pa, uint64_t len)
+ {
+@@ -309,6 +532,8 @@
+ x1e_vm_teardown_locked(struct x1e_uvm *u)
+ {
+ 	if (u->vm_id != 0) {
++		/* No vCPU runs any more, so what the tables still say does not matter from here on. */
++		x1e_vm_publish(u, false);
+ 		int64_t rc = -3;
+ 		for (int retry = 0; retry < 100 && rc == -3; retry++) {
+ 			rc = x1e_monitor_hvc(0xC6007841ULL, u->vm_id, 0, 0, 0, 0, NULL, NULL, NULL);
+@@ -321,11 +546,17 @@
+ 		}
+ 		u->vm_id = 0;
+ 	}
++	__atomic_fetch_sub(&x1e_vm_stat_resident, u->resident, __ATOMIC_RELAXED);
++	u->resident = 0;
++	for (uint32_t i = 0; i < u->nmaps; i++) {
++		x1e_vm_bits_release(u->maps[i].bits);
++	}
++	u->nmaps = 0;
++	if (u->maps != NULL) {
++		kfree_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, u->maps);
++		u->maps = NULL;
++	}
+ 	if (u->map != VM_MAP_NULL) {
+-		for (uint32_t i = 0; i < u->nmaps; i++) {
+-			(void)vm_map_unwire(u->map, (vm_map_offset_t)u->maps[i].user_va,
+-			    (vm_map_offset_t)(u->maps[i].user_va + u->maps[i].size), TRUE);
+-		}
+ 		for (uint32_t i = 0; i < X1E_VM_MAX_VCPUS; i++) {
+ 			if (u->vcpu_va[i] != 0) {
+ 				(void)vm_map_unwire(u->map, (vm_map_offset_t)u->vcpu_va[i],
+@@ -337,8 +568,6 @@
+ 			u->vcpu_cpu[i] = -1;
+ 		}
+ 	}
+-	u->nmaps = 0;
+-	bzero(u->maps, sizeof(u->maps));
+ 	if (u->pt_pool != 0) {
+ 		kmem_free(kernel_map, u->pt_pool, u->pt_pool_size);
+ 		u->pt_pool = 0;
+@@ -422,7 +651,10 @@
+ 	u->pt_pool_size = 0;
+ 	u->nmaps = 0;
+ 	u->pinned_bytes = 0;
+-	bzero(u->maps, sizeof(u->maps));
++	u->resident = 0;
++	bzero(u->pf, sizeof(u->pf));
++	bzero(u->again, sizeof(u->again));
++	bzero(__DEVOLATILE(void *, u->vcpu_busy), sizeof(u->vcpu_busy));
+ 	bzero(u->vcpu_va, sizeof(u->vcpu_va));
+ 	bzero(u->vcpu_pa, sizeof(u->vcpu_pa));
+ 	for (uint32_t i = 0; i < X1E_VM_MAX_VCPUS; i++) {
+@@ -431,6 +663,7 @@
+ 	}
+ 	u->map = current_map();
+ 	vm_map_reference(u->map);
++	u->pmap = vm_map_get_pmap(u->map);
+ 	lck_mtx_unlock(&u->mtx);
+ 	__atomic_store_n(&x1e_vm_slot_minor[m], (uint32_t)minor(dev), __ATOMIC_RELEASE);
+ 	return 0;
+@@ -454,6 +687,7 @@
+ 	if (u->map != VM_MAP_NULL) {
+ 		vm_map_deallocate(u->map);
+ 		u->map = VM_MAP_NULL;
++		u->pmap = NULL;
+ 	}
+ 	lck_mtx_unlock(&u->mtx);
+ 	lck_mtx_lock(&x1e_vm_global_mtx);
+@@ -463,170 +697,305 @@
+ 	return 0;
+ }
+ 
++/* The most pages the stage 2 tables of a region can take: one for each 2 MiB and each 1 GiB that it touches. */
++static uint64_t
++x1e_vm_table_pages(uint64_t ipa, uint64_t size)
++{
++	const uint64_t last = ipa + size - 1;
++	return ((last >> 21) - (ipa >> 21) + 1) + ((last >> 30) - (ipa >> 30) + 1);
++}
++
++static bool
++x1e_vm_range_ok(uint64_t ipa, uint64_t size)
++{
++	return ((ipa | size) & 0xFFFULL) == 0 && size != 0 && ipa < (1ULL << 39) && size <= (1ULL << 39) - ipa;
++}
++
+ static int
+ x1e_vm_map_user(struct x1e_uvm *u, const struct x1e_vm_map_req *req)
+ {
+ 	if (u->vm_id == 0 || u->map == VM_MAP_NULL) {
+ 		return EINVAL;
+ 	}
+-	if (u->nmaps >= X1E_VM_MAX_MAPS) {
+-		return ENOSPC;
+-	}
+-	if (((req->ipa | req->user_va | req->size) & 0xFFFULL) != 0 ||
+-	    req->size == 0 || req->size > X1E_VM_MAX_MAP_SIZE ||
++	if (!x1e_vm_range_ok(req->ipa, req->size) || (req->user_va & 0xFFFULL) != 0 ||
+ 	    req->user_va + req->size < req->user_va ||
+ 	    req->prot == 0 || req->prot >= 8 || (req->prot & 1U) == 0) {
+ 		return EINVAL;
+ 	}
+-	if (req->ipa >= (1ULL << 39) || req->size > ((1ULL << 39) - req->ipa)) {
+-		return EINVAL;
++	if (u->nmaps >= X1E_VM_MAX_MAPS) {
++		return ENOSPC;
+ 	}
+-	if (x1e_vm_account_add(u, req->size) != 0) {
++	uint64_t tables = 1 + x1e_vm_table_pages(req->ipa, req->size);
++	for (uint32_t i = 0; i < u->nmaps; i++) {
++		if (ranges_overlap(req->ipa, req->size, u->maps[i].ipa, u->maps[i].size)) {
++			return EEXIST;
++		}
++		tables += x1e_vm_table_pages(u->maps[i].ipa, u->maps[i].size);
++	}
++	for (uint32_t i = 0; i < X1E_VM_MAX_VCPUS; i++) {
++		if (u->vcpu_va[i] != 0 && ranges_overlap(req->user_va, req->size, u->vcpu_va[i], 4096ULL)) {
++			return EINVAL;
++		}
++	}
++	/* Better to refuse the machine now than to stop it when it has touched all of its memory. */
++	if (tables > u->pt_pool_size >> 12) {
++		printf("[x1e-vm] %llu MiB more would need %llu pages of tables, there are %u\n",
++		    req->size >> 20, tables, u->pt_pool_size >> 12);
+ 		return ENOMEM;
+ 	}
+-	vm_prot_t wire_prot = (req->prot & 2U) ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
+-	kern_return_t kr = vm_map_wire_kernel(u->map, (vm_map_offset_t)req->user_va,
+-	    (vm_map_offset_t)(req->user_va + req->size),
+-	    wire_prot, VM_KERN_MEMORY_MLOCK, TRUE);
+-	if (kr != KERN_SUCCESS) {
+-		x1e_vm_account_sub(u, req->size);
++	if (current_map() == u->map && !useracc((user_addr_t)req->user_va, (user_size_t)req->size, (req->prot & 2U) ? B_WRITE : B_READ)) {
++		return EFAULT;
++	}
++	struct x1e_vm_bits *bits = x1e_vm_bits_alloc(req->size >> 12);
++	if (bits == NULL) {
+ 		return ENOMEM;
+ 	}
++	lck_spin_lock(&u->slock);
++	u->maps[u->nmaps++] = (struct x1e_uvm_map){
++		.ipa = req->ipa, .user_va = req->user_va, .size = req->size, .prot = req->prot, .bits = bits, .bit0 = 0,
++	};
++	lck_spin_unlock(&u->slock);
++	return 0;
++}
+ 
+-	pmap_t pmap = vm_map_get_pmap(u->map);
+-	uint64_t total_pages = req->size >> 12;
+-	uint64_t mapped_pages = 0;
+-	int err = 0;
+-
+-	while (mapped_pages < total_pages) {
+-		ppnum_t p0 = pmap_find_phys(pmap, (addr64_t)(req->user_va + (mapped_pages << 12)));
+-		if (p0 == 0) {
+-			err = EFAULT;
+-			break;
+-		}
+-		uint64_t run_pa = (uint64_t)p0 << PAGE_SHIFT;
+-		uint64_t run_pages = 1;
+-		while (mapped_pages + run_pages < total_pages && run_pages < 512) {
+-			ppnum_t pn = pmap_find_phys(pmap, (addr64_t)(req->user_va + ((mapped_pages + run_pages) << 12)));
+-			if (pn == 0 || ((uint64_t)pn << PAGE_SHIFT) != run_pa + (run_pages << 12)) {
+-				break;
+-			}
+-			run_pages++;
+-		}
+-		if (!pa_in_window(run_pa, run_pages << 12) ||
+-		    x1e_vm_pa_conflicts_internal(u, run_pa, run_pages << 12)) {
+-			err = EINVAL;
+-			break;
+-		}
+-		uint64_t done = 0;
+-		int64_t rc = x1e_monitor_hvc(0xC6007842ULL, u->vm_id,
+-		    req->ipa + (mapped_pages << 12), run_pa, run_pages, req->prot, &done, NULL, NULL);
+-		if (rc != 0) {
+-			err = (rc == -4) ? ENOMEM : (rc == -5) ? EEXIST : EINVAL;
+-			break;
+-		}
+-		mapped_pages += run_pages;
++/* Takes a whole region out of the guest, 2 MiB at a time so that nobody waits long for slock. mtx held. */
++static void
++x1e_vm_take_region(struct x1e_uvm *u, const struct x1e_uvm_map *m)
++{
++	for (uint64_t p = 0; p < m->size >> 12; p += X1E_VM_HVC_PAGES) {
++		uint64_t n = (m->size >> 12) - p;
++		n = n < X1E_VM_HVC_PAGES ? n : X1E_VM_HVC_PAGES;
++		lck_spin_lock(&u->slock);
++		(void)x1e_vm_take_locked(u, m, p, n);
++		lck_spin_unlock(&u->slock);
+ 	}
++}
+ 
+-	if (err != 0) {
+-		if (mapped_pages > 0) {
+-			for (uint64_t off = 0; off < mapped_pages; ) {
+-				uint64_t n = mapped_pages - off;
+-				if (n > 512) { n = 512; }
+-				(void)x1e_monitor_hvc(0xC6007843ULL, u->vm_id, req->ipa + (off << 12), n, 0, 0, NULL, NULL, NULL);
+-				off += n;
+-			}
+-		}
+-		(void)vm_map_unwire(u->map, (vm_map_offset_t)req->user_va,
+-		    (vm_map_offset_t)(req->user_va + req->size), TRUE);
+-		x1e_vm_account_sub(u, req->size);
+-		return err;
++/* Sets a region's access; faults on their way see it, or have to start again. mtx held. */
++static void
++x1e_vm_set_prot(struct x1e_uvm *u, struct x1e_uvm_map *m, uint32_t prot)
++{
++	lck_spin_lock(&u->slock);
++	m->prot = prot;
++	for (uint32_t v = 0; v < X1E_VM_MAX_VCPUS; v++) {
++		u->pf[v].stale = true;
+ 	}
+-
+-	u->maps[u->nmaps].ipa = req->ipa;
+-	u->maps[u->nmaps].user_va = req->user_va;
+-	u->maps[u->nmaps].size = req->size;
+-	u->nmaps++;
+-	return 0;
++	lck_spin_unlock(&u->slock);
+ }
+ 
+ static int
+ x1e_vm_unmap_user(struct x1e_uvm *u, const struct x1e_vm_unmap_req *req)
+ {
+-	if (u->vm_id == 0 || u->map == VM_MAP_NULL) {
++	if (u->vm_id == 0 || u->map == VM_MAP_NULL || !x1e_vm_range_ok(req->ipa, req->size)) {
+ 		return EINVAL;
+ 	}
+-	if (((req->ipa | req->size) & 0xFFFULL) != 0 || req->size == 0) {
+-		return EINVAL;
++	int err = x1e_vm_split(u, req->ipa);
++	if (err == 0) {
++		err = x1e_vm_split(u, req->ipa + req->size);
+ 	}
+-	if (req->ipa >= (1ULL << 39) || req->size > ((1ULL << 39) - req->ipa)) {
+-		return EINVAL;
++	if (err != 0) {
++		x1e_vm_join(u, req->ipa);
++		return err;
+ 	}
+-	int found = -1;
+-	for (uint32_t i = 0; i < u->nmaps; i++) {
+-		if (u->maps[i].ipa == req->ipa && u->maps[i].size == req->size) {
+-			found = (int)i;
+-			break;
++	for (uint32_t i = 0; i < u->nmaps;) {
++		struct x1e_uvm_map *m = &u->maps[i];
++		if (m->ipa - req->ipa >= req->size) {
++			i++;
++			continue;
+ 		}
++		x1e_vm_set_prot(u, m, 0);
++		x1e_vm_take_region(u, m);
++		struct x1e_vm_bits *bits = m->bits;
++		lck_spin_lock(&u->slock);
++		*m = u->maps[--u->nmaps];
++		lck_spin_unlock(&u->slock);
++		x1e_vm_bits_release(bits);
+ 	}
+-	if (found < 0) {
+-		/* Allow unmapping arbitrary page-aligned subrange without unwiring host segment until full match. */
+-		uint64_t pages = req->size >> 12;
+-		for (uint64_t off = 0; off < pages; ) {
+-			uint64_t n = pages - off;
+-			if (n > 512) { n = 512; }
+-			int64_t rc = x1e_monitor_hvc(0xC6007843ULL, u->vm_id, req->ipa + (off << 12), n, 0, 0, NULL, NULL, NULL);
+-			if (rc != 0) {
+-				return EINVAL;
+-			}
+-			off += n;
+-		}
+-		return 0;
+-	}
+-	uint64_t pages = req->size >> 12;
+-	for (uint64_t off = 0; off < pages; ) {
+-		uint64_t n = pages - off;
+-		if (n > 512) { n = 512; }
+-		int64_t rc = x1e_monitor_hvc(0xC6007843ULL, u->vm_id, req->ipa + (off << 12), n, 0, 0, NULL, NULL, NULL);
+-		if (rc != 0) {
+-			return EINVAL;
+-		}
+-		off += n;
+-	}
+-	(void)vm_map_unwire(u->map, (vm_map_offset_t)u->maps[found].user_va,
+-	    (vm_map_offset_t)(u->maps[found].user_va + u->maps[found].size), TRUE);
+-	x1e_vm_account_sub(u, u->maps[found].size);
+-	for (uint32_t i = (uint32_t)found; i + 1 < u->nmaps; i++) {
+-		u->maps[i] = u->maps[i + 1];
+-	}
+-	u->nmaps--;
+ 	return 0;
+ }
+ 
+ static int
+ x1e_vm_protect_user(struct x1e_uvm *u, const struct x1e_vm_protect_req *req)
+ {
+-	if (u->vm_id == 0 || u->map == VM_MAP_NULL) {
+-		return EINVAL;
+-	}
+-	if (((req->ipa | req->size) & 0xFFFULL) != 0 || req->size == 0 ||
++	if (u->vm_id == 0 || u->map == VM_MAP_NULL || !x1e_vm_range_ok(req->ipa, req->size) ||
+ 	    req->prot == 0 || req->prot >= 8 || (req->prot & 1U) == 0) {
+ 		return EINVAL;
+ 	}
+-	if (req->ipa >= (1ULL << 39) || req->size > ((1ULL << 39) - req->ipa)) {
+-		return EINVAL;
++	int err = x1e_vm_split(u, req->ipa);
++	if (err == 0) {
++		err = x1e_vm_split(u, req->ipa + req->size);
+ 	}
+-	uint64_t pages = req->size >> 12;
+-	for (uint64_t off = 0; off < pages; ) {
+-		uint64_t n = pages - off;
+-		if (n > 512) { n = 512; }
+-		int64_t rc = x1e_monitor_hvc(0xC6007847ULL, u->vm_id, req->ipa + (off << 12), n, req->prot, 0, NULL, NULL, NULL);
+-		if (rc != 0) {
+-			return EINVAL;
++	for (uint32_t i = 0; err == 0 && i < u->nmaps; i++) {
++		struct x1e_uvm_map *m = &u->maps[i];
++		if (m->ipa - req->ipa >= req->size || m->prot == req->prot) {
++			continue;
+ 		}
+-		off += n;
++		const uint32_t old = m->prot;
++		x1e_vm_set_prot(u, m, req->prot);
++		if ((req->prot & ~old & 2U) != 0) {
++			/* The process's PTEs may be read only. Let the guest fault the pages in again. */
++			x1e_vm_take_region(u, m);
++			continue;
++		}
++		for (uint64_t p = 0; p < m->size >> 12; p += X1E_VM_HVC_PAGES) {
++			uint64_t n = (m->size >> 12) - p;
++			n = n < X1E_VM_HVC_PAGES ? n : X1E_VM_HVC_PAGES;
++			/* Without execute: a page gets that when the guest runs it, after its caches are clean. */
++			lck_spin_lock(&u->slock);
++			int64_t rc = x1e_monitor_hvc(0xC6007847ULL, u->vm_id, m->ipa + (p << 12), n, req->prot & 3U, 0, NULL, NULL, NULL);
++			lck_spin_unlock(&u->slock);
++			if (rc != 0) {
++				err = EINVAL;
++				break;
++			}
++		}
+ 	}
+-	return 0;
++	x1e_vm_join(u, req->ipa);
++	x1e_vm_join(u, req->ipa + req->size);
++	return err;
++}
++
++enum { X1E_VM_FAULT_AGAIN, X1E_VM_FAULT_USER, X1E_VM_FAULT_ABORT };
++
++/*
++ * The guest stopped at memory that is not mapped that way. AGAIN: run it again, the page is there or somebody else
++ * is at it. USER: the access is for the process to handle (a device, or a write to read only memory). ABORT: the
++ * thread has to go back to user space. No locks held; may block while memory is paged in.
++ */
++static int
++x1e_vm_fault(struct x1e_uvm *u, uint32_t vcpu, uint64_t esr, uint64_t ipa)
++{
++	const uint32_t ec = (uint32_t)(esr >> 26) & 0x3FU;
++	const bool walk = (esr >> 7 & 1) != 0;                  /* the guest's own table walk */
++	const bool exec = ec == 0x20U && !walk;
++	const bool maint = ec == 0x24U && (esr >> 8 & 1) != 0;  /* cache maintenance is reported as a write */
++	const bool write = ec == 0x24U && !walk && !maint && (esr >> 6 & 1) != 0;
++	const bool denied = (esr & 0x3CU) == 0x0CU;             /* mapped, but not for this access */
++	struct x1e_uvm_pf *pf = &u->pf[vcpu];
++	uint64_t pa[X1E_VM_FAULT_PAGES];
++
++	if (ipa == ~0ULL) {
++		return X1E_VM_FAULT_AGAIN;      /* the guest changed its tables meanwhile */
++	}
++	for (uint32_t round = 0; round < 4; round++) {
++		lck_spin_lock(&u->slock);
++		struct x1e_uvm_map *m = x1e_vm_region(u, ipa);
++		const uint32_t need = exec ? 4U : write ? 2U : 1U;
++		if (m == NULL || (m->prot & need) == 0 || (denied && maint)) {
++			lck_spin_unlock(&u->slock);
++			return X1E_VM_FAULT_USER;
++		}
++		const uint32_t prot = m->prot;
++		const uint64_t off = (ipa - m->ipa) >> 12;
++		uint64_t first = ((ipa >> 12) & ~(uint64_t)(X1E_VM_FAULT_PAGES - 1)) << 12;
++		uint64_t last = first + (X1E_VM_FAULT_PAGES << 12);
++		first = first > m->ipa ? first : m->ipa;
++		last = last < m->ipa + m->size ? last : m->ipa + m->size;
++		const uint32_t n = (uint32_t)((last - first) >> 12), at = (uint32_t)((ipa - first) >> 12);
++		const uint64_t va = m->user_va + (first - m->ipa), region = m->ipa - m->user_va;
++		const uint64_t bit = m->bit0 + off;
++		if (!exec && (m->bits->word[bit >> 6] >> (bit & 63) & 1) != 0) {
++			/* Another vCPU was faster. Should the entry really not fit, build it anew. */
++			if (denied || ++u->again[vcpu] > 1000) {
++				u->again[vcpu] = 0;
++				(void)x1e_vm_take_locked(u, m, off, 1);
++			}
++			lck_spin_unlock(&u->slock);
++			return X1E_VM_FAULT_AGAIN;
++		}
++		u->again[vcpu] = 0;
++		*pf = (struct x1e_uvm_pf){ .start = va, .end = va + ((uint64_t)n << 12), .stale = false };
++		lck_spin_unlock(&u->slock);
++
++		/* From here on, a PTE that loses access makes the fault stale. */
++		const bool rw = (prot & 2U) != 0;
++		x1e_pmap_guest_pages(u->pmap, (vm_map_offset_t)va, n, rw, pa);
++		const bool plenty = vm_page_free_count > vm_page_free_target;
++		uint32_t missing = 0;
++		for (uint32_t i = 0; i < n; i++) {
++			missing += pa[i] == 0;
++		}
++		if (pa[at] == 0 || (round == 0 && plenty && missing != 0)) {
++			lck_spin_lock(&u->slock);
++			*pf = (struct x1e_uvm_pf){ };
++			lck_spin_unlock(&u->slock);
++			const vm_prot_t want = rw ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
++			for (uint32_t k = 0; k < n; k++) {
++				const uint32_t i = k == 0 ? at : k <= at ? k - 1 : k;   /* the page itself comes first */
++				const vm_map_offset_t a = (vm_map_offset_t)(va + ((uint64_t)i << 12));
++				if (i != at && (!plenty || round != 0)) {
++					break;
++				}
++				if (pa[i] != 0 || (round < 2 && arm_fast_fault(u->pmap, a, want, false, false) == KERN_SUCCESS)) {
++					continue;
++				}
++				kern_return_t kr = vm_fault(u->map, a, want, FALSE, VM_KERN_MEMORY_NONE, THREAD_ABORTSAFE, NULL, 0);
++				if (kr != KERN_SUCCESS && i == at) {
++					return kr == KERN_ABORTED ? X1E_VM_FAULT_ABORT : X1E_VM_FAULT_USER;
++				}
++			}
++			continue;
++		}
++
++		/* What the guest runs, and all of it on a chip that does not force the guest's accesses to be cached, has to be in memory. */
++		if (exec || (u->features & 1) == 0) {
++			for (uint32_t i = 0; i < n; i++) {
++				if (pa[i] != 0) {
++					FlushPoC_DcacheRegion(phystokv(pa[i]), 4096);
++				}
++			}
++		}
++
++		int64_t rc = 0;
++		uint64_t added = 0;
++		lck_spin_lock(&u->slock);
++		const bool stale = pf->stale;
++		*pf = (struct x1e_uvm_pf){ };
++		m = x1e_vm_region(u, ipa);
++		if (stale || m == NULL || m->prot != prot || m->ipa - m->user_va != region ||
++		    first < m->ipa || last > m->ipa + m->size) {
++			lck_spin_unlock(&u->slock);
++			continue;
++		}
++		uint64_t *word = m->bits->word;
++		const uint64_t b0 = m->bit0 + ((first - m->ipa) >> 12);
++		const uint32_t s2 = exec ? prot : prot & 3U;
++		for (uint32_t i = 0; i < n && rc == 0;) {
++			const bool in = (word[(b0 + i) >> 6] >> ((b0 + i) & 63) & 1) != 0;
++			uint32_t run = 1;
++			if (pa[i] == 0 || (in && !exec)) {
++				i++;
++				continue;
++			}
++			while (i + run < n && pa[i + run] != 0 && (in || pa[i + run] == pa[i] + ((uint64_t)run << 12)) &&
++			    ((word[(b0 + i + run) >> 6] >> ((b0 + i + run) & 63) & 1) != 0) == in) {
++				run++;
++			}
++			const uint64_t to = first + ((uint64_t)i << 12);
++			if (in) {
++				rc = x1e_monitor_hvc(0xC6007847ULL, u->vm_id, to, run, s2, 0, NULL, NULL, NULL);
++			} else {
++				uint64_t done = 0;
++				rc = x1e_monitor_hvc(0xC6007842ULL, u->vm_id, to, pa[i], run, s2, &done, NULL, NULL);
++				for (uint64_t b = b0 + i; b < b0 + i + done && done <= run; b++) {
++					word[b >> 6] |= 1ULL << (b & 63);
++					added++;
++				}
++			}
++			i += run;
++		}
++		u->resident += added;
++		const bool good = (word[bit >> 6] >> (bit & 63) & 1) != 0;
++		lck_spin_unlock(&u->slock);
++		__atomic_fetch_add(&x1e_vm_stat_resident, added, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&x1e_vm_stat_faults, 1, __ATOMIC_RELAXED);
++		if (rc != 0 && !good) {
++			printf("[x1e-vm] vm %llu: the monitor refused guest page 0x%llx at 0x%llx, rc=%lld\n", u->vm_id, ipa, pa[at], rc);
++			return X1E_VM_FAULT_USER;
++		}
++		return X1E_VM_FAULT_AGAIN;
++	}
++	return X1E_VM_FAULT_AGAIN;
+ }
+ 
+ static int
+@@ -650,28 +1019,50 @@
+ 			__atomic_sub_fetch(&u->active_runs, 1U, __ATOMIC_RELEASE);
+ 			return EBADF;
+ 		}
++		/* One thread at a time: the vCPU's page stays wired, and pf[vcpu_id] has one user. */
++		if (__atomic_exchange_n(&u->vcpu_busy[vcpu_id], 1U, __ATOMIC_ACQ_REL) != 0) {
++			__atomic_sub_fetch(&u->active_runs, 1U, __ATOMIC_RELEASE);
++			return EBUSY;
++		}
+ 		uint64_t vm_id = __atomic_load_n(&u->vm_id, __ATOMIC_ACQUIRE);
+ 		uint64_t vcpu_pa = __atomic_load_n(&u->vcpu_pa[vcpu_id], __ATOMIC_ACQUIRE);
+ 		if (vm_id == 0 || vcpu_pa == 0) {
++			__atomic_store_n(&u->vcpu_busy[vcpu_id], 0U, __ATOMIC_RELEASE);
+ 			__atomic_sub_fetch(&u->active_runs, 1U, __ATOMIC_RELEASE);
+ 			return EINVAL;
+ 		}
+ 		uint64_t reason = 0, esr = 0, ipa = 0;
+-		const boolean_t was = ml_set_interrupts_enabled(FALSE);
+-		int32_t my_cpu = (int32_t)cpu_number();
+-		__atomic_store_n(&u->vcpu_cpu[vcpu_id], my_cpu, __ATOMIC_SEQ_CST);
+ 		int64_t rc = 0;
+-		if (__atomic_exchange_n(&u->vcpu_cancel[vcpu_id], 0U, __ATOMIC_SEQ_CST) != 0) {
+-			reason = X1E_VM_EXIT_CANCELED;
+-		} else {
+-			rc = x1e_monitor_hvc(0xC6007844ULL, vm_id, vcpu_pa, 0, 0, 0, &reason, &esr, &ipa);
+-			if (rc == 0 && reason == 1ULL &&
+-			    __atomic_exchange_n(&u->vcpu_cancel[vcpu_id], 0U, __ATOMIC_SEQ_CST) != 0) {
++		for (;;) {
++			const boolean_t was = ml_set_interrupts_enabled(FALSE);
++			int32_t my_cpu = (int32_t)cpu_number();
++			__atomic_store_n(&u->vcpu_cpu[vcpu_id], my_cpu, __ATOMIC_SEQ_CST);
++			if (__atomic_exchange_n(&u->vcpu_cancel[vcpu_id], 0U, __ATOMIC_SEQ_CST) != 0) {
+ 				reason = X1E_VM_EXIT_CANCELED;
++			} else {
++				rc = x1e_monitor_hvc(0xC6007844ULL, vm_id, vcpu_pa, 0, 0, 0, &reason, &esr, &ipa);
++				if (rc == 0 && reason == 1ULL &&
++				    __atomic_exchange_n(&u->vcpu_cancel[vcpu_id], 0U, __ATOMIC_SEQ_CST) != 0) {
++					reason = X1E_VM_EXIT_CANCELED;
++				}
+ 			}
++			__atomic_store_n(&u->vcpu_cpu[vcpu_id], -1, __ATOMIC_RELEASE);
++			ml_set_interrupts_enabled(was);
++			if (rc != 0 || reason != 3ULL) {
++				break;
++			}
++			/* An interrupt that waits ends the next run at once, so this loop cannot keep the thread in the kernel. */
++			const int f = x1e_vm_fault(u, vcpu_id, esr, ipa);
++			if (f == X1E_VM_FAULT_AGAIN) {
++				continue;
++			}
++			if (f == X1E_VM_FAULT_ABORT) {
++				reason = 1ULL;
++				*(uint64_t *)(phystokv(vcpu_pa) + X1E_VM_VCPU_REASON) = reason;
++			}
++			break;
+ 		}
+-		__atomic_store_n(&u->vcpu_cpu[vcpu_id], -1, __ATOMIC_RELEASE);
+-		ml_set_interrupts_enabled(was);
++		__atomic_store_n(&u->vcpu_busy[vcpu_id], 0U, __ATOMIC_RELEASE);
+ 		__atomic_sub_fetch(&u->active_runs, 1U, __ATOMIC_RELEASE);
+ 		if (rc != 0) {
+ 			return (rc == -3) ? EBUSY : EINVAL;
+@@ -727,16 +1118,15 @@
+ 			err = EEXIST;
+ 			break;
+ 		}
+-		static const uint32_t pool_sizes[] = {
+-			X1E_VM_PT_POOL_MAX,
+-			8U * 1024U * 1024U,
+-			4U * 1024U * 1024U,
+-			X1E_VM_PT_POOL_MIN,
+-		};
++		/*
++		 * The tables. 1/512 of the memory they map, and the monitor cannot be given more later, so take
++		 * enough for a guest with as much memory as the machine has. What a smaller pool cannot map,
++		 * x1e_vm_map_user() refuses.
++		 */
+ 		vm_offset_t pool = 0;
+ 		uint32_t chosen_size = 0;
+-		for (unsigned int pi = 0; pi < sizeof(pool_sizes) / sizeof(pool_sizes[0]); pi++) {
+-			uint32_t sz = pool_sizes[pi];
++		uint32_t sz = (uint32_t)((x1e_vm_effective_ram_bytes() / 512ULL + 0x3FFFFFULL) & ~0x1FFFFFULL);
++		for (; sz >= X1E_VM_PT_POOL_MIN; sz = (sz / 2U) & ~0x1FFFFFU) {
+ 			if (x1e_vm_account_add(u, sz) != 0) {
+ 				continue;
+ 			}
+@@ -748,7 +1138,15 @@
+ 			}
+ 			x1e_vm_account_sub(u, sz);
+ 		}
+-		if (chosen_size == 0) {
++		struct x1e_uvm_map *maps = kalloc_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, Z_WAITOK | Z_ZERO);
++		if (chosen_size == 0 || maps == NULL) {
++			if (chosen_size != 0) {
++				kmem_free(kernel_map, pool, chosen_size);
++				x1e_vm_account_sub(u, chosen_size);
++			}
++			if (maps != NULL) {
++				kfree_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, maps);
++			}
+ 			err = ENOMEM;
+ 			break;
+ 		}
+@@ -756,16 +1154,19 @@
+ 		uint64_t vm_id = 0, feat = 0, bits = 0;
+ 		int64_t rc = x1e_monitor_hvc(0xC6007840ULL, pool_pa, chosen_size, 0, 0, 0, &vm_id, &feat, &bits);
+ 		if (rc != 0) {
++			kfree_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, maps);
+ 			kmem_free(kernel_map, pool, chosen_size);
+ 			x1e_vm_account_sub(u, chosen_size);
+ 			err = (rc == -4) ? ENOMEM : EINVAL;
+ 			break;
+ 		}
++		u->maps = maps;
+ 		u->pt_pool = pool;
+ 		u->pt_pool_size = chosen_size;
+ 		u->features = feat;
+ 		u->ipa_bits = bits;
+ 		__atomic_store_n(&u->vm_id, vm_id, __ATOMIC_RELEASE);
++		x1e_vm_publish(u, true);
+ 		*(uint64_t *)(void *)data = vm_id;
+ 		break;
+ 	}
+@@ -858,7 +1259,7 @@
+ 			err = ENOENT;
+ 			break;
+ 		}
+-		if (__atomic_load_n(&u->vcpu_cpu[vcpu_id], __ATOMIC_ACQUIRE) >= 0) {
++		if (__atomic_exchange_n(&u->vcpu_busy[vcpu_id], 1U, __ATOMIC_ACQ_REL) != 0) {
+ 			err = EBUSY;
+ 			break;
+ 		}
+@@ -866,12 +1267,14 @@
+ 		uint64_t va = u->vcpu_va[vcpu_id];
+ 		int64_t unreg_rc = x1e_monitor_hvc(0xC6007848ULL, u->vm_id, pa, 0, 0, 0, NULL, NULL, NULL);
+ 		if (unreg_rc == -3) {
++			__atomic_store_n(&u->vcpu_busy[vcpu_id], 0U, __ATOMIC_RELEASE);
+ 			err = EBUSY;
+ 			break;
+ 		}
+ 		__atomic_store_n(&u->vcpu_pa[vcpu_id], 0, __ATOMIC_RELEASE);
+ 		u->vcpu_va[vcpu_id] = 0;
+ 		u->vcpu_cancel[vcpu_id] = 0;
++		__atomic_store_n(&u->vcpu_busy[vcpu_id], 0U, __ATOMIC_RELEASE);
+ 		(void)vm_map_unwire(u->map, (vm_map_offset_t)va, (vm_map_offset_t)(va + 4096ULL), TRUE);
+ 		x1e_vm_account_sub(u, 4096ULL);
+ 		break;
+@@ -879,18 +1282,32 @@
+ 	case X1E_VM_IOC_FLUSH_ICACHE: {
+ 		const struct x1e_vm_flush_req *req = (const struct x1e_vm_flush_req *)(void *)data;
+ 		if (u->map == VM_MAP_NULL || req->size == 0 ||
+-		    req->size > X1E_VM_MAX_MAP_SIZE ||
+ 		    req->user_va + req->size < req->user_va) {
+ 			err = EINVAL;
+ 			break;
+ 		}
+-		pmap_t pmap = vm_map_get_pmap(u->map);
+-		uint64_t start = req->user_va & ~0xFFFULL;
+-		uint64_t end = (req->user_va + req->size + 0xFFFULL) & ~0xFFFULL;
+-		for (uint64_t va = start; va < end; va += 4096ULL) {
+-			ppnum_t pn = pmap_find_phys(pmap, (addr64_t)va);
+-			if (pn != 0) {
+-				FlushPoC_DcacheRegion(phystokv((uint64_t)pn << PAGE_SHIFT), 4096);
++		/* Only what the guest has already: x1e_vm_fault() cleans a page before the guest runs it. */
++		const uint64_t start = req->user_va & ~0xFFFULL;
++		const uint64_t end = (req->user_va + req->size + 0xFFFULL) & ~0xFFFULL;
++		for (uint32_t i = 0; i < u->nmaps; i++) {
++			const struct x1e_uvm_map *map = &u->maps[i];
++			const uint64_t a = start > map->user_va ? start : map->user_va;
++			const uint64_t b = end < map->user_va + map->size ? end : map->user_va + map->size;
++			for (uint64_t va = a; va < b;) {
++				const uint64_t bit = map->bit0 + ((va - map->user_va) >> 12);
++				const uint64_t w = __atomic_load_n(&map->bits->word[bit >> 6], __ATOMIC_RELAXED);
++				if (w == 0) {
++					va += (64 - (bit & 63)) << 12;
++					continue;
++				}
++				if (w >> (bit & 63) & 1) {
++					uint64_t pa = 0;
++					x1e_pmap_guest_pages(u->pmap, (vm_map_offset_t)va, 1, false, &pa);
++					if (pa != 0) {
++						FlushPoC_DcacheRegion(phystokv(pa), 4096);
++					}
++				}
++				va += 4096ULL;
+ 			}
+ 		}
+ 		__asm__ volatile("dsb ish\n\tic ialluis\n\tdsb ish\n\tisb" ::: "memory");
+@@ -935,26 +1352,18 @@
+ 			return;
+ 		}
+ 		lck_mtx_init(&x1e_uvms[i]->mtx, &x1e_vm_lck_grp, LCK_ATTR_NULL);
++		lck_spin_init(&x1e_uvms[i]->slock, &x1e_vm_lck_grp, LCK_ATTR_NULL);
++		x1e_uvms[i]->slot = (uint32_t)i;
+ 	}
+ 	x1e_vm_major = cdevsw_add(-1, &x1e_vm_cdevsw);
+ 	if (x1e_vm_major < 0) {
+ 		printf("[x1e-vm] cdevsw_add failed\n");
+ 		return;
+ 	}
+-	/* Guest memory is wired as user memory, on top of what the system wires itself. The stock
+-	 * limit (20% of RAM here) refuses one 6 GiB guest, so allow half of RAM. */
+-	uint64_t half = x1e_vm_effective_ram_bytes() / 2ULL;
+-	if (vm_global_user_wire_limit < half) {
+-		vm_global_user_wire_limit = half;
+-	}
+-	if (vm_per_task_user_wire_limit < half) {
+-		vm_per_task_user_wire_limit = half;
+-	}
+ 	if (devfs_make_node_clone(makedev(x1e_vm_major, 0), DEVFS_CHAR,
+ 	    UID_ROOT, GID_WHEEL, 0666, x1e_vm_clone, "x1evm") == NULL) {
+ 		printf("[x1e-vm] devfs_make_node_clone failed\n");
+ 		return;
+ 	}
+-	printf("[x1e-vm] /dev/x1evm ready (major %d, mode 0666/entitled, per-vm %u MiB, total %u MiB, pt_pool max %u MiB)\n",
+-	    x1e_vm_major, x1e_vm_max_per_vm_mib, x1e_vm_max_total_mib, X1E_VM_PT_POOL_MAX >> 20);
++	printf("[x1e-vm] /dev/x1evm ready (major %d, mode 0666/entitled, guest memory on demand)\n", x1e_vm_major);
+ }
