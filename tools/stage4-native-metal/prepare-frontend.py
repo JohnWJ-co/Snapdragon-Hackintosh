@@ -934,6 +934,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = dynamic_threadgroup_source(text)
     text = compute_mip_writes(text)
     text = approximate_bicubic_with_linear(text)
+    text = fix_gl_mipmap_and_target_arch(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -2056,6 +2057,59 @@ def approximate_bicubic_with_linear(text):
         sp.mag_filter = (descriptor.magFilter != MTLSamplerMinMagFilterNearest)
             ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
     )
+
+
+def fix_gl_mipmap_and_target_arch(text):
+    """Fix OpenGL glGenerateMipmap CPU abort (#37) and MTLAssetUpgraderD SIGABRT (#38).
+
+    - Issue #37: AppleMetalOpenGLRenderer on macOS 27.3 aborts unconditionally inside
+      GLDTextureRec::generateMipmapsWithCPU() if -[MTLTextureSPI canGenerateMipmapLevels]
+      returns YES. Match Apple AGXFamilyTexture and return NO so OpenGL-on-Metal takes the
+      GPU MTLBlitCommandEncoder -generateMipmapsForTexture: (Adreno 740 A2D blit) path.
+    - Issue #38: _MTLDevice -targetDeviceArchitecture returns nil, tripping
+      MTLReportFailure("Target device architecture is nil") at line 700 inside
+      +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] when
+      MTLAssetUpgraderD inspects app archives. Return a cached zero-initialized
+      MTLTargetDeviceArchitecture (cpuType=0, subType=0, driverVersion=0, versionCombined=0),
+      which is numerically identical to nil across all other Metal.framework callers without
+      spoofing an Apple GPU architecture.
+    """
+    text = replace_once(
+        text,
+        """- (BOOL)canGenerateMipmapLevels {
+    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
+    return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
+            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
+            (!_desc || (!nm_v2_is_compressed_mtl_pixel_format(_desc.pixelFormat) && _desc.sampleCount <= 1)));
+}""",
+        """- (BOOL)canGenerateMipmapLevels {
+    // macOS 27.3 AppleMetalOpenGLRenderer's GLDTextureRec::generateMipmapsWithCPU()
+    // unconditionally aborts when a texture advertises CPU mipmap generation.
+    // Match Apple AGXFamilyTexture and return NO so OpenGL-on-Metal uses
+    // MTLBlitCommandEncoder -generateMipmapsForTexture: (Adreno 740 A2D blit).
+    return NO;
+}""",
+    )
+    text = replace_once(
+        text,
+        "- (uint64_t)featureProfile { return 10002; }",
+        """- (uint64_t)featureProfile { return 10002; }
+// Non-nil zero-initialized MTLTargetDeviceArchitecture prevents SIGABRT in
+// +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] (line 700)
+// during MTLAssetUpgraderD archive/dylib inspection without spoofing an Apple GPU.
+- (id)targetDeviceArchitecture {
+    static id sArch = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = objc_getClass("MTLTargetDeviceArchitecture");
+        if (cls) {
+            sArch = [[cls alloc] init];
+        }
+    });
+    return sArch;
+}""",
+    )
+    return text
 
 
 if __name__ == "__main__":
