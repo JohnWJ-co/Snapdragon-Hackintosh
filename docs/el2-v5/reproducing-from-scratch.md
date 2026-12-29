@@ -115,7 +115,7 @@ bash tools/stage0-el2/build-efi-m1-p7b.sh
 bash tools/stage0-el2/prepare_v4_tree.sh
 ```
 
-该脚本自动从 `6861d82`（去掉 `0038`）生成 `xnu` 与 `platform` 树，并严格以 `--fuzz=0` 应用 `patches/xnu-v4/` 的全部补丁。`0025`–`0027` 是之后对 `/dev/x1evm` 的改动，每个文件一项功能。
+该脚本自动从 `6861d82`（去掉 `0038`）生成 `xnu` 与 `platform` 树，并严格以 `--fuzz=0` 应用 `patches/xnu-v4/` 的全部补丁。`0025`–`0027` 是之后对 `/dev/x1evm` 的改动，每个文件一项功能。`0028` 让内存不足时的处理与 Mac 一致，见第五节第 5 条。
 
 ### 第 6 步：运行 `build_v5_clean.py` 生成 89 成员内核集合与 stage
 
@@ -191,3 +191,28 @@ python3 tools/stage0-el2/build_v5_clean.py \
 | 蓝牙音频 / USB 外设 | 可用（`实测`） | 蓝牙走纯 MMIO GENI UART + WCN7850，USB xHCI 已适配 SMMU，不受无 Gunyah 影响 |
 | USB-C 外接屏（4K DP） | 未上机（`离线`） | T13 补丁与 `build_v5_usbc_r1_kc.py` 已通过 90 成员离线构建与 QEMU 双回归，但尚未真机验证；此外 Type-C 热插拔通知同样依赖 ADSP PMIC GLINK |
 | USB4 / 雷电 3 | 未上机（`离线`） | 同上（T13 仅离线构建通过），欢迎基于 EL1 经验（#132、#133）在 EL2 上继续移植实测 |
+
+### 5. 内存不够时怎么处理？（`0028`，需要一个 VM 卷）
+
+- **之前**（`代码`）：内核按 iOS 的方式配置（`CONFIG_JETSAM`、`CONFIG_FREEZE`），内存紧张时会直接结束进程；压缩池的大小只按启动早期可见的约 8 GB 内存计算，交换文件最多 5 个。
+- **现在**（`代码`）：去掉这两项配置，改用 macOS 的顺序：先压缩，再写交换文件。压缩池有单独的地址区间，大小按全部内存计算，交换文件最多 100 个，内容加密。
+- **交换文件需要 VM 卷**。系统所在的 APFS 容器里没有 VM 卷时，先查出容器编号，再新建一个（只在容器内加一个卷，不改分区表）：
+
+  ```bash
+  diskutil apfs list
+  sudo diskutil apfs addVolume disk2 APFS VM -role V -nomount   # disk2 换成自己的容器
+  ```
+
+- **开机挂载**。Mac 上由 `apfs_boot_util` 挂载 VM 卷，但磁盘接口报告为 `Virtual Interface` 时它会跳过，所以改由一个启动服务挂载：
+
+  ```bash
+  sudo install -d -o root -g wheel /usr/local/libexec
+  sudo install -o root -g wheel -m 755 tools/macos/x1e-mount-vm /usr/local/libexec/
+  sudo install -o root -g wheel -m 644 tools/macos/org.x1e.vm-volume.plist /Library/LaunchDaemons/
+  sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.vm-volume.plist
+  mount | grep /System/Volumes/VM
+  ```
+
+  回退：删除这两个文件并重启。
+- **不要把 `X1ENVMeBlock` 的接口改成 `PCI-Express`**（`实测`）：APFS 会要求系统卷通过签名认证，根文件系统挂载失败（`failed to find named root snapshot: Need authenticator (81)`），机器随后自行重启。
+- **结果**（`实测`，83ED，32 GB）：测试程序写入并读回约 18.5 GiB 数据，内核先压缩，之后交换文件增长到 2 GB，读回的数据没有错误，`/Applications` 下正在运行的应用没有被结束。没有跑性能测试。

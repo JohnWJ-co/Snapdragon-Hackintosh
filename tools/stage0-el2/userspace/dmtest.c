@@ -1,4 +1,4 @@
-/* Local test: PID 1 checks that guest memory of /dev/x1evm comes on demand and that the host can take it back. Boot argument dm-press=1: only the test under memory pressure; 2: only a Linux guest under memory pressure. */
+/* Local test: PID 1 checks that guest memory of /dev/x1evm comes on demand and that the host can take it back. Boot argument dm-press=1: only the test under memory pressure; 2: only a Linux guest under memory pressure; 4: no guest, one program with three times the memory. */
 #include "e4_common.h"
 #include "x1e_vm_uapi.h"
 #define MIB 0x100000ull
@@ -100,6 +100,15 @@ static void pressure(void) {
     start(&m, 0, 4096, IPA, IPA + size, 8, 0); check("the guest reads it all", run(&m, 0), 2, 2); check("its sum", m.v[0]->x[4], size >> 12, size >> 12); check("wrong words", wrong(&m, size, 16, 3), 0, 0);
     unmap_pages(h, hog); drop(&m, 2); check("guest pages after close", pages(), 0, 0);
 }
+/* Three times the machine's memory, which compresses well, in one program: the compressor has to take more than the machine has memory. */
+static void compressor(void) {
+    const uint64_t mem = sysc("hw.memsize"), size = (mem * 3) & ~(MIB - 1); uint64_t t = ms(), w = 0;
+    put(&l, "[dm] memory MiB "); num(&l, mem >> 20); put(&l, ", compressor MiB "); num(&l, sysc("vm.compressor_pool_size") >> 20); put(&l, ", limit in pages "); num(&l, sysc("vm.compressor.pages_compressed_limit")); put(&l, ", segments "); num(&l, sysc("vm.compressor.segment.limit") & 0xffffffff); say(cons, &l);
+    uint64_t *h = map_pages(size, 0); check("map", h != 0, 1, 1); if (!h) return;
+    for (uint64_t o = 0; o < size / 8; o += 512) { h[o] = o ^ 0x5a5a; h[o + 300] = ~o; if (o && !(o % (256 * MIB / 8))) { put(&l, "[dm] filled MiB "); num(&l, o >> 17); put(&l, ", pages in the compressor "); num(&l, sysc("vm.compressor.pages_compressed")); say(cons, &l); } }
+    check("pages in the compressor", sysc("vm.compressor.pages_compressed") & 0xffffffff, (mem >> 12) * 3 / 2, ~0ull); put(&l, "[dm] ms "); num(&l, ms() - t); say(cons, &l);
+    for (uint64_t o = 0; o < size / 8; o += 512) w += (h[o] != (o ^ 0x5a5a)) + (h[o + 300] != ~o) + (h[o + 1] != 0); check("wrong words", w, 0, 0); put(&l, "[dm] ms "); num(&l, ms() - t); say(cons, &l); unmap_pages(h, size);
+}
 /* Control without any guest: two host programs with 5/4 of the memory. */
 static void host_only(void) {
     const uint64_t hog = (sysc("hw.memsize") * 5 / 8) & ~(MIB - 1); int pid[2], st;
@@ -119,7 +128,7 @@ static void linux_guest(char *ncpus, int hogs) {
 __attribute__((used)) static void dm_main(uint64_t *sp) {
     (void)sp; cons = sys_open("/dev/console", O_RDWR, 0); if (cons < 0) cons = 1; l.n = 0;
     static char args[1024]; size_t len = sizeof args - 1; (void)darwin_syscall6(SYS_sysctlbyname, (uint64_t)"kern.bootargs", 13, (uint64_t)args, (uint64_t)&len, 0, 0, 0); int press = 0; for (char *c = args; *c; c++) { const char *w = "dm-press="; int i = 0; while (w[i] && c[i] == w[i]) i++; if (!w[i]) press = c[i] - '0'; }
-    if (press == 1) pressure(); else if (press == 2) linux_guest("4", 1); else if (press == 5) linux_guest("12", 1); else if (press == 6) linux_guest("12", 0); else if (press == 7) linux_guest("8", 0); else if (press == 8) linux_guest("4", 0); else if (press == 3) host_only(); else { lazy(); edges(); race(16 * MIB, 40, 400); cycles(); }
+    if (press == 1) pressure(); else if (press == 2) linux_guest("4", 1); else if (press == 5) linux_guest("12", 1); else if (press == 6) linux_guest("12", 0); else if (press == 7) linux_guest("8", 0); else if (press == 8) linux_guest("4", 0); else if (press == 3) host_only(); else if (press == 4) compressor(); else { lazy(); edges(); race(16 * MIB, 40, 400); cycles(); }
     put(&l, "[dm] RESULT "); put(&l, bad ? "FAIL" : "PASS"); put(&l, ", checks "); num(&l, (uint64_t)checks); put(&l, ", wrong "); num(&l, (uint64_t)bad); say(cons, &l);
     fd_puts(cons, "[dm] DONE\n"); sleep_us(2000000); (void)darwin_syscall6(SYS_reboot, 0x404, 0, 0, 0, 0, 0, 0); for (;;) sys_sleep_seconds(5);
 }
