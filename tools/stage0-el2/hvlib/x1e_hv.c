@@ -132,6 +132,8 @@ struct x1e_hv_vcpu {
     uint64_t dbg_sysreg_abs;
     uint64_t dbg_vtimer_act;
     uint64_t dbg_last_tick;
+    uint64_t dbg_last_sysreg, dbg_last_sysreg_pc;
+    bool dbg_dumped;
     /* Compatibility scratchpad for _hv_vcpu_get_context() callers probing SCTLR_EL1/ACTLR_EL1.
      * Layout: hv_ctx[1] = ACTLR_EL1 shadow, hv_ctx[2] = SCTLR_EL1 mirror. */
     uint64_t hv_ctx[16];
@@ -1136,6 +1138,41 @@ static void x1e_wfi_park(struct x1e_hv_vcpu *v) {
 }
 #endif
 
+#ifndef X1E_FREESTANDING
+/* Debugging: every system register that traps, and every other kind of trap, once for each machine. */
+static void hv_dbg_note(struct x1e_hv_vcpu *v, const struct x1e_uapi_vcpu *vc, uint32_t reason, uint64_t ec, uint64_t esr) {
+    static uint32_t seen[256], n;
+    if (reason == 3U) return;
+    uint32_t key = (uint32_t)(ec << 26);
+    if (ec == 0x18ULL) {
+        key = (uint32_t)(esr & 0xfffffc1fULL);              /* without the general register */
+        v->dbg_last_sysreg = esr;
+        v->dbg_last_sysreg_pc = vc->pc;
+    }
+    uint32_t have = __atomic_load_n(&n, __ATOMIC_ACQUIRE);
+    if (have > 256U) have = 256U;
+    for (uint32_t i = 0; i < have; i++) if (seen[i] == key) return;
+    uint32_t at = __atomic_fetch_add(&n, 1U, __ATOMIC_ACQ_REL);
+    if (at >= 256U) return;
+    seen[at] = key;
+    if (ec == 0x18ULL) {
+        unsigned rt = (unsigned)((esr >> 5) & 31ULL);
+        hv_dbg("vcpu%u first %s S%u_%u_C%u_C%u_%u pc=0x%llx x%u=0x%llx", v->id, (esr & 1ULL) ? "mrs" : "msr",
+               (unsigned)(esr >> 20) & 3U, (unsigned)(esr >> 14) & 7U, (unsigned)(esr >> 10) & 15U,
+               (unsigned)(esr >> 1) & 15U, (unsigned)(esr >> 17) & 7U, (unsigned long long)vc->pc,
+               rt, (unsigned long long)(rt == 31U ? 0ULL : vc->x[rt]));
+    } else {
+        hv_dbg("vcpu%u first trap r=%u ec=0x%llx esr=0x%llx far=0x%llx pc=0x%llx x0=0x%llx x1=0x%llx", v->id, reason,
+               (unsigned long long)ec, (unsigned long long)esr, (unsigned long long)vc->exit_far,
+               (unsigned long long)vc->pc, (unsigned long long)vc->x[0], (unsigned long long)vc->x[1]);
+    }
+}
+#endif
+
+#ifndef X1E_FREESTANDING
+#include "x1e_hv_dump.inc"
+#endif
+
 /* The monitor enters the guest with CNTV_CTL_EL0.IMASK set while an expired timer is being delivered and
  * takes it back on exit, unless CNTV_CVAL_EL0 changed. A guest that re-arms the timer by writing only CVAL
  * or TVAL (Windows does) never clears IMASK itself, so its timer would stay silent for good. */
@@ -1233,8 +1270,10 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
                 uint64_t now_t = hv_read_cntvct();
                 if ((now_t - v->dbg_last_tick) >= 24000000ULL) {
                     v->dbg_last_tick = now_t;
+                    hv_dump_frozen(v, vc);
                     hv_dbg("vcpu%u r=1 pc=0x%llx lr=0x%llx x0=0x%llx sctlr=0x%llx pstate=0x%llx "
-                           "pirq=%u vm=%u cntv=%llx/%llx now=%llx exits=%llu abs=%llu vta=%llu",
+                           "pirq=%u vm=%u cntv=%llx/%llx now=%llx exits=%llu abs=%llu vta=%llu "
+                           "tcr=0x%llx esr1=0x%llx elr1=0x%llx far1=0x%llx vbar=0x%llx last ec18 0x%llx pc=0x%llx",
                            v->id, (unsigned long long)vc->pc, (unsigned long long)vc->x[30],
                            (unsigned long long)vc->x[0], (unsigned long long)vc->sctlr,
                            (unsigned long long)vc->pstate,
@@ -1243,7 +1282,10 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
                            (unsigned long long)now_t,
                            (unsigned long long)v->dbg_exits,
                            (unsigned long long)v->dbg_sysreg_abs,
-                           (unsigned long long)v->dbg_vtimer_act);
+                           (unsigned long long)v->dbg_vtimer_act,
+                           (unsigned long long)vc->tcr, (unsigned long long)vc->esr, (unsigned long long)vc->elr,
+                           (unsigned long long)vc->far, (unsigned long long)vc->vbar,
+                           (unsigned long long)v->dbg_last_sysreg, (unsigned long long)v->dbg_last_sysreg_pc);
                 }
             }
 #endif
@@ -1261,6 +1303,9 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
         /* Reason 2: HVC; reason 3: Stage-2 fault; reason 4: trapped sysreg/WFI; reason 5: SError */
         uint64_t esr = vc->exit_esr;
         uint64_t ec = (esr >> 26) & 0x3fULL;
+#ifndef X1E_FREESTANDING
+        if (g_hv_debug > 0) hv_dbg_note(v, vc, id_or_reason, ec, esr);
+#endif
         if (id_or_reason == 2U && ec == 0x16ULL) {
             if (irq_gen) { uint32_t exp = irq_gen; (void)__atomic_compare_exchange_n(&v->pending_irq, &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
             if (fiq_gen) { uint32_t exp = fiq_gen; (void)__atomic_compare_exchange_n(&v->pending_fiq, &exp, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
