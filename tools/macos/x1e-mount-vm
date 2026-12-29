@@ -1,0 +1,18 @@
+#!/bin/sh
+# Mount the VM volume of the container the system runs from, where the kernel puts its swap files. apfs_boot_util, which
+# does this on a Mac, skips it when the disk reports "Virtual Interface", and the internal disk has to report that:
+# otherwise APFS wants a signed system volume and the root file system does not mount.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+at=/System/Volumes/VM
+/sbin/mount | grep -q " on $at " && exit 0
+root=$(/sbin/mount | awk '$3 == "/" { print $1; exit }')
+container=$(echo "${root#/dev/}" | sed 's/^\(disk[0-9]*\).*/\1/')
+[ -n "$container" ] || exit 1
+volume=$(/usr/sbin/ioreg -r -c AppleAPFSVolume -d 1 -l -w 0 | awk -v c="$container" '
+	/^\+-o|class AppleAPFSVolume/ { name = ""; role = 0 }
+	/"BSD Name" = / { name = $0; sub(/.*= "/, "", name); sub(/".*/, "", name) }
+	/"Role" = \("VM"\)/ { role = 1 }
+	role && name ~ ("^" c "s[0-9]+$") { print name; exit }')
+[ -n "$volume" ] || { echo "x1e-mount-vm: $container has no VM volume" >&2; exit 1; }
+[ "$1" = "-n" ] && { echo "$volume"; exit 0; }
+exec /sbin/mount_apfs -o noexec,nobrowse,noatime "/dev/$volume" "$at"
