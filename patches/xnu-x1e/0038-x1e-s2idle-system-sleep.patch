@@ -43,7 +43,7 @@ index f380ae5..64af1dc 100644
 +}
 +
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_enable,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_enable, "I",
 +    "X1E80100 S2Idle enable switch (0=off, 1=on)");
 +
@@ -64,7 +64,7 @@ index f380ae5..64af1dc 100644
 +}
 +
 +SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_max,
-+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 +    0, 0, sysctl_debug_x1e_sleep_max, "I",
 +    "X1E80100 S2Idle auto-wake timeout seconds for testing (0=disabled)");
 +#endif /* defined(__arm64__) && defined(BCM2837) */

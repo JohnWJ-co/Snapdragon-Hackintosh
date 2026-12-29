@@ -888,7 +888,7 @@ bool gSysctlsRegistered = false;
 } // namespace
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cameraSysctl, "I",
                   "X1E camera ladder trigger (1=survey, 2=chip id, 3=one frame), up to boot-arg x1e-camera");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_status,
@@ -896,7 +896,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_status,
                   nullptr, 0, cameraStatusSysctl, "A",
                   "X1E camera ladder last report");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_opts,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cameraOptsSysctl, "I",
                   "X1E camera level 3 options (1 real image, 2 wrapper path, 4 no write master, bits 4-5 pattern)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_stream,
