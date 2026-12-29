@@ -1,0 +1,95 @@
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -54,6 +54,49 @@
+ 	    native_wi_count, proc_selfpid(), name, what, error, kret, flags, (int)task_is_app(current_task()));
+ }
+ 
++/* Instance IDs only tell instances apart; 0 means none. */
++static _Atomic uint64_t work_interval_next_instance_id = 1;
++
++/*
++ * One instance of a repeating work interval starts, changes or ends. It is the notification of
++ * WORK_INTERVAL_OPERATION_NOTIFY in three parts, with the same rules for the caller: the thread
++ * has joined the interval, and its task made it. AppKit aborts if starting an instance fails.
++ */
++static int
++work_interval_instance_ctl(uint32_t operation, uint64_t work_interval_id, user_addr_t arg, size_t len)
++{
++	struct work_interval_instance_params instance;
++	int error;
++
++	if (arg == USER_ADDR_NULL || work_interval_id == 0 || len < sizeof(instance)) {
++		return EINVAL;
++	}
++	if ((error = copyin(arg, &instance, sizeof(instance)))) {
++		return error;
++	}
++	if (operation != WORK_INTERVAL_OPERATION_INSTANCE_START && instance.wiip_instance_id == 0) {
++		return EINVAL;
++	}
++
++	struct kern_work_interval_args kwi_args = {
++		.work_interval_id   = work_interval_id,
++		.start              = instance.wiip_start,
++		.finish             = operation == WORK_INTERVAL_OPERATION_INSTANCE_FINISH ? instance.wiip_finish : 0,
++		.deadline           = instance.wiip_deadline,
++		.create_flags       = instance.wiip_create_flags,
++	};
++	if (kern_work_interval_notify(current_thread(), &kwi_args) != KERN_SUCCESS) {
++		return EINVAL;
++	}
++
++	if (operation == WORK_INTERVAL_OPERATION_INSTANCE_START) {
++		uint64_t instance_id = os_atomic_inc_orig(&work_interval_next_instance_id, relaxed);
++		error = copyout(&instance_id, arg + offsetof(struct work_interval_instance_params, wiip_instance_id),
++		    sizeof(instance_id));
++	}
++	return error;
++}
++
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+@@ -266,6 +309,10 @@
+ 		}
+ 
+ 		break;
++	case WORK_INTERVAL_OPERATION_INSTANCE_START:
++	case WORK_INTERVAL_OPERATION_INSTANCE_UPDATE:
++	case WORK_INTERVAL_OPERATION_INSTANCE_FINISH:
++		return work_interval_instance_ctl(operation, uap->work_interval_id, uap->arg, uap->len);
+ 	case WORK_INTERVAL_OPERATION_JOIN:
+ 		if (uap->arg != USER_ADDR_NULL) {
+ 			return EINVAL;
+--- a/bsd/sys/work_interval.h
++++ b/bsd/sys/work_interval.h
+@@ -296,6 +296,9 @@
+ #define WORK_INTERVAL_OPERATION_NOTIFY  0x00000003      /* arg is a work_interval_notification_t */
+ #define WORK_INTERVAL_OPERATION_CREATE2 0x00000004      /* arg is a work_interval_create_params */
+ #define WORK_INTERVAL_OPERATION_JOIN    0x00000005      /* arg is a port_name */
++#define WORK_INTERVAL_OPERATION_INSTANCE_START  0x00000006      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_INSTANCE_UPDATE 0x00000007      /* arg is a work_interval_instance_params */
++#define WORK_INTERVAL_OPERATION_INSTANCE_FINISH 0x00000008      /* arg is a work_interval_instance_params */
+ #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
+ #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
+ #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
+@@ -328,6 +331,19 @@
+ };
+ typedef struct work_interval_notification *work_interval_notification_t;
+ 
++/* What the macOS 27 work_interval_instance_{start,update,finish}() pass to the kernel */
++struct work_interval_instance_params {
++	uint64_t        wiip_work_interval_id;
++	uint64_t        wiip_instance_id;       /* out param of start; update and finish only call with one */
++	uint64_t        wiip_start;
++	uint64_t        wiip_finish;
++	uint64_t        wiip_deadline;
++	uint64_t        wiip_complexity;
++	uint32_t        wiip_create_flags;
++	uint32_t        wiip_reserved;
++	uint64_t        wiip_telemetry[5];      /* left as it is: this kernel has nothing to report */
++};
++
+ struct work_interval_create_params {
+ 	uint64_t        wicp_id;          /* in/out param */
+ 	mach_port_name_t wicp_port;       /* in/out param */

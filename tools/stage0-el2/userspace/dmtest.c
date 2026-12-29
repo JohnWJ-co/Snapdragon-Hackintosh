@@ -137,10 +137,22 @@ static void linux_guest(char *ncpus, int hogs) {
     }
     check("the Linux machine ended well", (uint64_t)st, 0, 0); put(&l, "[dm] memory MiB "); num(&l, mem >> 20); put(&l, ", host programs of MiB "); num(&l, hog >> 20); put(&l, " times "); num(&l, (uint64_t)n); put(&l, ", most guest pages "); num(&l, most); put(&l, ", taken back "); num(&l, sysc("debug.x1e_vm_guest_taken") - taken); put(&l, ", ms "); num(&l, ms() - t); say(cons, &l); check("guest pages after it", pages(), 0, 0);
 }
+/* Instances of a work interval, as AppKit's scrolling thread uses them: it aborts if starting one fails. */
+static int wi(uint32_t op, uint64_t id, void *arg, uint64_t len) { int e = 0; (void)darwin_syscall6(499, op, id, (uint64_t)arg, len, 0, 0, &e); return e; }
+static void intervals(void) {
+    struct { uint64_t id; uint32_t port, flags; } c = { 0, 0, 1 }; struct { uint64_t id, inst, start, finish, deadline, complexity; uint32_t flags, pad; uint64_t telemetry[5]; } n; uint64_t first; memset(&n, 0, sizeof n);
+    check("size of an instance", sizeof n, 0x60, 0x60); check("make a work interval", (uint64_t)wi(4, 0, &c, sizeof c), 0, 0); check("it has an ID", c.id != 0, 1, 1); n.id = c.id; n.start = counter(); n.deadline = n.start + counter_hz() / 60; n.flags = 1;
+    check("start before joining", (uint64_t)wi(6, c.id, &n, sizeof n), 22, 22); check("join", (uint64_t)wi(5, c.port, 0, 0), 0, 0);
+    check("update without an instance", (uint64_t)wi(7, c.id, &n, sizeof n), 22, 22); check("start", (uint64_t)wi(6, c.id, &n, sizeof n), 0, 0); first = n.inst; check("instance ID given", first != 0, 1, 1); check("the rest is as it was", n.id == c.id && n.deadline > n.start && !n.finish && n.flags == 1 && !n.telemetry[0] && !n.telemetry[4], 1, 1);
+    n.deadline += 1000; check("update", (uint64_t)wi(7, c.id, &n, sizeof n), 0, 0); n.finish = counter(); check("finish", (uint64_t)wi(8, c.id, &n, sizeof n), 0, 0);
+    int e = 0; for (int i = 0; i < 1000 && !e; i++) { n.inst = 0; n.start = counter(); e = wi(6, c.id, &n, sizeof n); if (!e && n.inst <= first) e = 999; first = n.inst; if (!e) { n.finish = counter(); e = wi(8, c.id, &n, sizeof n); } } check("1000 more", (uint64_t)e, 0, 0);
+    check("another ID refused", (uint64_t)wi(6, c.id + 77, &n, sizeof n), 22, 22); check("ID 0 refused", (uint64_t)wi(6, 0, &n, sizeof n), 22, 22); check("short refused", (uint64_t)wi(6, c.id, &n, sizeof n - 8), 22, 22); check("no argument refused", (uint64_t)wi(6, c.id, 0, sizeof n), 22, 22); check("bad address refused", (uint64_t)wi(6, c.id, (void *)0x10000, sizeof n), 14, 14);
+    check("leave", (uint64_t)wi(5, 0, 0, 0), 0, 0); check("start after leaving", (uint64_t)wi(6, c.id, &n, sizeof n), 22, 22); check("unknown operation", (uint64_t)wi(12, c.id, &n, sizeof n), 45, 45);
+}
 __attribute__((used)) static void dm_main(uint64_t *sp) {
     (void)sp; cons = sys_open("/dev/console", O_RDWR, 0); if (cons < 0) cons = 1; l.n = 0;
     static char args[1024]; size_t len = sizeof args - 1; (void)darwin_syscall6(SYS_sysctlbyname, (uint64_t)"kern.bootargs", 13, (uint64_t)args, (uint64_t)&len, 0, 0, 0); int press = 0; for (char *c = args; *c; c++) { const char *w = "dm-press="; int i = 0; while (w[i] && c[i] == w[i]) i++; if (!w[i]) press = c[i] - '0'; }
-    if (press == 1) pressure(); else if (press == 2) linux_guest("4", 1); else if (press == 5) linux_guest("12", 1); else if (press == 6) linux_guest("12", 0); else if (press == 7) linux_guest("8", 0); else if (press == 8) linux_guest("4", 0); else if (press == 3) host_only(); else if (press == 4) compressor(); else if (press == 9) several(); else { lazy(); edges(); race(16 * MIB, 40, 400); cycles(); several(); }
+    if (press == 1) pressure(); else if (press == 2) linux_guest("4", 1); else if (press == 5) linux_guest("12", 1); else if (press == 6) linux_guest("12", 0); else if (press == 7) linux_guest("8", 0); else if (press == 8) linux_guest("4", 0); else if (press == 3) host_only(); else if (press == 4) compressor(); else if (press == 9) several(); else { intervals(); lazy(); edges(); race(16 * MIB, 40, 400); cycles(); several(); }
     put(&l, "[dm] RESULT "); put(&l, bad ? "FAIL" : "PASS"); put(&l, ", checks "); num(&l, (uint64_t)checks); put(&l, ", wrong "); num(&l, (uint64_t)bad); say(cons, &l);
     fd_puts(cons, "[dm] DONE\n"); sleep_us(2000000); (void)darwin_syscall6(SYS_reboot, 0x404, 0, 0, 0, 0, 0, 0); for (;;) sys_sleep_seconds(5);
 }
