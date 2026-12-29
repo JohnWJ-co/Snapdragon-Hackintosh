@@ -77,8 +77,8 @@ struct hv_vcpu_config_s {
 };
 #endif
 
-/* Per-vCPU state. EL2 Monitor.S provides 8 vCPU slots per VM. */
-#define HV_MAX_VCPUS   8U
+/* Per-vCPU state. EL2 Monitor.S provides 16 vCPU slots per VM. */
+#define HV_MAX_VCPUS   16U
 #define HV_MAX_CFGS    16U
 #define HV_MAX_REGIONS 64U
 

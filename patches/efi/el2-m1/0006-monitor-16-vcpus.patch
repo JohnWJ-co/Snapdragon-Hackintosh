@@ -1,0 +1,166 @@
+--- a/DarwinBootPkg/Driver/Monitor.S
++++ b/DarwinBootPkg/Driver/Monitor.S
+@@ -30,11 +30,11 @@
+ 
+ #define ENTRY    0x800
+ #define SCREEN   0x4000
+-#define VCPUS    0x4400         // 32 VMs * 8 slots * 8 bytes (one 64-byte cache line per VM): vcpu_pa | explicit(0x100) | valid(0x1)
+-#define MAX_VCPUS 256
+-#define VM_VCPU_SLOTS 8
++#define VCPUS    0x46000        // after the page tables: 32 VMs * 16 slots * 8 bytes: vcpu_pa | explicit(0x100) | valid(0x1)
++#define MAX_VCPUS 512
++#define VM_VCPU_SLOTS 16
+ #define VM_ALIVE 0x80000000
+-#define MONITOR_SZ 0x46000
++#define MONITOR_SZ 0x47000
+ #define SLOTS    0x5000
+ #define STACKS   0x6000
+ #define TABLES   0x16000
+@@ -720,7 +720,7 @@
+   subs x6, x6, #1
+   b.ne 2b
+   mov x6, #MAX_VCPUS
+-  sub x13, x17, #(SLOTS - VCPUS)
++  add x13, x17, #(VCPUS - SLOTS)
+ 4:
+   ldr x7, [x13], #8
+   cbz x7, 6f
+@@ -773,13 +773,17 @@
+   add x11, x1, x2
+   stp x10, x11, [x14, #8]
+   str x1, [x14]
+-  // Clear this VM's dedicated 8-slot VCPUS cache line before publishing ALIVE.
+-  sub x13, x17, #(SLOTS - VCPUS)
+-  add x13, x13, x15, lsl #6
++  // Clear this VM's VCPUS slots before publishing ALIVE.
++  add x13, x17, #(VCPUS - SLOTS)
++  add x13, x13, x15, lsl #7
+   stp xzr, xzr, [x13]
+   stp xzr, xzr, [x13, #0x10]
+   stp xzr, xzr, [x13, #0x20]
+   stp xzr, xzr, [x13, #0x30]
++  stp xzr, xzr, [x13, #0x40]
++  stp xzr, xzr, [x13, #0x50]
++  stp xzr, xzr, [x13, #0x60]
++  stp xzr, xzr, [x13, #0x70]
+   mov x10, #VM_ALIVE
+   add x11, x14, #24
+   stlr x10, [x11]
+@@ -801,14 +805,18 @@
+   cbnz w12, 1b
+   str xzr, [x15]
+   stp xzr, xzr, [x15, #8]
+-  // Clear all 8 VCPUS slots owned by vm_id (x1) so stale registrations cannot leak.
++  // Clear all VCPUS slots owned by vm_id (x1) so stale registrations cannot leak.
+   sub x12, x1, #1
+-  sub x13, x17, #(SLOTS - VCPUS)
+-  add x13, x13, x12, lsl #6
++  add x13, x17, #(VCPUS - SLOTS)
++  add x13, x13, x12, lsl #7
+   stp xzr, xzr, [x13]
+   stp xzr, xzr, [x13, #0x10]
+   stp xzr, xzr, [x13, #0x20]
+   stp xzr, xzr, [x13, #0x30]
++  stp xzr, xzr, [x13, #0x40]
++  stp xzr, xzr, [x13, #0x50]
++  stp xzr, xzr, [x13, #0x60]
++  stp xzr, xzr, [x13, #0x70]
+   bl Forget
+   mov x0, #0
+   b VmDone
+@@ -826,9 +834,9 @@
+   bl CheckMemAndPools
+   cbnz x0, Invalid
+   sub x12, x1, #1
+-  sub x13, x17, #(SLOTS - VCPUS)
+-  add x10, x13, x12, lsl #6     // own VM's 64-byte VCPUS line
+-  add x11, x10, #64             // end of own VM's line
++  add x13, x17, #(VCPUS - SLOTS)
++  add x10, x13, x12, lsl #7     // own VM's VCPUS slots
++  add x11, x10, #128             // end of them
+   mov x6, #MAX_VCPUS
+ 1:
+   ldr x8, [x13]
+@@ -1025,8 +1033,8 @@
+   tst x2, #0xFFF
+   b.ne Invalid
+   sub x12, x1, #1
+-  sub x13, x17, #(SLOTS - VCPUS)
+-  add x10, x13, x12, lsl #6
++  add x13, x17, #(VCPUS - SLOTS)
++  add x10, x13, x12, lsl #7
+   mov x6, #VM_VCPU_SLOTS
+ 1:
+   ldr x8, [x10]
+@@ -1124,10 +1132,10 @@
+   stlxr w11, x9, [x10]
+   cbnz w11, 2b
+   ldr x23, [x21]                // stage-2 root table
+-  // Lock-free O(1) lookup in this VM's dedicated 8-slot VCPUS cache line.
++  // Lock-free O(1) lookup in this VM's VCPUS slots.
+   sub x12, x1, #1
+-  sub x13, x17, #(SLOTS - VCPUS)
+-  add x13, x13, x12, lsl #6
++  add x13, x17, #(VCPUS - SLOTS)
++  add x13, x13, x12, lsl #7
+   mov x6, #VM_VCPU_SLOTS
+ 20:
+   ldar x8, [x13]
+@@ -1148,9 +1156,9 @@
+   stxr w15, w14, [x16]
+   cbnz w15, 22b
+   sub x12, x1, #1
+-  sub x13, x17, #(SLOTS - VCPUS)
+-  add x10, x13, x12, lsl #6
+-  add x11, x10, #64
++  add x13, x17, #(VCPUS - SLOTS)
++  add x10, x13, x12, lsl #7
++  add x11, x10, #128
+   mov x6, #VM_VCPU_SLOTS
+   mov x14, x10
+ 23:
+@@ -1187,8 +1195,8 @@
+   bl CheckMemAndPools
+   cbnz x0, 32f
+   sub x12, x1, #1
+-  sub x13, x17, #(SLOTS - VCPUS)
+-  add x10, x13, x12, lsl #6
++  add x13, x17, #(VCPUS - SLOTS)
++  add x10, x13, x12, lsl #7
+   mov x6, #VM_VCPU_SLOTS
+ 33:
+   ldr x8, [x10]
+--- a/DarwinBootPkg/Driver/Monitor.h
++++ b/DarwinBootPkg/Driver/Monitor.h
+@@ -6,7 +6,8 @@
+ #define MONITOR_SCREEN  0x4000    // [0..1] frame buffer and bytes per line, [4..7] the last error, [8..9] XNU's window: first byte, end; [16] outside count; [18..49] outside (base,end) pairs
+ #define MONITOR_SLOTS   0x5000
+ #define MONITOR_TABLES  0x16000
+-#define MONITOR_SIZE    0x46000
++#define MONITOR_VCPUS   0x46000   // the page tables end here
++#define MONITOR_SIZE    0x47000
+ #define MONITOR_OUTSIDE_MAX 16
+ 
+ extern UINT8 DarwinMonitor[];
+@@ -73,9 +74,9 @@
+   Screen[16] = 0;
+   Tables = *Monitor + MONITOR_TABLES;
+   Next = Tables + SIZE_4KB;
+-  if (!MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, *Monitor, *Monitor + MONITOR_SCREEN, MONITOR_RX) ||
+-      !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, *Monitor + MONITOR_SCREEN, *Monitor + MONITOR_SIZE, MONITOR_RW) ||
+-      !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_SIZE, Window, WindowEnd, MONITOR_RW)) { return EFI_UNSUPPORTED; }
++  if (!MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_VCPUS, *Monitor, *Monitor + MONITOR_SCREEN, MONITOR_RX) ||
++      !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_VCPUS, *Monitor + MONITOR_SCREEN, *Monitor + MONITOR_SIZE, MONITOR_RW) ||
++      !MonitorMap ((UINT64 *)(UINTN)Tables, &Next, *Monitor + MONITOR_VCPUS, Window, WindowEnd, MONITOR_RW)) { return EFI_UNSUPPORTED; }
+   *TableNext = Next;
+   *Slot = *Monitor + MONITOR_SLOTS + Number * 64;
+   ((UINT64 *)(UINTN)*Slot)[0] = Entry;
+@@ -111,7 +112,7 @@
+     B = (Base + Len) & ~(UINT64)(SIZE_4KB - 1);
+     if ((A >= B) || (A < DramBase) || (B > Window)) { continue; }
+     if ((A < End) && (Monitor < B)) { continue; }   // never overlap monitor reserved pages
+-    if (!MonitorMap (Root, TableNext, End, A, B, MONITOR_RW)) { break; }
++    if (!MonitorMap (Root, TableNext, Monitor + MONITOR_VCPUS, A, B, MONITOR_RW)) { break; }
+     Screen[18 + Kept * 2] = A;
+     Screen[19 + Kept * 2] = B;
+     Kept++;

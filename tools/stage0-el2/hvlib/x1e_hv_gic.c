@@ -12,7 +12,7 @@
 #include "Hypervisor/Hypervisor.h"
 #include "../userspace/x1e_vm_uapi.h"
 
-#define HV_GIC_MAX_VCPUS  8U
+#define HV_GIC_MAX_VCPUS  16U
 #define HV_GIC_DIST_SIZE  0x10000ULL
 #define HV_GIC_REDIST_SZ  0x20000ULL
 #define HV_GIC_REDIST_REG (HV_GIC_MAX_VCPUS * HV_GIC_REDIST_SZ)

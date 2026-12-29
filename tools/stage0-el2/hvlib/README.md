@@ -22,4 +22,4 @@
 2. **内存锁定**：当前 `/dev/x1evm` 在 `hv_vm_map` 时用 `vm_map_wire_kernel` 全量锁定（mlock）客户机内存，与苹果按需缺页（demand paging）不同。
 3. **芯片 ID 寄存器**：`MIDR_EL1`、`ID_AA64PFR0_EL1`、`ID_AA64MMFR0_EL1` 等反映宿主机 X1E80100 实际特性，与 M1 Max 不同。
 4. **退出耗时**：QEMU TCG / X1E80100 与 M1 Max 耗时量级不同，不作绝对值等价要求。
-5. **最大 IPA 位数**：当前为 39 位（M1 Max 为 40 位）；最大 vCPU 数当前为 8（M1 Max 为 64）。
+5. **最大 IPA 位数**：当前为 39 位（M1 Max 为 40 位）；最大 vCPU 数当前为 16（M1 Max 为 64）。
