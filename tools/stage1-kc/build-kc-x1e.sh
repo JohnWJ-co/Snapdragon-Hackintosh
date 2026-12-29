@@ -744,26 +744,8 @@ gpu_svc_obj = gpu_probe_out / "X1EAdrenoService.o"
 gpu_fw_c = gpu_probe_out / "gen70500_fw_blobs.c"
 gpu_fw_obj = gpu_probe_out / "gen70500_fw_blobs.o"
 
-# Generate build-time firmware blobs from local /lib/firmware (never committed to git)
-fw_specs = [
-    ("x1e_gmu_fw", Path("/lib/firmware/qcom/gen70500_gmu.bin")),
-    ("x1e_sqe_fw", Path("/lib/firmware/qcom/gen70500_sqe.fw")),
-    ("x1e_zap_fw", Path("/lib/firmware/qcom/x1e80100/LENOVO/83ED/qcdxkmsuc8380.mbn")),
-]
-if not gpu_fw_c.exists():
-    parts = ["#include <stdint.h>\n"]
-    for sym, fpath in fw_specs:
-        raw = fpath.read_bytes() if fpath.is_file() else b""
-        parts.append(f"const uint32_t {sym}_size = {len(raw)}u;\n")
-        parts.append(f"const uint8_t {sym}[] = {{\n")
-        if raw:
-            for i in range(0, len(raw), 16):
-                chunk = raw[i:i+16]
-                parts.append("  " + ",".join(f"0x{b:02x}" for b in chunk) + ",\n")
-        else:
-            parts.append("  0x00\n")
-        parts.append("};\n")
-    gpu_fw_c.write_text("".join(parts))
+# Embed the GPU firmware from local /lib/firmware (never committed to git). Runs every time and stops if a file is missing.
+subprocess.run([sys.executable, str(gpu_probe_dir.parent / "gpu_fw_blobs.py"), str(gpu_fw_c)], check=True)
 
 compile_obj(gpu_probe_src, gpu_probe_obj, extra_flags=[f"-I{gpu_probe_dir}"])
 compile_obj(gpu_gmu_src, gpu_gmu_obj, extra_flags=[f"-I{gpu_probe_dir}"])
