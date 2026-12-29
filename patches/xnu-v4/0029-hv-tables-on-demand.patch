@@ -1,0 +1,335 @@
+--- a/bsd/dev/x1e_vm_dev.c
++++ b/bsd/dev/x1e_vm_dev.c
+@@ -55,7 +55,7 @@
+ #define X1E_VM_MAX_DEVS        32
+ #define X1E_VM_MAX_MAPS        1024
+ #define X1E_VM_MAX_VCPUS       16
+-#define X1E_VM_PT_POOL_MIN     (2U * 1024U * 1024U)
++#define X1E_VM_TABLE_PAGES     64U     /* what the stage 2 tables grow by: enough for 128 MiB of guest memory */
+ #define X1E_VM_FAULT_PAGES     16U     /* 64 KiB: what one fault brings in while memory is plentiful */
+ #define X1E_VM_HVC_PAGES       512U    /* the monitor's limit for one call */
+ #define X1E_VM_EXIT_CANCELED   100U
+@@ -190,14 +190,22 @@
+ 	bool stale;             /* a PTE in the range lost access meanwhile */
+ };
+ 
++/* Pages that the monitor has for a machine's stage 2 tables. It keeps them until the machine is gone. */
++struct x1e_vm_tables {
++	struct x1e_vm_tables *next;
++	vm_offset_t va;
++};
++
+ /*
+  * mtx (a mutex) keeps the list of regions as it is. slock (a spin lock) guards the regions' contents, the bits and pf,
+  * and is held for every change of the stage 2 tables; changing the list takes both. slock is taken with a pmap lock or
+- * a PV head lock held, so nothing under it may touch the pmap or fault.
++ * a PV head lock held, so nothing under it may touch the pmap or fault. tables_mtx: one thread at a time gives the
++ * monitor more memory for the stage 2 tables.
+  */
+ struct x1e_uvm {
+ 	lck_mtx_t mtx;
+ 	lck_spin_t slock;
++	lck_mtx_t tables_mtx;
+ 	uint32_t slot;
+ 	boolean_t in_use;
+ 	volatile uint32_t closing;
+@@ -210,8 +218,8 @@
+ 	uint64_t ipa_bits;
+ 	uint64_t pinned_bytes;
+ 	uint64_t resident;
+-	vm_offset_t pt_pool;
+-	uint32_t pt_pool_size;
++	struct x1e_vm_tables *tables;
++	uint32_t ntables;
+ 	uint32_t nmaps;
+ 	struct x1e_uvm_map *maps;
+ 	struct x1e_uvm_pf pf[X1E_VM_MAX_VCPUS];
+@@ -514,12 +522,6 @@
+ static boolean_t
+ x1e_vm_pa_conflicts_internal(struct x1e_uvm *u, uint64_t pa, uint64_t len)
+ {
+-	if (u->pt_pool != 0 && u->pt_pool_size != 0) {
+-		uint64_t pool_pa = kvtophys(u->pt_pool);
+-		if (ranges_overlap(pa, len, pool_pa, u->pt_pool_size)) {
+-			return TRUE;
+-		}
+-	}
+ 	for (uint32_t i = 0; i < X1E_VM_MAX_VCPUS; i++) {
+ 		if (u->vcpu_pa[i] != 0 && ranges_overlap(pa, len, u->vcpu_pa[i], 4096ULL)) {
+ 			return TRUE;
+@@ -528,7 +530,7 @@
+ 	return FALSE;
+ }
+ 
+-static void x1e_vm_pool_put(vm_offset_t pool, uint32_t sz);
++static void x1e_vm_tables_free(struct x1e_vm_tables *t);
+ 
+ static void
+ x1e_vm_teardown_locked(struct x1e_uvm *u)
+@@ -570,11 +572,12 @@
+ 			u->vcpu_cpu[i] = -1;
+ 		}
+ 	}
+-	if (u->pt_pool != 0) {
+-		x1e_vm_pool_put(u->pt_pool, u->pt_pool_size);
+-		u->pt_pool = 0;
+-		u->pt_pool_size = 0;
++	while (u->tables != NULL) {
++		struct x1e_vm_tables *t = u->tables;
++		u->tables = t->next;
++		x1e_vm_tables_free(t);
+ 	}
++	u->ntables = 0;
+ 	uint64_t leftover = u->pinned_bytes;
+ 	if (leftover != 0) {
+ 		x1e_vm_account_sub(u, leftover);
+@@ -649,8 +652,8 @@
+ 	u->closing = 0;
+ 	u->active_runs = 0;
+ 	u->vm_id = 0;
+-	u->pt_pool = 0;
+-	u->pt_pool_size = 0;
++	u->tables = NULL;
++	u->ntables = 0;
+ 	u->nmaps = 0;
+ 	u->pinned_bytes = 0;
+ 	u->resident = 0;
+@@ -700,78 +703,68 @@
+ }
+ 
+ /*
+- * The memory of the stage 2 tables has to be contiguous, and a machine that has been up for a while has little
+- * of that. So one full pool is set aside at boot and used again and again. Only a second VM that runs at the
+- * same time has to find its own.
++ * The stage 2 tables of a machine grow with what its guest touches, as with Apple's Hypervisor.framework: when the
++ * monitor has no page left for them it says so, and gets X1E_VM_TABLE_PAGES more. They need not be contiguous.
+  */
+-static vm_offset_t x1e_vm_kept_pool;
+-static uint32_t x1e_vm_kept_size;
+-static bool x1e_vm_kept_busy;
+-
+-/* 1/512 of the memory they map: enough for a guest with as much memory as the machine has. */
+-static uint32_t
+-x1e_vm_pool_full_size(void)
++static struct x1e_vm_tables *
++x1e_vm_tables_alloc(struct x1e_uvm *u)
+ {
+-	return (uint32_t)((x1e_vm_effective_ram_bytes() / 512ULL + 0x3FFFFFULL) & ~0x1FFFFFULL);
++	if (x1e_vm_account_add(u, X1E_VM_TABLE_PAGES * 4096ULL) != 0) {
++		return NULL;
++	}
++	struct x1e_vm_tables *t = kalloc_type(struct x1e_vm_tables, Z_WAITOK | Z_ZERO);
++	if (t != NULL && kmem_alloc(kernel_map, &t->va, X1E_VM_TABLE_PAGES * 4096U, KMA_KOBJECT,
++	    VM_KERN_MEMORY_OSFMK) == KERN_SUCCESS) {
++		return t;
++	}
++	if (t != NULL) {
++		kfree_type(struct x1e_vm_tables, t);
++	}
++	x1e_vm_account_sub(u, X1E_VM_TABLE_PAGES * 4096ULL);
++	return NULL;
+ }
+ 
+-static bool
+-x1e_vm_pool_alloc(vm_offset_t *pool, uint32_t sz)
++/* Only when the monitor does not use the pages, or not any more. The caller accounts for them. */
++static void
++x1e_vm_tables_free(struct x1e_vm_tables *t)
+ {
+-	return kmem_alloc_contig(kernel_map, pool, sz, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO,
+-	           VM_KERN_MEMORY_OSFMK) == KERN_SUCCESS;
++	kmem_free(kernel_map, t->va, X1E_VM_TABLE_PAGES * 4096U);
++	kfree_type(struct x1e_vm_tables, t);
+ }
+ 
+-static void
+-x1e_vm_pool_put(vm_offset_t pool, uint32_t sz)
++/* Hands over the pages from "first" on. From here on they belong to the machine, whatever the monitor says. */
++static int64_t
++x1e_vm_tables_give(struct x1e_uvm *u, uint64_t vm_id, struct x1e_vm_tables *t, uint32_t first)
+ {
+-	if (pool == x1e_vm_kept_pool) {
+-		bzero((void *)pool, sz);
+-		lck_mtx_lock(&x1e_vm_global_mtx);
+-		x1e_vm_kept_busy = false;
+-		lck_mtx_unlock(&x1e_vm_global_mtx);
+-	} else {
+-		kmem_free(kernel_map, pool, sz);
++	int64_t rc = 0;
++	t->next = u->tables;
++	u->tables = t;
++	for (uint32_t i = first; i < X1E_VM_TABLE_PAGES && rc == 0; i++) {
++		rc = x1e_monitor_hvc(0xC6007849ULL, vm_id, kvtophys(t->va + ((vm_offset_t)i << 12)), 0, 0, 0, NULL, NULL, NULL);
+ 	}
++	__atomic_fetch_add(&u->ntables, 1, __ATOMIC_RELEASE);
++	return rc;
+ }
+ 
+-/* Accounts for the pool as well. Returns its size, or 0. */
+-static uint32_t
+-x1e_vm_pool_get(struct x1e_uvm *u, vm_offset_t *pool)
++/*
++ * The monitor ran out of pages for the tables. "seen" is u->ntables from before that: if it is a different number now,
++ * another vCPU was faster. No locks held; may block.
++ */
++static int
++x1e_vm_tables_grow(struct x1e_uvm *u, uint32_t seen)
+ {
+-	bool kept = false;
+-	lck_mtx_lock(&x1e_vm_global_mtx);
+-	if (x1e_vm_kept_pool != 0 && !x1e_vm_kept_busy) {
+-		x1e_vm_kept_busy = kept = true;
+-	}
+-	lck_mtx_unlock(&x1e_vm_global_mtx);
+-	if (kept) {
+-		if (x1e_vm_account_add(u, x1e_vm_kept_size) == 0) {
+-			*pool = x1e_vm_kept_pool;
+-			return x1e_vm_kept_size;
+-		}
+-		lck_mtx_lock(&x1e_vm_global_mtx);
+-		x1e_vm_kept_busy = false;
+-		lck_mtx_unlock(&x1e_vm_global_mtx);
+-	}
+-	for (uint32_t sz = x1e_vm_pool_full_size(); sz >= X1E_VM_PT_POOL_MIN; sz = (sz - sz / 4U - 1U) & ~0x1FFFFFU) {
+-		if (x1e_vm_account_add(u, sz) != 0) {
+-			continue;
+-		}
+-		if (x1e_vm_pool_alloc(pool, sz)) {
+-			return sz;
++	int err = 0;
++	lck_mtx_lock(&u->tables_mtx);
++	if (__atomic_load_n(&u->ntables, __ATOMIC_ACQUIRE) == seen) {
++		struct x1e_vm_tables *t = x1e_vm_tables_alloc(u);
++		if (t == NULL) {
++			err = ENOMEM;
++		} else if (x1e_vm_tables_give(u, u->vm_id, t, 0) != 0) {
++			err = EIO;
+ 		}
+-		x1e_vm_account_sub(u, sz);
+ 	}
+-	return 0;
+-}
+-
+-/* The most pages the stage 2 tables of a region can take: one for each 2 MiB and each 1 GiB that it touches. */
+-static uint64_t
+-x1e_vm_table_pages(uint64_t ipa, uint64_t size)
+-{
+-	const uint64_t last = ipa + size - 1;
+-	return ((last >> 21) - (ipa >> 21) + 1) + ((last >> 30) - (ipa >> 30) + 1);
++	lck_mtx_unlock(&u->tables_mtx);
++	return err;
+ }
+ 
+ static bool
+@@ -794,24 +787,16 @@
+ 	if (u->nmaps >= X1E_VM_MAX_MAPS) {
+ 		return ENOSPC;
+ 	}
+-	uint64_t tables = 1 + x1e_vm_table_pages(req->ipa, req->size);
+ 	for (uint32_t i = 0; i < u->nmaps; i++) {
+ 		if (ranges_overlap(req->ipa, req->size, u->maps[i].ipa, u->maps[i].size)) {
+ 			return EEXIST;
+ 		}
+-		tables += x1e_vm_table_pages(u->maps[i].ipa, u->maps[i].size);
+ 	}
+ 	for (uint32_t i = 0; i < X1E_VM_MAX_VCPUS; i++) {
+ 		if (u->vcpu_va[i] != 0 && ranges_overlap(req->user_va, req->size, u->vcpu_va[i], 4096ULL)) {
+ 			return EINVAL;
+ 		}
+ 	}
+-	/* Better to refuse the machine now than to stop it when it has touched all of its memory. */
+-	if (tables > u->pt_pool_size >> 12) {
+-		printf("[x1e-vm] %llu MiB more would need %llu pages of tables, there are %u\n",
+-		    req->size >> 20, tables, u->pt_pool_size >> 12);
+-		return ENOMEM;
+-	}
+ 	if (current_map() == u->map && !useracc((user_addr_t)req->user_va, (user_size_t)req->size, (req->prot & 2U) ? B_WRITE : B_READ)) {
+ 		return EFAULT;
+ 	}
+@@ -1017,6 +1002,7 @@
+ 
+ 		int64_t rc = 0;
+ 		uint64_t added = 0;
++		const uint32_t ntables = __atomic_load_n(&u->ntables, __ATOMIC_ACQUIRE);
+ 		lck_spin_lock(&u->slock);
+ 		const bool stale = pf->stale;
+ 		*pf = (struct x1e_uvm_pf){ };
+@@ -1058,6 +1044,9 @@
+ 		lck_spin_unlock(&u->slock);
+ 		__atomic_fetch_add(&x1e_vm_stat_resident, added, __ATOMIC_RELAXED);
+ 		__atomic_fetch_add(&x1e_vm_stat_faults, 1, __ATOMIC_RELAXED);
++		if (rc == -4 && !good && x1e_vm_tables_grow(u, ntables) == 0) {
++			return X1E_VM_FAULT_AGAIN;
++		}
+ 		if (rc != 0 && !good) {
+ 			printf("[x1e-vm] vm %llu: the monitor refused guest page 0x%llx at 0x%llx, rc=%lld\n", u->vm_id, ipa, pa[at], rc);
+ 			return X1E_VM_FAULT_USER;
+@@ -1187,34 +1176,32 @@
+ 			err = EEXIST;
+ 			break;
+ 		}
+-		/* The monitor cannot be given more tables later. What a smaller pool cannot map, x1e_vm_map_user() refuses. */
+-		vm_offset_t pool = 0;
+-		uint32_t chosen_size = x1e_vm_pool_get(u, &pool);
++		struct x1e_vm_tables *tables = x1e_vm_tables_alloc(u);
+ 		struct x1e_uvm_map *maps = kalloc_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, Z_WAITOK | Z_ZERO);
+-		if (chosen_size == 0 || maps == NULL) {
+-			if (chosen_size != 0) {
+-				x1e_vm_pool_put(pool, chosen_size);
+-				x1e_vm_account_sub(u, chosen_size);
+-			}
++		uint64_t vm_id = 0, feat = 0, bits = 0;
++		int64_t rc = -4;
++		if (tables != NULL && maps != NULL) {
++			rc = x1e_monitor_hvc(0xC6007840ULL, kvtophys(tables->va), 4096, 0, 0, 0, &vm_id, &feat, &bits);
++		}
++		if (rc != 0) {
+ 			if (maps != NULL) {
+ 				kfree_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, maps);
+ 			}
+-			err = ENOMEM;
+-			break;
+-		}
+-		uint64_t pool_pa = kvtophys(pool);
+-		uint64_t vm_id = 0, feat = 0, bits = 0;
+-		int64_t rc = x1e_monitor_hvc(0xC6007840ULL, pool_pa, chosen_size, 0, 0, 0, &vm_id, &feat, &bits);
+-		if (rc != 0) {
+-			kfree_type(struct x1e_uvm_map, X1E_VM_MAX_MAPS, maps);
+-			x1e_vm_pool_put(pool, chosen_size);
+-			x1e_vm_account_sub(u, chosen_size);
++			if (tables != NULL) {
++				x1e_vm_tables_free(tables);
++				x1e_vm_account_sub(u, X1E_VM_TABLE_PAGES * 4096ULL);
++			}
+ 			err = (rc == -4) ? ENOMEM : EINVAL;
+ 			break;
+ 		}
+ 		u->maps = maps;
+-		u->pt_pool = pool;
+-		u->pt_pool_size = chosen_size;
++		if ((rc = x1e_vm_tables_give(u, vm_id, tables, 1)) != 0) {
++			printf("[x1e-vm] the monitor takes no more pages for tables, rc=%lld\n", rc);
++			u->vm_id = vm_id;
++			x1e_vm_teardown_locked(u);
++			err = ENOTSUP;
++			break;
++		}
+ 		u->features = feat;
+ 		u->ipa_bits = bits;
+ 		__atomic_store_n(&u->vm_id, vm_id, __ATOMIC_RELEASE);
+@@ -1405,14 +1392,9 @@
+ 		}
+ 		lck_mtx_init(&x1e_uvms[i]->mtx, &x1e_vm_lck_grp, LCK_ATTR_NULL);
+ 		lck_spin_init(&x1e_uvms[i]->slock, &x1e_vm_lck_grp, LCK_ATTR_NULL);
++		lck_mtx_init(&x1e_uvms[i]->tables_mtx, &x1e_vm_lck_grp, LCK_ATTR_NULL);
+ 		x1e_uvms[i]->slot = (uint32_t)i;
+ 	}
+-	if (x1e_vm_pool_alloc(&x1e_vm_kept_pool, x1e_vm_pool_full_size())) {
+-		x1e_vm_kept_size = x1e_vm_pool_full_size();
+-	} else {
+-		x1e_vm_kept_pool = 0;
+-		printf("[x1e-vm] no memory to set aside for stage 2 tables\n");
+-	}
+ 	x1e_vm_major = cdevsw_add(-1, &x1e_vm_cdevsw);
+ 	if (x1e_vm_major < 0) {
+ 		printf("[x1e-vm] cdevsw_add failed\n");

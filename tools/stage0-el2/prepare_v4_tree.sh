@@ -113,5 +113,6 @@ apply_patch 0025-hv-slots-limits-env.patch      "$V4/build/xnu-x1e/xnu"
 apply_patch 0026-hv-demand-memory.patch         "$V4/build/xnu-x1e/xnu"
 apply_patch 0027-hv-table-pool.patch            "$V4/build/xnu-x1e/xnu"
 apply_patch 0028-vm-macos-compressor.patch      "$V4/build/xnu-x1e/xnu"
+apply_patch 0029-hv-tables-on-demand.patch      "$V4/build/xnu-x1e/xnu"   # needs patches/efi/el2-m1/0008
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"

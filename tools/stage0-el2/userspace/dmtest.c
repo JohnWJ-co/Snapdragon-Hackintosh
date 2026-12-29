@@ -1,4 +1,4 @@
-/* Local test: PID 1 checks that guest memory of /dev/x1evm comes on demand and that the host can take it back. Boot argument dm-press=1: only the test under memory pressure; 2: only a Linux guest under memory pressure; 4: no guest, one program with three times the memory. */
+/* Local test: PID 1 checks that guest memory of /dev/x1evm comes on demand and that the host can take it back. Boot argument dm-press=1: only the test under memory pressure; 2: only a Linux guest under memory pressure; 4: no guest, one program with three times the memory; 9: only several large machines at once. */
 #include "e4_common.h"
 #include "x1e_vm_uapi.h"
 #define MIB 0x100000ull
@@ -87,6 +87,18 @@ static void cycles(void) {
     start(&a, 0, 0, IPA, IPA + 4 * MIB, 0, 1); start(&b, 0, 0, IPA, IPA + 4 * MIB, 0, 2); check("first runs", run(&a, 0), 2, 2); check("second runs", run(&b, 0), 2, 2); drop(&a, 1);
     check("wrong words in the second", wrong(&b, 4 * MIB, 0, 2), 0, 0); start(&b, 0, 0, IPA, IPA + 4 * MIB, 0, 1); check("second goes on", run(&b, 0), 2, 2); check("wrong words", wrong(&b, 4 * MIB, 0, 3), 0, 0); drop(&b, 1); check("guest pages after close", pages(), 0, 0);
 }
+/* Three machines at once with four times the memory each, and TOUCH pages all over it: each needs a table of its own, and 4 vCPUs at a time run out of them. */
+#define TOUCH 4096ull
+static uint32_t touch(struct vm *m, int i) { const uint64_t step = m->size / TOUCH & ~(MIB - 1); for (uint64_t n = 0; n < TOUCH; n++) { start(m, i, 0, IPA + n * step, IPA + n * step + 4096, (uint64_t)i * 8, 1); uint32_t r = run(m, i); if (r != 2) return r; } return 2; }
+static void several(void) {
+    const uint64_t size = (sysc("hw.memsize") * 4) & ~(MIB - 1), step = size / TOUCH & ~(MIB - 1), before = sysc("vm.page_free_count") & 0xffffffff; struct vm m[3]; int n = 0, pid[3][NV], st; uint64_t t = ms(), w = 0;
+    for (; n < 3; n++) { int e = make(&m[n], size, NV); check("a machine with four times the memory", (uint64_t)e, 0, 0); if (e) return; }
+    for (int k = 0; k < n; k++) for (int i = 0; i < NV; i++) if (!(pid[k][i] = sys_fork())) sys_exit(touch(&m[k], i) == 2 ? 42 : 1);
+    for (int k = 0; k < n; k++) for (int i = 0; i < NV; i++) { st = 0; (void)sys_wait4(pid[k][i], &st, 0); check("vCPU ended well", (uint64_t)((st >> 8) & 255), 42, 42); }
+    for (int k = 0; k < n; k++) for (uint64_t o = 0; o < TOUCH; o++) for (int i = 0; i < NV; i++) w += *(volatile uint64_t *)(m[k].ram + o * step + i * 8) != 1;
+    check("wrong words", w, 0, 0); check("guest pages", pages(), 3 * TOUCH, 3 * TOUCH * 16 + 96); put(&l, "[dm] ms "); num(&l, ms() - t); say(cons, &l);
+    while (n) drop(&m[--n], NV); check("guest pages after close", pages(), 0, 0); uint64_t now = sysc("vm.page_free_count") & 0xffffffff; check("free pages lost", before > now ? before - now : 0, 0, 6000);
+}
 /* More memory in use than there is: the guest's pages have to go to the compressor and come back. */
 static void pressure(void) {
     const uint64_t mem = sysc("hw.memsize"), size = (mem / 2) & ~(MIB - 1), hog = (mem * 5 / 8) & ~(MIB - 1); struct vm m; uint64_t t = ms(); int st = 0;
@@ -128,7 +140,7 @@ static void linux_guest(char *ncpus, int hogs) {
 __attribute__((used)) static void dm_main(uint64_t *sp) {
     (void)sp; cons = sys_open("/dev/console", O_RDWR, 0); if (cons < 0) cons = 1; l.n = 0;
     static char args[1024]; size_t len = sizeof args - 1; (void)darwin_syscall6(SYS_sysctlbyname, (uint64_t)"kern.bootargs", 13, (uint64_t)args, (uint64_t)&len, 0, 0, 0); int press = 0; for (char *c = args; *c; c++) { const char *w = "dm-press="; int i = 0; while (w[i] && c[i] == w[i]) i++; if (!w[i]) press = c[i] - '0'; }
-    if (press == 1) pressure(); else if (press == 2) linux_guest("4", 1); else if (press == 5) linux_guest("12", 1); else if (press == 6) linux_guest("12", 0); else if (press == 7) linux_guest("8", 0); else if (press == 8) linux_guest("4", 0); else if (press == 3) host_only(); else if (press == 4) compressor(); else { lazy(); edges(); race(16 * MIB, 40, 400); cycles(); }
+    if (press == 1) pressure(); else if (press == 2) linux_guest("4", 1); else if (press == 5) linux_guest("12", 1); else if (press == 6) linux_guest("12", 0); else if (press == 7) linux_guest("8", 0); else if (press == 8) linux_guest("4", 0); else if (press == 3) host_only(); else if (press == 4) compressor(); else if (press == 9) several(); else { lazy(); edges(); race(16 * MIB, 40, 400); cycles(); several(); }
     put(&l, "[dm] RESULT "); put(&l, bad ? "FAIL" : "PASS"); put(&l, ", checks "); num(&l, (uint64_t)checks); put(&l, ", wrong "); num(&l, (uint64_t)bad); say(cons, &l);
     fd_puts(cons, "[dm] DONE\n"); sleep_us(2000000); (void)darwin_syscall6(SYS_reboot, 0x404, 0, 0, 0, 0, 0, 0); for (;;) sys_sleep_seconds(5);
 }

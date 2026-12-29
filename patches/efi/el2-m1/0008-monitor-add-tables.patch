@@ -1,0 +1,127 @@
+--- a/DarwinBootPkg/Driver/Monitor.S
++++ b/DarwinBootPkg/Driver/Monitor.S
+@@ -10,16 +10,17 @@
+ //   0x00000 vectors   0x00800 entry of every core, x0 = its slot. Read-only
+ //   0x04000 written by the loader: screen for error reports, XNU's window. The last error
+ //   0x05000 16 slots of 64 bytes: entry, context, times entered, SMCs, HVCs, running vCPU and its VM (0: XNU runs)
+-//   0x05400 32 virtual machines of 64 bytes: root of the stage 2 tables (0: free), next free table page, end of these pages, 1 while its vCPU runs
++//   0x05400 32 virtual machines of 64 bytes: root of the stage 2 tables (0: free), next free table page, end of these pages, 1 while its vCPU runs, list of pages added later
+ //   0x05C00 lock for the machines, then what every core sets up alike: HCR_EL2 for guests, first part of a stage 2 entry, features, VTCR_EL2
+ //   0x06000 16 pages, one per core: XNU's state while a guest runs, and the stack at the end   0x16000 page tables
+ //
+ // Virtual machines (V2): one vCPU each, no virtual interrupts or timer yet. XNU calls with HVC, x0 = number; the answer is x0 = 0 or an error:
+ // -1 not supported, -2 bad argument, -3 busy, -4 no memory, -5 already mapped. x1 to x3 carry results, everything else is preserved.
+-//   0xC6007840 create   x1 = physical address and x2 = size of memory for the tables, 3 pages or more -> x1 = number, x2 = features, x3 = address bits
++//   0xC6007840 create   x1 = physical address and x2 = size of memory for the tables, 1 page or more -> x1 = number, x2 = features (2: 0xC6007849 is there), x3 = address bits
+ //   0xC6007841 destroy  x1 = number. The table memory is XNU's again
+ //   0xC6007842 map      x1 = number, x2 = guest address, x3 = physical address, x4 = 4 KiB pages (up to 512), x5 = 1 read + 2 write + 4 execute -> x1 = pages done
+ //   0xC6007843 unmap    x1 = number, x2 = guest address, x3 = pages (up to 512) -> x1 = pages that were mapped. No core can use them any more
++//   0xC6007849 add      x1 = number, x2 = physical address of one more page for its tables. After map ran out of them (-4)
+ //   0xC6007844 run      x1 = number, x2 = physical address of the vCPU's page (V_ below) -> x1 = reason, x2 = ESR_EL2, x3 = guest physical address
+ // Reasons: 1 an interrupt for XNU, 2 HVC, 3 memory that is not mapped that way, 4 any other trap (ESR_EL2 tells), 5 SError.
+ // XNU may hand over only memory of its own window. It is trusted otherwise: nothing here protects XNU or the monitor from XNU.
+@@ -489,7 +490,7 @@
+   movk w30, #0xC600, lsl #16
+   sub w30, w0, w30
+   cbz w30, 1f
+-  sub w30, w30, #15             // 0x7840 to 0x7844, plus 0x7846..0x7848
++  sub w30, w30, #15             // 0x7840 to 0x7844, plus 0x7846..0x7849
+   cmp w30, #4
+   b.lo VmCall
+   b.eq VcpuRun
+@@ -499,6 +500,8 @@
+   b.eq VmCall
+   cmp w30, #8                   // 0xC6007848: VmUnregisterVcpu
+   b.eq VmCall
++  cmp w30, #9                   // 0xC6007849: VmAddTable
++  b.eq VmCall
+   mov x0, #-1                   // NOT_SUPPORTED
+   b Return
+ 1:
+@@ -616,6 +619,8 @@
+   b.eq VmRegisterVcpu
+   cmp w30, #7
+   b.eq VmProtect
++  cmp w30, #9
++  b.eq VmAddTable
+   b VmUnregisterVcpu
+ 
+ Unsupported:
+@@ -748,8 +753,7 @@
+   orr x10, x1, x2
+   tst x10, #0xFFF
+   b.ne Invalid
+-  cmp x2, #0x3000
+-  b.lo Invalid
++  cbz x2, Invalid
+   WINDOW_CREATE_CHECK:
+   mov x10, x1
+   mov x11, x2
+@@ -774,6 +778,7 @@
+   add x10, x1, #0x1000
+   add x11, x1, x2
+   stp x10, x11, [x14, #8]
++  str xzr, [x14, #32]           // no pages added yet
+   str x1, [x14]
+   // Clear this VM's VCPUS slots before publishing ALIVE.
+   add x13, x17, #(VCPUS - SLOTS)
+@@ -791,6 +796,7 @@
+   stlr x10, [x11]
+   add x1, x15, #1
+   and x2, x9, #1                // feature 0: the guest's memory is always cached (FWB)
++  orr x2, x2, #2                // feature 1: VmAddTable
+   mov x3, #39
+   mov x0, #0
+   b VmDone
+@@ -807,6 +813,7 @@
+   cbnz w12, 1b
+   str xzr, [x15]
+   stp xzr, xzr, [x15, #8]
++  str xzr, [x15, #32]
+   // Clear all VCPUS slots owned by vm_id (x1) so stale registrations cannot leak.
+   sub x12, x1, #1
+   add x13, x17, #(VCPUS - SLOTS)
+@@ -826,6 +833,23 @@
+   clrex
+   b Busy
+ 
++// One more page for the tables of machine x1. The first word of a page in the list points to the next. Such pages are not among
++// those that CheckSafeRange looks at: XNU takes them from its own memory, never from a process, and only that becomes a guest's.
++VmAddTable:
++  tst x2, #0xFFF
++  b.ne Invalid
++  mov x10, x2
++  mov x11, #0x1000
++  bl CheckInXnuMem
++  cbnz x0, Invalid
++  bl CheckSafeRange
++  cbnz x0, Invalid
++  ldr x9, [x15, #32]
++  str x9, [x2]
++  str x2, [x15, #32]
++  mov x0, #0
++  b VmDone
++
+ VmRegisterVcpu:
+   tst x2, #0xFFF
+   b.ne Invalid
+@@ -908,10 +932,17 @@
+   cbnz x10, 5f
+   ldp x10, x11, [x15, #8]
+   cmp x10, x11
+-  mov x0, #-4
+-  b.hs 7f
++  b.hs 10f
+   add x11, x10, #0x1000
+   str x11, [x15, #8]
++  b 11f
++10:
++  ldr x10, [x15, #32]
++  mov x0, #-4
++  cbz x10, 7f
++  ldr x11, [x10]
++  str x11, [x15, #32]
++11:
+   bl Zero
+   orr x10, x10, #3
+   str x10, [x9]

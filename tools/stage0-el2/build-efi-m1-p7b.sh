@@ -3,7 +3,7 @@
 # - Clean UniXNU_DarwinBoot + 0001..0003 + 0004-monitor-m1-30gib + 0005-monitor-virq-vtimer
 # - Adds non-VGIC HCR_EL2.{VI,VF,VSE} virtual interrupt injection & VTIMER_MASK (V_CTRL bits 2..5)
 #   needed by Hypervisor.framework userspace GIC VMMs (such as OrbStack default mode).
-# - 0006: 16 vCPUs for each VM (8 before); 0007: counter reads by the guest's EL0 reach the VMM on every core
+# - 0006: 16 vCPUs for each VM (8 before); 0007: counter reads by the guest's EL0 reach the VMM on every core; 0008: more memory for a running VM's stage 2 tables
 # - Output strictly isolated to build/el2-orb-awdl/darwinboot-el2-m1-p7b.efi. Never touches any historical EFI binary.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -39,6 +39,7 @@ patch -s -p1 -d "$S/DarwinBoot" -i "$ROOT/patches/efi/el2-m1/0004-monitor-m1-30g
 patch -s -p1 --fuzz=0 -d "$S/DarwinBoot" -i "$ROOT/patches/efi/el2-m1/0005-monitor-virq-vtimer.patch"
 patch -s -p1 --fuzz=0 -d "$S/DarwinBoot" -i "$ROOT/patches/efi/el2-m1/0006-monitor-16-vcpus.patch"
 patch -s -p1 --fuzz=0 -d "$S/DarwinBoot" -i "$ROOT/patches/efi/el2-m1/0007-monitor-pmu-el0.patch"
+patch -s -p1 --fuzz=0 -d "$S/DarwinBoot" -i "$ROOT/patches/efi/el2-m1/0008-monitor-add-tables.patch"
 
 export WORKSPACE=$W PACKAGES_PATH=$S/package:$S/DarwinBoot:$E EDK_TOOLS_PATH=$E/BaseTools CONF_PATH=$W/Conf PYTHON_COMMAND=python3 CLANG_BIN=/usr/bin/
 export PATH=$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$PATH
