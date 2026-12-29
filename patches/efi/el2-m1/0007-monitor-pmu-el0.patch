@@ -1,0 +1,49 @@
+--- a/DarwinBootPkg/Driver/Monitor.S
++++ b/DarwinBootPkg/Driver/Monitor.S
+@@ -60,6 +60,8 @@
+ #define H_HCR    0x520          // HCR_EL2, ICC_SRE_EL1
+ #define H_META   0x530          // bit 0: guest CNTV temporarily masked; bits 8..15: n_lr; +8: saved guest_cntv_cval
+ 
++#define H_PMU    0x540          // PMUSERENR_EL0
++
+ #define HCRX_EL2     S3_4_C1_C2_2
+ #define HFGRTR_EL2   S3_4_C1_C1_4
+ #define HFGWTR_EL2   S3_4_C1_C1_5
+@@ -1254,6 +1256,11 @@
+   mrs x9, mdscr_el1
+   mrs x12, mdcr_el2
+   stp x9, x12, [x11]
++  tst x12, #0x1F                // HPMN: 0 without performance counters
++  b.eq 1f
++  mrs x9, pmuserenr_el0
++  str x9, [x11, #(H_PMU - H_SIZE)]
++1:
+   mrs x9, cntv_ctl_el0
+   mrs x10, cntv_cval_el0
+   stp x9, x10, [x11, #(H_TIMER - H_SIZE)]
+@@ -1386,6 +1393,13 @@
+   movk x9, #0x0008, lsl #16
+   orr x9, x9, x12
+   msr mdcr_el2, x9
++  tst x12, #0x1F
++  b.eq 75f
++  // The guest's EL0 must get past this register, or the core refuses its counter accesses to the guest's EL1
++  // before MDCR_EL2.TPM can bring them here. The guest's own value is the VMM's to emulate, as all of the PMU.
++  mov x9, #0xF                  // EN, SW, CR, ER
++  msr pmuserenr_el0, x9
++75:
+   mov x9, #1                    // the physical counter, not the physical timer
+   msr cnthctl_el2, x9
+   msr mdscr_el1, xzr
+@@ -1585,6 +1599,11 @@
+   ldp x9, x10, [x11]
+   msr mdscr_el1, x9
+   msr mdcr_el2, x10
++  tst x10, #0x1F
++  b.eq 7f
++  ldr x9, [x11, #(H_PMU - H_SIZE)]
++  msr pmuserenr_el0, x9
++7:
+   mov x9, #3
+   msr cnthctl_el2, x9
+   msr ICH_HCR_EL2, xzr
