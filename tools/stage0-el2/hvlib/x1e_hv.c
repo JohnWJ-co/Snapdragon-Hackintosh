@@ -1136,6 +1136,16 @@ static void x1e_wfi_park(struct x1e_hv_vcpu *v) {
 }
 #endif
 
+/* The monitor enters the guest with CNTV_CTL_EL0.IMASK set while an expired timer is being delivered and
+ * takes it back on exit, unless CNTV_CVAL_EL0 changed. A guest that re-arms the timer by writing only CVAL
+ * or TVAL (Windows does) never clears IMASK itself, so its timer would stay silent for good. */
+static void x1e_vtimer_unmask_rearmed(struct x1e_uapi_vcpu *vc, uint64_t pre_ctl, uint64_t pre_cval, bool masked) {
+    uint64_t now;
+    if ((pre_ctl & 3ULL) != 1ULL || (vc->cntv_ctl & 3ULL) != 3ULL || vc->cntv_cval == pre_cval) return;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now));
+    if (masked || now >= pre_cval) vc->cntv_ctl &= ~2ULL;
+}
+
 hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
     if (g_vm_fd < 0) return HV_NO_DEVICE;
     if (vcpu >= HV_MAX_VCPUS || !g_vcpus[vcpu].active) return HV_BAD_ARGUMENT;
@@ -1174,6 +1184,7 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
         uint64_t pre_pstate = vc->pstate;
         uint64_t pre_elr = vc->elr;
         uint64_t pre_spsr = vc->spsr;
+        uint64_t pre_ctl = vc->cntv_ctl, pre_cval = vc->cntv_cval;
 
         __atomic_store_n(&v->running, 1u, __ATOMIC_RELEASE);
         uint64_t t0 = hv_now_ticks();
@@ -1185,6 +1196,7 @@ hv_return_t hv_vcpu_run(hv_vcpu_t vcpu) {
             __atomic_fetch_add(&v->exec_time_ticks, t1 - t0, __ATOMIC_RELAXED);
         }
         if (rc != 0) return errno_to_hv(hv_err_code(rc));
+        x1e_vtimer_unmask_rearmed(vc, pre_ctl, pre_cval, (flags & X1E_VCPU_FLAG_VTIMER_MASK) != 0);
         /* Auto-clear pending virtual IRQ/FIQ once delivered (Apple Hypervisor.framework semantics)
          * using CAS against generation count so concurrent injections are never lost. */
         if (irq_gen && (!(pre_pstate & (1ULL << 7)) || vc->elr != pre_elr || vc->spsr != pre_spsr)) {
