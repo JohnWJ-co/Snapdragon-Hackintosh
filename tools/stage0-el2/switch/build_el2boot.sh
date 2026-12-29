@@ -107,7 +107,7 @@ done
   "$O"/{el2boot,el2switch,util,arch,sl,libc,fdt,fdt_ro,fdt_strerror,trans}.o \
   -o "$O/el2boot.so" -lefi -lgnuefi -T "$LDS"
 
-"$OBJCOPY" -j .text -j .dynamic -j .data -j .reloc -j .rela -j .rela.plt -j .rodata -O binary \
+"$OBJCOPY" -j .text -j .dynamic -j .data -j .reloc -j '.rela*' -j .dynsym -j .rodata -O binary \
   "$O/el2boot.so" "$OUT/el2boot.efi"
 
 python3 - "$OUT/el2boot.efi" <<'PY'
@@ -121,6 +121,10 @@ mach = struct.unpack_from("<H", d, nt + 4)[0]
 subsys = struct.unpack_from("<H", d, nt + 24 + 68)[0]
 assert mach == 0xAA64, f"{p}: unexpected Machine={hex(mach)} (want 0xAA64)"
 assert subsys == 10, f"{p}: unexpected Subsystem={subsys} (want 10 EFI_APPLICATION)"
+nsec, optsz = struct.unpack_from("<H", d, nt + 6)[0], struct.unpack_from("<H", d, nt + 20)[0]
+for i in range(nsec):
+    raw, off = struct.unpack_from("<II", d, nt + 24 + optsz + 40 * i + 16)
+    assert off + raw <= len(d), f"{p}: section {i} ends at {off + raw:#x}, past the end of the file ({len(d):#x})"
 print(f"PE/COFF check OK: {p} ({len(d)} B, Machine=0x{mach:04x}, Subsystem={subsys})")
 PY
 
