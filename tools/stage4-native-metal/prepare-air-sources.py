@@ -18,11 +18,12 @@ def parser_source(text):
 
 
 def cache_source(text):
-    # What narrow_simdgroups changes must not come from a cache that was written before it.
+    # What narrow_simdgroups and memory_tables change must not come from a cache that was written before it.
     for data, size in (("fe->bitcode_ptr", "fe->bitcode_size"), ("req->bitcode_bytes", "req->bitcode_size")):
         hashing = f"nm::air::sha256_bytes({data}, {size}, payload_hash);"
         text = replace_once(text, hashing, hashing + f"""
-        if (memmem({data}, {size}, "air.simdgroup.barrier", 21)) payload_hash[0] ^= 1;""")
+        if (memmem({data}, {size}, "air.simdgroup.barrier", 21)) payload_hash[0] ^= 1;
+        if (memmem({data}, {size}, "air.indirect_buffer", 19)) payload_hash[0] ^= 2;""")
     for digest, header, payload, length in (
         ("file_sha", "file_buf.data()", "payload.data()", "payload.size()"),
         ("calc_sha", "raw_data", "raw_data + 128", "payload_bytes"),
@@ -375,7 +376,60 @@ def narrow_simdgroups(text):
 """)
 
 
+def memory_tables(text):
+    # Argument buffers hold GPU addresses and resource ids, whether an encoder or the program itself (DXMT) wrote them. Shaders
+    # read them from there: nothing fills the slots that the descriptor table sets aside for them, so what came from those was
+    # zero, and ids past 31 failed to compile. Function tables stay as they are, their calls are resolved at compile time.
+    text = replace_once(text, "class AirToNirLowerer {\n", """static LoweringOptions with_memory_tables(LoweringOptions opts, const AirEntryPointMeta &entry) {
+    bool resources = false, functions = false;
+    for (const auto &arg : entry.inputs) {
+        if (arg.kind != AirArgKind::ArgumentBuffer) continue;
+        for (const auto &f : arg.argbuf_fields) {
+            functions |= f.kind == AirArgKind::VisibleFunctionTable;
+            resources |= f.kind != AirArgKind::Unknown;
+        }
+    }
+    opts.tier2_argbuf |= resources && !functions;
+    return opts;
+}
+
+class AirToNirLowerer {
+""")
+    text = replace_once(text, "entry_(entry), opts_(opts),", "entry_(entry), opts_(with_memory_tables(opts, entry)),")
+    text = replace_once(text, "    const LoweringOptions &opts_;\n", "    const LoweringOptions opts_;\n")
+    # A texture from a fixed place of the table is the same for the whole wave. Any other may differ from lane to lane.
+    text = replace_once(text, "    nir_def *make_tex_bindless_handle(const PointerRef &p) {\n", """    bool varies(const PointerRef &p) {
+        if (p.kind != PtrKind::GlobalAddr || !p.global_va) return false;
+        nir_instr *pack = nir_def_instr(p.global_va);
+        if (pack->type != nir_instr_type_alu || nir_instr_as_alu(pack)->op != nir_op_pack_64_2x32) return true;
+        nir_instr *load = nir_def_instr(nir_instr_as_alu(pack)->src[0].src.ssa);
+        uint64_t at = 0;
+        return load->type != nir_instr_type_intrinsic || nir_instr_as_intrinsic(load)->intrinsic != nir_intrinsic_load_ubo ||
+               !eval_const_u64(nir_instr_as_intrinsic(load)->src[1].ssa, at);
+    }
+
+    nir_def *make_tex_bindless_handle(const PointerRef &p) {
+""")
+    anchor = "            if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;\n"
+    text = replace_once(text, anchor, anchor + "            tex->texture_non_uniform = varies(rtex_ptr);\n")
+    anchor = "                    tex->sampler_index = smp_ptr.metal_index;\n                }\n"
+    text = replace_once(text, anchor, anchor + """                tex->texture_non_uniform = varies(stex_ptr);
+                tex->sampler_non_uniform = varies(smp_ptr);
+""")
+    for call, indices in (("_nir_build_bindless_image_store(&b_, h,", "idx"),
+                          ("old_scalar = _nir_build_bindless_image_atomic_swap(", "aidx"),
+                          ("old_scalar = _nir_build_bindless_image_atomic(", "aidx")):
+        text = replace_once(text, call, f"if (varies(tex_ptr)) {indices}.access = ACCESS_NON_UNIFORM;\n                " + call)
+    return text
+
+
+def bitcode_source(text):
+    # FUNC_CODE_DEBUG_LOC is 35. ANGLE's shaders come with debug locations.
+    return replace_once(text, "if (rec.code == 32 || rec.code == 33 ||", "if (rec.code == 32 || rec.code == 33 || rec.code == 35 ||")
+
+
 def lowering_source(text):
+    text = memory_tables(text)
     text = math_intrinsics(text)
     text = narrow_simdgroups(text)
     text = compute_mip_writes(text)
@@ -503,9 +557,10 @@ def prepare(source, output):
     for name, transform in (("air_to_nir.cpp", lowering_source),
                             ("air_to_nir_cabi.cpp", cabi_source),
                             ("air_cache.cpp", cache_source),
+                            ("bitcode_reader.cpp", bitcode_source),
                             ("mtlb_parser.cpp", parser_source)):
         text = transform((source / name).read_text())
-        if name != "air_to_nir.cpp":
+        if name not in ("air_to_nir.cpp", "bitcode_reader.cpp"):
             text = replace_once(text, '#include "air_to_nir/mtlb_parser.hpp"',
                                 '#include "air_to_nir/mtlb_parser.hpp"\n#include "X1EAirDigest.hpp"')
         (output / name).write_text(text)
