@@ -5,8 +5,9 @@ usage: build_e4_ramdisk.py [--v3a | --v3b | --v3c]
   --v3a     N4KROOT v2: + vmm + Image.gz + initrd-a.gz
   --v3b     N4KROOT v2: + vmm + Image.gz + initrd-b.gz
   --v3c     N4KROOT v2: + vmm (vsock) + docker CLI + Image.gz + initrd-c.gz
+X1E_PID1=dmtest or k2test puts that program in the place of launchd: tests of /dev/x1evm for QEMU (dm-press=N in the boot arguments: under memory pressure).
 Result: build/el2-e4/ramdisk.img (or ramdisk-v3*.img) and trustcache."""
-import importlib.util, pathlib, shutil, struct, subprocess as sp, sys
+import importlib.util, os, pathlib, shutil, struct, subprocess as sp, sys
 HERE = pathlib.Path(__file__).resolve().parent; ROOT = HERE.parents[1]; OUT = ROOT / "build/el2-e4"; V3 = ROOT / "build/el2-v3-work"; sys.dont_write_bytecode = True
 s = importlib.util.spec_from_file_location("stage1", ROOT / "tools/stage1-kc/build_userspace_and_ramdisk.py"); stage1 = importlib.util.module_from_spec(s); s.loader.exec_module(stage1)
 
@@ -46,7 +47,8 @@ def build_n4kroot_v2(entries, out_path):
 
 OUT.mkdir(parents=True, exist_ok=True)
 mode = sys.argv[1] if len(sys.argv) > 1 else ""
-launchd, h1 = program("e4_launchd", "arm64")
+PID1 = os.environ.get("X1E_PID1", "e4_launchd")
+launchd, h1 = program(PID1, "arm64")
 probe, h2 = program("e4_probe", "arm64e")
 hashes = [h1, h2]
 stage1.MAC_TRUSTCACHE = OUT / "no-apple-list"
@@ -54,7 +56,7 @@ stage1.MAC_TRUSTCACHE = OUT / "no-apple-list"
 if mode in ("--v3a", "--v3b", "--v3c", "--v3d1", "--v3d2", "--v3d3", "--v3d4", "--p1soak", "--p2"):
     with_vsock = mode in ("--v3c", "--v3d1", "--v3d2", "--v3d3", "--v3d4", "--p1soak", "--p2")
     with_d3 = mode in ("--v3d3", "--v3d4", "--p1soak", "--p2")
-    vflags = ["-DVMM_WITH_VSOCK=1", "-DGUEST_RAM_SIZE=0x20000000ULL"] if with_vsock else (["-DGUEST_RAM_SIZE=0x20000000ULL"] if mode == "--v3b" else [])
+    vflags = ["-DVMM_WITH_VSOCK=1", "-DGUEST_RAM_SIZE=0x20000000ULL"] if with_vsock else (["-DGUEST_RAM_SIZE=0x20000000ULL"] if mode == "--v3b" or PID1 != "e4_launchd" else [])
     vsrcs = ["virtio_vsock"] if with_vsock else []
     if with_d3:
         vflags.append("-DVMM_WITH_D3=1")
