@@ -476,14 +476,17 @@ static uint64_t x1e_synth_feature_reg(hv_feature_reg_t reg) {
         /* PARange=2 (40-bit), ASIDBits=2 (16-bit), TGran4=0 (supported), TGran64=0xf (unsupported), TGran16=0 (unsupported) */
         return x1e_profile_qemu() ? 0x000000000F000021ULL : 0x000000000F000022ULL;
     case HV_FEATURE_REG_ID_AA64MMFR1_EL1:
-        /* HAFDBS=2, VMIDBits=2, VH=0, HPDS=1, LO=0, PAN=2, SpecSEI=0, XNX=0 */
-        return 0x0000000000201022ULL;
+        /* HAFDBS=0: X1E80100 has no hardware update of the access flag and dirty state (the register reads
+         * 0x0000111111312120), and Windows leaves the access flag to a CPU that claims it.
+         * VMIDBits=0, VH=0, HPDS=1, LO=0, PAN=2, SpecSEI=1 as the hardware */
+        return 0x0000000001201000ULL;
     case HV_FEATURE_REG_ID_AA64MMFR2_EL1:
-        /* CnP=1, UAO=1, LSM=1, IESB=1, AT=1, IDS=0 */
-        return 0x0000000100001111ULL;
+        /* CnP=1, UAO=1, LSM=0 (not in this CPU), IESB=1, CCIDX=1 (CCSIDR_EL1 is not trapped), AT=1, IDS=0 */
+        return 0x0000000100101011ULL;
     case HV_FEATURE_REG_ID_AA64PFR0_EL1:
-        /* EL0=1 (64b), EL1=1 (64b), EL2=0, EL3=0, FP=0, AdvSIMD=0, GIC=(gic_on?1:0), CSV2=2, DIT=1 */
-        return 0x0201000000000011ULL | (gic_on ? (1ULL << 24) : 0ULL);
+        /* EL0=1 (64b), EL1=1 (64b), EL2=0, EL3=0, FP=0, AdvSIMD=0, GIC=(gic_on?1:0), CSV2=1 (2 would
+         * promise SCXTNUM_EL1, which traps), CSV3=1, DIT=1 */
+        return 0x1101000000000011ULL | (gic_on ? (1ULL << 24) : 0ULL);
     case HV_FEATURE_REG_ID_AA64PFR1_EL1:
         /* BT=1, SSBS=2, MTE=0 */
         return 0x0000000000000021ULL;
@@ -1063,12 +1066,16 @@ static bool x1e_hv_handle_trapped_sysreg(struct x1e_hv_vcpu *v, uint64_t esr) {
             vc->pc += 4;
             return true;
         }
+        /* The performance counters are the VMM's to emulate, as with Apple's Hypervisor.framework (measured):
+         * PMCR_EL0 .. PMOVSSET_EL0, PMEVCNTRn_EL0, PMEVTYPERn_EL0, PMCCFILTR_EL0. Windows' boot manager
+         * divides by what PMCCNTR_EL0 advanced, so it must not read as zero. */
+        if ((crn == 9 && crm >= 12 && crm <= 14 && !(op1 == 0 && crm == 14 && op2 == 6)) ||
+            (op1 == 3 && crn == 14 && crm >= 8)) {
+            return false;
+        }
         bool raz_wi = false;
         if (crn == 9 && crm >= 9 && crm <= 14) {
-            /* PMU (crm=12..14) and SPE (crm=9..10) */
-            raz_wi = true;
-        } else if (op1 == 3 && crn == 14 && crm >= 8) {
-            /* PMEVCNTRn_EL0 / PMEVTYPERn_EL0 / PMCCFILTR_EL0 */
+            /* SPE (crm=9..10), PMMIR_EL1 */
             raz_wi = true;
         } else if (op1 == 0 && crn == 1 && crm == 2 && op2 == 1) {
             /* TRFCR_EL1 */
