@@ -3,6 +3,7 @@
 本分支集中归档联想 Yoga Slim 7x（Snapdragon X Elite `X1E80100` / `83ED`）**EL2 监控器 + Host EL1 XNU 27.3（`26C60`）** 路线的源码补丁、构建与测试脚本、实验优化尝试（T5 / T6 / T11 / T12 / T13）以及脱敏实测报告。
 
 > [!IMPORTANT]
+> - **从零复现请先读**：[reproducing-from-scratch.md](reproducing-from-scratch.md)（含切换代码 `tools/stage0-el2/switch/`、精简设备树 `tools/stage0-el2/dtb/`、`el2-menu-template.toml`、`prepare_v4_tree.sh` 与不依赖历史产物的 `build_v5_clean.py`）。
 > - 本分支为**实验归档分支**，基于 `main`（`287888cab4aa6b9285dd2ace34a462cb0f1e3ffe`），未改动 `main` 上的日常 Gunyah EL1 路线文件。
 > - 严守净室与许可红线：本分支**不包含**任何 Apple / 高通 / 微软二进制或固件、预编译 `.efi`/`.macho`/`.gpuaddon`、机器序列号、密码、私网 IP 或个人路径。
 > - EL2 线稳态红线：无 Gunyah 接管、`0 SMC`、不访问 `0x1c840000`/`0x1c850000` GWDT、不写固件分区、不改 `BootOrder`。

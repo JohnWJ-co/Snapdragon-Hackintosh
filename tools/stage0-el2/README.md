@@ -1,5 +1,14 @@
 # E1a / E1b / E2 / E3 / E4 / V1 / V2：DarwinBoot-EL2 加载器、探针、单核和 12 核 XNU、RAM 盘用户态、EL2 监控器和虚拟机
 
+> [!TIP]
+> **从干净仓库复现 EL2 V5**：请直接使用 [docs/el2-v5/reproducing-from-scratch.md](../../docs/el2-v5/reproducing-from-scratch.md) 以及本目录下的新入口（无需历史 `build/el2-*` 或 `build/k8k9-stage` 目录）：
+> - `switch/`：`el2boot.c`、`el2switch.c`、`build_el2boot.sh`、`build_sltest.sh`（自动使用 `gnu-efi` `-local` 生成带 PE/COFF 头的文件）
+> - `dtb/`：`slim7x-el2.dts`、`make_dtb.py`、`build_e0a_dtb.sh`
+> - `el2-menu-template.toml`：独立 U 盘菜单模板（含正式版 956 B 启动参数与 `sltest` 项）
+> - `build-efi-m1-p7b.sh`：当前监控器构建脚本（旧 `build-efi-m1.sh` / `build-efi-m1-p7a.sh` 仅作历史归档，不必运行）
+> - `prepare_v4_tree.sh`：从公开分支 `fix/panic-wait-and-user-pac`（`6861d82` 去 `0038`）重建 `build/xnu-v4/`
+> - `build_v5_clean.py`：不依赖历史产物的干净 89 成员 KC 与 stage 构建脚本
+
 > **状态（2026-12-25）：E1a、E1b 都已在靶机通过（`实测`）。E1a：EL1 对照一次，EL2 冷启动三次，寄存器值全部相同。E1b：EL1 对照和 EL2 各通过一次，中断送达，1、4、8 号核的进入状态已记录。靶机菜单已还原。E2（单核 XNU）也已在靶机通过，EL1 对照和 EL2 各一次。E3（12 核）也已在靶机通过：EL1 对照一次，EL2 第 8 次通过。前七次都复位，原因是各核的指针认证密钥不一样，8 号内核修了这一处。E4（RAM 盘用户态）也已在靶机通过：EL1 对照和 EL2 各一次 2 分钟负载，再加 EL2 一次 30 分钟负载，都是 0 错误。E4 的标准已全部满足，下一步由用户决定方向。** 没有提交。
 > 步骤和通过标准见 [el2-claude.md](../../docs/handbook/el2-claude.md) 的 E1a 一节。
 

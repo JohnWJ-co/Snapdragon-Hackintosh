@@ -14,7 +14,22 @@ W=$O/efi-work
 [ -x "$E/BaseTools/Source/C/bin/GenFw" ] || { echo "run tools/build-unixnu-efi.sh once first"; exit 1; }
 rm -rf "$S" "$W"
 mkdir -p "$S/DarwinBoot" "$S/package" "$W/Conf"
-git -C "$ROOT/refs/UniXNU_DarwinBoot" archive 28bf7ae | tar -x -C "$S/DarwinBoot"
+DARWINBOOT_PIN=28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d
+if ! git -C "$ROOT/refs/UniXNU_DarwinBoot" cat-file -e "${DARWINBOOT_PIN}^{commit}" 2>/dev/null; then
+  if [ "${FETCH_MISSING:-0}" = "1" ]; then
+    echo "Fetching DarwinBoot commit $DARWINBOOT_PIN into refs/UniXNU_DarwinBoot..."
+    git -C "$ROOT/refs/UniXNU_DarwinBoot" fetch --depth=1 origin "$DARWINBOOT_PIN"
+  else
+    echo "ERROR: refs/UniXNU_DarwinBoot does not contain commit $DARWINBOOT_PIN (28bf7ae)." >&2
+    echo "Note: tools/fetch-refs.sh pins UniXNU/DarwinBoot at 5243c68; EL2 monitor patches require 28bf7ae." >&2
+    echo "Run one of:" >&2
+    echo "  git -C \"$ROOT/refs/UniXNU_DarwinBoot\" fetch --depth=1 origin $DARWINBOOT_PIN" >&2
+    echo "  FETCH_MISSING=1 bash $0" >&2
+    exit 1
+  fi
+fi
+
+git -C "$ROOT/refs/UniXNU_DarwinBoot" archive "$DARWINBOOT_PIN" | tar -x -C "$S/DarwinBoot"
 git -C "$ROOT/refs/UniXNU_UniXNU" archive HEAD package | tar -x -C "$S"
 patch -s -p1 --fuzz=0 -d "$S/DarwinBoot" -i "$ROOT/patches/efi/el2/0001-app.patch"
 patch -s -p1 --fuzz=0 -d "$S/DarwinBoot" -i "$ROOT/patches/efi/el2/0002-enter.patch"

@@ -1,0 +1,68 @@
+# Standalone UniXNU menu template for EL2 V5 (Yoga Slim 7x / 83ED).
+# Designed for a dedicated FAT32 USB stick (or a separate test menu):
+#   \EFI\BOOT\BOOTAA64.EFI              (UniXNU.efi)
+#   \EFI\UniXNU\unixnu.toml             (this file)
+#   \EFI\UniXNU\EL2B\sltest.efi         (step 1: verify green bar on top of screen)
+#   \EFI\UniXNU\EL2B\el2boot.efi        (per-entry EL2 switcher; do NOT load slbounce.efi globally)
+#   \EFI\UniXNU\EL2B\e0a.dtb            (trimmed Yoga Slim 7x EL2 DTB with zap-shader disabled)
+#   \EFI\UniXNU\EL2B\tcblaunch-1.exe    (Microsoft 26100.1, sha256 885c62b8...; acquire yourself)
+#   \EFI\UniXNU\EL2B\darwinboot-el2.efi (built via tools/stage0-el2/build-efi-m1-p7b.sh)
+#   \EFI\UniXNU\EL2B\xnu-el2.macho{,.adt,.trustcache,.gpuaddon}
+#
+# IMPORTANT:
+# 1. Do NOT add [[driver]] DarwinBoot.efi or a global slbounce.efi driver here.
+#    Both el2boot.efi and darwinboot-el2.efi run as per-entry UEFI applications so they never touch
+#    other menu entries (such as daily EL1 macOS or Windows).
+# 2. Keep lp-sip0=2050 (do NOT set lp-sip0=0).
+# 3. x1e-boot-wdog=300 reboots after 5 minutes unless disarmed once on the desktop:
+#      sudo sysctl -w debug.x1e_boot_wdog=0
+# 4. Boot-args length limit is < 1023 bytes. The el2-v5 args below are the exact verified
+#    el2-cpugpu-r1 / ios-mirror-r2 command line (956 bytes).
+
+version = 1
+
+[boot]
+timeout = 8
+fallback_timeout = 8
+connect_all = true
+default = "sltest"
+
+[ui]
+title = "UniXNU EL2 V5 - Yoga Slim 7x"
+theme = "oc-like"
+console = "auto"
+
+# First hardware check: switches to EL2 and paints a green bar across the top edge, then halts.
+# Does NOT touch disk or boot macOS. Hold power button ~10 s to power off after observing.
+[[entry]]
+id = "sltest"
+title = "EL2 Step 1: sltest (expect green bar at top)"
+type = "efi"
+path = "EL2B/sltest.efi"
+args = "sltest.efi \\EFI\\UniXNU\\EL2B\\tcblaunch-1.exe"
+enabled = true
+
+# Full EL2 V5 desktop entry (M1 30 GiB + P7B monitor + 90 Hz GPU + Wi-Fi + BT + AWDL R10).
+# args below are verbatim from verified el2.toml (956 B < 1023 B).
+[[entry]]
+id = "el2-v5"
+title = "EL2 V5 XNU (M1 30 GiB + 90Hz GPU + Wi-Fi + BT + AWDL)"
+type = "efi"
+path = "EL2B/el2boot.efi"
+dtb = "EL2B/e0a.dtb"
+args = "el2boot.efi \\EFI\\UniXNU\\EL2B\\tcblaunch-1.exe \\EFI\\UniXNU\\EL2B\\darwinboot-el2.efi \\EFI\\UniXNU\\EL2B\\xnu-el2.macho - x1e-monitor=1 -v vc-text=1 cpus=12 sheng-smp=1 x1e-setway=2 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=90 droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=60 x1e-boot-wdog=300 x1e-hid-irq=2 x1e-report-secs=60 k27-deny-exec=/usr/libexec/ospredictiond memory-outside=1 outside-bs=0 outside-splash-tail=0 x1e-wifi-probe=0 x1e-wifi-bufpool-mib=8 x1e-wifi-aj=2 x1e-wifi-irq=1 x1e-gpu-preempt=0 x1e-gpu-dcvs=1 x1e-gpu-dcvs-min=2 x1e-gpu-dcvs-swap-opp=6 x1e-gpu-anim-opp=10 x1e-gpu-cboost=11 x1e-gpu-irq=1 x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-va-gib=7 x1e-gpu-actlr=0x303 x1e-dpu-flip=2 x1e-dpu-irq=2 x1e-dpu-90hz=2 x1e-dpr=2 x1e-scale=1 x1e-dpu-pcc=1 x1e-dpu-10bit=1 x1e-cpufreq=3 x1e-memlat=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-lemask=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4"
+enabled = true
+
+[[entry]]
+id = "exit"
+title = "Exit to firmware boot manager"
+type = "action"
+action = "exit"
+enabled = true
+
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+enabled = true

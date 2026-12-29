@@ -1,0 +1,12 @@
+/* Yoga Slim 7x in EL2: the board's own tree plus what changes when Gunyah is gone.
+ * Values: slbounce x1e-el2.dtso (BSD-3-Clause); DSP stream IDs from the upstream change
+ * "hamoa: Add remoteproc IOMMUS in EL2 device trees" (merged for v7.1). */
+#include "x1e80100-lenovo-yoga-slim7x.dts"
+
+&gpu_zap_shader { status = "disabled"; };
+&sbsa_watchdog { status = "disabled"; };	/* implemented by Gunyah */
+&pcie_smmu { status = "okay"; };		/* was Gunyah's */
+&pcie4 { iommu-map = <0 &pcie_smmu 0x40000 0x10000>; };
+&pcie6a { iommu-map = <0 &pcie_smmu 0x60000 0x10000>; };
+&remoteproc_adsp { iommus = <&apps_smmu 0x1000 0x80>; };
+&remoteproc_cdsp { status = "disabled"; };	/* one DSP at a time */

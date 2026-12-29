@@ -1,5 +1,10 @@
 #!/bin/bash
-# Builds isolated M1 (30 GiB outside-memory) DarwinBoot-EL2 monitor from 6896c94 P2-verified base
+# HISTORICAL ARCHIVE ONLY — NOT NEEDED FOR PUBLIC REPRODUCTION.
+# This older script references internal research commit 6896c94 (not in the public repo).
+# To build the current EL2 V5 monitor (M1 30 GiB + P7-B vIRQ/vTimer), run:
+#   bash tools/stage0-el2/build-efi-m1-p7b.sh
+#
+# Original note: Builds isolated M1 (30 GiB outside-memory) DarwinBoot-EL2 monitor from 6896c94 P2-verified base
 # plus patches/efi/el2-m1/0004-monitor-m1-30gib.patch -> build/el2-m1/darwinboot-el2-m1.efi.
 # Never touches build/el2-efi/darwinboot-el2.efi (P2 verified 40b4623c...) or patches/efi/el2/.
 set -euo pipefail

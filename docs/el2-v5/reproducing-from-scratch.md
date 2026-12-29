@@ -1,0 +1,189 @@
+# 从零复现 EL2 V5（Yoga Slim 7x / 83ED）
+
+本文针对公开分支 `exp/el2-v5` 从干净仓库出发，逐项说明补齐的切换代码、设备树、`tcblaunch.exe` 26100.1 来源、启动菜单、补丁基线、7 步构建顺序以及上机前的关键确认（对应 Issue #161）。
+
+> [!NOTE]
+> 文中每条结论均标注来源：`实测`（本机或靶机验证）、`代码`（直接来自源码）、`上游文档`（第三方仓库说明）、`推断`（合理推导，未实测）、`待验证`（尚未在目标机上证实）。
+
+---
+
+## 一、缺失项与对应文件清单
+
+| Issue #161 条目 | 现已补齐的位置 | 说明 |
+| --- | --- | --- |
+| 1. 切换代码 `el2boot.c`、`el2switch.c` | `tools/stage0-el2/switch/` | 保留 `BSD-3-Clause` 与 `Copyright (c) 2024 Nikita Travkin`；含 `build_el2boot.sh` 与 `build_sltest.sh` |
+| 2. `e0a.dtb` 源码与生成方式 | `tools/stage0-el2/dtb/` | `slim7x-el2.dts` + `make_dtb.py` + `build_e0a_dtb.sh` |
+| 3. `tcblaunch.exe` 26100.1 来源 | 见本文第二节 | 不分发微软二进制，仅说明提取途径与校验哈希 |
+| 4. 正式版 `el2.toml` 完整参数 | `tools/stage0-el2/el2-menu-template.toml` | 含逐字实测参数（956 B `< 1023 B`）与 `sltest` 菜单项 |
+| 5. `patches/xnu-v4` 的 `k8k9` 基线 | `tools/stage0-el2/prepare_v4_tree.sh` | 基线为 `origin/fix/panic-wait-and-user-pac` (`6861d821f5576a82b84aaffbd7c259a099627397`) 去掉 `0038` |
+| 6. 不依赖历史产物的从零构建脚本 | `tools/stage0-el2/build_v5_clean.py` | 零依赖 `el2-ios-mirror-r2/stage`、`el2-bt3b-p7a`、`el2-e0a-stage`、`k8k9-stage` |
+| 7. `build-efi-m1.sh` 与 `6896c94` | `tools/stage0-el2/build-efi-m1-p7b.sh` | 旧脚本 `build-efi-m1.sh` / `build-efi-m1-p7a.sh` 仅作历史归档，**公开复现不必运行** |
+
+---
+
+## 二、`tcblaunch.exe` 26100.1 来源（不分发微软文件）
+
+- **目标文件**：`tcblaunch.exe` `10.0.26100.1`（884,888 B），SHA-256：
+  `885c62b80b14567c7b67aa547fe8bee1a09dc5214bf3f7c995fdcd1d45b76564`（`实测`）。
+- **为何只能用早期版本**：`slbounce` 依赖 `tcblaunch.exe` 初始化失败时的错误处理路径；微软在后续版本中移除了这段逻辑（`上游文档`：`TravMurav/slbounce` README）。我们实测过的新版（如 `26100.9711` / `9974`）不能直接使用；`26100.2` 也未在靶机测通 EL2，仅 `26100.1` 实测出现绿条并稳定运行（`实测`）。
+- **我们的实测来源**：从另一台出厂未联网更新的 Yoga Slim 7x（`10.0.26100.2`）的 `C:\Windows\WinSxS\*_10.0.26100.1_*\tcblaunch.exe` 提取（`实测`）。
+- **推荐自行提取途径**（`上游文档` / `推断`）：
+  1. 微软官方发布的 **Windows 11 24H2 RTM（26100.1 / 26100.1742 前初版）ARM64 ISO**，或通过 **UUP dump** 仅拉取 `26100.1` ARM64 基准包；注意 `26100.1742` 之后已有用户报告失败（`上游文档`）。
+  2. 若手头有联想 Yoga Slim 7x 早期出厂恢复镜像，可只读挂载其 `install.wim` / `install.swm` 检查 `Windows\System32\tcblaunch.exe` 与 `Windows\WinSxS\*10.0.26100.1*\tcblaunch.exe`。
+  3. 使用 `7z` 或 `wimlib-imagex` 从 `install.wim` 提取 `tcblaunch.exe` 后，务必校验：
+     ```bash
+     sha256sum tcblaunch-1.exe
+     # 期望: 885c62b80b14567c7b67aa547fe8bee1a09dc5214bf3f7c995fdcd1d45b76564
+     ```
+- 请勿将 `tcblaunch.exe` 提交到 git 或公开分发。
+
+---
+
+## 三、`patches/xnu-v4` 基线与补丁关系（`代码` + `实测`）
+
+- **`k8k9` 基线提交**：公开仓库分支 `origin/fix/panic-wait-and-user-pac` 的提交
+  `6861d821f5576a82b84aaffbd7c259a099627397`（即 `origin/main` `287888c` 之上的 1 个提交：将 3 处 `asm("...; ...")` 改成 `asm("...\n\t...")`，并新增 `0047-x1e-non-trapping-user-pointer-auth.patch`）。
+- 注意：`0004-gop-minimal.patch` 对 `6861d82` 可零 fuzz 干净应用；若误用 `origin/main` (`287888c`)，Hunk #37 会失败。
+- **去掉 `0038`**：构建基线时需从 `patches/xnu-x1e/series` 中移除 `0038-x1e-s2idle-system-sleep.patch`（`prepare_v4_tree.sh` 已自动处理）。
+- **`0001` 与 `0017/0018/0022/0023/0024` 的关系**：
+  - `0001-xnu-el2-v4.patch` 已经包含 `0048`（`nullfs`）、`0049`（`GPA/APA` PAuth/FPAC）、`0050`（快速 timebase）、`0051`（批量 refmod 清理）、`0052`（大匿名 `mmap` 自然对齐）对 XNU 源码的全部改动。
+  - `0017` / `0018` / `0022` / `0023` / `0024` 只是 `build/xnu-v4/patches/xnu-x1e/0048..0052` 的归档补丁文件，**切勿再次应用到 `xnu/` 源码树**。
+- **`0020` / `0021` 目标目录**：这两份补丁对应 `tools/stage1-kc/native-gpu/X1ESurfaceFence.h` 与 `tools/stage1-kc/native-gpu/test_scanout_fences.cpp`（不在 `native-display/` 下）。
+
+---
+
+## 四、从干净仓库开始的 7 步构建顺序
+
+假设你已经按主线 `docs/zh-CN/install.md` 准备好了：
+- 本机唯一的 `config/machine.env`（由 `tools/gen-identity.py` 与 `sudo tools/detect-disk-layout.py --write` 生成）；
+- `macOS-DroidVM` 环境（`DVM_DIR`，默认 `~/Documents/Github/xnulinux-dvm`）；
+- 自行从 macOS 27.3（26C60）IPSW 提取并构建的 `build/26C60/kc-26C60-vma2.bin` 与 `trustcache`；
+- `build/IONetworkingFamily-188/`（Apple 开源 APSL-2.0 头文件）；
+- 本地 `/lib/firmware/qcom/`、`/lib/firmware/ath12k/WCN7850/hw2.0/`、`/lib/firmware/qca/` 固件；
+- 已提取并校验哈希的 `tcblaunch-1.exe`。
+
+### 第 1 步：拉取参考仓库与基线分支
+
+```bash
+git fetch origin fix/panic-wait-and-user-pac
+bash tools/fetch-refs.sh
+# EL2 监控器补丁依赖 UniXNU/DarwinBoot 的 28bf7ae（fetch-refs.sh 默认锁在 5243c68）
+git -C refs/UniXNU_DarwinBoot fetch --depth=1 origin 28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d
+```
+
+### 第 2 步：编译 `sltest.efi` 与 `el2boot.efi`
+
+```bash
+FETCH_SLBOUNCE=1 bash tools/stage0-el2/switch/build_sltest.sh
+bash tools/stage0-el2/switch/build_el2boot.sh
+```
+
+> [!TIP]
+> **避坑提示（`实测`）**：配合新版 `gnu-efi` 时，必须使用 `crt0-efi-aarch64-local.o` 与 `elf_aarch64_efi_local.lds` 才能生成带 PE/COFF 文件头的 EFI 应用；`slbounce` 原版 `Makefile` 生成的 `sltest.efi` 没有 PE 头会被固件拒绝加载。本分支提供的两个脚本已自动优先选用 `-local`，并在产出后校验 `MZ` / `PE\0\0` / `0xAA64` / Subsystem `10`。
+
+### 第 3 步：生成 `e0a.dtb`
+
+```bash
+# 方式 A：自动检测本机内核 DTS/DTB，或显式传入原厂 Linux DTB（推荐）
+bash tools/stage0-el2/dtb/build_e0a_dtb.sh \
+  --base-dtb /path/to/x1e80100-lenovo-yoga-slim7x.dtb \
+  --output build/el2-e0a/e0a.dtb
+
+# 方式 B：用 Linux 内核源码/头文件树预处理 slim7x-el2.dts（逐字节复现原实验 ebde4127...）
+bash tools/stage0-el2/dtb/build_e0a_dtb.sh \
+  --kernel-dts-dir /usr/lib/modules/$(uname -r)/build/arch/arm64/boot/dts/qcom \
+  --output build/el2-e0a/e0a.dtb
+```
+
+`el2boot.efi` 在切换前会检查 DTB 中 `qcom,adreno` 节点的 `zap-shader` 子节点是否为 `status = "disabled"`（`代码`），`make_dtb.py` 会保留该标记并精简其余节点（80/1504 节点、12 CPU、38 段保留内存）。
+
+### 第 4 步：编译 EL2 监控器 `darwinboot-el2-m1-p7b.efi`
+
+只需运行 `build-efi-m1-p7b.sh`（先确保已跑过一次 `tools/build-unixnu-efi.sh` 准备好 `build/edk2-env/mu_basecore`）：
+
+```bash
+bash tools/stage0-el2/build-efi-m1-p7b.sh
+```
+
+历史脚本 `build-efi-m1.sh`（引用内部提交 `6896c94`）和 `build-efi-m1-p7a.sh` **不必运行**。
+
+### 第 5 步：重建干净的 `build/xnu-v4/` 源码树
+
+```bash
+bash tools/stage0-el2/prepare_v4_tree.sh
+```
+
+该脚本自动从 `6861d82`（去掉 `0038`）生成 `xnu` 与 `platform` 树，并严格以 `--fuzz=0` 应用 `patches/xnu-v4/` 全部 24 个补丁。
+
+### 第 6 步：运行 `build_v5_clean.py` 生成 89 成员内核集合与 stage
+
+```bash
+# 先做前置依赖与菜单干跑校验
+python3 tools/stage0-el2/build_v5_clean.py \
+  --tcblaunch /path/to/tcblaunch-1.exe \
+  --check
+
+# 正式构建（完全不依赖任何历史 el2-* / k8k9-stage 目录）
+python3 tools/stage0-el2/build_v5_clean.py \
+  --tcblaunch /path/to/tcblaunch-1.exe \
+  --trustcache /path/to/kc-x1e.macho.trustcache
+```
+
+如需保留你现有的 `unixnu.toml` 并插入 `el2-v5` 菜单项，可追加 `--live-menu /path/to/your/unixnu.toml`（默认不修改原 `default`，加 `--set-default` 才会切换默认项）。如只想做只读 NVMe 试探，可追加 `--readonly-nvme`。
+
+### 第 7 步：解释正式版 `el2.toml` 与哈希 `331447f5…`
+
+- `331447f5ad17b95aab95cffb85aadcd0dbc50f758c761aa71fb180c84277627e` 是作者实验机 161 项 `live.toml` 插入 `bt3b-el2` 后的整文件 SHA-256（`实测`），你在另一台机器上复现时**不需要也无法核对这个整文件哈希**。
+- 关键启动参数已完整固化在 `tools/stage0-el2/el2-menu-template.toml`（共 956 B，严格 `< 1023 B` 限制）。
+
+---
+
+## 五、上机前常见确认
+
+### 1. 能否整套放在 U 盘启动，不写内置 ESP？
+
+- **代码层结论**：可以（`代码`）。`UniXNU` 会优先读取自身所在卷（`Self->DeviceHandle`）上的 `\EFI\UniXNU\unixnu.toml`；`el2boot.efi` 和 `darwinboot-el2.efi` 同样基于各自的 `LoadedImage->DeviceHandle` 打开 `tcblaunch-1.exe`、`darwinboot-el2.efi` 和 `xnu-el2.macho`。
+- **实机状态**：在 Yoga Slim 7x (83ED) 上从 U 盘冷启整套 EL2 仍为 **`待验证`**（我们此前的实验是放在内置实验 ESP 的独立目录 `\EFI\UniXNU\EL2B\`）。
+- **建议 U 盘（FAT32）目录布局**：
+  ```text
+  \EFI\BOOT\BOOTAA64.EFI              # UniXNU.efi
+  \EFI\UniXNU\unixnu.toml             # 使用 build/el2-v5-clean/stage/unixnu-usb.toml
+  \EFI\UniXNU\EL2B\sltest.efi
+  \EFI\UniXNU\EL2B\el2boot.efi
+  \EFI\UniXNU\EL2B\e0a.dtb
+  \EFI\UniXNU\EL2B\tcblaunch-1.exe
+  \EFI\UniXNU\EL2B\darwinboot-el2.efi
+  \EFI\UniXNU\EL2B\xnu-el2.macho
+  \EFI\UniXNU\EL2B\xnu-el2.macho.adt
+  \EFI\UniXNU\EL2B\xnu-el2.macho.trustcache
+  \EFI\UniXNU\EL2B\xnu-el2.macho.gpuaddon
+  ```
+- **不要**在 `unixnu.toml` 中挂 `[[driver]] DarwinBoot.efi` 或全局 `slbounce.efi`。
+
+### 2. 第一次上机先跑 `sltest.efi` 看绿线是否合适？
+
+- **是，这是最推荐的第一步**（`实测`）。它不写磁盘、不进 macOS、不改固件变量。
+- 若顶部出现绿色横条并停住，证明你的 BIOS 版本、`tcblaunch-1.exe` 和切换链路均能成功进入 EL2（画绿条前会读写 `SCTLR_EL2`，EL1 下会直接异常）。观察后长按电源键约 10 秒关机。
+- 务必使用 `tools/stage0-el2/switch/build_sltest.sh` 编译并确认通过 PE/COFF 校验。
+
+### 3. EL2 内核会读写现有 macOS 分区吗？能否和 EL1 共用系统盘？
+
+- **会读写**（`实测`）：`el2-cpugpu-r1` / `ios-mirror-r2` 正式包默认使用带安全 LBA 白名单的 `X1ENVMeBlock`（与主线一致，挂载同一套 APFS 系统盘进行正常读写）。`build_v5_clean.py` 已改为强制读取你本机的 `config/machine.env` LBA，**绝不要使用别人机器的 LBA**。
+- 如果你想第一次进 EL2 时完全不写 APFS 分区，可以在 `build_v5_clean.py` 加 `--readonly-nvme`（只适用于早期最小只读探针/RAM 盘场景，桌面系统启动需要 APFS 可写）。
+- **与 EL1 来回切换的已知注意事项**（`实测`）：
+  1. 进 EL2 桌面后需在 5 分钟内执行 `sudo sysctl -w debug.x1e_boot_wdog=0` 撤防看门狗，否则 `x1e-boot-wdog=300` 会自动重启。
+  2. 保持 `lp-sip0=2050`，切勿设为 `0`（会导致 `disabled.plist` 被清空并触发 `watchdogd` 重启）。
+  3. 禁止加载全局 `slbounce.efi` 驱动，防止影响 EL1 日常启动项。
+  4. 若 EL2 实验异常或卡死，建议长按电源键**彻底关机再冷启**，避免残留硬件状态影响下次启动。
+  5. 内核侧的 EL2 状态差异（`el2-v5` 为 `X1E_V4_ALLOW_DPU=1`、`X1E_V4_ALLOW_PERF=1`、`X1E_V4_MINIMAL_GOP=1`）会随不同启动项自然切换，目前我们在测试机上通过一次性 `BootNext`/菜单项与 EL1 日常 macOS 27.3 及 Windows 11 共存切换正常（`实测`）。
+
+### 4. 无 Gunyah 时各外设当前状态（`实测` / `离线`）
+
+| 外设 / 功能 | 当前 EL2 状态 | 说明 |
+| --- | --- | --- |
+| 充电（物理供电） | 硬件自身供电（`实测`） | 接电源可正常充放电；但 **80% 充电上限控制依赖 ADSP PMIC GLINK，EL2 下不可用** |
+| 电池电量百分比 | 不可用（`代码`） | 正式包编译了 `X1E_V4_MINIMAL_GOP=1`，未编入 ADSP/PMIC 电池驱动；前置预 EL2 ADSP 驱动 `x1epil` 尚在离线阶段（见 [t12-offline-report.md](t12-offline-report.md)） |
+| 板载扬声器 / 麦克风 | 不可用（`代码`） | 同样依赖 ADSP 音频子系统 |
+| 蓝牙音频 / USB 外设 | 可用（`实测`） | 蓝牙走纯 MMIO GENI UART + WCN7850，USB xHCI 已适配 SMMU，不受无 Gunyah 影响 |
+| USB-C 外接屏（4K DP） | 未上机（`离线`） | T13 补丁与 `build_v5_usbc_r1_kc.py` 已通过 90 成员离线构建与 QEMU 双回归，但尚未真机验证；此外 Type-C 热插拔通知同样依赖 ADSP PMIC GLINK |
+| USB4 / 雷电 3 | 未上机（`离线`） | 同上（T13 仅离线构建通过），欢迎基于 EL1 经验（#132、#133）在 EL2 上继续移植实测 |
