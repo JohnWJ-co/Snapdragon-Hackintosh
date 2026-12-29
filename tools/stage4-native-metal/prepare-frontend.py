@@ -462,8 +462,48 @@ def prepare(source, output):
     text = wait_for_cg_surface_writes(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
-    marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
-    text = replace_once(text, marker, """    cb->_retainedRecent[idx] = p;
+    fused_marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];\n    nm_v2_cb_note_gpu_use_obj(cb, obj);"
+    if fused_marker in text:
+        text = replace_once(text, fused_marker, """    cb->_retainedRecent[idx] = p;
+    [cb->_retainedObjects addObject:obj];
+    {
+        static Class const sTexCls = [NMV2Texture class];
+        static Class const sBufCls = [NMV2Buffer class];
+        static Class const sHeapCls = [NMV2Heap class];
+        const Class oCls = object_getClass(obj);
+        std::atomic<uint32_t> *gpuUseCounter = nullptr;
+        IOSurfaceRef srf = nullptr;
+        if (oCls == sTexCls) {
+            __unsafe_unretained NMV2Texture *rootT = (NMV2Texture *)obj;
+            for (unsigned d = 0u; d < 16u; ++d) {
+                if (!srf) {
+                    srf = rootT->_iosurface;
+                    if (!srf && rootT->_parentBuffer) srf = rootT->_parentBuffer->_iosurface;
+                }
+                if (!rootT->_parentTexture) break;
+                rootT = rootT->_parentTexture;
+            }
+            gpuUseCounter = rootT->_parentBuffer ? &rootT->_parentBuffer->_gpuUses : &rootT->_gpuUses;
+        } else if (oCls == sBufCls) {
+            __unsafe_unretained NMV2Buffer *b = (NMV2Buffer *)obj;
+            srf = b->_iosurface;
+            gpuUseCounter = &b->_gpuUses;
+        } else if (oCls == sHeapCls) {
+            gpuUseCounter = &((NMV2Heap *)obj)->_gpuUses;
+        }
+        if (gpuUseCounter && __builtin_expect(!cb->_gpuUsesBegun, 1)) {
+            if (__builtin_expect(cb->_gpuUsesInlineCount < kNMV2GpuUsesInlineCap, 1)) {
+                cb->_gpuUsesInline[cb->_gpuUsesInlineCount++] = gpuUseCounter;
+            } else {
+                cb->_gpuUsesOverflow.push_back(gpuUseCounter);
+            }
+        }
+        if (__builtin_expect(!cb->_x1eHasMultiPlane && srf && IOSurfaceGetPlaneCount(srf) >= 2, 0))
+            cb->_x1eHasMultiPlane = YES;
+    }""")
+    else:
+        marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
+        text = replace_once(text, marker, """    cb->_retainedRecent[idx] = p;
     [cb->_retainedObjects addObject:obj];
     if (__builtin_expect(!cb->_x1eHasMultiPlane, 1)) {
         static Class const sTexCls = [NMV2Texture class];
