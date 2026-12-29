@@ -265,7 +265,7 @@ static int hv_ioctl(int fd, unsigned long cmd, void *arg) {
 static int hv_err_code(int rc) { return rc < 0 ? -rc : rc; }
 static uint64_t hv_now_ticks(void) {
     uint64_t v;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
 #else
@@ -284,7 +284,7 @@ static uint64_t hv_now_ticks(void) { return mach_absolute_time(); }
 static uint64_t hv_read_cntvct(void) {
 #ifdef X1E_FREESTANDING
     uint64_t v;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
 #else
     /* On macOS arm64 EL0, raw `mrs cntvct_el0` is not guaranteed readable as the

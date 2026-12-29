@@ -87,7 +87,7 @@ static struct x1e_gic_cfg_data *gic_cfg_data(hv_gic_config_t cfg) {
 
 static inline uint64_t gic_read_cntvct(void) {
     uint64_t v;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
 
@@ -595,7 +595,7 @@ hv_return_t hv_gic_set_icv_reg(hv_vcpu_t vcpu, hv_gic_icv_reg_t reg, uint64_t va
 }
 
 /* ---- Saved state. Interrupts that already sit in list registers are part of it. ---- */
-#define X1E_GIC_STATE_MAGIC 0x3130434947453158ULL   /* "X1EGIC01" */
+#define X1E_GIC_STATE_MAGIC 0x3230434947453158ULL   /* "X1EGIC02" */
 struct x1e_gic_state {
     uint64_t magic, size;
     uint64_t irouter[HV_GIC_NUM_IRQS];
