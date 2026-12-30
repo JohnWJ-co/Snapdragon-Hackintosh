@@ -89,11 +89,16 @@ CF=(
   -I"$S/external/arm64-sysreg-lib/include"
   -I"$S/src" -I"$S/src/include" -I"$F"
   -fpic -fshort-wchar -fno-stack-protector -ffreestanding
+  -I"$HERE" -I"$ROOT/tools/stage1-kc/native-display"
   -DCONFIG_aarch64 -D__MAKEWITH_GNUEFI -DGNU_EFI_USE_MS_ABI -mstrict-align
 )
 
 "$CC" "${CF[@]}" -c "$HERE/el2boot.c" -o "$O/el2boot.o"
 "$CC" "${CF[@]}" -Wall -c "$HERE/el2switch.c" -o "$O/el2switch.o"
+"$CC" "${CF[@]}" -Wall -c "$HERE/el2adsp.c" -o "$O/el2adsp.o"
+for f in QcomMdt QcomSmem QcomSmp2p QcomRpmh QcomQmp; do
+  "$CC" "${CF[@]}" -Wall -DKERNEL -c "$ROOT/tools/stage1-kc/native-display/$f.c" -o "$O/$f.o" # KERNEL: with memory barriers
+done
 for f in util arch sl libc; do
   "$CC" "${CF[@]}" -c "$S/src/$f.c" -o "$O/$f.o"
 done
@@ -104,7 +109,7 @@ done
 
 "$CC" -Wl,--defsym=EFI_SUBSYSTEM=10 -Wl,--no-wchar-size-warning -s -Wl,-Bsymbolic -nostdlib -shared -Wl,--no-undefined \
   -L"$G/aarch64/lib" -L"$G/aarch64/gnuefi" "$CRT0" \
-  "$O"/{el2boot,el2switch,util,arch,sl,libc,fdt,fdt_ro,fdt_strerror,trans}.o \
+  "$O"/{el2boot,el2switch,el2adsp,QcomMdt,QcomSmem,QcomSmp2p,QcomRpmh,QcomQmp,util,arch,sl,libc,fdt,fdt_ro,fdt_strerror,trans}.o \
   -o "$O/el2boot.so" -lefi -lgnuefi -T "$LDS"
 
 "$OBJCOPY" -j .text -j .dynamic -j .data -j .reloc -j '.rela*' -j .dynsym -j .rodata -O binary \

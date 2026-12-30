@@ -14,6 +14,7 @@
 #include <string.h>
 #include "arch.h"
 #include "sl.h"
+#include "el2adsp.h"
 
 #define MAP_BYTES (128 * 1024)
 #define STACK_BYTES (128 * 1024)
@@ -53,6 +54,21 @@ static void block(int step, uint32_t colour)
 		for (x = fb_w - 160; x < fb_w - 40; x++)
 			((volatile uint32_t *)fb)[y * fb_stride + x] = colour;
 		clear_dcache_range((uint64_t)&fb[y * fb_stride + fb_w - 160], 120 * 4);
+	}
+}
+
+/* One narrow bar more, below the block of step 6. */
+static void tick(void)
+{
+	static uint32_t n;
+	uint32_t x, y, x0 = fb_w - 160 + n++ * 10;
+
+	if (!fb || fb_w < 200 || fb_h < 780 || x0 + 7 > fb_w)
+		return;
+	for (y = 730; y < 770; y++) {
+		for (x = x0; x < x0 + 7; x++)
+			((volatile uint32_t *)fb)[y * fb_stride + x] = WHITE;
+		clear_dcache_range((uint64_t)&fb[y * fb_stride + x0], 7 * 4);
 	}
 }
 
@@ -105,6 +121,7 @@ static EFI_STATUS clean_loader_memory(void)
 static EFI_STATUS sl_ExitBootServices(EFI_HANDLE image, UINTN key)
 {
 	EFI_STATUS st;
+	int adsp;
 
 	block(0, WHITE);			/* 1: the kernel is leaving UEFI */
 	st = clean_loader_memory();
@@ -115,6 +132,9 @@ static EFI_STATUS sl_ExitBootServices(EFI_HANDLE image, UINTN key)
 	if (EFI_ERROR(st))
 		return st;			/* stale key: the kernel asks again */
 	block(2, CYAN);				/* 3: out of UEFI */
+	adsp = el2adsp_switch(tick);
+	if (adsp)				/* 7: the audio DSP: full firmware, UEFI's, none */
+		block(6, adsp == 1 ? GREEN : adsp == -1 ? YELLOW : RED);
 	if (sl_smc(smc_data, SL_CMD_AUTH, pe_data, pe_size, arg_data, arg_size))
 		fail_reboot(3);
 	block(3, YELLOW);			/* 4: AUTH accepted */

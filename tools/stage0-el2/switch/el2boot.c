@@ -4,12 +4,15 @@
  * slbounce.efi is meant to be loaded as a driver, which would hook ExitBootServices for every menu
  * entry, macOS included. This program installs the same hook only for the kernel it starts itself.
  *
- * Load options: el2boot.efi <tcblaunch path> <kernel path> [kernel command line...]
+ * Load options: el2boot.efi [adsp=<directory>] <tcblaunch path> <kernel path> [kernel command line...]
+ * With adsp=, the full audio DSP firmware in that directory replaces UEFI's reduced one before the switch. If that cannot be prepared,
+ * the reduced one stays and the kernel starts all the same.
  */
 #include <efi.h>
 #include <efilib.h>
 #include <sysreg/currentel.h>
 #include "util.h"
+#include "el2adsp.h"
 
 EFI_STATUS sl_install(EFI_FILE_HANDLE tcblaunch);
 EFI_STATUS sl_is_allowed_by_fdt(void);
@@ -38,7 +41,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 	EFI_HANDLE kernel = NULL;
 	EFI_DEVICE_PATH *path;
 	EFI_FILE_HANDLE root, file;
-	CHAR16 *opts, *tcb, *kpath, *cmdline;
+	CHAR16 *opts, *tcb, *kpath, *cmdline, *adsp = NULL;
 	EFI_STATUS st;
 
 	InitializeLib(image, systab);
@@ -57,6 +60,10 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 	CopyMem(opts, self->LoadOptions, self->LoadOptionsSize);
 	word(&opts);
 	tcb = word(&opts);
+	if (!StrnCmp(tcb, L"adsp=", 5)) {
+		adsp = tcb + 5;
+		tcb = word(&opts);
+	}
 	kpath = word(&opts);
 	cmdline = opts;
 	Print(L"  tcblaunch: %s\n  kernel:    %s\n  options:   %s\n", tcb, kpath, cmdline);
@@ -88,6 +95,10 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 	st = sl_install(file);
 	if (EFI_ERROR(st))
 		return fail(L"install the EL2 hook", st);
+	if (adsp && !el2adsp_prepare(root, adsp)) {
+		Print(L"el2boot: the audio DSP keeps UEFI's firmware. Going on in 15 s.\n");
+		uefi_call_wrapper(BS->Stall, 1, 15 * 1000 * 1000);
+	}
 
 	Print(L"el2boot: starting Linux; EL2 switch happens when it leaves UEFI\n");
 	st = uefi_call_wrapper(BS->StartImage, 3, kernel, NULL, NULL);
