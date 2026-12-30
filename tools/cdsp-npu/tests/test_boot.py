@@ -7,6 +7,8 @@ import unittest
 BOOT = 'x1e-cdsp-npu-boot.sh'
 NPUD = 'x1e-npud-launch.sh'
 SCRIPT = (Path(__file__).resolve().parents[1] / 'boot.sh').read_text()
+MANAGE_BOOT = Path(__file__).resolve().parents[1] / 'manage-boot.sh'
+RUNTIME_SH = Path(__file__).resolve().parents[1] / 'runtime.sh'
 MOCK = r'''
 clock=0
 sleep() { clock=$((clock + $1)); }
@@ -76,6 +78,39 @@ class BootTest(unittest.TestCase):
             inputs[key] = 0
             self.assertFalse(self.invoke(NPUD, **inputs))
         self.assertFalse(self.invoke(NPUD, success=True, irq=1, coherent=1))
+
+
+class ManageBootTest(unittest.TestCase):
+    def _check_script_build_version_guard(self, script_path):
+        result = subprocess.run(['/bin/bash', '-n', str(script_path)],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = script_path.read_text()
+        self.assertNotIn('== 26C60', text)
+        self.assertIn('supported_build_version', text)
+
+        lines = text.splitlines()
+        start = next(i for i, ln in enumerate(lines) if ln.startswith('supported_build_version()'))
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == '}')
+        fn_def = '\n'.join(lines[start:end + 1])
+
+        for accepted in ('26C60', '26C62', '26C63', '26C100a', '26C0'):
+            res = subprocess.run(
+                ['/bin/bash', '-c', f'{fn_def}\nsupported_build_version "$1"', '_', accepted],
+                capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.returncode, 0, f'{script_path.name}: expected {accepted} to be accepted')
+
+        for rejected in ('26B60', '26D10', '25E240', '26C', '26Cfoo', '', '27C62'):
+            res = subprocess.run(
+                ['/bin/bash', '-c', f'{fn_def}\nsupported_build_version "$1"', '_', rejected],
+                capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(res.returncode, 0, f'{script_path.name}: expected {rejected!r} to be rejected')
+
+    def test_manage_boot_build_version_family(self):
+        self._check_script_build_version_guard(MANAGE_BOOT)
+
+    def test_runtime_sh_build_version_family(self):
+        self._check_script_build_version_guard(RUNTIME_SH)
 
 
 if __name__ == '__main__':
