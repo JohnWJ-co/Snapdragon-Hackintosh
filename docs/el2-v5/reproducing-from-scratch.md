@@ -256,7 +256,7 @@ python3 tools/stage0-el2/build_v5_clean.py \
 - **结果**（QEMU，`离线`）：三台虚拟机同时运行，每台的内存是物理内存的 4 倍、各 4 个 vCPU，数据没有错误（`dmtest`，`dm-press=9`）；改动前第一台就被拒绝。
 - **结果**（真机，`实测`，83ED，32 GB）：VMPal 的 Windows、OrbStack（Debian 和一个容器）、三个 MuMu 虚拟机同时运行，内存压力为正常级别，没有用到交换文件。没有跑性能测试。
 
-### 7. 怎样启用 USB-C、外接屏、电池、雷电 3、声音和视频硬解？（`0031`–`0048`、`0051`）
+### 7. 怎样启用 USB-C、外接屏、电池、雷电 3、声音、视频硬解、自动亮度和摄像头？（`0031`–`0048`、`0051`–`0054`）
 
 **先装好 EL1 的组件**：EL2 与 EL1 共用同一套系统盘，下面这些在 `docs/zh-CN/install.md` 里都有装法，已装过就不用重装。
 
@@ -266,6 +266,8 @@ python3 tools/stage0-el2/build_v5_clean.py \
 | 外接屏 | `x1e-dp0d` 和 `org.x1e.dp0.plist`，`x1e-display-ready.sh` 和 `org.x1e.display-ready.plist` |
 | 充电上限 | `x1e-smc-boot.sh` 和 `com.x1e.smc-enable.plist` |
 | 视频硬解 | 固件 `qcvss8380.mbn`，**配套的新版** `x1e-vt-encoderd`，见下面“视频硬解” |
+| 自动亮度 | 传感器数据，见下面“自动亮度” |
+| 摄像头 | 相机扩展，见 `docs/zh-CN/install.md` 的“摄像头” |
 
 **编译**：驱动补丁要用单独的源码树，默认构建不受影响。USB4 微码要从你自己的 Windows 驱动里提取，不要提交。
 
@@ -321,9 +323,33 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.audio-boot.plist
 3. 检查：`sysctl -n debug.x1e_vpu_status`。正常是 `st=20 err=0`，播放时 `dec=` 增加；停播几秒后显示 `OFF until the next session`，这是空闲断电。启动失败时，末尾的 `no start: …` 列出要一起反馈的寄存器。
 4. `0051` 只改 `x1e-vt-encoderd`，不用重编内核。AV1 里有不显示、只供参考的画面。用 FFmpeg 解封装的播放器把它们单独送进来，并要求每次都得到一张图；没有图就会重启解码，之后一直黑屏或转圈（`实测`）。`0051` 给这种画面补一个“显示已有画面”的标记，让每次都有输出。
 
-为什么不走 TrustZone（`实测` + `上游文档`）：X1E 上 TrustZone 只验签，给视频处理器映射固件、解除复位的是 Gunyah。EL2 下没有 Gunyah，按 EL1 的方式启动时每个调用都返回 0，但处理器始终没有应答（`实测`）。所以 `0047` 由驱动自己装入固件，用 SMMU 流 `0x1942` 映射到地址 0，设好固件的地址范围，再解除复位。Linux 的提交 “arm64: dts: qcom: x1-el2: Disable IRIS for now” 说明了这一点。全程没有安全调用。
+视频硬解为什么不走 TrustZone（`实测` + `上游文档`）：X1E 上 TrustZone 只验签，给视频处理器映射固件、解除复位的是 Gunyah。EL2 下没有 Gunyah，按 EL1 的方式启动时每个调用都返回 0，但处理器始终没有应答（`实测`）。所以 `0047` 由驱动自己装入固件，用 SMMU 流 `0x1942` 映射到地址 0，设好固件的地址范围，再解除复位。Linux 的提交 “arm64: dts: qcom: x1-el2: Disable IRIS for now” 说明了这一点。全程没有安全调用。
 
-**为什么要查全部 SMMU 登记位**（`实测`）：没有 Gunyah 时，APPS SMMU 有 154 个登记位，ADSP 的那一条在第 145 位。只查前 128 个就会给同一个流再登记一条，ADSP 的每次访问都会出错，占掉两个核心，整机掉帧。
+**自动亮度**（`0052`、`0053`）：
+
+1. 光线传感器由完整版 ADSP 固件管理，它要读一套配置和校准数据。这套数据在你自己的 Windows 里，是厂商文件，**不要提交，也不要分享**。先进过一次 Windows，数据才会齐全。
+2. 在 Yoga 上只读挂载 Windows 分区，然后整理、安装，再重启：
+
+   ```bash
+   sh tools/macos/x1e-sensor-data.sh prepare /Volumes/Windows ~/x1e-sensors
+   sudo sh tools/macos/x1e-sensor-data.sh install ~/x1e-sensors
+   ```
+
+   回退：`sudo sh tools/macos/x1e-sensor-data.sh undo`，再重启。
+3. **不要手工复制**（`实测`）。Windows 的文本文件以 CRLF 换行，ADSP 会把多出来的回车当成目录名的一部分，结果一个传感器都找不到。脚本会改成 LF，并生成内核列目录要用的 `persist-list`。
+4. 重启约一分钟后，在“系统设置 → 显示器”打开“自动调节亮度”。没有这一项时按顺序检查：
+
+   ```bash
+   sysctl -n debug.x1e_fastrpc_status   # st=5 run=1 err=0
+   sysctl -n debug.x1e_als_status       # src=tcs3701_hw，盖住传感器时 lux 变小
+   hidutil list --matching '{"PrimaryUsagePage":32,"PrimaryUsage":65}'   # Services 和 Devices 各有一行
+   ```
+
+   只有 `Devices` 没有 `Services`，说明内核没有登记 `X1EAmbientLightService`（`实测`）：传感器有读数，但 macOS 认为没有光线传感器，不显示开关。`build_v5_clean.py` 现在会检查这一条。
+
+**摄像头**（`0053`、`0054`）：编译时加 `--camera-linux <Linux 源码目录>`，菜单里会自动加上 `x1e-camera=3`。只从中读取 `drivers/media/i2c/ov02c10.c` 和 `drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c` 的寄存器表，生成的文件只留在编译目录里。不加这个参数，内核里就没有摄像头驱动。室内光线下约 15 帧/秒，103 帧没有迟到（`实测`），光线好时为 30 帧/秒（EL1 `实测`）；测试用的相机扩展是 #148 的版本。
+
+**为什么要查全部 SMMU 登记位**（`实测`）：没有 Gunyah 时，APPS SMMU 有 154 个登记位，ADSP 的那一条在第 145 位。只查前 128 个就会给同一个流再登记一条，ADSP 的每次访问都会出错，占掉两个核心，整机掉帧。传感器和摄像头原来遇到超过 128 个就拒绝启动，现在共用 `X1EStreamRoute.h`：查全部登记位，已有的条目如果还覆盖别的设备就不动它，新条目只放在 128 以下（`代码`，主机测试 `test_stream_route.cpp`）。
 
 **检查**：
 
@@ -338,7 +364,8 @@ ioreg -l -w0 | grep X1EAdspLink
 - 开机前就插着的雷电盒能认出来，但链路可能建不起来，要重插一次（`实测`）。`0045` 会先复位重定时器，再不行就让固件重新连接该口（`待验证`）。
 - 链路刚接通就断开时，macOS 会弹出“初始化磁盘”。只点“忽略”，**不要点“初始化”**，稍等硬盘会重新出现（`实测`）。`0045` 等链路稳定一秒后才发布硬盘（`待验证`）。
 - 不要在 EL2 上运行 `spindump`，它曾让机器崩溃重启（`实测`，出现在 ADSP 出错占满核心时，之后没有再试）。
-- 摄像头和睡眠不在这个内核里。
+- 睡眠不在这个内核里。
+- 自动亮度和摄像头没有测过的：睡眠前后、长时间通话。
 - 视频硬解没有测过的：硬件编码、睡眠、长时间播放。4K 10 位 HEVC 在 60 帧播放时，300 帧里有几帧晚到 50 毫秒以上（`实测`），原因未查。
 - 从没有视频驱动的内核启动时，旧版 `x1e-vt-encoderd` 每秒写一行日志，并且不断重新启动（`实测`）；新版会安静等待。
 

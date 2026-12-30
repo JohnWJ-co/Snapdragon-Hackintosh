@@ -1,0 +1,1501 @@
+From 06051f16d336a95743fbea5b37eb48b9e6c81875 Mon Sep 17 00:00:00 2001
+From: PrestarLin <75038146@qq.com>
+Date: Thu, 24 Dec 2026 00:21:49 +0800
+Subject: [PATCH 1/4] display: port FastRPC persist/registry VFS support for
+ ADSP sensors (auto-brightness)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Auto-brightness never worked on this build: the SNS stack enumerated no sensors
+(ambient_light:0, registry:0) because the ADSP sensor framework (SFR) crashed at
+init (crash="SFR Init: wdog"). Root cause: X1EFastRpcStd.h was the older RAM
+overlay-only FastRPC VFS, so the DSP could not read the on-disk
+/private/var/firmware/qcom/x1e80100/LENOVO/83ED/persist/sensors/registry tree —
+readdir only listed RAM-overlay entries, leaving the registry directory empty.
+
+Port the author (upstream/origin-main) FastRPC VFS from X1EFastRpcStd.h +
+X1EAdspFw.c: serve /persist and /mnt/vendor/persist from the read-only host tree
+(kPersistRoRoot) layered under a volatile RAM overlay, populate directory listings
+from per-dir .dirlist manifests (kPersistListRoot) merged with overlay entries
+(mapPersistListPath/dirHasName/isKnownPersistDir), and reject directory vnodes in
+x1e_adsp_fw_open (VDIR -> EISDIR). Matches upstream byte-for-byte; no other sensor
+or display logic changed.
+---
+ tools/stage1-kc/native-display/X1EAdspFw.c    |   9 +-
+ .../stage1-kc/native-display/X1EFastRpcStd.h  | 345 ++++++++++++++----
+ 2 files changed, 276 insertions(+), 78 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EAdspFw.c b/tools/stage1-kc/native-display/X1EAdspFw.c
+index 1871a40..8e76e53 100644
+--- a/tools/stage1-kc/native-display/X1EAdspFw.c
++++ b/tools/stage1-kc/native-display/X1EAdspFw.c
+@@ -38,9 +38,16 @@ int x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size)
+     if (!error) {
+         struct vnode_attr va;
+         VATTR_INIT(&va);
++        VATTR_WANTED(&va, va_type);
+         VATTR_WANTED(&va, va_data_size);
+         error = vnode_getattr(fw->vnode, &va, ctx);
+-        if (error || !VATTR_IS_SUPPORTED(&va, va_data_size) || !va.va_data_size) {
++        if (!error && VATTR_IS_SUPPORTED(&va, va_type) && va.va_type == VDIR) {
++            // Host persist lookup probes paths that may be directories; never
++            // expose directory contents as a regular read-only file.
++            vnode_close(fw->vnode, FREAD, ctx);
++            fw->vnode = NULLVP;
++            error = EISDIR;
++        } else if (error || !VATTR_IS_SUPPORTED(&va, va_data_size) || !va.va_data_size) {
+             vnode_close(fw->vnode, FREAD, ctx);
+             fw->vnode = NULLVP;
+             if (!error)
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcStd.h b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+index c9c57cb..1a440fc 100644
+--- a/tools/stage1-kc/native-display/X1EFastRpcStd.h
++++ b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+@@ -11,9 +11,12 @@
+  *   - Serves /vendor/etc/sensors/sns_reg_config and config JSONs
+  *     read-only from /private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors/ via X1EAdspFw.c.
+  *   - Serves /sys/devices/soc0 entries virtually (CRD, soc_id=555, X1E80100).
+- *   - Serves /persist/sensors/registry and /mnt/vendor/persist/sensors/registry via
+- *     a volatile in-RAM writable overlay (supports fopen wb/rb, fwrite, frename, fremove,
+- *     opendir/readdir, stat) so sns_registry builds cleanly without touching disk.
++ *   - Serves /persist/sensors/registry and /mnt/vendor/persist/sensors/registry from
++ *     a read-only pre-parsed Windows FastRPC persist tree at kPersistRoRoot, layered
++ *     under a volatile in-RAM writable overlay (supports fopen rb/wb/ab/r+, fwrite,
++ *     frename, fremove, opendir/readdir, stat). Writes never touch disk.
++ *   - Directory listings for host persist directories come from per-directory
++ *     .dirlist manifests under kPersistListRoot, merged with RAM-overlay entries.
+  */
+ #pragma once
+ 
+@@ -34,8 +37,6 @@ extern int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t leng
+ extern void x1e_adsp_fw_close(void *handle);
+ }
+ 
+-#include "X1ESensorSnapshot.h"
+-
+ namespace x1e_frpc {
+ 
+ static constexpr uint64_t kAppsSmmuPhys   = 0x15000000ULL;
+@@ -52,7 +53,9 @@ static constexpr uint32_t kMaxRamFiles    = 1024u;
+ static constexpr uint32_t kMaxRamFileSize = 32768u;
+ static constexpr uint32_t kMaxDirEntries  = 512u;
+ 
+-static constexpr const char *kSensorFwRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors";
++static constexpr const char *kSensorFwRoot   = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors";
++static constexpr const char *kPersistRoRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/persist";
++static constexpr const char *kPersistListRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/persist-list";
+ 
+ struct RamFile {
+     bool     used;
+@@ -64,8 +67,8 @@ struct RamFile {
+ 
+ struct OpenFd {
+     bool     used;
+-    uint8_t  kind;     // 1=sensor_snapshot, 2=const_mem, 3=ram_rw
+-    uint8_t *snapshot;
++    uint8_t  kind;     // 1=vfs_ro, 2=const_mem, 3=ram_rw
++    void    *vfsHandle;
+     uint64_t size;
+     uint64_t pos;
+     const uint8_t *constPtr;
+@@ -127,10 +130,9 @@ struct State {
+     int32_t lastErr = 0;
+     uint32_t calls = 0;
+     uint32_t opensOk = 0;
+-    uint32_t roOpened = 0;
+-    uint32_t roFreed = 0;
+-    uint32_t roFailed = 0;
+     uint32_t opensMiss = 0;
++    uint32_t hostOpens = 0;
++    uint32_t hostDirs = 0;
+     uint32_t writesOk = 0;
+     uint32_t txCount = 0;
+     uint32_t rxCount = 0;
+@@ -378,16 +380,63 @@ static bool containsSub(const char *hay, const char *ndl)
+ 
+ static bool isPersistPath(const char *path, char *normOut, size_t normCap)
+ {
++    if (!path || !normOut || normCap == 0u) return false;
+     const char *rel = nullptr;
+-    if (startsWith(path, "/mnt/vendor/persist/")) rel = path + 20;
+-    else if (startsWith(path, "/persist/"))       rel = path + 9;
+-    else if (startsWith(path, "persist/"))        rel = path + 8;
++    if (strcmp(path, "/mnt/vendor/persist") == 0 || strcmp(path, "/mnt/vendor/persist/") == 0)
++        rel = "";
++    else if (startsWith(path, "/mnt/vendor/persist/")) rel = path + 20;
++    else if (strcmp(path, "/persist") == 0 || strcmp(path, "/persist/") == 0)
++        rel = "";
++    else if (startsWith(path, "/persist/")) rel = path + 9;
++    else if (strcmp(path, "persist") == 0 || strcmp(path, "persist/") == 0)
++        rel = "";
++    else if (startsWith(path, "persist/")) rel = path + 8;
+     else return false;
+     while (*rel == '/') ++rel;
+-    snprintf(normOut, normCap, "/persist/%s", rel);
++    if (!*rel) snprintf(normOut, normCap, "/persist");
++    else snprintf(normOut, normCap, "/persist/%s", rel);
++    size_t n = strlen(normOut);
++    while (n > 1u && normOut[n - 1u] == '/') normOut[--n] = '\0';
++    return true;
++}
++
++static bool mapPersistRoPath(const char *normPath, char *hostOut, size_t cap)
++{
++    if (!normPath || !hostOut || cap == 0u) return false;
++    if (strcmp(normPath, "/persist") == 0) {
++        snprintf(hostOut, cap, "%s", kPersistRoRoot);
++        return true;
++    }
++    if (!startsWith(normPath, "/persist/")) return false;
++    const char *rel = normPath + 9;
++    if (!*rel || containsSub(rel, "..")) return false;
++    snprintf(hostOut, cap, "%s/%s", kPersistRoRoot, rel);
++    return true;
++}
++
++static bool mapPersistListPath(const char *normPath, char *listOut, size_t cap)
++{
++    if (!normPath || !listOut || cap == 0u) return false;
++    if (strcmp(normPath, "/persist") == 0) {
++        snprintf(listOut, cap, "%s/.dirlist", kPersistListRoot);
++        return true;
++    }
++    if (!startsWith(normPath, "/persist/")) return false;
++    const char *rel = normPath + 9;
++    if (!*rel || containsSub(rel, "..")) return false;
++    snprintf(listOut, cap, "%s/%s/.dirlist", kPersistListRoot, rel);
+     return true;
+ }
+ 
++static bool isKnownPersistDir(const char *normPath)
++{
++    return normPath &&
++           (strcmp(normPath, "/persist") == 0 ||
++            strcmp(normPath, "/persist/sensors") == 0 ||
++            strcmp(normPath, "/persist/sensors/registry") == 0 ||
++            strcmp(normPath, "/persist/sensors/registry/registry") == 0);
++}
++
+ static const char *lookupSoc0Virtual(const char *path)
+ {
+     if (!startsWith(path, "/sys/devices/soc0/")) return nullptr;
+@@ -457,6 +506,44 @@ static int createOrResetRamFile(const char *normPath, bool truncate)
+     return -1;
+ }
+ 
++static bool loadHostFileIntoRam(const char *hostPath, int ridx)
++{
++    if (!hostPath || !gFrpc.ramFiles || ridx < 0 || ridx >= static_cast<int>(kMaxRamFiles))
++        return false;
++    void *vh = nullptr;
++    uint64_t sz = 0;
++    if (x1e_adsp_fw_open(hostPath, &vh, &sz) != 0 || !vh)
++        return false;
++    RamFile &rf = gFrpc.ramFiles[ridx];
++    if (sz > kMaxRamFileSize) {
++        x1e_adsp_fw_close(vh);
++        return false;
++    }
++    if (sz > rf.cap) {
++        uint32_t newCap = rf.cap ? rf.cap : 4096u;
++        while (newCap < sz) newCap *= 2u;
++        if (newCap > kMaxRamFileSize) newCap = kMaxRamFileSize;
++        uint8_t *nb = static_cast<uint8_t *>(IOMallocZero(newCap));
++        if (!nb) {
++            x1e_adsp_fw_close(vh);
++            return false;
++        }
++        if (rf.data) IOFree(rf.data, rf.cap);
++        rf.data = nb;
++        rf.cap = newCap;
++    }
++    if (sz > 0u) {
++        if (!rf.data || x1e_adsp_fw_read(vh, 0, rf.data, static_cast<size_t>(sz)) != 0) {
++            x1e_adsp_fw_close(vh);
++            rf.size = 0u;
++            return false;
++        }
++    }
++    rf.size = static_cast<uint32_t>(sz);
++    x1e_adsp_fw_close(vh);
++    return true;
++}
++
+ static int allocFdSlot()
+ {
+     for (uint32_t i = 1; i < kMaxFds; ++i) {
+@@ -486,23 +573,71 @@ static int opsOpenFile(void *, const char *path, const char *mode)
+         return fd;
+     }
+ 
+-    // 2. Writable volatile RAM overlay for /persist/* and /mnt/vendor/persist/*
++    // 2. Host read-only persist tree layered under a volatile RAM overlay:
++    //    reads prefer RAM, then kPersistRoRoot; any write mode uses RAM (copy-on-open
++    //    for r+/a on an existing host file).
+     char norm[160];
+     if (isPersistPath(path, norm, sizeof(norm))) {
+-        int ridx = wantWrite ? createOrResetRamFile(norm, strchr(mode, 'w') != nullptr) : findRamFile(norm);
+-        if (ridx < 0) {
+-            gFrpc.opensMiss++;
+-            if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
+-            return -1;
++        int ridx = -1;
++        if (wantWrite) {
++            const bool trunc = (strchr(mode, 'w') != nullptr);
++            ridx = findRamFile(norm);
++            if (ridx < 0) {
++                ridx = createOrResetRamFile(norm, trunc);
++                if (ridx >= 0 && !trunc) {
++                    char hostPath[256];
++                    if (mapPersistRoPath(norm, hostPath, sizeof(hostPath)))
++                        (void)loadHostFileIntoRam(hostPath, ridx);
++                }
++            } else if (trunc) {
++                gFrpc.ramFiles[ridx].size = 0u;
++            }
++            if (ridx < 0) {
++                gFrpc.opensMiss++;
++                if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
++                return -1;
++            }
++            int fd = allocFdSlot();
++            if (fd < 0) return -1;
++            gFrpc.fds[fd].kind = 3u;
++            gFrpc.fds[fd].ramIdx = ridx;
++            gFrpc.fds[fd].writable = true;
++            gFrpc.fds[fd].pos = (strchr(mode, 'a') != nullptr) ? gFrpc.ramFiles[ridx].size : 0u;
++            gFrpc.opensOk++;
++            return fd;
+         }
+-        int fd = allocFdSlot();
+-        if (fd < 0) return -1;
+-        gFrpc.fds[fd].kind = 3u;
+-        gFrpc.fds[fd].ramIdx = ridx;
+-        gFrpc.fds[fd].writable = wantWrite;
+-        gFrpc.fds[fd].pos = (strchr(mode, 'a') != nullptr) ? gFrpc.ramFiles[ridx].size : 0u;
+-        gFrpc.opensOk++;
+-        return fd;
++
++        ridx = findRamFile(norm);
++        if (ridx >= 0) {
++            int fd = allocFdSlot();
++            if (fd < 0) return -1;
++            gFrpc.fds[fd].kind = 3u;
++            gFrpc.fds[fd].ramIdx = ridx;
++            gFrpc.fds[fd].writable = false;
++            gFrpc.fds[fd].pos = 0u;
++            gFrpc.opensOk++;
++            return fd;
++        }
++
++        char hostPath[256];
++        if (mapPersistRoPath(norm, hostPath, sizeof(hostPath))) {
++            void *vh = nullptr;
++            uint64_t sz = 0;
++            if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
++                int fd = allocFdSlot();
++                if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
++                gFrpc.fds[fd].kind = 1u;
++                gFrpc.fds[fd].vfsHandle = vh;
++                gFrpc.fds[fd].size = sz;
++                gFrpc.fds[fd].writable = false;
++                gFrpc.hostOpens++;
++                gFrpc.opensOk++;
++                return fd;
++            }
++        }
++        gFrpc.opensMiss++;
++        if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
++        return -1;
+     }
+ 
+     // 3. Read-only VFS mapped to /private/var/firmware/.../sensors/
+@@ -511,18 +646,13 @@ static int opsOpenFile(void *, const char *path, const char *mode)
+         void *vh = nullptr;
+         uint64_t sz = 0;
+         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+-            // The DSP may never send fclose. Release the vnode before returning.
+-            uint8_t *bytes = snapshotSensorFile(vh, sz);
+-            const int fd = bytes ? allocFdSlot() : -1;
+-            if (fd < 0) {
+-                if (bytes) IOFree(bytes, static_cast<size_t>(sz));
+-                __atomic_add_fetch(&gFrpc.roFailed, 1u, __ATOMIC_RELAXED);
+-                return -1;
+-            }
++            int fd = allocFdSlot();
++            if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
+             gFrpc.fds[fd].kind = 1u;
+-            gFrpc.fds[fd].snapshot = bytes;
++            gFrpc.fds[fd].vfsHandle = vh;
+             gFrpc.fds[fd].size = sz;
+-            __atomic_add_fetch(&gFrpc.roOpened, 1u, __ATOMIC_RELAXED);
++            gFrpc.fds[fd].writable = false;
++            gFrpc.hostOpens++;
+             gFrpc.opensOk++;
+             return fd;
+         }
+@@ -536,9 +666,8 @@ static int opsOpenFile(void *, const char *path, const char *mode)
+ static int opsCloseFile(void *, int fd)
+ {
+     if (fd <= 0 || fd >= static_cast<int>(kMaxFds) || !gFrpc.fds[fd].used) return -1;
+-    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].snapshot) {
+-        IOFree(gFrpc.fds[fd].snapshot, static_cast<size_t>(gFrpc.fds[fd].size));
+-        __atomic_add_fetch(&gFrpc.roFreed, 1u, __ATOMIC_RELAXED);
++    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].vfsHandle) {
++        x1e_adsp_fw_close(gFrpc.fds[fd].vfsHandle);
+     }
+     bzero(&gFrpc.fds[fd], sizeof(gFrpc.fds[fd]));
+     return 0;
+@@ -558,8 +687,7 @@ static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *out
+     uint32_t want = (avail < cap) ? static_cast<uint32_t>(avail) : cap;
+     if (want > 0u) {
+         if (f.kind == 1u) {
+-            if (!f.snapshot) return -1;
+-            memcpy(dst, f.snapshot + f.pos, want);
++            if (x1e_adsp_fw_read(f.vfsHandle, f.pos, dst, want) != 0) return -1;
+         } else if (f.kind == 2u) {
+             memcpy(dst, f.constPtr + f.pos, want);
+         } else if (f.kind == 3u) {
+@@ -639,6 +767,14 @@ static int opsEofFile(void *, int fd, int *outEof)
+     return 0;
+ }
+ 
++static bool dirHasName(const OpenDir &d, const char *name)
++{
++    for (uint32_t i = 0; i < d.count; ++i) {
++        if (strcmp(d.names[i], name) == 0) return true;
++    }
++    return false;
++}
++
+ static int opsOpenDir(void *, const char *path)
+ {
+     if (!path) return -1;
+@@ -679,23 +815,67 @@ static int opsOpenDir(void *, const char *path)
+                 }
+                 IOFree(buf, static_cast<size_t>(sz) + 1u);
+             }
++            x1e_adsp_fw_close(vh);
+         }
+-        // Also release a successfully opened but oversized registry index.
+-        if (vh) x1e_adsp_fw_close(vh);
+         gFrpc.opensOk++;
+         return dd;
+     }
+ 
+-    // Case 2: /persist/sensors/registry... -> list matching RAM overlay files
++    // Case 2: /persist/sensors/registry... -> host .dirlist manifest + RAM overlay entries
+     char norm[160];
+     if (isPersistPath(path, norm, sizeof(norm))) {
++        bool hostDir = false;
++        char listPath[256];
++        if (mapPersistListPath(norm, listPath, sizeof(listPath))) {
++            void *vh = nullptr;
++            uint64_t sz = 0;
++            if (x1e_adsp_fw_open(listPath, &vh, &sz) == 0 && vh) {
++                hostDir = true;
++                gFrpc.hostDirs++;
++                if (sz > 0u && sz < 65536u) {
++                    char *buf = static_cast<char *>(IOMallocZero(static_cast<size_t>(sz) + 1u));
++                    if (buf) {
++                        if (x1e_adsp_fw_read(vh, 0, buf, static_cast<size_t>(sz)) == 0) {
++                            char *p = buf;
++                            while (*p && d.count < kMaxDirEntries) {
++                                while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') ++p;
++                                if (!*p) break;
++                                if (*p == '#') {
++                                    while (*p && *p != '\n') ++p;
++                                    continue;
++                                }
++                                char *e = p;
++                                while (*e && *e != '\r' && *e != '\n') ++e;
++                                size_t len = static_cast<size_t>(e - p);
++                                if (len > 0 && len < sizeof(d.names[0])) {
++                                    char name[sizeof(d.names[0])];
++                                    memcpy(name, p, len);
++                                    name[len] = '\0';
++                                    if (!dirHasName(d, name)) {
++                                        strlcpy(d.names[d.count], name, sizeof(d.names[0]));
++                                        d.count++;
++                                    }
++                                }
++                                p = e;
++                            }
++                        }
++                        IOFree(buf, static_cast<size_t>(sz) + 1u);
++                    }
++                }
++                x1e_adsp_fw_close(vh);
++            }
++        }
++        if (!hostDir && !isKnownPersistDir(norm)) {
++            d.used = false;
++            gFrpc.opensMiss++;
++            return -1;
++        }
+         size_t plen = strlen(norm);
+-        if (plen > 0 && norm[plen - 1] == '/') norm[--plen] = '\0';
+         for (uint32_t i = 0; i < kMaxRamFiles && d.count < kMaxDirEntries; ++i) {
+             if (!gFrpc.ramFiles[i].used) continue;
+             if (startsWith(gFrpc.ramFiles[i].path, norm) && gFrpc.ramFiles[i].path[plen] == '/') {
+                 const char *sub = gFrpc.ramFiles[i].path + plen + 1;
+-                if (*sub && strchr(sub, '/') == nullptr) {
++                if (*sub && strchr(sub, '/') == nullptr && !dirHasName(d, sub)) {
+                     strlcpy(d.names[d.count], sub, sizeof(d.names[0]));
+                     d.count++;
+                 }
+@@ -762,13 +942,28 @@ static int opsStatPath(void *, const char *path, X1EFrpcStat *outSt)
+             outSt->ino = 1000u + static_cast<uint64_t>(ridx);
+             return 0;
+         }
+-        // Treat exact known persist directories as existing directories
+-        if (strcmp(norm, "/persist") == 0 ||
+-            strcmp(norm, "/persist/sensors") == 0 ||
+-            strcmp(norm, "/persist/sensors/registry") == 0 ||
+-            strcmp(norm, "/persist/sensors/registry/") == 0 ||
+-            strcmp(norm, "/persist/sensors/registry/registry") == 0 ||
+-            strcmp(norm, "/persist/sensors/registry/registry/") == 0) {
++        char hostPath[256];
++        if (mapPersistRoPath(norm, hostPath, sizeof(hostPath))) {
++            void *vh = nullptr;
++            uint64_t sz = 0;
++            if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
++                x1e_adsp_fw_close(vh);
++                outSt->size = sz;
++                outSt->mode = 0100444u;
++                outSt->ino = 2000u;
++                return 0;
++            }
++            char listPath[256];
++            if (mapPersistListPath(norm, listPath, sizeof(listPath)) &&
++                x1e_adsp_fw_open(listPath, &vh, &sz) == 0 && vh) {
++                x1e_adsp_fw_close(vh);
++                outSt->size = 4096u;
++                outSt->mode = 0040755u;
++                outSt->ino = 30u;
++                return 0;
++            }
++        }
++        if (isKnownPersistDir(norm)) {
+             outSt->size = 4096u;
+             outSt->mode = 0040755u;
+             outSt->ino = 30u;
+@@ -902,16 +1097,6 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
+     return -4;
+ }
+ 
+-// The listener is the sole owner of the virtual descriptors. Invoke only
+-// on that thread after leaving the reverse RPC loop, never from stopListener.
+-static void closeSessionFiles()
+-{
+-    for (uint32_t i = 1; i < kMaxFds; ++i) {
+-        if (gFrpc.fds[i].used) (void)opsCloseFile(nullptr, static_cast<int>(i));
+-    }
+-    for (uint32_t i = 1; i < kMaxDirs; ++i) gFrpc.dirs[i].used = false;
+-}
+-
+ static void listenerThreadEntry(void *, wait_result_t)
+ {
+     IOLog("[x1e-fastrpc] listener thread started\n");
+@@ -923,9 +1108,9 @@ static void listenerThreadEntry(void *, wait_result_t)
+         return;
+     }
+ 
+-    // Wait up to 4 s for fastrpcglink-apps-dsp UP
++    // Wait up to 30 s for fastrpcglink-apps-dsp UP (covers ADSP boot + GLINK reinit)
+     const uint32_t t0 = nowMs();
+-    while (gFrpc.running && !gFrpc.chOpen && (nowMs() - t0) < 4000u) {
++    while (gFrpc.running && !gFrpc.chOpen && (nowMs() - t0) < 30000u) {
+         if (gFrpc.glinkLock) {
+             IOLockLock(gFrpc.glinkLock);
+             if (gFrpc.pumpGlinkLocked) gFrpc.pumpGlinkLocked(gFrpc.pumpCtx);
+@@ -935,7 +1120,7 @@ static void listenerThreadEntry(void *, wait_result_t)
+     }
+     if (!gFrpc.chOpen) {
+         gFrpc.lastErr = -110;
+-        IOLog("[x1e-fastrpc] fastrpcglink-apps-dsp not open after 4s\n");
++        IOLog("[x1e-fastrpc] fastrpcglink-apps-dsp not open after 30s\n");
+         gFrpc.running = false;
+         gFrpc.threadStarted = false;
+         return;
+@@ -1074,7 +1259,6 @@ static void listenerThreadEntry(void *, wait_result_t)
+         retOutLen = outLen;
+     }
+ 
+-    closeSessionFiles();
+     gFrpc.running = false;
+     gFrpc.threadStarted = false;
+     IOLog("[x1e-fastrpc] listener thread exited (calls=%u ok=%u miss=%u wr=%u)\n",
+@@ -1107,6 +1291,16 @@ static inline int attachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
+     return 0;
+ }
+ 
++// Called with glinkLock held after ADSP PAS rebuilds gX1EGlink so an already
++// running listener thread re-binds its fastrpcglink-apps-dsp channel.
++static inline int reattachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
++                                      void (*pumpFn)(void *), void *pumpCtx)
++{
++    if (!gFrpc.running) return 0;
++    if (gFrpc.ch) return 0;
++    return attachGlinkLocked(glink, glinkLock, pumpFn, pumpCtx);
++}
++
+ static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
+                                 void (*pumpFn)(void *), void *pumpCtx)
+ {
+@@ -1148,16 +1342,13 @@ static inline size_t formatStatus(char *buf, size_t cap)
+ {
+     if (!buf || cap == 0u) return 0u;
+     int n = snprintf(buf, cap,
+-                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u wr=%u ram=%u err=%d roCopy=%u roFree=%u roErr=%u last=\"%s\" miss0=\"%s\"",
++                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u host=%u hdir=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
+                      (int)gFrpc.stage, gFrpc.running ? 1 : 0, gFrpc.chOpen ? 1 : 0,
+                      gFrpc.smmuReady ? 1 : 0, gFrpc.smmuBank,
+                      gFrpc.txCount, gFrpc.rxCount, gFrpc.calls,
+-                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.writesOk, gFrpc.ramFileCount,
+-                     (int)gFrpc.lastErr,
+-                     __atomic_load_n(&gFrpc.roOpened, __ATOMIC_RELAXED),
+-                     __atomic_load_n(&gFrpc.roFreed, __ATOMIC_RELAXED),
+-                     __atomic_load_n(&gFrpc.roFailed, __ATOMIC_RELAXED),
+-                     gFrpc.lastPath, gFrpc.firstMiss);
++                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.hostOpens, gFrpc.hostDirs,
++                     gFrpc.writesOk, gFrpc.ramFileCount,
++                     (int)gFrpc.lastErr, gFrpc.lastPath, gFrpc.firstMiss);
+     if (n < 0) { buf[0] = '\0'; return 0u; }
+     return static_cast<size_t>(n) >= cap ? cap - 1u : static_cast<size_t>(n);
+ }
+
+From fbd4a67ab3d0cad89957e29753f550d51b473673 Mon Sep 17 00:00:00 2001
+From: PrestarLin <75038146@qq.com>
+Date: Thu, 24 Dec 2026 07:41:08 +0800
+Subject: [PATCH 2/4] display: start ALS FastRPC listener at boot
+
+---
+ .../stage1-kc/native-display/X1EFastRpcStd.h  | 37 +++++++++++++-
+ .../native-display/X1EGopDisplay.cpp          | 41 +++++++++++++++
+ .../native-display/test_als_autostart.py      | 50 +++++++++++++++++++
+ 3 files changed, 126 insertions(+), 2 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/test_als_autostart.py
+
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcStd.h b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+index 1a440fc..45a1822 100644
+--- a/tools/stage1-kc/native-display/X1EFastRpcStd.h
++++ b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+@@ -95,6 +95,7 @@ struct State {
+     volatile bool chOpen = false;
+     volatile bool running = false;
+     volatile bool threadStarted = false;
++    volatile bool autoStartEnabled = false;
+ 
+     // SMMU + DMA
+     bool smmuReady = false;
+@@ -506,6 +507,15 @@ static int createOrResetRamFile(const char *normPath, bool truncate)
+     return -1;
+ }
+ 
++static void discardRamFile(int ridx)
++{
++    if (!gFrpc.ramFiles || ridx < 0 || ridx >= static_cast<int>(kMaxRamFiles)) return;
++    RamFile &rf = gFrpc.ramFiles[ridx];
++    if (rf.data) IOFree(rf.data, rf.cap);
++    bzero(&rf, sizeof(rf));
++    if (gFrpc.ramFileCount) gFrpc.ramFileCount--;
++}
++
+ static bool loadHostFileIntoRam(const char *hostPath, int ridx)
+ {
+     if (!hostPath || !gFrpc.ramFiles || ridx < 0 || ridx >= static_cast<int>(kMaxRamFiles))
+@@ -586,8 +596,13 @@ static int opsOpenFile(void *, const char *path, const char *mode)
+                 ridx = createOrResetRamFile(norm, trunc);
+                 if (ridx >= 0 && !trunc) {
+                     char hostPath[256];
+-                    if (mapPersistRoPath(norm, hostPath, sizeof(hostPath)))
+-                        (void)loadHostFileIntoRam(hostPath, ridx);
++                    if (mapPersistRoPath(norm, hostPath, sizeof(hostPath)) &&
++                        !loadHostFileIntoRam(hostPath, ridx)) {
++                        discardRamFile(ridx);
++                        gFrpc.opensMiss++;
++                        if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
++                        return -1;
++                    }
+                 }
+             } else if (trunc) {
+                 gFrpc.ramFiles[ridx].size = 0u;
+@@ -1097,6 +1112,22 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
+     return -4;
+ }
+ 
++static void closeSessionFiles()
++{
++    if (gFrpc.fds) {
++        for (uint32_t i = 1; i < kMaxFds; ++i) {
++            OpenFd &fd = gFrpc.fds[i];
++            if (fd.used && fd.kind == 1u && fd.vfsHandle)
++                x1e_adsp_fw_close(fd.vfsHandle);
++            bzero(&fd, sizeof(fd));
++        }
++    }
++    if (gFrpc.dirs) {
++        for (uint32_t i = 1; i < kMaxDirs; ++i)
++            gFrpc.dirs[i].used = false;
++    }
++}
++
+ static void listenerThreadEntry(void *, wait_result_t)
+ {
+     IOLog("[x1e-fastrpc] listener thread started\n");
+@@ -1121,6 +1152,7 @@ static void listenerThreadEntry(void *, wait_result_t)
+     if (!gFrpc.chOpen) {
+         gFrpc.lastErr = -110;
+         IOLog("[x1e-fastrpc] fastrpcglink-apps-dsp not open after 30s\n");
++        closeSessionFiles();
+         gFrpc.running = false;
+         gFrpc.threadStarted = false;
+         return;
+@@ -1259,6 +1291,7 @@ static void listenerThreadEntry(void *, wait_result_t)
+         retOutLen = outLen;
+     }
+ 
++    closeSessionFiles();
+     gFrpc.running = false;
+     gFrpc.threadStarted = false;
+     IOLog("[x1e-fastrpc] listener thread exited (calls=%u ok=%u miss=%u wr=%u)\n",
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index c70fae2..d111d20 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -4495,6 +4495,31 @@ static void x1eFrpcPumpGlinkCb(void *)
+     x1eBattPollStepLocked();
+ }
+ 
++static thread_call_t gX1EAlsFastRpcCall = nullptr;
++
++static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
++{
++    if (!gX1EBattRunning || !gX1EBattLock || !x1e_frpc::gFrpc.autoStartEnabled) return;
++    if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
++        IOLog("[x1e-als] FastRPC listener is still exiting; retrying\n");
++    } else {
++        const int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
++        if (rc != 0 || !x1e_frpc::gFrpc.running) {
++            IOLog("[x1e-als] FastRPC start rc=%d; retrying\n", rc);
++        } else if (x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active) {
++            if (IOLockTryLock(gX1EBattLock)) {
++                (void)x1e_sns::runProbe(&gX1EQrtrState, &gX1ESnsState);
++                IOLockUnlock(gX1EBattLock);
++            }
++        }
++    }
++    if (gX1EAlsFastRpcCall) {
++        uint64_t dl = 0;
++        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
++        thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
++    }
++}
++
+ static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)arg1; (void)arg2;
+@@ -4503,12 +4528,20 @@ static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
+     int err = sysctl_handle_int(oidp, &val, 0, req);
+     if (err || !req->newptr) return err;
+     if (val == 0) {
++        x1e_frpc::gFrpc.autoStartEnabled = false;
++        if (gX1EAlsFastRpcCall) thread_call_cancel(gX1EAlsFastRpcCall);
+         x1e_frpc::stopListener();
+         return 0;
+     }
+     if (val != 1) return EINVAL;
++    x1e_frpc::gFrpc.autoStartEnabled = true;
+     if (!gX1EBattRunning) return ENODEV;
+     int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
++    if (rc == 0 && gX1EAlsFastRpcCall) {
++        uint64_t dl = 0;
++        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
++        thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
++    }
+     return rc == 0 ? 0 : EIO;
+ }
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_fastrpc_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+@@ -5516,6 +5549,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+             int brc = x1eBattStartLocked();
+             if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
+             IOLog("X1EBattery: boot-init rc=%d (qrtrProbe=%u servloc=%u)\n", brc, qrtrProbe, qrtrServloc);
++            if (brc == 0) x1e_frpc::gFrpc.autoStartEnabled = true;
++            if (brc == 0 && !gX1EAlsFastRpcCall)
++                gX1EAlsFastRpcCall = thread_call_allocate(x1eAlsFastRpcStart, nullptr);
++            if (brc == 0 && gX1EAlsFastRpcCall) {
++                uint64_t dl = 0;
++                clock_interval_to_deadline(3000, kMillisecondScale, &dl);
++                thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
++            }
+         }
+         if (adspPas == 1u || adspPas == 2u) {
+             int prc = x1e_adsp_pas::triggerMode(static_cast<int>(adspPas));
+diff --git a/tools/stage1-kc/native-display/test_als_autostart.py b/tools/stage1-kc/native-display/test_als_autostart.py
+new file mode 100644
+index 0000000..fc06d8e
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_als_autostart.py
+@@ -0,0 +1,50 @@
++#!/usr/bin/env python3
++"""Regression checks for automatic ADSP ALS FastRPC startup wiring."""
++from pathlib import Path
++import unittest
++
++
++DISPLAY = Path(__file__).with_name("X1EGopDisplay.cpp").read_text()
++FRPC = Path(__file__).with_name("X1EFastRpcStd.h").read_text()
++
++
++class AlsAutostartTests(unittest.TestCase):
++    def test_startup_schedules_fastrpc_after_qrtr_bringup(self):
++        startup = DISPLAY[DISPLAY.index('if (battMode >= 1u || qrtrProbe >= 1u)'):]
++        startup = startup[:startup.index('        if (adspPas ==')]
++        self.assertIn("gFrpc.autoStartEnabled = true", startup)
++        self.assertIn("thread_call_enter_delayed", startup)
++        self.assertIn("clock_interval_to_deadline(3000", startup)
++
++    def test_retry_waits_for_exit_and_fast_rpc_ready_before_sensor_probe(self):
++        callback = DISPLAY[DISPLAY.index("static void x1eAlsFastRpcStart"):]
++        callback = callback[:callback.index("\n}\n") + 2]
++        self.assertIn("threadStarted && !x1e_frpc::gFrpc.running", callback)
++        self.assertIn("autoStartEnabled", callback)
++        self.assertIn("gX1EAlsFastRpcCall", callback)
++        self.assertIn("x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active", callback)
++        self.assertIn("IOLockTryLock(gX1EBattLock)", callback)
++        self.assertIn("x1e_sns::runProbe", callback)
++        self.assertIn("clock_interval_to_deadline(5000", callback)
++
++    def test_manual_stop_disables_and_cancels_retry(self):
++        handler = DISPLAY[DISPLAY.index("static int x1eFastRpcStartSysctl"):]
++        handler = handler[:handler.index("\n}\n") + 2]
++        self.assertIn("autoStartEnabled = false", handler)
++        self.assertIn("thread_call_cancel(gX1EAlsFastRpcCall)", handler)
++        self.assertIn("stopListener()", handler)
++
++    def test_listener_exit_closes_session_handles(self):
++        self.assertIn("static void closeSessionFiles()", FRPC)
++        thread = FRPC[FRPC.index("static void listenerThreadEntry"):]
++        self.assertIn("closeSessionFiles();", thread)
++
++    def test_copy_up_failure_rejects_r_plus_open(self):
++        self.assertIn("!loadHostFileIntoRam(hostPath, ridx)", FRPC)
++        open_file = FRPC[FRPC.index("static int opsOpenFile"):]
++        self.assertIn("discardRamFile(ridx);", open_file)
++        self.assertIn("return -1;", open_file)
++
++
++if __name__ == "__main__":
++    unittest.main()
+
+From f026a9c192d18027ac0e0d6005dd2140e447a84c Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:29:18 -0800
+Subject: [PATCH 3/4] display: keep the ambient light sensor cheap, and find it
+ when it is late
+
+- The listener thread slept 1 ms at a time for good while it waited for the
+  DSP's next file call. After 250 ms without one it now sleeps until a
+  message arrives; the battery poll drains the link five times a second.
+- Repeat the sensor lookup until a light sensor is found (up to two minutes):
+  the sensors register only after the DSP has read their registry.
+- Stop the sensor streams while the display is off or the system sleeps, and
+  subscribe again afterwards. Start nothing during system sleep.
+- Copy every host file and release its vnode at once, as before: the DSP may
+  never close it. This now covers the persist tree too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../stage1-kc/native-display/X1EFastRpcStd.h  | 100 ++++++++-------
+ .../native-display/X1EGopDisplay.cpp          |  22 +++-
+ tools/stage1-kc/native-display/X1ESensors.h   |  75 +++++++++---
+ .../native-display/test_als_autostart.py      |   6 +-
+ .../stage1-kc/native-display/test_sensors.cpp | 115 ++++++++++++++++++
+ 5 files changed, 254 insertions(+), 64 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/test_sensors.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcStd.h b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+index 45a1822..0d9fe40 100644
+--- a/tools/stage1-kc/native-display/X1EFastRpcStd.h
++++ b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+@@ -37,6 +37,8 @@ extern int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t leng
+ extern void x1e_adsp_fw_close(void *handle);
+ }
+ 
++#include "X1ESensorSnapshot.h"
++
+ namespace x1e_frpc {
+ 
+ static constexpr uint64_t kAppsSmmuPhys   = 0x15000000ULL;
+@@ -52,6 +54,8 @@ static constexpr uint32_t kMaxDirs        = 8u;
+ static constexpr uint32_t kMaxRamFiles    = 1024u;
+ static constexpr uint32_t kMaxRamFileSize = 32768u;
+ static constexpr uint32_t kMaxDirEntries  = 512u;
++static constexpr uint32_t kListenerBusyMs = 250u;  // the DSP's file calls come in bursts: look every 1 ms this long
++static constexpr uint32_t kListenerIdleMs = 1000u; // then sleep until a message arrives, or at most this long
+ 
+ static constexpr const char *kSensorFwRoot   = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors";
+ static constexpr const char *kPersistRoRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/persist";
+@@ -67,8 +71,8 @@ struct RamFile {
+ 
+ struct OpenFd {
+     bool     used;
+-    uint8_t  kind;     // 1=vfs_ro, 2=const_mem, 3=ram_rw
+-    void    *vfsHandle;
++    uint8_t  kind;     // 1=file_snapshot, 2=const_mem, 3=ram_rw
++    uint8_t *snapshot;
+     uint64_t size;
+     uint64_t pos;
+     const uint8_t *constPtr;
+@@ -134,6 +138,7 @@ struct State {
+     uint32_t opensMiss = 0;
+     uint32_t hostOpens = 0;
+     uint32_t hostDirs = 0;
++    uint32_t hostFailed = 0;
+     uint32_t writesOk = 0;
+     uint32_t txCount = 0;
+     uint32_t rxCount = 0;
+@@ -566,6 +571,24 @@ static int allocFdSlot()
+     return -1;
+ }
+ 
++// The DSP may never send fclose, so the vnode is released before this returns. Consumes the handle.
++static int openSnapshot(void *vh, uint64_t size)
++{
++    uint8_t *bytes = snapshotSensorFile(vh, size);
++    const int fd = bytes ? allocFdSlot() : -1;
++    if (fd < 0) {
++        if (bytes) IOFree(bytes, static_cast<size_t>(size));
++        gFrpc.hostFailed++;
++        return -1;
++    }
++    gFrpc.fds[fd].kind = 1u;
++    gFrpc.fds[fd].snapshot = bytes;
++    gFrpc.fds[fd].size = size;
++    gFrpc.hostOpens++;
++    gFrpc.opensOk++;
++    return fd;
++}
++
+ static int opsOpenFile(void *, const char *path, const char *mode)
+ {
+     if (!path || !mode) return -1;
+@@ -639,15 +662,7 @@ static int opsOpenFile(void *, const char *path, const char *mode)
+             void *vh = nullptr;
+             uint64_t sz = 0;
+             if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+-                int fd = allocFdSlot();
+-                if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
+-                gFrpc.fds[fd].kind = 1u;
+-                gFrpc.fds[fd].vfsHandle = vh;
+-                gFrpc.fds[fd].size = sz;
+-                gFrpc.fds[fd].writable = false;
+-                gFrpc.hostOpens++;
+-                gFrpc.opensOk++;
+-                return fd;
++                return openSnapshot(vh, sz);
+             }
+         }
+         gFrpc.opensMiss++;
+@@ -661,15 +676,7 @@ static int opsOpenFile(void *, const char *path, const char *mode)
+         void *vh = nullptr;
+         uint64_t sz = 0;
+         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+-            int fd = allocFdSlot();
+-            if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
+-            gFrpc.fds[fd].kind = 1u;
+-            gFrpc.fds[fd].vfsHandle = vh;
+-            gFrpc.fds[fd].size = sz;
+-            gFrpc.fds[fd].writable = false;
+-            gFrpc.hostOpens++;
+-            gFrpc.opensOk++;
+-            return fd;
++            return openSnapshot(vh, sz);
+         }
+     }
+ 
+@@ -681,9 +688,8 @@ static int opsOpenFile(void *, const char *path, const char *mode)
+ static int opsCloseFile(void *, int fd)
+ {
+     if (fd <= 0 || fd >= static_cast<int>(kMaxFds) || !gFrpc.fds[fd].used) return -1;
+-    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].vfsHandle) {
+-        x1e_adsp_fw_close(gFrpc.fds[fd].vfsHandle);
+-    }
++    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].snapshot)
++        IOFree(gFrpc.fds[fd].snapshot, static_cast<size_t>(gFrpc.fds[fd].size));
+     bzero(&gFrpc.fds[fd], sizeof(gFrpc.fds[fd]));
+     return 0;
+ }
+@@ -702,7 +708,8 @@ static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *out
+     uint32_t want = (avail < cap) ? static_cast<uint32_t>(avail) : cap;
+     if (want > 0u) {
+         if (f.kind == 1u) {
+-            if (x1e_adsp_fw_read(f.vfsHandle, f.pos, dst, want) != 0) return -1;
++            if (!f.snapshot) return -1;
++            memcpy(dst, f.snapshot + f.pos, want);
+         } else if (f.kind == 2u) {
+             memcpy(dst, f.constPtr + f.pos, want);
+         } else if (f.kind == 3u) {
+@@ -1041,9 +1048,26 @@ static void opsLogCall(void *, uint32_t handle, uint32_t method, uint32_t sc, co
+ 
+ // ---- GLINK callbacks ----
+ 
++static void wakeListener()
++{
++    thread_wakeup(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)));
++}
++
++// The battery poll keeps draining GLINK every 200 ms and wakes this thread from glinkRecvCb.
++static void waitForMessage(uint32_t ms)
++{
++    assert_wait_timeout(reinterpret_cast<event_t>(const_cast<bool *>(&gFrpc.rspReady)), THREAD_UNINT, ms, NSEC_PER_MSEC);
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    if (__atomic_load_n(&gFrpc.rspReady, __ATOMIC_ACQUIRE) || !gFrpc.running || !gFrpc.chOpen)
++        clear_wait(current_thread(), THREAD_AWAKENED);
++    else
++        thread_block(THREAD_CONTINUE_NULL);
++}
++
+ static void glinkStateCb(void *, QcomGlinkChannel *, int up)
+ {
+     gFrpc.chOpen = (up != 0);
++    wakeListener();
+     IOLog("[x1e-fastrpc] GLINK fastrpcglink-apps-dsp %s\n", up ? "UP" : "DOWN");
+ }
+ 
+@@ -1053,7 +1077,8 @@ static void glinkRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint32_
+     X1EFrpcRsp rsp = {};
+     if (x1e_frpc_parse_rsp(data, len, &rsp) == 0) {
+         gFrpc.lastRsp = rsp;
+-        __atomic_store_n(&gFrpc.rspReady, true, __ATOMIC_RELEASE);
++        __atomic_store_n(&gFrpc.rspReady, true, __ATOMIC_SEQ_CST);
++        wakeListener();
+     }
+ }
+ 
+@@ -1105,6 +1130,8 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
+         if (fastSpins < 20u) {
+             fastSpins++;
+             IODelay(100);
++        } else if (timeoutMs == 0u && (nowMs() - t0) >= kListenerBusyMs) {
++            waitForMessage(kListenerIdleMs);
+         } else {
+             IOSleep(1);
+         }
+@@ -1112,14 +1139,13 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
+     return -4;
+ }
+ 
++// The listener is the sole owner of the virtual descriptors. Invoke only
++// on that thread after leaving the reverse RPC loop, never from stopListener.
+ static void closeSessionFiles()
+ {
+     if (gFrpc.fds) {
+         for (uint32_t i = 1; i < kMaxFds; ++i) {
+-            OpenFd &fd = gFrpc.fds[i];
+-            if (fd.used && fd.kind == 1u && fd.vfsHandle)
+-                x1e_adsp_fw_close(fd.vfsHandle);
+-            bzero(&fd, sizeof(fd));
++            if (gFrpc.fds[i].used) (void)opsCloseFile(nullptr, static_cast<int>(i));
+         }
+     }
+     if (gFrpc.dirs) {
+@@ -1302,6 +1328,7 @@ static inline void resetChannelOnGlinkRebuild()
+ {
+     gFrpc.ch = nullptr;
+     gFrpc.chOpen = false;
++    wakeListener();
+ }
+ 
+ static inline int attachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
+@@ -1324,16 +1351,6 @@ static inline int attachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
+     return 0;
+ }
+ 
+-// Called with glinkLock held after ADSP PAS rebuilds gX1EGlink so an already
+-// running listener thread re-binds its fastrpcglink-apps-dsp channel.
+-static inline int reattachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
+-                                      void (*pumpFn)(void *), void *pumpCtx)
+-{
+-    if (!gFrpc.running) return 0;
+-    if (gFrpc.ch) return 0;
+-    return attachGlinkLocked(glink, glinkLock, pumpFn, pumpCtx);
+-}
+-
+ static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
+                                 void (*pumpFn)(void *), void *pumpCtx)
+ {
+@@ -1369,17 +1386,18 @@ static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
+ static inline void stopListener()
+ {
+     gFrpc.running = false;
++    wakeListener();
+ }
+ 
+ static inline size_t formatStatus(char *buf, size_t cap)
+ {
+     if (!buf || cap == 0u) return 0u;
+     int n = snprintf(buf, cap,
+-                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u host=%u hdir=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
++                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u host=%u hdir=%u herr=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
+                      (int)gFrpc.stage, gFrpc.running ? 1 : 0, gFrpc.chOpen ? 1 : 0,
+                      gFrpc.smmuReady ? 1 : 0, gFrpc.smmuBank,
+                      gFrpc.txCount, gFrpc.rxCount, gFrpc.calls,
+-                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.hostOpens, gFrpc.hostDirs,
++                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.hostOpens, gFrpc.hostDirs, gFrpc.hostFailed,
+                      gFrpc.writesOk, gFrpc.ramFileCount,
+                      (int)gFrpc.lastErr, gFrpc.lastPath, gFrpc.firstMiss);
+     if (n < 0) { buf[0] = '\0'; return 0u; }
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index d111d20..aa310d0 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -3784,6 +3784,10 @@ static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
+     if (!gX1EBattRunning) return;
+     if (gX1EBattLock) IOLockLock(gX1EBattLock);
+     x1eBattPollStepLocked();
++    if (const X1EPlatformShared *shared = x1ePlatformShared())
++        x1e_sns::setReporting(&gX1EQrtrState, &gX1ESnsState,
++                              !__atomic_load_n(&shared->displayOff, __ATOMIC_ACQUIRE) &&
++                              !__atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE));
+     bool qrtrFast = false;
+     if (gX1EQrtrEnabled && !gX1EQrtrState.eolSeen && gX1EQrtrFastTicks < 100u) {
+         gX1EQrtrFastTicks++;
+@@ -4234,6 +4238,7 @@ static int x1eAdspResumeGlinkCb(void *, bool reinit)
+         gX1EAudioChan = nullptr;
+         gX1EQrtrChan = nullptr;
+         x1e_frpc::resetChannelOnGlinkRebuild();
++        x1e_sns::forgetSession(&gX1ESnsState);
+         gX1EPmicUp = false;
+         gX1EAudioUp = false;
+         gX1EAudioQuerySent = false;
+@@ -4500,22 +4505,27 @@ static thread_call_t gX1EAlsFastRpcCall = nullptr;
+ static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
+ {
+     if (!gX1EBattRunning || !gX1EBattLock || !x1e_frpc::gFrpc.autoStartEnabled) return;
+-    if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
++    const X1EPlatformShared *shared = x1ePlatformShared();
++    bool found = false;
++    if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) {
++        // Nothing is started across system sleep.
++    } else if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
+         IOLog("[x1e-als] FastRPC listener is still exiting; retrying\n");
+     } else {
+         const int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+         if (rc != 0 || !x1e_frpc::gFrpc.running) {
+             IOLog("[x1e-als] FastRPC start rc=%d; retrying\n", rc);
+-        } else if (x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active) {
+-            if (IOLockTryLock(gX1EBattLock)) {
++        } else if (x1e_frpc::gFrpc.stage >= 4 && IOLockTryLock(gX1EBattLock)) {
++            // The sensors register one after another once their registry is read, so the first lookup may find none.
++            found = x1e_sns::lightSensorFound(&gX1ESnsState);
++            if (!found && gX1ESnsState.probes < x1e_sns::kMaxProbes)
+                 (void)x1e_sns::runProbe(&gX1EQrtrState, &gX1ESnsState);
+-                IOLockUnlock(gX1EBattLock);
+-            }
++            IOLockUnlock(gX1EBattLock);
+         }
+     }
+     if (gX1EAlsFastRpcCall) {
+         uint64_t dl = 0;
+-        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
++        clock_interval_to_deadline(found ? 30000 : 5000, kMillisecondScale, &dl);
+         thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+     }
+ }
+diff --git a/tools/stage1-kc/native-display/X1ESensors.h b/tools/stage1-kc/native-display/X1ESensors.h
+index 7652fb2..a4fdeee 100644
+--- a/tools/stage1-kc/native-display/X1ESensors.h
++++ b/tools/stage1-kc/native-display/X1ESensors.h
+@@ -34,6 +34,7 @@ static constexpr uint16_t kQmiClientReq    = 0x0020u;
+ static constexpr uint16_t kQmiReportInd1   = 0x0021u;
+ static constexpr uint16_t kQmiReportInd2   = 0x0022u;
+ static constexpr uint32_t kMsgAttrReq      = 1u;
++static constexpr uint32_t kMsgDisableReq   = 10u;
+ static constexpr uint32_t kMsgAttrEvent    = 128u;
+ static constexpr uint32_t kMsgSuidReq      = 512u;
+ static constexpr uint32_t kMsgStreamCfg    = 513u;
+@@ -47,8 +48,13 @@ struct Suid {
+     uint64_t hi;
+ };
+ 
++static constexpr uint32_t kMaxProbes = 24u; // one every 5 s: the sensors register some time after the listener is up
++
+ struct State {
+     uint8_t  active;
++    uint8_t  reporting; // a light sensor stream is configured on the ADSP
++    uint32_t probes;
++    uint32_t pauses;
+     uint16_t nextTxn;
+     uint32_t reqSent;
+     uint32_t respOk;
+@@ -270,6 +276,53 @@ static inline void noteSeenType(State *s, const char *name, uint32_t count)
+     snprintf(s->seenTypes + cur, sizeof(s->seenTypes) - cur, "%s%s:%u", cur ? "," : "", name, count);
+ }
+ 
++static inline int sendConfig(x1e_qrtr::State *qrtr, State *s, Suid suid, uint32_t msgId,
++                             const uint8_t *inner, uint32_t innerLen)
++{
++    uint8_t pb[128];
++    const uint32_t len = buildClientReqPb(pb, sizeof(pb), suid, msgId, inner, innerLen);
++    return len ? sendSnsPb(qrtr, s, pb, len) : -1;
++}
++
++static inline int configureAls(x1e_qrtr::State *qrtr, State *s)
++{
++    return sendConfig(qrtr, s, s->alsSuid, kMsgOnChangeCfg, nullptr, 0u);
++}
++
++static inline int configureColor(x1e_qrtr::State *qrtr, State *s)
++{
++    // ON_CHANGE_CFG(514), and STREAM_CFG(513) at 2.0 Hz (0x40000000) in case the sensor is streaming-type
++    const int rc = sendConfig(qrtr, s, s->colorSuid, kMsgOnChangeCfg, nullptr, 0u);
++    uint8_t rate[8];
++    const uint32_t rp = pbPutFixed32(rate, 0u, sizeof(rate), 1u, 0x40000000u); // 2.0f
++    return rc ? rc : sendConfig(qrtr, s, s->colorSuid, kMsgStreamCfg, rate, rp);
++}
++
++// Stops the light sensor while nobody looks at the display, and starts it again. Call it periodically with the state that is
++// wanted: a request that could not be sent is repeated by the next call. The ADSP reports the current value on a new subscription.
++static inline void setReporting(x1e_qrtr::State *qrtr, State *s, bool want)
++{
++    if (!s || !s->active || (!s->alsFound && !s->colorFound) || want == (s->reporting != 0u)) return;
++    int rc = 0;
++    if (s->alsFound) rc |= want ? configureAls(qrtr, s) : sendConfig(qrtr, s, s->alsSuid, kMsgDisableReq, nullptr, 0u);
++    if (s->colorFound) rc |= want ? configureColor(qrtr, s) : sendConfig(qrtr, s, s->colorSuid, kMsgDisableReq, nullptr, 0u);
++    if (rc) return;
++    s->reporting = want ? 1u : 0u;
++    if (!want) s->pauses++;
++}
++
++static inline bool lightSensorFound(const State *s) { return s->alsFound || s->colorFound; }
++
++// The GLINK link was rebuilt: the ADSP has forgotten this client. Keeps the sample callback.
++static inline void forgetSession(State *s)
++{
++    s->active = 0u;
++    s->reporting = 0u;
++    s->probes = 0u;
++    s->alsFound = 0u;
++    s->colorFound = 0u;
++}
++
+ static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_t *pb, uint32_t len)
+ {
+     char dtype[40] = {};
+@@ -316,9 +369,7 @@ static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_
+     if (!strcmp(dtype, "ambient_light") && suidCnt) {
+         s->alsFound = suidCnt;
+         s->alsSuid = firstSuid;
+-        uint8_t cfgPb[128];
+-        uint32_t clen = buildClientReqPb(cfgPb, sizeof(cfgPb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
+-        if (clen) (void)sendSnsPb(qrtr, s, cfgPb, clen);
++        if (configureAls(qrtr, s) == 0) s->reporting = 1u;
+     }
+     if (!strcmp(dtype, "color") && suidCnt) {
+         s->colorFound = suidCnt;
+@@ -327,16 +378,8 @@ static inline void decodeSuidEvent(x1e_qrtr::State *qrtr, State *s, const uint8_
+         // 1. Query attributes (NAME / VENDOR)
+         uint32_t alen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgAttrReq, nullptr, 0u);
+         if (alen) (void)sendSnsPb(qrtr, s, pb, alen);
+-        // 2. Subscribe ON_CHANGE_CFG(514)
+-        uint32_t clen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgOnChangeCfg, nullptr, 0u);
+-        if (clen) (void)sendSnsPb(qrtr, s, pb, clen);
+-        // 3. Also request STREAM_CFG(513) at 2.0 Hz (0x40000000) in case sensor is streaming-type
+-        uint8_t rateInner[8];
+-        uint32_t rp = pbPutFixed32(rateInner, 0u, sizeof(rateInner), 1u, 0x40000000u); // 2.0f
+-        if (rp) {
+-            uint32_t slen = buildClientReqPb(pb, sizeof(pb), firstSuid, kMsgStreamCfg, rateInner, rp);
+-            if (slen) (void)sendSnsPb(qrtr, s, pb, slen);
+-        }
++        // 2. Subscribe
++        if (configureColor(qrtr, s) == 0) s->reporting = 1u;
+     }
+     if (!strcmp(dtype, "rgb") && suidCnt) { s->rgbFound = suidCnt; s->rgbSuid = firstSuid; }
+     if (!strcmp(dtype, "proximity") && suidCnt) s->proxFound = suidCnt;
+@@ -522,6 +565,7 @@ static inline int runProbe(x1e_qrtr::State *qrtr, State *s)
+     if (x1e_qrtr::findRemote(qrtr, x1e_qrtr::kSvcQmiSnsClient) < 0)
+         return -2; // QMI_SNS (0x190) not online yet
+     s->active = 1u;
++    s->probes++;
+     s->seenTypes[0] = '\0';
+     static const char *const kQueries[] = { "registry", "ambient_light", "color", "rgb", "proximity", "accel", "hall", "suid" };
+     int sent = 0;
+@@ -537,9 +581,12 @@ static inline size_t formatStatus(const State *s, char *buf, size_t cap)
+     if (!buf || cap == 0u) return 0u;
+     int n = snprintf(
+         buf, cap,
+-        "act=%u req=%u respOk=%u respErr=%u ind=%u suidEv=%u attrEv=%u self=%u als=%u color=%u rgb=%u prox=%u reg=%u "
++        "act=%u rep=%u probes=%u pauses=%u req=%u respOk=%u respErr=%u ind=%u suidEv=%u attrEv=%u self=%u als=%u color=%u rgb=%u prox=%u reg=%u "
+         "alsEv=%u n=%u v=[%u.%02u,%u.%02u,%u.%02u,%u.%02u] cname=\"%s\" cvend=\"%s\" seen=[%s]",
+         s ? (unsigned)s->active : 0u,
++        s ? (unsigned)s->reporting : 0u,
++        s ? s->probes : 0u,
++        s ? s->pauses : 0u,
+         s ? s->reqSent : 0u,
+         s ? s->respOk : 0u,
+         s ? s->respErr : 0u,
+diff --git a/tools/stage1-kc/native-display/test_als_autostart.py b/tools/stage1-kc/native-display/test_als_autostart.py
+index fc06d8e..b684be6 100644
+--- a/tools/stage1-kc/native-display/test_als_autostart.py
++++ b/tools/stage1-kc/native-display/test_als_autostart.py
+@@ -22,10 +22,10 @@ class AlsAutostartTests(unittest.TestCase):
+         self.assertIn("threadStarted && !x1e_frpc::gFrpc.running", callback)
+         self.assertIn("autoStartEnabled", callback)
+         self.assertIn("gX1EAlsFastRpcCall", callback)
+-        self.assertIn("x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active", callback)
+-        self.assertIn("IOLockTryLock(gX1EBattLock)", callback)
++        self.assertIn("x1e_frpc::gFrpc.stage >= 4 && IOLockTryLock(gX1EBattLock)", callback)
++        self.assertIn("!found && gX1ESnsState.probes < x1e_sns::kMaxProbes", callback)
+         self.assertIn("x1e_sns::runProbe", callback)
+-        self.assertIn("clock_interval_to_deadline(5000", callback)
++        self.assertIn("clock_interval_to_deadline(found ? 30000 : 5000", callback)
+ 
+     def test_manual_stop_disables_and_cancels_retry(self):
+         handler = DISPLAY[DISPLAY.index("static int x1eFastRpcStartSysctl"):]
+diff --git a/tools/stage1-kc/native-display/test_sensors.cpp b/tools/stage1-kc/native-display/test_sensors.cpp
+new file mode 100644
+index 0000000..fb657f3
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_sensors.cpp
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: MIT
++// Host test for the light sensor client in X1ESensors.h: lookup, subscription, and pausing it while the display is off.
++// clang++ -std=c++17 -fsanitize=address,undefined test_sensors.cpp QcomQrtr.o -o /tmp/test_sensors
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "X1ESensors.h"
++
++using namespace x1e_sns;
++
++namespace {
++
++struct Wire {
++    uint32_t count;
++    uint32_t msgIds[64];
++    uint64_t suidLo[64];
++    int fail;
++};
++
++// Reads the SUID and message id back from what goes out on the wire.
++int capture(void *ctx, const uint8_t *frame, uint32_t len)
++{
++    auto *w = static_cast<Wire *>(ctx);
++    if (w->fail) return -1;
++    const uint8_t *pb = frame + x1e_qrtr::kHeaderBytes + 12u;
++    assert(len > x1e_qrtr::kHeaderBytes + 12u + 25u && w->count < 64u);
++    assert(pb[0] == 0x0au && pb[1] == 18u && pb[2] == 0x09u);    // field 1: SUID, its first fixed64
++    w->suidLo[w->count] = rdLe64(pb + 3);
++    assert(pb[20] == 0x15u);                                     // field 2: message id, fixed32
++    w->msgIds[w->count++] = rdLe32(pb + 21);
++    return 0;
++}
++
++void suidEvent(x1e_qrtr::State *q, State *s, const char *type, uint64_t lo, bool present)
++{
++    uint8_t suid[24], ev[96];
++    uint32_t sp = pbPutFixed64(suid, 0, sizeof(suid), 1u, lo);
++    sp = pbPutFixed64(suid, sp, sizeof(suid), 2u, lo + 1u);
++    uint32_t p = pbPutBytes(ev, 0, sizeof(ev), 1u, type, static_cast<uint32_t>(strlen(type)));
++    if (present) p = pbPutBytes(ev, p, sizeof(ev), 2u, suid, sp);
++    decodeSuidEvent(q, s, ev, p);
++}
++
++} // namespace
++
++int main()
++{
++    static x1e_qrtr::State q = {};
++    static State s = {};
++    Wire w = {};
++    q.send = capture;
++    q.sendCtx = &w;
++
++    // The service is not announced yet: no probe is used up.
++    assert(runProbe(&q, &s) == -2 && !s.active && !s.probes);
++    q.remote[0].service = x1e_qrtr::kSvcQmiSnsClient;
++    q.remote[0].node = 5;
++    q.remote[0].port = 77;
++    q.remoteCount = 1;
++
++    // The first lookup finds nothing, the second does.
++    assert(runProbe(&q, &s) == 0 && s.probes == 1u && w.count == 8u);
++    for (uint32_t i = 0; i < w.count; ++i) assert(w.msgIds[i] == kMsgSuidReq && w.suidLo[i] == kSuidLookupWord);
++    suidEvent(&q, &s, "ambient_light", 0, false);
++    assert(!lightSensorFound(&s));
++    setReporting(&q, &s, true);                                  // nothing to configure yet
++    assert(w.count == 8u && !s.reporting);
++    assert(runProbe(&q, &s) == 0 && s.probes == 2u);
++
++    w.count = 0;
++    suidEvent(&q, &s, "ambient_light", 100, true);
++    assert(lightSensorFound(&s) && s.reporting && w.count == 1u);
++    assert(w.msgIds[0] == kMsgOnChangeCfg && w.suidLo[0] == 100u);
++    suidEvent(&q, &s, "color", 200, true);
++    assert(w.count == 4u && w.msgIds[1] == kMsgAttrReq && w.msgIds[2] == kMsgOnChangeCfg && w.msgIds[3] == kMsgStreamCfg);
++
++    // Display on: nothing is sent again, however often it is asked for.
++    w.count = 0;
++    for (int i = 0; i < 100; ++i) setReporting(&q, &s, true);
++    assert(!w.count);
++
++    // Display off: both streams stop, once. A send that fails is repeated.
++    w.fail = 1;
++    setReporting(&q, &s, false);
++    assert(s.reporting && !s.pauses);
++    w.fail = 0;
++    for (int i = 0; i < 100; ++i) setReporting(&q, &s, false);
++    assert(w.count == 2u && w.msgIds[0] == kMsgDisableReq && w.msgIds[1] == kMsgDisableReq);
++    assert(w.suidLo[0] == 100u && w.suidLo[1] == 200u && !s.reporting && s.pauses == 1u);
++
++    // Display on again.
++    w.count = 0;
++    w.fail = 1;
++    setReporting(&q, &s, true);
++    assert(!s.reporting);
++    w.fail = 0;
++    setReporting(&q, &s, true);
++    assert(w.count == 3u && w.msgIds[0] == kMsgOnChangeCfg && w.suidLo[0] == 100u && w.suidLo[1] == 200u && s.reporting);
++
++    // A rebuilt link starts over and keeps the callback.
++    s.onAlsSample = [](void *, uint32_t, uint16_t, uint16_t, uint16_t) {};
++    forgetSession(&s);
++    assert(!s.active && !s.reporting && !s.probes && !lightSensorFound(&s) && s.onAlsSample);
++    w.count = 0;
++    setReporting(&q, &s, true);
++    setReporting(&q, &s, false);
++    assert(!w.count);
++
++    char out[512];
++    assert(formatStatus(&s, out, sizeof(out)) && strstr(out, "pauses=1"));
++    puts("test_sensors: PASS");
++    return 0;
++}
+
+From 745fb06e753a6ed8497b23274fe9de0d1e875676 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:24:24 -0800
+Subject: [PATCH 4/4] display: stop asking a DSP that holds the old sensor
+ session
+
+Once a FastRPC listener stopped, INIT_ATTACH returned 0x8000041a to
+every later attempt while the DSP kept running (measured), and the
+start timer retried every 5 s for as long as the machine was up. Give
+up after three such answers and try again when the DSP restarts or
+debug.x1e_fastrpc_start is written.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-display/X1EFastRpcStd.h       | 11 +++++++++++
+ tools/stage1-kc/native-display/X1EGopDisplay.cpp     |  5 ++++-
+ tools/stage1-kc/native-display/test_als_autostart.py | 12 +++++++++++-
+ 3 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcStd.h b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+index 0d9fe40..5e7a112 100644
+--- a/tools/stage1-kc/native-display/X1EFastRpcStd.h
++++ b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+@@ -100,6 +100,7 @@ struct State {
+     volatile bool running = false;
+     volatile bool threadStarted = false;
+     volatile bool autoStartEnabled = false;
++    volatile bool sessionHeld = false; // the DSP still holds an earlier session and takes no new one until it restarts
+ 
+     // SMMU + DMA
+     bool smmuReady = false;
+@@ -1154,6 +1155,9 @@ static void closeSessionFiles()
+     }
+ }
+ 
++// Measured: what INIT_ATTACH returns after a listener stopped and another one starts while the DSP kept running.
++constexpr uint32_t kDspSessionHeld = 0x8000041Au;
++
+ static void listenerThreadEntry(void *, wait_result_t)
+ {
+     IOLog("[x1e-fastrpc] listener thread started\n");
+@@ -1191,6 +1195,7 @@ static void listenerThreadEntry(void *, wait_result_t)
+     // Step 1: INIT_ATTACH(SENSORS_PD=2)
+     int32_t cidArg = kClientId;
+     X1EFrpcArg attachArgs[1] = { {&cidArg, sizeof(cidArg)} };
++    unsigned held = 0;
+     for (unsigned attempt = 0; attempt < 12u && gFrpc.running; ++attempt) {
+         dspRet = -1;
+         rc = invokeSync(0, X1E_FRPC_HANDLE_INIT,
+@@ -1202,6 +1207,11 @@ static void listenerThreadEntry(void *, wait_result_t)
+         }
+         IOLog("[x1e-fastrpc] INIT_ATTACH(SENSORS_PD) attempt=%u rc=%d dsp=%d (0x%x)\n",
+               attempt + 1u, rc, dspRet, static_cast<uint32_t>(dspRet));
++        if (static_cast<uint32_t>(dspRet) == kDspSessionHeld && ++held >= 3u) {
++            IOLog("[x1e-fastrpc] the DSP still holds the previous session; not asking again until it restarts\n");
++            gFrpc.sessionHeld = true;
++            break;
++        }
+         IOSleep(150);
+     }
+     if (rc != 0 || dspRet != 0) {
+@@ -1326,6 +1336,7 @@ static void listenerThreadEntry(void *, wait_result_t)
+ 
+ static inline void resetChannelOnGlinkRebuild()
+ {
++    gFrpc.sessionHeld = false;
+     gFrpc.ch = nullptr;
+     gFrpc.chOpen = false;
+     wakeListener();
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index aa310d0..ff981bd 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -4509,6 +4509,8 @@ static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
+     bool found = false;
+     if (shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE)) {
+         // Nothing is started across system sleep.
++    } else if (x1e_frpc::gFrpc.sessionHeld) {
++        // Only a restart of the DSP helps, and that clears the flag.
+     } else if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
+         IOLog("[x1e-als] FastRPC listener is still exiting; retrying\n");
+     } else {
+@@ -4525,7 +4527,7 @@ static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
+     }
+     if (gX1EAlsFastRpcCall) {
+         uint64_t dl = 0;
+-        clock_interval_to_deadline(found ? 30000 : 5000, kMillisecondScale, &dl);
++        clock_interval_to_deadline(found || x1e_frpc::gFrpc.sessionHeld ? 30000 : 5000, kMillisecondScale, &dl);
+         thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+     }
+ }
+@@ -4545,6 +4547,7 @@ static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
+     }
+     if (val != 1) return EINVAL;
+     x1e_frpc::gFrpc.autoStartEnabled = true;
++    x1e_frpc::gFrpc.sessionHeld = false;
+     if (!gX1EBattRunning) return ENODEV;
+     int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+     if (rc == 0 && gX1EAlsFastRpcCall) {
+diff --git a/tools/stage1-kc/native-display/test_als_autostart.py b/tools/stage1-kc/native-display/test_als_autostart.py
+index b684be6..789bcd1 100644
+--- a/tools/stage1-kc/native-display/test_als_autostart.py
++++ b/tools/stage1-kc/native-display/test_als_autostart.py
+@@ -25,7 +25,17 @@ class AlsAutostartTests(unittest.TestCase):
+         self.assertIn("x1e_frpc::gFrpc.stage >= 4 && IOLockTryLock(gX1EBattLock)", callback)
+         self.assertIn("!found && gX1ESnsState.probes < x1e_sns::kMaxProbes", callback)
+         self.assertIn("x1e_sns::runProbe", callback)
+-        self.assertIn("clock_interval_to_deadline(found ? 30000 : 5000", callback)
++        self.assertIn("clock_interval_to_deadline(found || x1e_frpc::gFrpc.sessionHeld ? 30000 : 5000", callback)
++
++    def test_session_held_by_the_dsp_stops_the_retries_until_it_restarts(self):
++        callback = DISPLAY[DISPLAY.index("static void x1eAlsFastRpcStart"):]
++        callback = callback[:callback.index("\n}\n") + 2]
++        self.assertLess(callback.index("gFrpc.sessionHeld)"), callback.index("startListener("))
++        attach = FRPC[FRPC.index("INIT_ATTACH(SENSORS_PD=2)"):]
++        attach = attach[:attach.index("gFrpc.stage = 2")]
++        self.assertIn("== kDspSessionHeld && ++held >= 3u", attach)
++        reset = FRPC[FRPC.index("static inline void resetChannelOnGlinkRebuild"):]
++        self.assertIn("gFrpc.sessionHeld = false", reset[:reset.index("\n}\n")])
+ 
+     def test_manual_stop_disables_and_cancels_retry(self):
+         handler = DISPLAY[DISPLAY.index("static int x1eFastRpcStartSysctl"):]

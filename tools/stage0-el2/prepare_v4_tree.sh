@@ -125,7 +125,7 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0036-adsp-from-before-el2.patch         "$V4"
   apply_patch 0037-typec-ucsi-dp-auto.patch           "$V4"
 fi
-# Drivers for build_v5_clean.py --usbc: USB-C, external displays, battery, USB4, sound and video. USBC=1 leaves the tree without --usbc as it was.
+# Drivers for build_v5_clean.py --usbc: USB-C, external displays, battery, USB4, sound, video, light sensor and camera. USBC=1 leaves the tree without --usbc as it was.
 if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0038-audio-smmu-groups.patch            "$V4"
   apply_patch 0039-full-adsp-ready.patch              "$V4"
@@ -138,6 +138,9 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0046-video-many-sessions-idle-off.patch "$V4"
   apply_patch 0047-video-firmware-without-gunyah.patch "$V4"
   apply_patch 0051-video-av1-hidden-pictures.patch    "$V4"
+  apply_patch 0052-light-sensor-listener.patch        "$V4"
+  apply_patch 0053-streams-all-groups.patch           "$V4"
+  apply_patch 0054-camera-heap-buffers.patch          "$V4"
   apply_patch 0048-sandbox-grant-video-decoder.patch  "$V4/build/xnu-x1e/xnu"
 fi
 

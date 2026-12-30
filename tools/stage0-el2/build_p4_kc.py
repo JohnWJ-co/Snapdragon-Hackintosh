@@ -273,7 +273,11 @@ def compile_natives(compile_obj):
           "com.apple.iokit.IOSurface": "1.0", "com.apple.kpi.bsd": "18.0.0", "com.apple.kpi.iokit": "18.0.0",
           "com.apple.kpi.libkern": "18.0.0", "com.apple.kpi.mach": "18.0.0", "com.apple.kpi.private": "18.0.0", "com.apple.kpi.unsupported": "18.0.0"},
          {"AppleParavirtGPU": {"CFBundleIdentifier": "com.x1e.driver.GopDisplay", "IOClass": "AppleParavirtGPU", "IOProviderClass": "IOPlatformDevice", "IONameMatch": "paravirtualizedgraphics,gpu"},
-          "XnuDisplay": {"CFBundleIdentifier": "com.x1e.driver.GopDisplay", "IOClass": "AppleParavirtDisplay", "IOProviderClass": "AppleParavirtGPU"}},
+          "XnuDisplay": {"CFBundleIdentifier": "com.x1e.driver.GopDisplay", "IOClass": "AppleParavirtDisplay", "IOProviderClass": "AppleParavirtGPU"},
+          # The HID service above the light sensor. Without it CoreBrightness finds no sensor and hides automatic brightness.
+          "X1EAmbientLightService": {"CFBundleIdentifier": "com.x1e.driver.GopDisplay", "IOClass": "X1EAmbientLightService", "IOProviderClass": "IOHIDInterface",
+                                     "PrimaryUsagePage": 32, "PrimaryUsage": 65, "VendorID": 1452, "HIDServiceSupport": True,
+                                     "IOCFPlugInTypes": {"0516B563-B15B-11DA-96EB-0014519758EF": "AppleHIDALSService.kext/Contents/PlugIns/AppleHIDALS.plugin"}}},
          vtable={"class": "XnuDisplay", "base": "IOMobileFramebufferLegacy", "base_kext": "com.apple.iokit.IOMobileGraphicsFamily", "slots": 483, "ignore_slots": [16]},
          stands_in_for=["com.apple.driver.AppleSMC"])
 

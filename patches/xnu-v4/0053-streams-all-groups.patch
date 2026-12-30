@@ -1,0 +1,417 @@
+From f13cc1d758f994c19408882565656fe04cc16cd2 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:50:43 -0800
+Subject: [PATCH] streams: search all SMMU groups for the sensors and the camera
+
+Without Gunyah the APPS SMMU has 154 stream mapping groups, not 128. The
+sensor listener and the camera refused to start above 128. Searching only
+the first 128 is not safe either: a stream that is already matched further
+up would get a second entry, and every access of that device would fail.
+
+X1EStreamRoute.h searches all groups, takes over an entry that covers only
+the wanted stream, leaves one alone that also covers other devices, and puts
+new entries below 128. It records what it changed, so that it can be undone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+ tools/stage1-kc/native-camera/X1ECamera.cpp   |  41 +++----
+ .../stage1-kc/native-display/X1EFastRpcStd.h  |  56 +++------
+ .../stage1-kc/native-display/X1EStreamRoute.h | 108 ++++++++++++++++++
+ .../native-display/test_stream_route.cpp      |  93 +++++++++++++++
+ 4 files changed, 233 insertions(+), 65 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/X1EStreamRoute.h
+ create mode 100644 tools/stage1-kc/native-display/test_stream_route.cpp
+
+diff --git a/tools/stage1-kc/native-camera/X1ECamera.cpp b/tools/stage1-kc/native-camera/X1ECamera.cpp
+index f1fed8b..14c52ba 100644
+--- a/tools/stage1-kc/native-camera/X1ECamera.cpp
++++ b/tools/stage1-kc/native-camera/X1ECamera.cpp
+@@ -35,6 +35,7 @@
+ #include "X1ECameraABI.h"
+ #include "X1ECameraLadder.h"
+ #include "X1EPlatformShared.h"
++#include "X1EStreamRoute.h"
+ 
+ extern "C" {
+ #include "QcomRpmh.h"
+@@ -176,9 +177,8 @@ struct KernelOps {
+     Win smmu;
+     uint32_t bank = 0xFFFFFFFFu, cbOff = 0;
+     uint32_t oldCbar = 0, oldCba2r = 0;
+-    struct Slot { uint32_t idx, smr, s2cr; };
+-    Slot slots[2] = {};
+-    uint32_t nSlots = 0;
++    x1e_streams::Change slots[x1e_streams::kMaxChanges] = {};
++    unsigned nSlots = 0;
+     bool dmaActive = false;
+     uint8_t *frame = nullptr;     /* the last frame, for sysctl debug.x1e_camera_frame */
+     uint32_t frameLen = 0;
+@@ -263,7 +263,7 @@ struct KernelOps {
+         const uint32_t groups = idr0 & 0xFFu, banks = idr1 & 0xFFu;
+         const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+         const uint32_t pgSz = (idr1 & (1u << 31)) ? 65536u : 4096u;
+-        if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u || groups > 128u || banks < 2u || banks > 128u ||
++        if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u || banks < 2u || banks > 128u ||
+             (uint64_t)(pages + banks) * pgSz > kAppsSmmuSize) {
+             freeBuffers();
+             rep.add("dma: smmu idr unexpected %08x %08x %08x\n", idr0, idr1, idr2);
+@@ -310,25 +310,16 @@ struct KernelOps {
+         swr(cbOff + 0x00u, 0x00001027u);       /* SCTLR: M, TRE, AFE, CFRE */
+         dmaActive = true;                       /* from here dmaDown undoes what was done */
+         rep.add("dma: cb%u enabled fsr=%08x\n", bank, srd(cbOff + 0x58u));
+-        nSlots = 0;
+-        for (const SmmuStream &st : kCamStreams) {
+-            uint32_t slot = 0xFFFFFFFFu, freeSlot = 0xFFFFFFFFu;
+-            for (uint32_t i = 0; i < groups; ++i) {
+-                const uint32_t smr = srd(0x800u + 4u * i);
+-                if (!(smr & 0x80000000u)) { if (freeSlot == 0xFFFFFFFFu) freeSlot = i; continue; }
+-                const uint16_t id = (uint16_t)(smr & 0x7FFFu), mk = (uint16_t)((smr >> 16) & 0x7FFFu);
+-                if (((id ^ st.sid) & (uint16_t)~(mk | st.mask)) == 0u) { slot = i; break; }
+-            }
+-            if (slot == 0xFFFFFFFFu) slot = freeSlot;
+-            if (slot == 0xFFFFFFFFu) { rep.add("dma: no stream slot for sid %x\n", st.sid); continue; }
+-            slots[nSlots++] = Slot{ slot, srd(0x800u + 4u * slot), srd(0xC00u + 4u * slot) };
+-            swr(0xC00u + 4u * slot, bank & 0xFFu);
+-            swr(0x800u + 4u * slot, 0x80000000u | (uint32_t)st.mask << 16 | st.sid);
+-        }
++        x1e_streams::Stream want[2] = {};
++        static_assert(sizeof(kCamStreams) / sizeof(kCamStreams[0]) == 2u, "streams");
++        for (uint32_t i = 0; i < 2u; ++i) want[i] = { kCamStreams[i].sid, kCamStreams[i].mask };
++        const x1e_streams::Result routed = x1e_streams::route([&](uint32_t off) { return srd(off); },
++            [&](uint32_t off, uint32_t v) { swr(off, v); }, groups, want, 2u, bank, slots, nSlots);
++        if (routed != x1e_streams::kRouted) rep.add("dma: streams not routed (%d), %u groups\n", (int)routed, groups);
+         tlbSync();
+         rep.add("dma: cb%u iova %08x..%08x, %u stream slot(s):", bank, kDmaIova, kDmaIova + kDmaBytes, nSlots);
+         for (uint32_t i = 0; i < nSlots; ++i)
+-            rep.add(" %u=%08x/%08x", slots[i].idx, srd(0x800u + 4u * slots[i].idx), srd(0xC00u + 4u * slots[i].idx));
++            rep.add(" %u=%08x/%08x", slots[i].slot, srd(0x800u + 4u * slots[i].slot), srd(0xC00u + 4u * slots[i].slot));
+         rep.add("\n");
+         if (nSlots == 0u) { (void)dmaDown(rep); return false; }
+         return true;
+@@ -355,11 +346,11 @@ struct KernelOps {
+         rep.add("dma: releasing cb%u, %u slot(s)\n", bank, nSlots);
+         bool ok = true;
+         for (uint32_t i = nSlots; i-- > 0;) {
+-            const Slot &sl = slots[i];
+-            ok = restore(rep, 0x800u + 4u * sl.idx, sl.smr, "smr") && ok;
+-            if (sl.smr & 0x80000000u) ok = restore(rep, 0xC00u + 4u * sl.idx, sl.s2cr, "s2cr") && ok;
+-            rep.add("dma: slot %u smr=%08x s2cr=%08x (as found %08x/%08x)\n", sl.idx, srd(0x800u + 4u * sl.idx),
+-                    srd(0xC00u + 4u * sl.idx), sl.smr, sl.s2cr);
++            const x1e_streams::Change &sl = slots[i];
++            ok = restore(rep, 0x800u + 4u * sl.slot, sl.smr, "smr") && ok;
++            if (sl.smr & 0x80000000u) ok = restore(rep, 0xC00u + 4u * sl.slot, sl.s2cr, "s2cr") && ok;
++            rep.add("dma: slot %u smr=%08x s2cr=%08x (as found %08x/%08x)\n", sl.slot, srd(0x800u + 4u * sl.slot),
++                    srd(0xC00u + 4u * sl.slot), sl.smr, sl.s2cr);
+         }
+         tlbSync();
+         rep.add("dma: streams detached, tlb synced\n");
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcStd.h b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+index 5e7a112..8702eba 100644
+--- a/tools/stage1-kc/native-display/X1EFastRpcStd.h
++++ b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+@@ -38,6 +38,7 @@ extern void x1e_adsp_fw_close(void *handle);
+ }
+ 
+ #include "X1ESensorSnapshot.h"
++#include "X1EStreamRoute.h"
+ 
+ namespace x1e_frpc {
+ 
+@@ -105,8 +106,6 @@ struct State {
+     // SMMU + DMA
+     bool smmuReady = false;
+     uint32_t smmuBank = 0xFFFFFFFFu;
+-    uint32_t smmuSlot0 = 0xFFFFFFFFu;
+-    uint32_t smmuSlot1 = 0xFFFFFFFFu;
+     IOBufferMemoryDescriptor *ptL1 = nullptr;
+     IOBufferMemoryDescriptor *ptL2 = nullptr;
+     IOBufferMemoryDescriptor *ptL3 = nullptr;
+@@ -255,7 +254,7 @@ static int setupSmmuAndDma()
+     const uint32_t banks  = idr1 & 0xFFu;
+     const uint32_t pages  = 1u << (((idr1 >> 28) & 7u) + 1u);
+     const uint32_t pgSz   = (idr1 & (1u << 31)) ? 65536u : 4096u;
+-    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u || groups > 128u ||
++    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u ||
+         banks < 2u || banks > 128u || (uint64_t)(pages + banks) * pgSz > kAppsSmmuBytes) {
+         IOLog("[x1e-fastrpc] SMMU unsupported geometry g=%u b=%u p=%u sz=%u\n", groups, banks, pages, pgSz);
+         map->release();
+@@ -309,42 +308,21 @@ static int setupSmmuAndDma()
+     mmioWr32(smmu, cbOff + 0x00u, 0x00001027u);             // SCTLR: M=1, TRE=1, AFE=1, CFRE=1
+ 
+     // Route compute-cb@3 streams: {SID=0x1003, MASK=0x80} and {SID=0x1063, MASK=0x0}
+-    const struct { uint16_t sid; uint16_t mask; } kStreams[2] = {
+-        {0x1003u, 0x0080u},
+-        {0x1063u, 0x0000u},
+-    };
+-    uint32_t slots[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+-    for (uint32_t s = 0; s < 2u; ++s) {
+-        uint32_t slot = 0xFFFFFFFFu, freeSlot = 0xFFFFFFFFu;
+-        for (uint32_t i = 0; i < groups; ++i) {
+-            const uint32_t smr = mmioRd32(smmu, 0x800u + 4u * i);
+-            if (!(smr & 0x80000000u)) {
+-                if (freeSlot == 0xFFFFFFFFu) freeSlot = i;
+-                continue;
+-            }
+-            const uint16_t id = static_cast<uint16_t>(smr & 0x7FFFu);
+-            const uint16_t mk = static_cast<uint16_t>((smr >> 16) & 0x7FFFu);
+-            if (((id ^ kStreams[s].sid) & static_cast<uint16_t>(~(mk | kStreams[s].mask))) == 0u) {
+-                slot = i;
+-                break;
+-            }
+-        }
+-        if (slot == 0xFFFFFFFFu) slot = freeSlot;
+-        if (slot == 0xFFFFFFFFu) {
+-            IOLog("[x1e-fastrpc] SMMU no SMR slot for SID 0x%x\n", kStreams[s].sid);
+-            map->release();
+-            return -28;
+-        }
+-        const uint32_t oldSmr = mmioRd32(smmu, 0x800u + 4u * slot);
+-        const uint32_t oldS2cr = mmioRd32(smmu, 0xC00u + 4u * slot);
+-        mmioWr32(smmu, 0xC00u + 4u * slot, bank & 0xFFu);
+-        mmioWr32(smmu, 0x800u + 4u * slot,
+-                 0x80000000u | (static_cast<uint32_t>(kStreams[s].mask) << 16) | kStreams[s].sid);
+-        IOLog("[x1e-fastrpc] SMMU SID 0x%x/0x%x -> slot[%u] CB[%u] (old %#x/%#x -> new %#x/%#x)\n",
+-              kStreams[s].sid, kStreams[s].mask, slot, bank, oldSmr, oldS2cr,
+-              mmioRd32(smmu, 0x800u + 4u * slot), mmioRd32(smmu, 0xC00u + 4u * slot));
+-        slots[s] = slot;
++    static const x1e_streams::Stream kStreams[2] = { {0x1003u, 0x0080u}, {0x1063u, 0x0000u} };
++    x1e_streams::Change change[x1e_streams::kMaxChanges] = {};
++    unsigned changes = 0;
++    const x1e_streams::Result routed = x1e_streams::route(
++        [&](uint32_t off) { return mmioRd32(smmu, off); },
++        [&](uint32_t off, uint32_t value) { mmioWr32(smmu, off, value); }, groups, kStreams, 2u, bank, change, changes);
++    if (routed != x1e_streams::kRouted) {
++        IOLog("[x1e-fastrpc] SMMU streams not routed (%d), %u groups\n", static_cast<int>(routed), groups);
++        mmioWr32(smmu, cbOff + 0x00u, 0u);
++        map->release();
++        return -28;
+     }
++    for (unsigned i = 0; i < changes; ++i)
++        IOLog("[x1e-fastrpc] SMMU slot[%u] CB[%u] (old %#x/%#x -> new %#x/%#x)\n", change[i].slot, bank, change[i].smr, change[i].s2cr,
++              mmioRd32(smmu, 0x800u + 4u * change[i].slot), mmioRd32(smmu, 0xC00u + 4u * change[i].slot));
+ 
+     mmioWr32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
+     mmioWr32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
+@@ -353,8 +331,6 @@ static int setupSmmuAndDma()
+     map->release();
+ 
+     gFrpc.smmuBank = bank;
+-    gFrpc.smmuSlot0 = slots[0];
+-    gFrpc.smmuSlot1 = slots[1];
+     gFrpc.dmaIova = (static_cast<uint64_t>(kFrpcSidPosVal) << 32) | kFrpcIovaBase32;
+     gFrpc.smmuReady = true;
+     gFrpc.stage = 1;
+diff --git a/tools/stage1-kc/native-display/X1EStreamRoute.h b/tools/stage1-kc/native-display/X1EStreamRoute.h
+new file mode 100644
+index 0000000..172ed42
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EStreamRoute.h
+@@ -0,0 +1,108 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * X1EStreamRoute.h: point a device's streams of the APPS SMMU at a context bank.
++ *
++ * With Gunyah there are 128 stream matching groups. Without it there are 154 (measured on X1E80100), and entries that Gunyah made
++ * may still be above 127. All have to be searched, since a second entry for a stream that has one is a conflict. An entry that is
++ * there keeps its match and gets our bank. New entries go below 128, where the architecture has them.
++ *
++ * Nothing here touches hardware: the caller supplies the register access, as test_stream_route.cpp does.
++ */
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_streams {
++
++static constexpr uint32_t kSmr = 0x800u, kS2cr = 0xc00u, kValid = 1u << 31, kIdBits = 0x7fffu;
++static constexpr uint32_t kGroups = 0xffu, kNewGroups = 128u;
++static constexpr unsigned kMaxIds = 16u, kMaxChanges = 8u;
++
++struct Stream { uint16_t sid, mask; };              /* a set bit in the mask is ignored */
++struct Change { uint32_t slot, smr, s2cr; };        /* an entry as it was */
++
++enum Result {
++    kRouted = 0,
++    kShared,    /* an entry also covers a stream that is not ours */
++    kConflict,  /* two entries cover the same stream */
++    kFull,      /* not enough free entries */
++    kTooMany,   /* more streams than this function handles */
++};
++
++static inline bool covers(uint32_t smr, uint32_t id)
++{
++    return (smr & kValid) && !((smr ^ id) & kIdBits & ~(smr >> 16));
++}
++
++/* Changes nothing unless it returns kRouted. change[0..changes) then lists what was in every entry that was written. */
++template <typename Read, typename Write>
++static inline Result route(Read &&rd, Write &&wr, uint32_t groups, const Stream *streams, unsigned count, uint32_t bank,
++                           Change (&change)[kMaxChanges], unsigned &changes)
++{
++    changes = 0;
++    if (groups > kGroups) groups = kGroups;
++
++    uint16_t id[kMaxIds] = {};
++    uint8_t owner[kMaxIds] = {};
++    unsigned ids = 0;
++    for (unsigned s = 0; s < count; ++s) {
++        const uint32_t mask = streams[s].mask & kIdBits, base = streams[s].sid & kIdBits & ~mask;
++        for (uint32_t part = mask;; part = (part - 1u) & mask) {
++            if (ids == kMaxIds) return kTooMany;
++            id[ids] = static_cast<uint16_t>(base | part);
++            owner[ids++] = static_cast<uint8_t>(s);
++            if (!part) break;
++        }
++    }
++
++    unsigned have = 0, spares = 0, plan = 0;
++    uint32_t spare[kMaxChanges] = {}, slot[kMaxChanges] = {}, smrs[kMaxChanges] = {};
++    for (uint32_t i = 0; i < groups; ++i) {
++        const uint32_t smr = rd(kSmr + 4u * i);
++        if (!(smr & kValid)) {
++            if (i < kNewGroups && spares < kMaxChanges) spare[spares++] = i;
++            continue;
++        }
++        unsigned hits = 0, size = 1;
++        for (unsigned n = 0; n < ids; ++n) {
++            if (!covers(smr, id[n])) continue;
++            if (have & (1u << n)) return kConflict;
++            have |= 1u << n;
++            ++hits;
++        }
++        if (!hits) continue;
++        for (uint32_t bits = (smr >> 16) & kIdBits; bits; bits &= bits - 1u) size *= 2u;
++        if (hits != size) return kShared;
++        if (plan == kMaxChanges) return kTooMany;
++        slot[plan] = i;
++        smrs[plan++] = smr;
++    }
++
++    unsigned used = 0;
++    const auto add = [&](uint32_t smr) {
++        if (plan == kMaxChanges || used == spares) return false;
++        slot[plan] = spare[used++];
++        smrs[plan++] = smr;
++        return true;
++    };
++    for (unsigned s = 0; s < count; ++s) {
++        bool any = false;
++        for (unsigned n = 0; n < ids; ++n) any = any || (owner[n] == s && (have & (1u << n)));
++        if (!any) {
++            if (!add(kValid | static_cast<uint32_t>(streams[s].mask & kIdBits) << 16 | (streams[s].sid & kIdBits))) return kFull;
++            continue;
++        }
++        for (unsigned n = 0; n < ids; ++n)
++            if (owner[n] == s && !(have & (1u << n)) && !add(kValid | id[n])) return kFull;
++    }
++
++    for (unsigned i = 0; i < plan; ++i) {
++        change[i] = Change{slot[i], rd(kSmr + 4u * slot[i]), rd(kS2cr + 4u * slot[i])};
++        wr(kS2cr + 4u * slot[i], bank & 0xffu);
++        if (!(change[i].smr & kValid)) wr(kSmr + 4u * slot[i], smrs[i]);
++    }
++    changes = plan;
++    return kRouted;
++}
++
++} // namespace x1e_streams
+diff --git a/tools/stage1-kc/native-display/test_stream_route.cpp b/tools/stage1-kc/native-display/test_stream_route.cpp
+new file mode 100644
+index 0000000..fb03a15
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_stream_route.cpp
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: MIT */
++/* clang++ -std=c++17 -Wall -Wextra -Werror test_stream_route.cpp -o /tmp/t && /tmp/t */
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <vector>
++#include "X1EStreamRoute.h"
++
++using namespace x1e_streams;
++
++static const Stream kSensors[2] = {{0x1003u, 0x0080u}, {0x1063u, 0x0000u}};
++static const Stream kCamera[2] = {{0x0800u, 0x0060u}, {0x18a0u, 0x0000u}};
++static const std::vector<uint32_t> kSensorIds = {0x1003, 0x1083, 0x1063}, kCameraIds = {0x800, 0x820, 0x840, 0x860, 0x18a0};
++
++struct Smmu {
++    std::map<uint32_t, uint32_t> reg;
++    uint32_t groups = 154;
++    unsigned writes = 0, changes = 0;
++    Change change[kMaxChanges];
++    void entry(uint32_t slot, uint32_t smr, uint32_t s2cr) { reg[kSmr + 4 * slot] = smr; reg[kS2cr + 4 * slot] = s2cr; }
++    void check(uint32_t off) { assert((off >= kSmr && off < kSmr + 4 * groups) || (off >= kS2cr && off < kS2cr + 4 * groups)); }
++    Result run(const Stream (&s)[2], uint32_t to)
++    {
++        return route([&](uint32_t off) { check(off); return reg[off]; },
++                     [&](uint32_t off, uint32_t v) { check(off); ++writes; reg[off] = v; }, groups, s, 2, to, change, changes);
++    }
++    void undo()
++    {
++        for (unsigned i = changes; i-- > 0;) { reg[kSmr + 4 * change[i].slot] = change[i].smr; reg[kS2cr + 4 * change[i].slot] = change[i].s2cr; }
++    }
++    /* what the hardware does: the bank of the only entry, -1 for none, -2 for a conflict */
++    int bank(uint32_t id)
++    {
++        int found = -1;
++        for (uint32_t i = 0; i < groups; ++i)
++            if (covers(reg[kSmr + 4 * i], id)) found = found == -1 ? int(reg[kS2cr + 4 * i] & 0x300ff) : -2;
++        return found;
++    }
++    void good(const std::vector<uint32_t> &ids, int to) { for (uint32_t id : ids) assert(bank(id) == to); }
++};
++
++int main()
++{
++    { /* nothing there: one entry for each stream, everything else as it was, and back again */
++        Smmu s; s.entry(0, 0x80001420, 3); s.entry(145, 0x80801000, 0x10000);
++        const auto before = s.reg;
++        assert(s.run(kSensors, 70) == kRouted && s.changes == 2 && s.writes == 4); s.good(kSensorIds, 70);
++        assert(s.reg[kSmr + 4] == 0x80801003 && s.reg[kSmr + 8] == 0x80001063 && s.bank(0x1000) == 0x10000 && s.bank(0x1420) == 3);
++        const auto sensors = s.reg;
++        assert(s.run(kCamera, 69) == kRouted); s.good(kCameraIds, 69); s.good(kSensorIds, 70);
++        s.undo(); for (uint32_t id : kCameraIds) assert(s.bank(id) == -1);
++        for (const auto &r : sensors) assert(s.reg[r.first] == r.second);
++        s = Smmu(); s.reg = before; assert(s.run(kSensors, 70) == kRouted); s.undo();
++        for (const auto &r : before) assert(s.reg[r.first] == r.second);
++    }
++    { /* entries above 127 are used where they are; a second run only writes the bank */
++        Smmu s; s.entry(140, 0x80801003, 0x300005d); s.entry(153, 0x80001063, 0x300005d);
++        assert(s.run(kSensors, 70) == kRouted && s.writes == 2); s.good(kSensorIds, 70);
++        assert(s.run(kSensors, 71) == kRouted && s.writes == 4); s.good(kSensorIds, 71);
++    }
++    { /* part of a stream is there */
++        Smmu s; s.entry(130, 0x80200840, 5); s.entry(131, 0x800018a0, 5);
++        assert(s.run(kCamera, 69) == kRouted && s.changes == 4); s.good(kCameraIds, 69);
++    }
++    { /* also covers the DSP itself, or anything else: hands off */
++        Smmu s; s.entry(130, 0x80ff1000, 93); assert(s.run(kSensors, 70) == kShared && !s.writes && !s.changes);
++        Smmu t; t.entry(130, 0x81000800, 93); assert(t.run(kCamera, 69) == kShared && !t.writes);
++    }
++    { /* a conflict that is already there */
++        Smmu s; s.entry(1, 0x80801003, 1); s.entry(150, 0x80001083, 1); assert(s.run(kSensors, 70) == kConflict && !s.writes);
++    }
++    { /* room for one of two; free entries above 127 do not count */
++        Smmu s; for (uint32_t i = 1; i < 128; ++i) s.entry(i, 0x80002000 + i, 3);
++        assert(s.run(kSensors, 70) == kFull && !s.writes);
++    }
++    { /* with Gunyah */
++        Smmu s; s.groups = 128; s.entry(9, 0x80801003, 5); assert(s.run(kSensors, 70) == kRouted); s.good(kSensorIds, 70);
++    }
++    srand(1);
++    unsigned routed = 0, refused = 0;
++    for (int lap = 0; lap < 15000; ++lap) { /* anything: either all of ours and nothing else changes, or nothing at all */
++        Smmu s;
++        const bool cam = lap & 1;
++        const auto &ids = cam ? kCameraIds : kSensorIds;
++        for (int n = rand() % 6; n-- > 0;) s.entry(rand() % 154, kValid | uint32_t(rand() % 3 ? 0 : 1u << (rand() % 9)) << 16 | (ids[rand() % ids.size()] ^ (rand() % 3 ? 0 : 1u << (rand() % 9))), rand() % 60);
++        auto before = s.reg; const uint32_t other[4] = {0x1000, 0x1080, 0x1420, ids[0] ^ 0x100u}; int was[4]; for (int i = 0; i < 4; ++i) was[i] = s.bank(other[i]);
++        const Result r = s.run(cam ? kCamera : kSensors, 77);
++        if (r == kRouted) { ++routed; s.good(ids, 77); for (int i = 0; i < 4; ++i) assert(s.bank(other[i]) == was[i]); s.undo(); } else ++refused, assert(!s.writes);
++        for (const auto &e : before) assert(s.reg[e.first] == e.second);
++    }
++    printf("stream route: ok (%u routed, %u refused)\n", routed, refused);
++}

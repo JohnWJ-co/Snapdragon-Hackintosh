@@ -303,7 +303,7 @@ def toml_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def menu_args(usbc: bool) -> str:
+def menu_args(usbc: bool, camera: bool = False) -> str:
     """The el2-v5 line of the menu. --usbc: start the full DSP firmware, and turn on USB-C, displays, USB4 and the
     built-in panel's own identity. Three Bluetooth arguments that only repeat the defaults make room for them."""
     line = EL2_V5_ARGS
@@ -313,6 +313,8 @@ def menu_args(usbc: bool) -> str:
             line = line.replace(default, "")
         assert line.startswith("el2boot.efi ")
         line = "el2boot.efi adsp=\\EFI\\UniXNU\\EL2B\\adsp" + line[len("el2boot.efi"):] + " x1e-backlight=1 x1e-ext=2 x1e-usb4=7 x1e-dp-auto=3"
+    if camera:
+        line += " x1e-camera=3"
     size = len(line.encode("utf-8"))
     if size >= 1023:
         sys.exit(f"ERROR: el2-v5 boot args too long ({size} B >= 1023 B)")
@@ -478,6 +480,43 @@ def check_usbc_gop_obj(obj_path) -> None:
     print("USB-C display driver OK (no secure monitor calls, no watchdog frames)")
 
 
+def compile_camera(compile_obj, nroot: pathlib.Path, tree: pathlib.Path, linux: pathlib.Path) -> pathlib.Path:
+    """The front camera. Its register tables are generated from a Linux tree, as tools/stage1-kc/build-kc-x1e.sh does."""
+    camera_dir = tree / "tools/stage1-kc/native-camera"
+    disp_inc = tree / "tools/stage1-kc/native-display"
+    d = nroot / "X1ECamera"
+    d.mkdir(parents=True, exist_ok=True)
+    for script, source, table in (
+        ("gen-ov02c10-regs.py", "drivers/media/i2c/ov02c10.c", "X1ECameraOv02c10Regs.h"),
+        ("gen-csiphy-x1e-lanes.py", "drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c", "X1ECameraCsiphyLanes.h"),
+    ):
+        sp.run([sys.executable, str(camera_dir / script), str(linux / source), str(d / table)], check=True)
+    flags = [f"-I{d}", f"-I{camera_dir}", f"-I{disp_inc}"]
+    compile_obj(disp_inc / "QcomRpmh.c", d / "QcomRpmh.o", extra_flags=flags, is_c=True)
+    compile_obj(camera_dir / "X1ECamera.cpp", d / "X1ECamera.o", extra_flags=flags)
+    (d / "objects.json").write_text(json.dumps([str(d / "QcomRpmh.o"), str(d / "X1ECamera.o")], indent=2) + "\n")
+    manifest = d / "X1ECamera.json"
+    manifest.write_text(json.dumps({
+        "name": "X1ECamera",
+        "bundle": "com.x1e.driver.Camera",
+        "version": "1.0.0",
+        "objects": str(d / "objects.json"),
+        "start": "_x1e_camera_start",
+        "stop": "_x1e_camera_stop",
+        "libraries": {f"com.apple.kpi.{k}": "18.0.0" for k in ("iokit", "libkern", "mach", "bsd", "private", "unsupported")},
+        "personalities": {
+            "X1ECamera": {
+                "CFBundleIdentifier": "com.x1e.driver.Camera",
+                "IOClass": "X1ECamera",
+                "IOProviderClass": "IOResources",
+                "IOResourceMatch": "IOKit",
+                "IOMatchCategory": "X1ECamera",
+            }
+        },
+    }, indent=2) + "\n")
+    return manifest
+
+
 def compile_usb4(compile_obj, nroot: pathlib.Path, tree: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
     kdir = tree / "tools/stage1-kc"
     usb4_dir = kdir / "native-usb4"
@@ -561,6 +600,8 @@ def main() -> None:
     ap.add_argument("--live-menu", type=pathlib.Path, default=None, help="Optional existing unixnu.toml to merge el2-v5 into -> stage/el2.toml")
     ap.add_argument("--set-default", action="store_true", help="With --live-menu, set default='el2-v5' in stage/el2.toml")
     ap.add_argument("--readonly-nvme", action="store_true", help="Compile X1ENVMeBlock with -DX1E_NVME_READONLY=1")
+    ap.add_argument("--camera-linux", type=pathlib.Path, metavar="DIR",
+                    help="add the front camera (OV02C10); DIR is a Linux source tree, read for its register tables, see tools/stage1-kc/native-camera")
     ap.add_argument("--usbc", action="store_true",
                     help="Full display driver (USB-C orientation, external displays, battery), USB4 and sound; needs a tree made with USBC=1 and build/usb4/x1e-usb4-uc.bin")
     ap.add_argument("--out-dir", type=pathlib.Path, default=ROOT / "build/el2-v5-clean")
@@ -581,7 +622,9 @@ def main() -> None:
 
     env_vals = parse_machine_env(args.machine_env.resolve())
     laa_prefix = format_laa_prefix(env_vals["X1E_MAC_PREFIX"])
-    boot_args = menu_args(args.usbc)
+    if args.camera_linux and not args.usbc:
+        sys.exit("ERROR: --camera-linux needs --usbc: the change for a system without Gunyah is part of that tree")
+    boot_args = menu_args(args.usbc, args.camera_linux is not None)
     usb_menu_text = build_usb_menu_text(boot_args)
     merged_menu_text = None
     if args.live_menu is not None:
@@ -773,12 +816,17 @@ def main() -> None:
 
     if args.usbc:
         manifests.append(compile_usb4(compile_obj, out_dir / "native", v4_dir, work))
+    if args.camera_linux:
+        manifests.append(compile_camera(compile_obj, out_dir / "native", v4_dir, args.camera_linux.resolve()))
 
     ean_strs = sp.check_output(["strings", str(out_dir / "native/X1EEAN/X1EEAN.o")], text=True)
     assert "published IONVRAM resource" in ean_strs, "X1EEAN missing IONVRAM publish!"
     gop_strs = sp.check_output(["strings", str(out_dir / "native/X1EGopDisplay/X1EGopDisplay.o")], text=True)
     assert "DPU beam sync on" in gop_strs and "G4b Plan-A CB" in gop_strs and ("V4 perf GOP mode active" in gop_strs) != args.usbc
     assert "slowmax=%u gaveup=%llu" in gop_strs, "PR 137 strings missing from X1EGopDisplay.o!"
+    # A driver class that is compiled but not registered never starts, and nothing else reports it.
+    gop_classes = {p["IOClass"] for p in json.loads((out_dir / "native/X1EGopDisplay/X1EGopDisplay.json").read_text())["personalities"].values()}
+    assert "X1EAmbientLightService" in gop_classes, "the light sensor's HID service is not registered!"
     for bad in (() if args.usbc else ("x1e_hw_wdog",)) + ("[X1E-HW-WDOG]", "auto-disarming x1e_boot_wdog"):
         assert bad not in gop_strs, f"GOP VIOLATION: forbidden string {bad!r}!"
     svc_strs = sp.check_output(["strings", str(out_dir / "native/X1EAdrenoProbe/X1EAdrenoService.o")], text=True)
@@ -789,8 +837,10 @@ def main() -> None:
     p4.build_kc(image, seg, manifests, kc_out)
     sp.run([sys.executable, str(ROOT / "tools/stage0-el2/check_kc_overlap.py"), str(kc_out)], check=True)
     have = set(p4.members(kc_out.read_bytes()))
-    usb4 = {"com.x1e.driver.Usb4"} if args.usbc else set()
-    expected = EXPECTED_89_MEMBERS | usb4
+    optional = {"com.x1e.driver.Usb4"} if args.usbc else set()
+    if args.camera_linux:
+        optional |= {"com.x1e.driver.Camera"}
+    expected = EXPECTED_89_MEMBERS | optional
     if have != expected:
         sys.exit(
             f"ERROR: KC member mismatch ({len(have)} vs expected {len(expected)}):\n"
@@ -798,8 +848,8 @@ def main() -> None:
             f"  -{sorted(expected - have)}"
         )
     got_native = {x for x in have if x.startswith("com.x1e.")}
-    assert got_native == bt.ALLOWED_NATIVE | usb4, f"native kext mismatch: {sorted(got_native)}"
-    bad = [x for x in have if x not in p4.ALLOWED_APPLE_DEP_LIBS and x not in EXTRA_KEEP and x not in usb4 and any(s in x for s in bt.FORBIDDEN_MEMBER_SUBSTRINGS)]
+    assert got_native == bt.ALLOWED_NATIVE | optional, f"native kext mismatch: {sorted(got_native)}"
+    bad = [x for x in have if x not in p4.ALLOWED_APPLE_DEP_LIBS and x not in EXTRA_KEEP and x not in optional and any(s in x for s in bt.FORBIDDEN_MEMBER_SUBSTRINGS)]
     assert not bad, f"FORBIDDEN hardware kexts in KC: {bad}"
 
     shutil.copyfile(tc_path, f"{kc_out}.trustcache")
