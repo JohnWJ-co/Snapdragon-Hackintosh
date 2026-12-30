@@ -534,11 +534,13 @@ public:
         return pb;
     }
 
+    bool serviceFound = false;
+
     bool connect() {
         io_service_t svc = IOServiceGetMatchingService(
             kIOMainPortDefault, IOServiceMatching(X1E_VTPV_SERVICE_NAME));
+        serviceFound = (svc != IO_OBJECT_NULL);
         if (!svc) {
-            logMsg("service %s not found in IORegistry", X1E_VTPV_SERVICE_NAME);
             return false;
         }
         kern_return_t kr = IOServiceOpen(svc, mach_task_self(), X1E_VTPV_HOST_CLIENT_TYPE, &conn);
@@ -3313,6 +3315,13 @@ int main(int argc, char **argv) {
     for (int attempt = 0; attempt < 30 && gRunning; ++attempt) {
         if (gBridge.connect()) break;
         sleep(1);
+    }
+    if (!gBridge.conn && !gBridge.serviceFound) {
+        /* This kernel has no video driver (the EL2 kernels, for one). It will not get one before the next
+         * start, and launchd would run us again right away, so stay and do nothing. */
+        logMsg("%s is not in this kernel; idle until the next start", X1E_VTPV_SERVICE_NAME);
+        while (gRunning) sleep(3600);
+        return 0;
     }
     if (!gBridge.conn) {
         logMsg("failed to attach to %s", X1E_VTPV_SERVICE_NAME);
