@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 38/45] audio: find the DSP's audio streams among all SMMU
+ groups
+
+The setup refused more than 128 groups. Point the entries that are there at our bank, add the missing ones below 128, and
+change nothing when an entry also covers the DSP itself or another device.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-audio/X1EAudioEngine.h | 33 ++-------
+ .../stage1-kc/native-audio/X1EAudioStreams.h  | 70 ++++++++++++++++++
+ .../native-audio/test_audio_streams.cpp       | 73 +++++++++++++++++++
+ 3 files changed, 148 insertions(+), 28 deletions(-)
+ create mode 100644 tools/stage1-kc/native-audio/X1EAudioStreams.h
+ create mode 100644 tools/stage1-kc/native-audio/test_audio_streams.cpp
+
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index c8f3913..d010641 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -27,6 +27,7 @@
+ #include <string.h>
+ #include "X1EAudioPeriods.h"
+ #include "X1ESoundWireDout.h"
++#include "X1EAudioStreams.h"
+ 
+ extern "C" {
+ #include "X1EGpr.h"
+@@ -747,7 +748,7 @@ static int setupSmmuAndDma()
+     const uint32_t banks  = idr1 & 0xFFu;
+     const uint32_t pages  = 1u << (((idr1 >> 28) & 7u) + 1u);
+     const uint32_t pgSz   = (idr1 & (1u << 31)) ? 65536u : 4096u;
+-    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u || groups > 128u ||
++    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u ||
+         banks < 2u || banks > 128u || (uint64_t)(pages + banks) * pgSz > kAppsSmmuSize) {
+         map->release();
+         return -19;
+@@ -798,33 +799,9 @@ static int setupSmmuAndDma()
+     for (int i = 0; i < 1000 && (rd32(smmu, cbOff + 0x7F4u) & 1u); ++i) IODelay(1);
+     wr32(smmu, cbOff + 0x00u, 0x00001027u);             // SCTLR: M=1, TRE=1, AFE=1, CFRE=1
+ 
+-    // Route AudioReach audio-cb@1 streams: {SID=0x1001, MASK=0x0080} (covers 0x1001 & 0x1081) and {SID=0x1061, MASK=0}
+-    const struct { uint16_t sid; uint16_t mask; } kStreams[2] = {
+-        { 0x1001u, 0x0080u },
+-        { 0x1061u, 0x0000u },
+-    };
+-    uint32_t smMask = 0u;
+-    for (uint32_t s = 0; s < 2u; ++s) {
+-        uint32_t slot = 0xFFFFFFFFu, freeSlot = 0xFFFFFFFFu;
+-        for (uint32_t i = 0; i < groups; ++i) {
+-            const uint32_t smr = rd32(smmu, 0x800u + 4u * i);
+-            if (!(smr & 0x80000000u)) {
+-                if (freeSlot == 0xFFFFFFFFu) freeSlot = i;
+-                continue;
+-            }
+-            const uint16_t id = static_cast<uint16_t>(smr & 0x7FFFu);
+-            const uint16_t mk = static_cast<uint16_t>((smr >> 16) & 0x7FFFu);
+-            if (((id ^ kStreams[s].sid) & static_cast<uint16_t>(~(mk | kStreams[s].mask))) == 0u) {
+-                slot = i;
+-                break;
+-            }
+-        }
+-        if (slot == 0xFFFFFFFFu) slot = freeSlot;
+-        if (slot == 0xFFFFFFFFu) continue;
+-        wr32(smmu, 0xC00u + 4u * slot, bank & 0xFFu);
+-        wr32(smmu, 0x800u + 4u * slot, 0x80000000u | (static_cast<uint32_t>(kStreams[s].mask) << 16) | kStreams[s].sid);
+-        smMask |= (1u << s);
+-    }
++    const uint32_t smMask = x1e_audio_streams::route(
++        [&](uint32_t off) { return rd32(smmu, off); },
++        [&](uint32_t off, uint32_t value) { wr32(smmu, off, value); }, groups, bank);
+     wr32(smmu, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
+     wr32(smmu, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
+     for (int i = 0; i < 1000 && (rd32(smmu, 0x74u) & 1u); ++i) IODelay(1);
+diff --git a/tools/stage1-kc/native-audio/X1EAudioStreams.h b/tools/stage1-kc/native-audio/X1EAudioStreams.h
+new file mode 100644
+index 0000000..88a2b11
+--- /dev/null
++++ b/tools/stage1-kc/native-audio/X1EAudioStreams.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * X1EAudioStreams.h: point the DSP's audio streams of the APPS SMMU at our context bank.
++ *
++ * Streams: 0x1001 and 0x1081, 0x1061 (Linux x1e80100.dtsi, q6apm-dais). 0x1000 and 0x1080 are the DSP itself and must not change.
++ *
++ * With Gunyah there are 128 stream matching groups. Without it there are 154, and what Gunyah set up is still in them, so all have to
++ * be searched: a second entry for a stream that has one is a conflict. An entry that is there is pointed at the bank, its match stays.
++ * New ones go below 128.
++ */
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_audio_streams {
++
++static constexpr uint32_t kSmr = 0x800u, kS2cr = 0xc00u, kValid = 1u << 31;
++static constexpr uint32_t kGroups = 256u, kNewGroups = 128u;
++static constexpr uint16_t kIds[3] = {0x1001u, 0x1081u, 0x1061u};
++static constexpr uint32_t kAll = 7u;
++
++static inline bool covers(uint32_t smr, uint32_t id)
++{
++    return (smr & kValid) && !(((smr ^ id) & 0x7fffu) & ~((smr >> 16) & 0x7fffu));
++}
++
++static inline uint32_t covered(uint32_t smr)
++{
++    uint32_t ids = 0;
++    for (unsigned i = 0; i < 3u; ++i) if (covers(smr, kIds[i])) ids |= 1u << i;
++    return ids;
++}
++
++/* Returns the streams that go to the bank, one bit each in the order of kIds. Changes nothing unless it can do all of them. */
++template <typename Read, typename Write>
++static inline uint32_t route(Read &&rd, Write &&wr, uint32_t groups, uint32_t bank)
++{
++    if (groups > kGroups) groups = kGroups;
++    uint32_t found = 0, spare[2] = {~0u, ~0u};
++    for (uint32_t i = 0; i < groups; ++i) {
++        const uint32_t smr = rd(kSmr + 4u * i);
++        if (!(smr & kValid)) {
++            if (i < kNewGroups) {
++                if (spare[0] == ~0u) spare[0] = i;
++                else if (spare[1] == ~0u) spare[1] = i;
++            }
++            continue;
++        }
++        const uint32_t ids = covered(smr);
++        if (!ids) continue;
++        if (((smr >> 16) & 0x7f00u) || covers(smr, 0x1000u) || covers(smr, 0x1080u)) return 0; /* not only audio */
++        found |= ids;
++    }
++    uint32_t add[2] = {}, adds = 0;
++    const uint32_t missing = kAll & ~found;
++    if ((missing & 3u) == 3u) add[adds++] = kValid | 0x00800000u | kIds[0];
++    else if (missing & 3u) add[adds++] = kValid | kIds[missing & 1u ? 0 : 1];
++    if (missing & 4u) add[adds++] = kValid | kIds[2];
++    if (adds && spare[adds - 1u] == ~0u) return 0;
++
++    for (uint32_t i = 0; i < groups; ++i)
++        if (covered(rd(kSmr + 4u * i))) wr(kS2cr + 4u * i, bank & 0xffu);
++    for (uint32_t n = 0; n < adds; ++n) {
++        wr(kS2cr + 4u * spare[n], bank & 0xffu);
++        wr(kSmr + 4u * spare[n], add[n]);
++    }
++    return kAll;
++}
++
++} // namespace x1e_audio_streams
+diff --git a/tools/stage1-kc/native-audio/test_audio_streams.cpp b/tools/stage1-kc/native-audio/test_audio_streams.cpp
+new file mode 100644
+index 0000000..457fc9b
+--- /dev/null
++++ b/tools/stage1-kc/native-audio/test_audio_streams.cpp
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: MIT */
++/* clang++ -std=c++17 -Wall -Wextra -Werror test_audio_streams.cpp -o /tmp/t && /tmp/t */
++#include <cassert>
++#include <cstdio>
++#include <map>
++#include "X1EAudioStreams.h"
++
++using namespace x1e_audio_streams;
++
++struct Smmu {
++    std::map<uint32_t, uint32_t> reg;
++    unsigned writes = 0;
++    void entry(uint32_t slot, uint32_t smr, uint32_t s2cr) { reg[kSmr + 4 * slot] = smr; reg[kS2cr + 4 * slot] = s2cr; }
++    uint32_t run(uint32_t groups = 154)
++    {
++        return route([&](uint32_t off) { assert(off < kSmr + 4 * groups || (off >= kS2cr && off < kS2cr + 4 * groups)); return reg[off]; },
++                     [&](uint32_t off, uint32_t value) { ++writes; reg[off] = value; }, groups, 76);
++    }
++    /* what the hardware does: the bank of the only entry, -1 for none, -2 for a conflict */
++    int bank(uint32_t id)
++    {
++        int found = -1;
++        for (uint32_t i = 0; i < 154; ++i)
++            if (covers(reg[kSmr + 4 * i], id)) found = found == -1 ? int(reg[kS2cr + 4 * i] & 0x300ff) : -2;
++        return found;
++    }
++    void good() { for (uint16_t id : kIds) assert(bank(id) == 76); }
++};
++
++int main()
++{
++    { /* nothing there; the DSP itself is read on the machine */
++        Smmu s; s.entry(0, 0x80001420, 3); s.entry(145, 0x80801000, 0x10000);
++        assert(s.run() == kAll); s.good();
++        assert(s.reg[kSmr + 4] == 0x80801001 && s.reg[kSmr + 8] == 0x80001061 && s.writes == 4);
++        assert(s.bank(0x1000) == 0x10000 && s.bank(0x1080) == 0x10000 && s.bank(0x1420) == 3);
++        s.writes = 0;
++        assert(s.run() == kAll && s.writes == 2); s.good();       /* once more */
++    }
++    { /* Gunyah's entries above 127 */
++        Smmu s; s.entry(145, 0x80801000, 0x10000); s.entry(146, 0x80801001, 0x300005d); s.entry(150, 0x80001061, 0x300005d);
++        assert(s.run() == kAll); s.good();
++        assert(!s.reg[kSmr] && !s.reg[kSmr + 4]);                 /* nothing new */
++    }
++    { /* one entry per stream, one missing */
++        Smmu s; s.entry(140, 0x80001081, 93);
++        assert(s.run() == kAll); s.good();
++        assert(s.reg[kSmr] == 0x80001001);
++        Smmu t; t.entry(140, 0x80001001, 93);
++        assert(t.run() == kAll); t.good();
++    }
++    { /* wider than audio, but without the DSP itself */
++        Smmu s; s.entry(130, 0x80fe1001, 93);
++        assert(s.run() == kAll); s.good();
++    }
++    { /* shared with the DSP or with other devices: leave it */
++        Smmu s; s.entry(130, 0x80ff1000, 93);
++        assert(!s.run() && !s.writes);
++        Smmu t; t.entry(130, 0x81fe1001, 93);
++        assert(!t.run() && !t.writes);
++    }
++    { /* room for one of two */
++        Smmu s; for (uint32_t i = 1; i < 128; ++i) s.entry(i, 0x80002000 + i, 3);
++        assert(!s.run() && !s.writes);
++        s.entry(129, 0x80001061, 3);
++        assert(s.run() == kAll); s.good();
++    }
++    { /* with Gunyah: 128 groups */
++        Smmu s; s.entry(9, 0x80801001, 5);
++        assert(s.run(128) == kAll); s.good();
++    }
++    puts("audio streams: ok");
++}

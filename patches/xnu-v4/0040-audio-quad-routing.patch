@@ -1,0 +1,643 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liang1228 <liang1228@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 40/45] fix(audio): restore 4-speaker AudioReach/SoundWire
+ routing and clientClose refcount
+
+- Fix 4-channel WSA_CODEC_DMA_RX_0 channel_map ({1, 8, 2, 9} = FL, LB, FR, RB)
+  and exact SHMEM PARAM_MEDIA_FORMAT payload_size (16 + channels) per Linux mainline.
+- Fix SoundWire v2.0 Master Port BLOCK_CTRL_1 (Port 7 only) & HCTRL (0xF0/0x88),
+  and bind Slave DP1..DP3 slot offsets by SoundWire unique_id low nibble instead of
+  assuming enumeration order dev1=Woofer.
+- Re-latch WSA Macro RX_VOL_CTL after SoundWire/interpolator clocks are live, enable
+  HD2/SEC3, and guard audio RPMh rail votes with X1ERpmhLockGuard + TCS IRQ polling.
+- Fix X1EAudioUserClient::clientClose() overlapping/duplicate close race using
+  per-instance idempotent flag + atomic CAS refcount (AudioClientRefcount).
+- Add debug.x1e_audio_chmask, debug.x1e_audio_regs, deterministic ASan/UBSan host
+  unit tests, and trilingual architecture documentation updates.
+
+(Pull request 89 on the EL2 tree.)
+---
+ tools/stage1-kc/native-audio/X1EAudioEngine.h | 207 ++++++++++++++----
+ .../stage1-kc/native-audio/X1EAudioPeriods.h  |  29 +++
+ tools/stage1-kc/native-audio/X1EAudioReach.c  |  10 +-
+ .../stage1-kc/native-audio/X1ESoundWireDout.h |  20 ++
+ .../native-audio/test_audio_periods.cpp       |  60 ++++-
+ .../native-audio/test_audioreach_host.c       |  30 ++-
+ .../native-display/X1EGopDisplay.cpp          |  29 ++-
+ 7 files changed, 336 insertions(+), 49 deletions(-)
+
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index d010641..f488792 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -28,6 +28,7 @@
+ #include "X1EAudioPeriods.h"
+ #include "X1ESoundWireDout.h"
+ #include "X1EAudioStreams.h"
++#include "../native-display/X1EPlatformShared.h"
+ 
+ extern "C" {
+ #include "X1EGpr.h"
+@@ -158,6 +159,7 @@ struct SwrMaster {
+     uint32_t devStatus = 0;
+     uint32_t slaveCount = 0;
+     uint64_t devId[4] = {};
++    uint64_t devIdByNum[12] = {};
+     uint32_t rdTimeouts = 0;
+ 
+     static uint32_t packCmd(uint8_t data, uint8_t dev, uint8_t id, uint16_t reg) {
+@@ -233,11 +235,15 @@ struct SwrMaster {
+             IOSleep(5);
+         }
+         slaveCount = 0;
++        memset(devId, 0, sizeof(devId));
++        memset(devIdByNum, 0, sizeof(devIdByNum));
+         for (unsigned d = 1; d <= 11 && slaveCount < 4u; ++d) {
+             if (((devStatus >> (d * 2u)) & 3u) == 1u) {
+                 uint32_t lo = rd32(m, 0x530u + d * 8u);
+                 uint32_t hi = rd32(m, 0x534u + d * 8u);
+-                devId[slaveCount++] = (uint64_t)lo | ((uint64_t)hi << 32);
++                const uint64_t id = (uint64_t)lo | ((uint64_t)hi << 32);
++                devId[slaveCount++] = id;
++                devIdByNum[d] = id;
+             }
+         }
+         return (linkStatus & 1u) != 0u;
+@@ -277,15 +283,16 @@ struct SwrMaster {
+ 
+     // Configure SoundWire v2.0 Master DOUT port (1-based) in specified bank using Yoga Slim 7x DT parameters
+     void configPortBank(uint32_t portIdx1Based, uint32_t bank, uint32_t portCtrlVal,
+-                        uint8_t blockCtrl1, uint8_t hctrl, uint8_t bpMode, bool writeHctrl) {
++                        uint8_t blockCtrl1, bool writeBlockCtrl1, uint8_t hctrl, uint8_t bpMode, bool writeHctrl) {
+         if (!mmio.va || portIdx1Based == 0u || portIdx1Based > 13u) return;
+         const uint32_t pbase = 0x1124u + 0x100u * (portIdx1Based - 1u);
+         const uint32_t boff  = 0x40u * (bank & 1u);
+         wr32(mmio.va, pbase + 0x00u + boff, portCtrlVal & 0x00FFFFFFu); // disable before updating
+         wr32(mmio.va, pbase + 0x04u + boff, 0u);                        // LANE_CONTROL = 0 (never 1!)
+-        wr32(mmio.va, pbase + 0x08u,        (uint32_t)blockCtrl1);      // BLOCK_CTRL_1 (non-banked)
++        if (writeBlockCtrl1)
++            wr32(mmio.va, pbase + 0x08u, (uint32_t)blockCtrl1);         // BLOCK_CTRL_1 (non-banked, Port 7 only)
+         if (writeHctrl)
+-            wr32(mmio.va, pbase + 0x10u + boff, (uint32_t)hctrl);       // HCTRL (only implemented on Port 7)
++            wr32(mmio.va, pbase + 0x10u + boff, (uint32_t)hctrl);       // HCTRL (sdw-qcom.c: 0xF0 default, 0x88 Port 7)
+         wr32(mmio.va, pbase + 0x14u + boff, (uint32_t)bpMode);          // BLOCK_CTRL3 (pack mode)
+         wr32(mmio.va, pbase + 0x00u + boff, portCtrlVal);               // PORT_CTRL_BANK with en_chan[31:24]
+     }
+@@ -318,8 +325,9 @@ struct EngineState {
+     volatile uint32_t lastGprSt = 0;
+     volatile uint32_t halClients = 0;
+     volatile uint32_t halWant = 0; // bit0=out, bit1=in
+-    volatile uint32_t ctrlReq = 0; // bit0=play tone, bit1=mic probe, bit2=mute/stop
++    volatile uint32_t ctrlReq = 0; // bit0=play tone, bit1=mic probe, bit2=mute/stop, bit3=sample amps
+     volatile uint32_t stepReq = 0; // >=10: staged bring-up command
++    volatile uint32_t chMask  = 0xFu; // 4-bit speaker mask: b0=L-W, b1=L-T, b2=R-W, b3=R-T
+ 
+     IOLock *lock = nullptr;
+     // GPR RX answer ring (filled on GLINK poll thread, consumed on audio thread)
+@@ -646,13 +654,36 @@ static void voteWsaRails()
+             memcpy(db + i, &w, 4u);
+         }
+         const QcomRscLayout layout = qcom_rsc_layout(rd32(rscMap.va, 0u));
+-        auto sendRpmh = [&](uint32_t addr, uint32_t val) {
+-            QcomRpmhWrite writes[16];
+-            const unsigned n = qcom_rpmh_active_request(&layout, 2u, &addr, &val, 1u, writes, 16u);
+-            for (unsigned i = 0; i < n; ++i) wr32(rscMap.va, kRscTcsOff + writes[i].offset, writes[i].value);
+-            IOSleep(2);
+-            const unsigned m = qcom_rpmh_finish(&layout, 2u, writes, 16u);
+-            for (unsigned i = 0; i < m; ++i) wr32(rscMap.va, kRscTcsOff + writes[i].offset, writes[i].value);
++        auto sendRpmh = [&](uint32_t addr, uint32_t val) -> bool {
++            X1ERpmhLockGuard rpmhGuard;
++            constexpr unsigned kTcs = 2u;
++            const uint32_t irqBit = 1u << kTcs;
++            QcomRpmhWrite writes[16]{};
++            const unsigned n = qcom_rpmh_active_request(&layout, kTcs, &addr, &val, 1u, writes, 16u);
++            if (!n) return false;
++            const uint32_t irqEn = rd32(rscMap.va, kRscTcsOff + 0u);
++            if ((irqEn & irqBit) == 0u)
++                wr32(rscMap.va, kRscTcsOff + 0u, irqEn | irqBit);
++            wr32(rscMap.va, kRscTcsOff + layout.irq_clear, irqBit);
++            for (unsigned i = 0; i < n; ++i)
++                wr32(rscMap.va, kRscTcsOff + writes[i].offset, writes[i].value);
++            bool done = false;
++            for (unsigned t = 0; t < 500u; ++t) {
++                if (rd32(rscMap.va, kRscTcsOff + layout.irq_status) & irqBit) {
++                    done = true;
++                    break;
++                }
++                IODelay(100);
++            }
++            const uint32_t irqStat = rd32(rscMap.va, kRscTcsOff + layout.irq_status);
++            const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16u);
++            for (unsigned i = 0; i < m; ++i)
++                wr32(rscMap.va, kRscTcsOff + writes[i].offset, writes[i].value);
++            if (!done) {
++                IOLog("X1EAudio: RPMh TCS%u addr=0x%x val=%u timeout (irqSt=0x%x)\n",
++                      kTcs, addr, val, irqStat);
++            }
++            return done;
+         };
+         static const struct { const char *name; uint32_t mv; uint32_t bit; } rails[3] = {
+             { "ldob15", 1800u, 0u }, // WSA884x vdd-1p8
+@@ -662,10 +693,11 @@ static void voteWsaRails()
+         for (unsigned r = 0; r < 3u; ++r) {
+             QcomRpmhResource res;
+             if (qcom_cmd_db_find(db, kCmdDbSize, rails[r].name, &res) == 0) {
+-                sendRpmh(res.address + 8u, 7u);           // HPM
+-                sendRpmh(res.address + 0u, rails[r].mv);  // voltage mV
+-                sendRpmh(res.address + 4u, 1u);           // enable
+-                gEng.railMask |= (1u << rails[r].bit);
++                const bool okHpm = sendRpmh(res.address + 8u, 7u);           // HPM
++                const bool okMv  = sendRpmh(res.address + 0u, rails[r].mv);  // voltage mV
++                const bool okEn  = sendRpmh(res.address + 4u, 1u);           // enable
++                if (okHpm && okMv && okEn)
++                    gEng.railMask |= (1u << rails[r].bit);
+             }
+         }
+     }
+@@ -966,29 +998,30 @@ static void setSwrPortsForPlayback(SwrMaster &swr, bool enable)
+     const uint32_t next = curr ^ 1u;
+     const uint16_t sBankOff = next ? 0x10u : 0x00u;
+ 
+-    // Master Ports 1..7 on Yoga Slim 7x (DAC 1/4, COMP 2/5, BOOST 3/6, PBR 7)
+-    swr.configPortBank(1u, next, enable ? 0x01FF0107u : 0x00FF0107u, 0u, 0u,    0u, false); // dev1 DAC
+-    swr.configPortBank(2u, next, enable ? 0x0F07031Fu : 0x0007031Fu, 0u, 0u,    1u, false); // dev1 COMP
+-    swr.configPortBank(3u, next, enable ? 0x031F053Fu : 0x001F053Fu, 0u, 0u,    1u, false); // dev1 BOOST
+-    swr.configPortBank(4u, next, enable ? 0x01FF0207u : 0x00FF0207u, 0u, 0u,    0u, false); // dev2 DAC
+-    swr.configPortBank(5u, next, enable ? 0x0F07041Fu : 0x0007041Fu, 0u, 0u,    1u, false); // dev2 COMP
+-    swr.configPortBank(6u, next, enable ? 0x031F153Fu : 0x001F153Fu, 0u, 0u,    1u, false); // dev2 BOOST
+-    swr.configPortBank(7u, next, enable ? 0x01FF00C8u : 0x00FF00C8u, 8u, 0x88u, 0u, true);  // dev1+2 PBR
++    // Master Ports 1..7 on Yoga Slim 7x (Woofer unique_id=0 -> Ports 1/2/3; Tweeter unique_id=1 -> Ports 4/5/6; PBR -> Port 7)
++    swr.configPortBank(1u, next, enable ? 0x01FF0107u : 0x00FF0107u, 0u, false, 0xF0u, 0u, true); // Woofer DAC
++    swr.configPortBank(2u, next, enable ? 0x0F07031Fu : 0x0007031Fu, 0u, false, 0xF0u, 1u, true); // Woofer COMP
++    swr.configPortBank(3u, next, enable ? 0x031F053Fu : 0x001F053Fu, 0u, false, 0xF0u, 1u, true); // Woofer BOOST
++    swr.configPortBank(4u, next, enable ? 0x01FF0207u : 0x00FF0207u, 0u, false, 0xF0u, 0u, true); // Tweeter DAC
++    swr.configPortBank(5u, next, enable ? 0x0F07041Fu : 0x0007041Fu, 0u, false, 0xF0u, 1u, true); // Tweeter COMP
++    swr.configPortBank(6u, next, enable ? 0x031F153Fu : 0x001F153Fu, 0u, false, 0xF0u, 1u, true); // Tweeter BOOST
++    swr.configPortBank(7u, next, enable ? 0x01FF00C8u : 0x00FF00C8u, 8u, true,  0x88u, 0u, true); // Woofer+Tweeter PBR
+ 
+-    // Slave DP1 (DAC), DP2 (COMP), DP3 (BOOST), DP4 (PBR) in next_bank
++    // Bind Slave DP1..DP3 offsets by SoundWire unique_id (low nibble of devId: 0=Woofer, 1=Tweeter per slim7x.dts)
+     for (uint8_t dev = 1; dev <= 2; ++dev) {
+         if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+-        // DP1: DAC (si=7, off1=1/2, ch=0x01)
++        const bool isWoofer = soundWireSlaveIsWoofer(swr.devIdByNum[1], swr.devIdByNum[2], dev);
++        // DP1: DAC (si=7, off1=1[Woofer]/2[Tweeter], ch=0x01)
+         swr.writeReg(dev, (uint16_t)(0x122u + sBankOff), 0x07u);
+-        swr.writeReg(dev, (uint16_t)(0x124u + sBankOff), (dev == 1u) ? 0x01u : 0x02u);
++        swr.writeReg(dev, (uint16_t)(0x124u + sBankOff), soundWireSlaveDpOffset(isWoofer, 1u));
+         swr.writeReg(dev, (uint16_t)(0x120u + sBankOff), enable ? 0x01u : 0x00u);
+-        // DP2: COMP (si=31, off1=3/4, ch=0x0F)
++        // DP2: COMP (si=31, off1=3[Woofer]/4[Tweeter], ch=0x0F)
+         swr.writeReg(dev, (uint16_t)(0x222u + sBankOff), 0x1Fu);
+-        swr.writeReg(dev, (uint16_t)(0x224u + sBankOff), (dev == 1u) ? 0x03u : 0x04u);
++        swr.writeReg(dev, (uint16_t)(0x224u + sBankOff), soundWireSlaveDpOffset(isWoofer, 2u));
+         swr.writeReg(dev, (uint16_t)(0x220u + sBankOff), enable ? 0x0Fu : 0x00u);
+-        // DP3: BOOST (si=63, off1=5/21, ch=0x03)
++        // DP3: BOOST (si=63, off1=5[Woofer]/21[Tweeter], ch=0x03)
+         swr.writeReg(dev, (uint16_t)(0x322u + sBankOff), 0x3Fu);
+-        swr.writeReg(dev, (uint16_t)(0x324u + sBankOff), (dev == 1u) ? 0x05u : 0x15u);
++        swr.writeReg(dev, (uint16_t)(0x324u + sBankOff), soundWireSlaveDpOffset(isWoofer, 3u));
+         swr.writeReg(dev, (uint16_t)(0x320u + sBankOff), enable ? 0x03u : 0x00u);
+         // DP4: PBR (si=200, off1=0, ch=0x01)
+         swr.writeReg(dev, (uint16_t)(0x422u + sBankOff), 0xC8u);
+@@ -1005,6 +1038,13 @@ static void enableSpeakersHardware()
+     // 1. Activate Master + Slave SoundWire ports atomically via Broadcast Bank Switch (PDM stream now live)
+     setSwrPortsForPlayback(gEng.swr0, true);
+     setSwrPortsForPlayback(gEng.swr2, true);
++    // Mainline Linux lpass-wsa-macro.c (b2047b8cad): re-latch RX_VOL_CTL once interpolator & SoundWire clocks are live
++    for (unsigned m = 0; m < 2u; ++m) {
++        const uintptr_t w = m ? gEng.wsa2Map.va : gEng.wsa0Map.va;
++        if (!w) continue;
++        wr32(w, 0x414u, 0u);
++        wr32(w, 0x494u, 0u);
++    }
+     IOSleep(5); // let 2.4 MHz PDM stream settle before enabling PDM watchdog & PA FSM
+ 
+     // 2. WSA884x post_pmu -> PDM_WD_EN -> conservative static PA gain -> PA_FSM_EN
+@@ -1070,7 +1110,8 @@ static void initWsaAndSwr()
+         // RX_PATH_CTL = 48 kHz + CLK_EN + unmute BEFORE latching RX_VOL_CTL!
+         for (uint32_t rx = 0; rx < 2u; ++rx) {
+             const uint32_t off = 0x400u + rx * 0x80u;
+-            wr32(w, off + 0x04u, rd32(w, off + 0x04u) & ~0x02u);        // CFG0: clear COMP_EN (bit 1)
++            wr32(w, off + 0x30u, 0x11u);                                // SEC3: HD2 alpha=4, scale=1 (matches Linux)
++            wr32(w, off + 0x04u, (rd32(w, off + 0x04u) & ~0x02u) | 0x04u); // CFG0: COMP_EN=0, HD2_EN=1
+             wr32(w, off + 0x08u, rd32(w, off + 0x08u) | 0x09u);         // CFG1: SPKR_RATE_FS_2P4 (bit3) | SMART_BST_EN (bit0)
+             wr32(w, off + 0x10u, (rd32(w, off + 0x10u) & ~3u) | 3u);    // CFG3: DC_DCOEFF=3
+             wr32(w, off + 0x4Cu, rd32(w, off + 0x4Cu) | 1u);            // DSMDEM_CTL: CLK_EN
+@@ -1217,24 +1258,25 @@ static bool submitPlayPeriod(uint64_t n)
+     const uint32_t at = (uint32_t)((n * kPeriodFrames) % kRingFrames);
+     const uint32_t head = (kRingFrames - at < kPeriodFrames) ? (kRingFrames - at) : kPeriodFrames;
+     int16_t *dst = reinterpret_cast<int16_t *>(gEng.dmaVa + slot * kDspOutPeriodBytes);
++    const uint32_t mask = __atomic_load_n(&gEng.chMask, __ATOMIC_ACQUIRE) & 0xFu;
+     if (gEng.toneMode) {
+         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
+             const int16_t s = kSafeSine64[(gEng.tonePhase++) & 63u];
+-            dst[4u * i + 0u] = s; // WSA0 Ch1: Left Woofer
+-            dst[4u * i + 1u] = s; // WSA0 Ch2: Left Tweeter
+-            dst[4u * i + 2u] = s; // WSA2 Ch1: Right Woofer
+-            dst[4u * i + 3u] = s; // WSA2 Ch2: Right Tweeter
++            dst[4u * i + 0u] = (mask & 1u) ? s : 0; // WSA0 Ch1: Left Woofer
++            dst[4u * i + 1u] = (mask & 2u) ? s : 0; // WSA0 Ch2: Left Tweeter
++            dst[4u * i + 2u] = (mask & 4u) ? s : 0; // WSA2 Ch1: Right Woofer
++            dst[4u * i + 3u] = (mask & 8u) ? s : 0; // WSA2 Ch2: Right Tweeter
+         }
+     } else if (gEng.outRing) {
+-        // Upmix stereo HAL ring [L, R] -> 4-ch speaker DMA [L, L, R, R] (zero HAL ABI change)
++        // Upmix stereo HAL ring [L, R] -> 4-ch speaker DMA [L, L, R, R] gated by chMask (zero HAL ABI change)
+         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
+             const uint32_t ridx = (at + i) % kRingFrames;
+             const int16_t l = gEng.outRing[ridx * kOutCh + 0u];
+             const int16_t r = gEng.outRing[ridx * kOutCh + 1u];
+-            dst[4u * i + 0u] = l;
+-            dst[4u * i + 1u] = l;
+-            dst[4u * i + 2u] = r;
+-            dst[4u * i + 3u] = r;
++            dst[4u * i + 0u] = (mask & 1u) ? l : 0;
++            dst[4u * i + 1u] = (mask & 2u) ? l : 0;
++            dst[4u * i + 2u] = (mask & 4u) ? r : 0;
++            dst[4u * i + 3u] = (mask & 8u) ? r : 0;
+         }
+     } else {
+         memset(dst, 0, kDspOutPeriodBytes);
+@@ -1588,6 +1630,8 @@ static void workerThread(void *, wait_result_t)
+         if ((creq & 2u) && gEng.micGraphOk) {
+             gEng.micPeak = 0; gEng.micMean = 0; gEng.micNonZero = 0;
+         }
++        if (creq & 8u)
++            sampleAmplifiers();
+         if (__atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE) == 1) {
+             if (!gEng.spkRunning || gEng.writeDone != gEng.doutLastWrite) {
+                 gEng.doutLastWrite = gEng.writeDone;
+@@ -1643,6 +1687,75 @@ static inline void formatStatus(char *buf, size_t cap)
+         __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE));
+ }
+ 
++static inline void formatRegs(char *buf, size_t cap)
++{
++    if (!buf || !cap) return;
++    size_t pos = 0;
++    auto advance = [&](int n) {
++        if (n > 0) pos += ((size_t)n < (cap - pos)) ? (size_t)n : (cap - pos - 1u);
++    };
++    advance(snprintf(buf + pos, cap - pos,
++        "chMask=0x%x spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x\n",
++        __atomic_load_n(&gEng.chMask, __ATOMIC_ACQUIRE) & 0xFu,
++        gEng.speakersActive ? 1u : 0u,
++        __atomic_load_n(&gEng.ampState[0], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gEng.ampState[1], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE),
++        __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE)));
++
++    const uintptr_t wsaBases[2] = { gEng.wsa0Map.va, gEng.wsa2Map.va };
++    const char *wsaNames[2] = { "wsa0", "wsa2" };
++    for (unsigned i = 0; i < 2u && pos < cap; ++i) {
++        const uintptr_t w = wsaBases[i];
++        if (!w) {
++            advance(snprintf(buf + pos, cap - pos, "%s=unmapped\n", wsaNames[i]));
++            continue;
++        }
++        advance(snprintf(buf + pos, cap - pos,
++            "%s: 000=%02x 004=%02x 008=%02x 088=%02x 100=%02x 108=%02x "
++            "rx0(%02x,%02x,%02x,v=%02x,s3=%02x,d=%02x) "
++            "rx1(%02x,%02x,%02x,v=%02x,s3=%02x,d=%02x) "
++            "bst(%02x/%02x,%02x/%02x)\n",
++            wsaNames[i],
++            rd32(w, 0x000u) & 0xFFu, rd32(w, 0x004u) & 0xFFu, rd32(w, 0x008u) & 0xFFu,
++            rd32(w, 0x088u) & 0xFFu, rd32(w, 0x100u) & 0xFFu, rd32(w, 0x108u) & 0xFFu,
++            rd32(w, 0x400u) & 0xFFu, rd32(w, 0x404u) & 0xFFu, rd32(w, 0x408u) & 0xFFu,
++            rd32(w, 0x414u) & 0xFFu, rd32(w, 0x430u) & 0xFFu, rd32(w, 0x44Cu) & 0xFFu,
++            rd32(w, 0x480u) & 0xFFu, rd32(w, 0x484u) & 0xFFu, rd32(w, 0x488u) & 0xFFu,
++            rd32(w, 0x494u) & 0xFFu, rd32(w, 0x4B0u) & 0xFFu, rd32(w, 0x4CCu) & 0xFFu,
++            rd32(w, 0x500u) & 0xFFu, rd32(w, 0x504u) & 0xFFu,
++            rd32(w, 0x540u) & 0xFFu, rd32(w, 0x544u) & 0xFFu));
++    }
++
++    const SwrMaster *swrs[2] = { &gEng.swr0, &gEng.swr2 };
++    const char *swrNames[2] = { "swr0", "swr2" };
++    for (unsigned i = 0; i < 2u && pos < cap; ++i) {
++        const SwrMaster *s = swrs[i];
++        const uintptr_t m = s->mmio.va;
++        if (!m) {
++            advance(snprintf(buf + pos, cap - pos, "%s=unmapped\n", swrNames[i]));
++            continue;
++        }
++        const uint32_t bank = rd32(m, 0x104Cu) & 1u;
++        const uint32_t boff = 0x40u * bank;
++        advance(snprintf(buf + pos, cap - pos,
++            "%s: bk=%u f0=%x f1=%x dev=%x d1=%llx d2=%llx "
++            "p1=%x p2=%x p3=%x p4=%x p5=%x p6=%x p7=%x hc=%x/%x/%x\n",
++            swrNames[i], bank,
++            rd32(m, 0x101Cu) & 0xFFu, rd32(m, 0x105Cu) & 0xFFu, rd32(m, 0x1090u),
++            (unsigned long long)s->devIdByNum[1], (unsigned long long)s->devIdByNum[2],
++            rd32(m, 0x1124u + boff), rd32(m, 0x1224u + boff), rd32(m, 0x1324u + boff),
++            rd32(m, 0x1424u + boff), rd32(m, 0x1524u + boff), rd32(m, 0x1624u + boff),
++            rd32(m, 0x1724u + boff),
++            rd32(m, 0x1134u + boff) & 0xFFu, rd32(m, 0x1434u + boff) & 0xFFu,
++            rd32(m, 0x1734u + boff) & 0xFFu));
++    }
++}
++
+ static inline void startIfEnabled()
+ {
+     // Default mode=1 (zero-MMIO dormant until explicitly triggered via sysctl debug.x1e_audio_ctrl)
+@@ -1664,17 +1777,23 @@ static inline void startIfEnabled()
+ // ---- IOService + IOUserClient for CoreAudio HAL plugin (adapted from UniXNU-sheng ShengAudioService.cpp) ----
+ class X1EAudioUserClient : public IOUserClient {
+     OSDeclareDefaultStructors(X1EAudioUserClient)
++    volatile uint32_t fClosed = 0u;
+ public:
+     bool initWithTask(task_t, void *, UInt32, OSDictionary *) override { return IOUserClient::init(); }
+     bool start(IOService *provider) override {
+         if (!IOUserClient::start(provider)) return false;
++        __atomic_store_n(&fClosed, 0u, __ATOMIC_RELEASE);
+         __atomic_add_fetch(&x1e_audio::gEng.halClients, 1u, __ATOMIC_ACQ_REL);
+         return true;
+     }
+     IOReturn clientClose() override {
+-        __atomic_store_n(&x1e_audio::gEng.halWant, 0u, __ATOMIC_RELEASE);
+-        if (x1e_audio::gEng.halClients)
+-            __atomic_sub_fetch(&x1e_audio::gEng.halClients, 1u, __ATOMIC_ACQ_REL);
++        if (x1e_audio::AudioClientRefcount::releaseClient(
++                fClosed, x1e_audio::gEng.halClients, x1e_audio::gEng.halWant) &&
++            x1e_audio::gEng.lock) {
++            IOLockLock(x1e_audio::gEng.lock);
++            IOLockWakeup(x1e_audio::gEng.lock, &x1e_audio::gEng.rxHead, false);
++            IOLockUnlock(x1e_audio::gEng.lock);
++        }
+         terminate();
+         return kIOReturnSuccess;
+     }
+diff --git a/tools/stage1-kc/native-audio/X1EAudioPeriods.h b/tools/stage1-kc/native-audio/X1EAudioPeriods.h
+index 0d55925..6b4f71d 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioPeriods.h
++++ b/tools/stage1-kc/native-audio/X1EAudioPeriods.h
+@@ -49,4 +49,33 @@ struct AudioPeriods {
+     }
+ };
+ 
++
++struct AudioClientRefcount {
++    // Idempotently close one HAL client instance (guarded by per-client `closed` flag)
++    // and atomically decrement `clients` without underflow. Clears `want` and returns
++    // true only when this call transitions the active client count to zero.
++    static inline bool releaseClient(volatile uint32_t &closed,
++                                     volatile uint32_t &clients,
++                                     volatile uint32_t &want)
++    {
++        if (__atomic_exchange_n(&closed, 1u, __ATOMIC_ACQ_REL) != 0u)
++            return false;
++        uint32_t cur = __atomic_load_n(&clients, __ATOMIC_ACQUIRE);
++        uint32_t rem = 0u;
++        while (cur > 0u) {
++            const uint32_t next = cur - 1u;
++            if (__atomic_compare_exchange_n(&clients, &cur, next,
++                                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                rem = next;
++                break;
++            }
++        }
++        if (rem == 0u) {
++            __atomic_store_n(&want, 0u, __ATOMIC_RELEASE);
++            return true;
++        }
++        return false;
++    }
++};
++
+ }
+diff --git a/tools/stage1-kc/native-audio/X1EAudioReach.c b/tools/stage1-kc/native-audio/X1EAudioReach.c
+index 4bf628c..364abfb 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioReach.c
++++ b/tools/stage1-kc/native-audio/X1EAudioReach.c
+@@ -185,6 +185,12 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
+ 
+ static void channel_map(W *w, uint16_t channels)
+ {
++    if (channels == 4u) {
++        /* Mainline Linux x1e80100.c (cf03e271fd): WSA_CODEC_DMA_RX_0 4-speaker order */
++        static const uint8_t kMap4[4] = { 1u, 8u, 2u, 9u }; /* FL, LB, FR, RB */
++        for (uint16_t i = 0; i < 4u; ++i) put8(w, kMap4[i]);
++        return;
++    }
+     for (uint16_t i = 0; i < channels; ++i) put8(w, (uint32_t)(i + 1u));
+ }
+ 
+@@ -289,8 +295,8 @@ uint32_t x1e_ar_config_playback_shmem(uint8_t *out, uint32_t cap, uint32_t port,
+     begin(&w, out, cap, port, X1E_AR_IID_PLAY_SHMEM, token, X1E_AR_OP_SET_CFG);
+     const uint32_t cmd = cmd_payload_start(&w);
+     const uint32_t at = param_begin(&w, X1E_AR_IID_PLAY_SHMEM, PARAM_MEDIA_FORMAT);
+-    const uint32_t body = align8(12u + 16u + f->channels);
+-    put32(&w, 1); put32(&w, MEDIA_PCM); put32(&w, body + PARAM_HEADER - 12u);
++    /* Mainline Linux audioreach.c (394e1d6c5e): payload_size = struct_size(payload_media_fmt_pcm, channel_mapping, ch) */
++    put32(&w, 1u); put32(&w, MEDIA_PCM); put32(&w, 16u + (uint32_t)f->channels);
+     put32(&w, f->rate);
+     put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
+     put16(&w, f->channels);
+diff --git a/tools/stage1-kc/native-audio/X1ESoundWireDout.h b/tools/stage1-kc/native-audio/X1ESoundWireDout.h
+index 44fadae..a5f4f17 100644
+--- a/tools/stage1-kc/native-audio/X1ESoundWireDout.h
++++ b/tools/stage1-kc/native-audio/X1ESoundWireDout.h
+@@ -91,4 +91,24 @@ struct SoundWireTrial {
+     }
+ };
+ 
++
++// Yoga Slim 7x SoundWire slave binding: match unique_id low nibble (0=Woofer, 1=Tweeter
++// per x1e80100-lenovo-yoga-slim7x.dts) rather than assuming enumeration order dev1=Woofer.
++static constexpr bool soundWireSlaveIsWoofer(uint64_t devId1, uint64_t devId2, uint8_t dev)
++{
++    const bool hasDistinctUid = ((devId1 & 0xFu) != (devId2 & 0xFu));
++    const uint64_t devId = (dev == 1u) ? devId1 : devId2;
++    return hasDistinctUid ? ((devId & 0xFu) == 0u) : (dev == 1u);
++}
++
++static constexpr uint8_t soundWireSlaveDpOffset(bool isWoofer, uint8_t dp)
++{
++    switch (dp) {
++    case 1u: return isWoofer ? 0x01u : 0x02u; // DP1 DAC
++    case 2u: return isWoofer ? 0x03u : 0x04u; // DP2 COMP
++    case 3u: return isWoofer ? 0x05u : 0x15u; // DP3 BOOST
++    default: return 0x00u;                    // DP4 PBR
++    }
++}
++
+ }
+diff --git a/tools/stage1-kc/native-audio/test_audio_periods.cpp b/tools/stage1-kc/native-audio/test_audio_periods.cpp
+index 264e431..907fc5c 100644
+--- a/tools/stage1-kc/native-audio/test_audio_periods.cpp
++++ b/tools/stage1-kc/native-audio/test_audio_periods.cpp
+@@ -55,9 +55,67 @@ static void checkDout()
+     assert(!memcmp(registers, original, sizeof(original)));
+ }
+ 
++
++static void checkSoundWireUniqueIdBinding()
++{
++    // Real Yoga Slim 7x SoundWire enumeration order: dev1=0x402170221 (unique_id=1, Tweeter),
++    // dev2=0x402170220 (unique_id=0, Woofer). Naive dev==1 assumption swaps woofer & tweeter.
++    constexpr uint64_t kTweeterUid = 0x402170221ULL;
++    constexpr uint64_t kWooferUid  = 0x402170220ULL;
++    assert(!soundWireSlaveIsWoofer(kTweeterUid, kWooferUid, 1u));
++    assert( soundWireSlaveIsWoofer(kTweeterUid, kWooferUid, 2u));
++    assert(soundWireSlaveDpOffset(false, 1u) == 0x02u);
++    assert(soundWireSlaveDpOffset(false, 2u) == 0x04u);
++    assert(soundWireSlaveDpOffset(false, 3u) == 0x15u);
++    assert(soundWireSlaveDpOffset(true,  1u) == 0x01u);
++    assert(soundWireSlaveDpOffset(true,  2u) == 0x03u);
++    assert(soundWireSlaveDpOffset(true,  3u) == 0x05u);
++    assert(soundWireSlaveDpOffset(true,  4u) == 0x00u);
++
++    // Normal order: dev1=Woofer, dev2=Tweeter
++    assert( soundWireSlaveIsWoofer(kWooferUid, kTweeterUid, 1u));
++    assert(!soundWireSlaveIsWoofer(kWooferUid, kTweeterUid, 2u));
++
++    // Identical/zero UID fallback preserves dev1=Woofer, dev2=Tweeter
++    assert( soundWireSlaveIsWoofer(0ULL, 0ULL, 1u));
++    assert(!soundWireSlaveIsWoofer(0ULL, 0ULL, 2u));
++}
++
++static void checkClientCloseRefcount()
++{
++    volatile uint32_t clients = 2u;
++    volatile uint32_t want = 3u; // output + input active
++    volatile uint32_t closedA = 0u;
++    volatile uint32_t closedB = 0u;
++
++    // Overlapping close (e.g. coreaudiod restart): closing 1st client must not clear halWant
++    assert(!AudioClientRefcount::releaseClient(closedA, clients, want));
++    assert(clients == 1u);
++    assert(want == 3u);
++
++    // Duplicate close on the same already-closed instance must be a no-op (must not drop client B)
++    assert(!AudioClientRefcount::releaseClient(closedA, clients, want));
++    assert(clients == 1u);
++    assert(want == 3u);
++
++    // Final client close transitions active count to 0 and clears halWant
++    assert(AudioClientRefcount::releaseClient(closedB, clients, want));
++    assert(clients == 0u);
++    assert(want == 0u);
++
++    // Extra spurious close on a fresh flag when clients==0 must not underflow clients
++    volatile uint32_t closedC = 0u;
++    want = 1u;
++    assert(AudioClientRefcount::releaseClient(closedC, clients, want));
++    assert(clients == 0u);
++    assert(want == 0u);
++}
++
+ int main()
+ {
+     checkDout();
++    checkSoundWireUniqueIdBinding();
++    checkClientCloseRefcount();
+     AudioProbes probes;
+     assert(probes.demand(10, 3, 0) == 3);
+     assert(probes.demand(410, 0, 0) == 2);
+@@ -84,5 +142,5 @@ int main()
+     output.submit(UINT32_MAX);
+     output.submit(0);
+     assert(output.finish(0) && output.finish(UINT32_MAX));
+-    puts("PASS DOUT banks, second master failure, rollback, duplex periods, stop and stale tokens");
++    puts("PASS DOUT banks, SoundWire UID binding, clientClose CAS refcount, rollback, duplex periods, stop and stale tokens");
+ }
+diff --git a/tools/stage1-kc/native-audio/test_audioreach_host.c b/tools/stage1-kc/native-audio/test_audioreach_host.c
+index 424185b..edd271f 100644
+--- a/tools/stage1-kc/native-audio/test_audioreach_host.c
++++ b/tools/stage1-kc/native-audio/test_audioreach_host.c
+@@ -17,6 +17,7 @@ int main(void)
+     uint8_t pkt[X1E_GPR_MAX_PACKET];
+     X1EGprPacket dec;
+     X1EArFormat f2 = { 48000u, 16u, 2u };
++    X1EArFormat f4 = { 48000u, 16u, 4u };
+     uint32_t n;
+ 
+     /* 1. Playback graph open/config packets fit in 1 GLINK 512B intent and decode cleanly */
+@@ -43,7 +44,34 @@ int main(void)
+     n = x1e_ar_config_playback_shmem(pkt, sizeof(pkt), 0x2001u, 5u, &f2);
+     assert(n > 24u && n <= 512u);
+     assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.dst_port == X1E_AR_IID_PLAY_SHMEM);
+-    printf("  config_playback_shmem: %u bytes OK\n", n);
++    /* GPR(24) + CMD(16) + PARAM_HDR(16) + MEDIA_FMT(12) + PCM(16) + CHMAP(2) + PAD(2) = 88 */
++    assert(n == 88u);
++    assert(pkt[48] == 32u && pkt[49] == 0u); /* param_size == 32 */
++    assert(pkt[64] == 18u && pkt[65] == 0u); /* media_format.payload_size == 16 + 2 == 18 */
++    assert(pkt[84] == 1u && pkt[85] == 2u);  /* 2ch FL, FR */
++    printf("  config_playback_shmem(2ch): %u bytes OK\n", n);
++
++    /* 1b. 4-channel Yoga Slim 7x speaker playback checks (FL, LB, FR, RB + exact SHMEM payload_size) */
++    n = x1e_ar_config_speaker_device(pkt, sizeof(pkt), 0x2001u, 20u, &f4, 0xFu);
++    assert(n > 24u && n <= 512u);
++    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.opcode == X1E_AR_OP_SET_CFG);
++
++    n = x1e_ar_config_playback_stream(pkt, sizeof(pkt), 0x2001u, 21u, &f4);
++    assert(n > 24u && n <= 512u);
++    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.opcode == X1E_AR_OP_SET_CFG);
++    /* Two 48-byte PARAM_PCM_OUTPUT blocks starting at offset 40 and offset 88; channel_map at +44 inside each */
++    assert(n == 136u);
++    assert(pkt[40 + 44] == 1u && pkt[40 + 45] == 8u && pkt[40 + 46] == 2u && pkt[40 + 47] == 9u);
++    assert(pkt[88 + 44] == 1u && pkt[88 + 45] == 8u && pkt[88 + 46] == 2u && pkt[88 + 47] == 9u);
++    printf("  config_playback_stream(4ch): %u bytes map=[1,8,2,9] OK\n", n);
++
++    n = x1e_ar_config_playback_shmem(pkt, sizeof(pkt), 0x2001u, 22u, &f4);
++    assert(n == 88u);
++    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.dst_port == X1E_AR_IID_PLAY_SHMEM);
++    assert(pkt[48] == 32u && pkt[49] == 0u); /* param_size == 32 */
++    assert(pkt[64] == 20u && pkt[65] == 0u); /* media_format.payload_size == 16 + 4 == 20 (linux 394e1d6c5e) */
++    assert(pkt[84] == 1u && pkt[85] == 8u && pkt[86] == 2u && pkt[87] == 9u); /* FL, LB, FR, RB */
++    printf("  config_playback_shmem(4ch): %u bytes payload_size=20 map=[1,8,2,9] OK\n", n);
+ 
+     /* 2. Capture graph open/config packets */
+     n = x1e_ar_open_mic_device(pkt, sizeof(pkt), 0x2001u, 6u);
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 1a08f83..299c2cd 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -4446,7 +4446,32 @@ static int x1eAudioCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
+ }
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+             nullptr, 0, x1eAudioCtrlSysctl, "I",
+-            "X1E AudioReach (1=tone, 2=mic, 4=stop, 60=30s DOUT trial, 61=restore)");
++            "X1E AudioReach (1=tone, 2=mic, 4=stop, 8=sample amps, 60=30s DOUT trial, 61=restore)");
++
++static int x1eAudioChMaskSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    (void)oidp; (void)arg1; (void)arg2;
++    int val = static_cast<int>(__atomic_load_n(&x1e_audio::gEng.chMask, __ATOMIC_ACQUIRE) & 0xFu);
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || !req->newptr) return err;
++    if (val < 0 || val > 15) return EINVAL;
++    __atomic_store_n(&x1e_audio::gEng.chMask, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_chmask, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++            nullptr, 0, x1eAudioChMaskSysctl, "I",
++            "X1E Audio 4-speaker channel mask (0..15: b0=L-W, b1=L-T, b2=R-W, b3=R-T)");
++
++static int x1eAudioRegsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    (void)oidp; (void)arg1; (void)arg2;
++    char out[1024];
++    x1e_audio::formatRegs(out, sizeof(out));
++    return SYSCTL_OUT(req, out, strlen(out) + 1u);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            nullptr, 0, x1eAudioRegsSysctl, "A",
++            "X1E Audio live WSA0/WSA2/SWR0/SWR2/amp register telemetry");
+ 
+ static int x1eAlsInjectSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+@@ -5371,6 +5396,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
++    sysctl_register_oid(&sysctl__debug_x1e_audio_chmask);
++    sysctl_register_oid(&sysctl__debug_x1e_audio_regs);
+     x1e_audio::startIfEnabled(); /* does nothing before the full firmware runs */
+ #if !defined(X1E_EL2_NO_PAS) /* the video engine needs its firmware started by TrustZone */
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);

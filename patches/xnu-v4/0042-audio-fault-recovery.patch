@@ -1,0 +1,473 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 42/45] audio: reset the amplifiers and start again after a
+ fault
+
+Pull request 134 on the EL2 tree.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-audio/X1EAudioEngine.h | 144 +++++++++++++++---
+ .../native-audio/X1ESpeakerRecovery.h         |  61 ++++++++
+ .../native-audio/test_speaker_start.py        | 127 ++++++++++++++-
+ 3 files changed, 310 insertions(+), 22 deletions(-)
+ create mode 100644 tools/stage1-kc/native-audio/X1ESpeakerRecovery.h
+
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index c545974..29f3e8a 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -28,6 +28,7 @@
+ #include "X1EAudioPeriods.h"
+ #include "X1ESoundWireDout.h"
+ #include "X1EAudioStreams.h"
++#include "X1ESpeakerRecovery.h"
+ #include "../native-display/X1EPlatformShared.h"
+ 
+ extern "C" {
+@@ -365,6 +366,8 @@ struct EngineState {
+     bool     outputFenced = false, outputRejected = false, badPlaybackPeriod = false;
+     uint32_t diagValid = 0, sampleSeq = 0, paFault = 0, paUnknown = 0;
+     bool ampsReady = false;
++    SpeakerRecovery recovery;
++    uint32_t paResets = 0, paChecks = 0, paLost = 0;
+     uint32_t paAckPending = 0, paAckCount = 0, paAckLast = 0, paGuardFault = 0;
+     uint32_t routeBoot = UINT32_MAX, routePre = 0, routeOn = 0, routeReady = 0, routeOff = 0;
+     uint32_t irq0 = 0, irq1 = 0, sta1 = 0;
+@@ -863,6 +866,17 @@ static int setupSmmuAndDma()
+ }
+ 
+ // ---- Step 45-50: Split LPASS hardware helpers (safe staged bring-up) ----
++// Speaker shutdown pins (active-low sd-n): low -> 10 ms -> high releases the WSA884x reset.
++static void pulseSpeakerReset(uintptr_t lpi)
++{
++    wr32(lpi, 12u * 0x1000u + 4u, 0u);
++    wr32(lpi, 13u * 0x1000u + 4u, 0u);
++    IOSleep(10);
++    wr32(lpi, 12u * 0x1000u + 4u, 2u);
++    wr32(lpi, 13u * 0x1000u + 4u, 2u);
++    IOSleep(15);
++}
++
+ static void initLpiPins()
+ {
+     if (!gEng.lpiMap.open(kLpiTlmmPhys, kLpiTlmmSize)) return;
+@@ -895,15 +909,9 @@ static void initLpiPins()
+         slewMap.close();
+     }
+ 
+-    // Pulse speaker shutdown pins (active-low sd-n: low -> 10ms -> high to release WSA884x reset)
+     cfgLpi(12u, 0u, 7u, 0u, true);
+     cfgLpi(13u, 0u, 7u, 0u, true);
+-    wr32(lpi, 12u * 0x1000u + 4u, 0u);
+-    wr32(lpi, 13u * 0x1000u + 4u, 0u);
+-    IOSleep(10);
+-    wr32(lpi, 12u * 0x1000u + 4u, 2u);
+-    wr32(lpi, 13u * 0x1000u + 4u, 2u);
+-    IOSleep(15);
++    pulseSpeakerReset(lpi);
+     gEng.stage = 42;
+     IOLog("X1EAudio: LPI pins configured (DMIC func=1, WSA0/2 SWR func=2 + slew=1, sd-n high)\n");
+ }
+@@ -1050,6 +1058,19 @@ static bool setSwrPortsForPlayback(SwrMaster &swr, bool enable)
+     return swr.bankSwitch() && ((rd32(swr.mmio.va, 0x104cu) & 1u) == next) && ok;
+ }
+ 
++// PA_FSM_STA1 and INTR_STATUS0/1, one byte per amplifier.
++static void readFaultCauses()
++{
++    gEng.irq0 = gEng.irq1 = gEng.sta1 = 0;
++    for (unsigned i = 0; i < 4 && x1eAudioGlinkIsUp(); ++i) {
++        auto &bus = i < 2 ? gEng.swr0 : gEng.swr2;
++        uint8_t v = 0, dev = 1u+(i&1u);
++        if (bus.readReg(dev, 0x3436u, &v)) gEng.sta1 |= (uint32_t)v << (8u*i);
++        if (x1eAudioGlinkIsUp() && bus.readReg(dev, 0x3583u, &v)) gEng.irq0 |= (uint32_t)v << (8u*i);
++        if (x1eAudioGlinkIsUp() && bus.readReg(dev, 0x3584u, &v)) gEng.irq1 |= (uint32_t)v << (8u*i);
++    }
++}
++
+ // Yoga 83ED: after an apparently clean stop a WSA8845 can still report
+ // ERR_COND0=2 with the PA off. Merely observing PA_EN on the following
+ // stream is not evidence that the amplifier actually started.
+@@ -1225,6 +1246,9 @@ static bool enableSpeakersHardware()
+             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x34B0u, 0xF0u, 0xF0u)) return false; // DRE_CTL_0 PROG_DELAY = 0xF
+             // CURRENT_LIMIT: OVRD_EN=1 + limit=0x15 (0xD4) guarantees Boost current limit even if PBR is idle
+             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3091u, 0xFCu, 0xD4u)) return false;
++            // INTR_CLEAR0/1: what a later fault reports must come from this playback
++            for (uint16_t reg = 0x3585u; reg <= 0x3586u; ++reg)
++                if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, reg, 0xFFu) || !swr.writeReg(dev, reg, 0x00u)) return false;
+             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x348Bu, 0x01u, 0x01u)) return false; // PDM_WD_CTL: enable watchdog after PDM is live
+             // DRE_CTL_1: static PA gain 0x12 (-6.0 dB safe audible level, matches UCM2 PA Volume=12) + CSR_GAIN_EN
+             if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, 0x34B1u, (uint8_t)((0x12u << 1) | 0x01u))) return false;
+@@ -1251,13 +1275,7 @@ static bool enableSpeakersHardware()
+         if (diag & 0x00ffff00u) gEng.paStartMask |= 1u << i;
+     }
+     if (gEng.paStartMask) {
+-        for (unsigned i = 0; i < 4 && x1eAudioGlinkIsUp(); ++i) {
+-            auto &bus = i < 2 ? gEng.swr0 : gEng.swr2;
+-            uint8_t v = 0, dev = 1u+(i&1u);
+-            if (bus.readReg(dev, 0x3436u, &v)) gEng.sta1 |= (uint32_t)v << (8u*i);
+-            if (x1eAudioGlinkIsUp() && bus.readReg(dev, 0x3583u, &v)) gEng.irq0 |= (uint32_t)v << (8u*i);
+-            if (x1eAudioGlinkIsUp() && bus.readReg(dev, 0x3584u, &v)) gEng.irq1 |= (uint32_t)v << (8u*i);
+-        }
++        readFaultCauses();
+         return false;
+     }
+     gEng.paAckPending = 0;
+@@ -1363,7 +1381,14 @@ static void initWsaAndSwr()
+         return true;
+     };
+     gEng.ampsReady = initWsaSwr(gEng.swr0, kWsa0SwrPhys, 0u) && initWsaSwr(gEng.swr2, kWsa2SwrPhys, 2u);
+-    if (!gEng.ampsReady) { ++gEng.paFault; gEng.lastErr = -71; }
++    if (gEng.ampsReady) {
++        // All four chips were just reset, so nothing from an earlier playback is left.
++        gEng.speakersActive = gEng.outputRejected = false;
++        gEng.paUnknown = gEng.paAckPending = 0;
++    } else {
++        ++gEng.paFault;
++        gEng.lastErr = -71;
++    }
+     sampleAmplifiers();
+     gEng.stage = 50;
+     IOLog("X1EAudio: SWR0 ver=0x%x lnk=0x%x devs=0x%x n=%u | SWR2 ver=0x%x lnk=0x%x devs=0x%x n=%u otp=%x/%x/%x/%x\n",
+@@ -1591,6 +1616,84 @@ static void stopOutputPath()
+     if (gEng.spkRunning) haltOutput();
+ }
+ 
++// Same reset and setup as at start-up, for the speakers only.
++static bool resetSpeakerAmps()
++{
++    if (gEng.spkRunning || !x1eAudioGlinkIsUp() || !gEng.lpiMap.va)
++        return false;
++    // The DSP may still own the DMA slots if it never confirmed the last stop.
++    if (gEng.playback.count && !spkGraphsCmd(X1E_AR_OP_GRAPH_STOP))
++        return false;
++    gEng.playback = {};
++    gEng.outputFenced = false;
++    ++gEng.paResets;
++    const int32_t stage = gEng.stage;
++    pulseSpeakerReset(gEng.lpiMap.va);
++    initWsaAndSwr();
++    gEng.stage = stage;
++    return gEng.ampsReady;
++}
++
++static bool speakersFaulted()
++{
++    if (!x1eAudioGlinkIsUp() || !gEng.speakersActive) return false;
++    bool bad = false;
++    ++gEng.paChecks;
++    for (unsigned i = 0; i < 4; ++i) {
++        SwrMaster &bus = i < 2 ? gEng.swr0 : gEng.swr2;
++        const uint8_t dev = (uint8_t)(1u + (i & 1u));
++        uint8_t state = 0, err0 = 0, err1 = 0;
++        if (!bus.readReg(dev, 0x3435u, &state) || !bus.readReg(dev, 0x3438u, &err0) || !bus.readReg(dev, 0x3439u, &err1))
++            continue;
++        __atomic_store_n(&gEng.ampState[i], (gEng.ampState[i] & 0xff00ffffu) | ((uint32_t)state << 16), __ATOMIC_RELEASE);
++        __atomic_store_n(&gEng.ampDiag[i], (gEng.ampDiag[i] & 0xff0000ffu) | ((uint32_t)err0 << 16) | ((uint32_t)err1 << 8),
++                         __ATOMIC_RELEASE);
++        if (err0 || err1) bad = true;
++    }
++    return bad;
++}
++
++static void serviceOutput(bool want, uint64_t now)
++{
++    if (!want) {
++        if (gEng.spkRunning) stopOutputPath();
++        gEng.outputRejected = false;
++        gEng.recovery.idle();
++        return;
++    }
++    if (gEng.spkRunning) {
++        if (!gEng.recovery.checkDue(now) || !gEng.recovery.checked(now, speakersFaulted())) return;
++        ++gEng.paLost;
++        readFaultCauses();
++        IOLog("X1EAudio: speaker fault while playing diag=%x/%x/%x/%x irq=%x/%x/%x\n",
++              gEng.ampDiag[0], gEng.ampDiag[1], gEng.ampDiag[2], gEng.ampDiag[3], gEng.irq0, gEng.irq1, gEng.sta1);
++        stopOutputPath();
++        gEng.outputRejected = true;
++        gEng.recovery.failed(now);
++        return;
++    }
++    if (!gEng.spkGraphOk) return;
++    if (gEng.outputRejected) {
++        if (!gEng.recovery.retryDue(now)) return;
++        if (!resetSpeakerAmps()) {
++            gEng.outputRejected = true;
++            gEng.recovery.failed(now);
++            return;
++        }
++        gEng.outputRejected = false;
++    }
++    startOutputPath();
++    if (gEng.spkRunning) {
++        gEng.recovery.started(now);
++        return;
++    }
++    IOLog("X1EAudio: speaker start failed err=%d diag=%x/%x/%x/%x irq=%x/%x/%x try=%u\n", gEng.lastErr,
++          gEng.ampDiag[0], gEng.ampDiag[1], gEng.ampDiag[2], gEng.ampDiag[3],
++          gEng.irq0, gEng.irq1, gEng.sta1, gEng.recovery.tries);
++    gEng.outputRejected = true;
++    gEng.recovery.failed(now);
++}
++
+ static void startInputPath()
+ {
+     if (gEng.micRunning || !gEng.micGraphOk) return;
+@@ -1829,6 +1932,7 @@ static void workerThread(void *, wait_result_t)
+         const uint32_t creq = __atomic_exchange_n(&gEng.ctrlReq, 0u, __ATOMIC_ACQ_REL);
+         if (creq & 4u) {
+             gEng.outputRejected = false;
++            gEng.recovery.idle();
+             gEng.probes = {};
+             gEng.toneMode = false;
+             __atomic_store_n(&gEng.halWant, 0u, __ATOMIC_RELEASE);
+@@ -1884,10 +1988,7 @@ static void workerThread(void *, wait_result_t)
+                 cancelDout();
+         }
+ 
+-        // Do not pulse or reopen the graph in a tight loop on a persistent fault.
+-        if (!(want & 1u)) gEng.outputRejected = false;
+-        if ((want & 1u) && !gEng.spkRunning) startOutputPath();
+-        else if (!(want & 1u) && gEng.spkRunning) stopOutputPath();
++        serviceOutput((want & 1u) != 0u, now);
+ 
+         if ((want & 2u) && !gEng.micRunning) startInputPath();
+         else if (!(want & 2u) && gEng.micRunning) stopInputPath();
+@@ -1911,7 +2012,8 @@ static inline void formatStatus(char *buf, size_t cap)
+         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
+         "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x"
+         " paFail=%u paUnknown=%u diagValid=%x sample=%u fenceOut=%u"
+-        " paAck=%u/%x/%x paStart=%u/%x paStop=%x paBlock=%u rx=%x/%x/%x/%x/%x arm=%u/%u/%x irq=%x/%x/%x",
++        " paAck=%u/%x/%x paStart=%u/%x paStop=%x paBlock=%u rx=%x/%x/%x/%x/%x arm=%u/%u/%x irq=%x/%x/%x"
++        " paReset=%u paCheck=%u paLost=%u",
+         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
+         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
+         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
+@@ -1936,7 +2038,7 @@ static inline void formatStatus(char *buf, size_t cap)
+         gEng.paAckCount, gEng.paAckLast, gEng.paAckPending, gEng.paStarted,
+         gEng.paStartMask, gEng.paStopMask, gEng.paGuardFault, gEng.routeBoot, gEng.routePre,
+         gEng.routeOn, gEng.routeReady, gEng.routeOff, gEng.primed, gEng.phaseAt, gEng.fsmAt,
+-        gEng.irq0, gEng.irq1, gEng.sta1);
++        gEng.irq0, gEng.irq1, gEng.sta1, gEng.paResets, gEng.paChecks, gEng.paLost);
+ }
+ 
+ static inline void formatRegs(char *buf, size_t cap)
+diff --git a/tools/stage1-kc/native-audio/X1ESpeakerRecovery.h b/tools/stage1-kc/native-audio/X1ESpeakerRecovery.h
+new file mode 100644
+index 0000000..8e1d150
+--- /dev/null
++++ b/tools/stage1-kc/native-audio/X1ESpeakerRecovery.h
+@@ -0,0 +1,61 @@
++#pragma once
++#include <stdint.h>
++
++namespace x1e_audio {
++
++// Decides when to reset the amplifiers and start playback again. A WSA884x that
++// saw a bad clock keeps its fault latched and stays silent until it is reset.
++struct SpeakerRecovery {
++    static constexpr uint32_t kTries = 3u;       // resets per playback request
++    static constexpr uint32_t kRetryMs = 200u;   // doubles after each failure
++    static constexpr uint32_t kCheckMs = 2000u;  // while playing
++    static constexpr uint32_t kBadChecks = 2u;   // in a row
++    static constexpr uint32_t kConfirmMs = 100u; // after the first bad one
++    static constexpr uint32_t kSteadyMs = 30000u;
++
++    uint32_t tries = 0;
++    uint32_t badRun = 0;
++    uint64_t retryAt = 0;
++    uint64_t checkAt = 0;
++    uint64_t startedAt = 0;
++
++    void idle() { tries = badRun = 0; }
++
++    void failed(uint64_t now)
++    {
++        if (tries <= kTries)
++            ++tries;
++        badRun = 0;
++        retryAt = now + ((uint64_t)kRetryMs << (tries - 1u));
++    }
++
++    bool retryDue(uint64_t now) const { return tries && tries <= kTries && now >= retryAt; }
++
++    void started(uint64_t now)
++    {
++        startedAt = now;
++        checkAt = now + kCheckMs;
++        badRun = 0;
++    }
++
++    bool checkDue(uint64_t now)
++    {
++        if (now < checkAt)
++            return false;
++        checkAt = now + kCheckMs;
++        return true;
++    }
++
++    // Returns true when playback must be restarted.
++    bool checked(uint64_t now, bool bad)
++    {
++        badRun = bad ? badRun + 1u : 0u;
++        if (bad)
++            checkAt = now + kConfirmMs;
++        if (!bad && now - startedAt >= kSteadyMs)
++            tries = 0;
++        return badRun >= kBadChecks;
++    }
++};
++
++}
+diff --git a/tools/stage1-kc/native-audio/test_speaker_start.py b/tools/stage1-kc/native-audio/test_speaker_start.py
+index 60dac91..6a5f11b 100644
+--- a/tools/stage1-kc/native-audio/test_speaker_start.py
++++ b/tools/stage1-kc/native-audio/test_speaker_start.py
+@@ -18,6 +18,7 @@ def check(name, begin, end, before, after):
+         exe = Path(temp) / (name + (".exe" if os.name == "nt" else ""))
+         subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-O1",
+                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++                        "-I" + str(Path(__file__).resolve().parent),
+                         str(src), "-o", str(exe)], check=True)
+         subprocess.run([str(exe)], check=True, timeout=10)
+ 
+@@ -169,7 +170,7 @@ int main(){
+ }
+ """)
+ 
+-check("playback", "static void haltOutput()", "static void startInputPath()", r"""
++check("playback", "static void haltOutput()", "// Same reset and setup as at start-up", r"""
+ #include <cassert>
+ #include <cstdint>
+ #include <cstdio>
+@@ -231,3 +232,127 @@ int main() {
+     puts("PASS start/stop, partial start, failure rollback, no retry, DMA fence");
+ }
+ """)
++
++# Everything from halting the graph to the per-loop decision, with chips that can
++# refuse to start, latch a fault while playing or never confirm a stop.
++check("recovery", "static void haltOutput()", "static void startInputPath()", r"""
++#include <cassert>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include "X1ESpeakerRecovery.h"
++using namespace x1e_audio;
++enum { X1EAudioOutputRunning = 1, X1E_AR_OP_GRAPH_STOP, X1E_AR_OP_GRAPH_PREPARE,
++       X1E_AR_OP_GRAPH_START, kPeriodFrames = 480, kRingFrames = 4800,
++       kOutCh = 2, kInFlight = 4 };
++static uint8_t err[4], err1[4];
++static bool busOk = true, link_ = true, stopOk = true, initOk = true;
++static unsigned refuse, starts, resets, pulses, reads;
++struct SwrMaster {
++    unsigned base;
++    bool readReg(uint8_t dev, uint16_t reg, uint8_t *out) {
++        ++reads;
++        const unsigned i = base + dev - 1u;
++        assert(i < 4);
++        *out = reg == 0x3435 ? (err[i] ? 0x20 : 0x2f) : reg == 0x3438 ? err[i] : err1[i];
++        return busOk;
++    }
++};
++struct Control { unsigned state = 0; } control;
++struct Engine {
++    bool spkRunning = false, spkGraphOk = true, outputRejected = false, speakersActive = false;
++    bool outputFenced = false, ampsReady = true, badPlaybackPeriod = false;
++    unsigned routeOff = 0, routePre = 0, paGuardFault = 0, paFault = 0;
++    unsigned paResets = 0, paChecks = 0, paLost = 0;
++    unsigned irq0 = 0, irq1 = 0, sta1 = 0;
++    int lastErr = 0, stage = 70;
++    uint64_t playNext = 0;
++    struct { unsigned count = 0; } playback;
++    struct { uintptr_t va = 1; } lpiMap;
++    uint32_t ampState[4]{}, ampDiag[4]{};
++    SpeakerRecovery recovery;
++    SwrMaster swr0{0}, swr2{2};
++    Control *ctl = &control;
++    void *outRing = nullptr;
++} gEng;
++static void IOLog(const char *, ...) {}
++static bool x1eAudioGlinkIsUp() { return link_; }
++static unsigned causes;
++static void readFaultCauses() { assert(gEng.speakersActive); ++causes; } // before the stop clears them
++static bool clearStoppedPaLatches() { return true; }
++static uint32_t rxRouteStatus(bool) { return 0; }
++static uint64_t framesNow() { return 480; }
++static void fillPeriods() { gEng.playback.count = kInFlight; }
++static bool enableSpeakersHardware() {
++    ++starts;
++    if (refuse) { --refuse; memset(err, 2, 4); return false; }
++    return gEng.speakersActive = true;
++}
++static bool disableSpeakersHardware() { gEng.speakersActive = false; return true; }
++static bool spkGraphsCmd(unsigned op) { return op != X1E_AR_OP_GRAPH_STOP || stopOk; }
++static void pulseSpeakerReset(uintptr_t) { ++pulses; }
++static void initWsaAndSwr() {
++    assert(pulses == ++resets && !gEng.spkRunning && !gEng.playback.count);
++    gEng.stage = 50;
++    memset(err, 0, 4); memset(err1, 0, 4);
++    if ((gEng.ampsReady = initOk)) gEng.outputRejected = false;
++}
++""", r"""
++static uint64_t now;
++static void init() {
++    gEng = Engine{}; control = {}; memset(err, 0, 4); memset(err1, 0, 4);
++    busOk = link_ = stopOk = initOk = true;
++    refuse = starts = resets = pulses = reads = causes = 0; now = 1000;
++}
++static void run(unsigned ms) { for (uint64_t end = now + ms; now < end; now += 10) serviceOutput(true, now); }
++int main() {
++    init(); run(60000);
++    assert(starts == 1 && !resets && gEng.spkRunning && control.state && gEng.paChecks == 29);
++    serviceOutput(false, now);
++    assert(!gEng.spkRunning && !control.state);
++
++    init(); refuse = 1; run(190); assert(starts == 1 && !gEng.spkRunning && !resets);
++    run(30); assert(starts == 2 && resets == 1 && gEng.spkRunning && gEng.stage == 70 && !err[0]);
++
++    // A chip that never starts: three resets, then quiet until the next request.
++    init(); refuse = 1000; run(20000); assert(starts == 4 && resets == 3 && !gEng.spkRunning);
++    serviceOutput(false, now); run(20000); assert(starts == 8 && resets == 6);
++    init(); initOk = false; refuse = 1; run(20000); assert(starts == 1 && resets == 3 && !gEng.ampsReady);
++
++    for (unsigned i = 0; i < 4; ++i) {
++        init(); run(100); err[i] = 2; run(1950); assert(!gEng.paLost && gEng.spkRunning);
++        run(100); assert(gEng.paLost == 1 && causes == 1 && !gEng.spkRunning && !control.state);
++        assert(gEng.ampDiag[i] == 0x20000u && gEng.ampState[i] == 0x200000u);
++        run(300); assert(gEng.spkRunning && resets == 1 && starts == 2);
++        init(); run(100); err1[i] = 1; run(4000); assert(gEng.paLost == 1);
++    }
++    // One bad reading, or a bus that does not answer, is not a fault.
++    init(); run(100);
++    for (unsigned i = 0; i < 5; ++i) {
++        const unsigned checks = gEng.paChecks;
++        err[0] = 2; while (gEng.paChecks == checks) run(10);
++        err[0] = 0; run(300);
++        assert(gEng.paChecks == checks + 2 && !gEng.paLost && gEng.spkRunning);
++    }
++    init(); run(100); busOk = false; err[0] = 2; run(20000); assert(!gEng.paLost && gEng.spkRunning);
++    init(); run(100); err[0] = 2; link_ = false; run(20000); assert(!gEng.paLost);
++
++    // Faults that keep coming back stop after three resets; a steady 30 s starts over.
++    init(); for (int i = 0; i < 8; ++i) { run(3000); memset(err, 2, 4); run(5000); }
++    assert(resets == 3 && gEng.paLost == 4 && !gEng.spkRunning);
++    init(); for (int i = 0; i < 8; ++i) { run(33000); memset(err, 2, 4); run(5000); }
++    assert(resets == 8 && gEng.spkRunning);
++
++    // DMA slots stay untouched until the DSP confirms the stop.
++    init(); refuse = 1; stopOk = false; run(500);
++    assert(gEng.outputFenced && !resets && gEng.playback.count == kInFlight);
++    stopOk = true; run(2000); assert(!gEng.outputFenced && resets == 1 && gEng.spkRunning);
++    init(); run(100); stopOk = false; serviceOutput(false, now); assert(gEng.outputFenced);
++    stopOk = true; run(150); assert(!resets); run(100); assert(resets == 1 && gEng.spkRunning);
++
++    init(); refuse = 1; gEng.lpiMap.va = 0; run(5000); assert(!resets && !pulses);
++    init(); gEng.spkGraphOk = false; run(5000); assert(!starts && !resets && !gEng.recovery.tries);
++    puts("PASS steady playback, retry limits, fault while playing, bus errors, DMA fence, powered-off guards");
++}
++""")

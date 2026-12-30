@@ -125,5 +125,14 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0036-adsp-from-before-el2.patch         "$V4"
   apply_patch 0037-typec-ucsi-dp-auto.patch           "$V4"
 fi
+# Drivers for build_v5_clean.py --usbc: USB-C, external displays, battery, USB4 and sound. USBC=1 leaves the tree without --usbc as it was.
+if [ "${USBC:-0}" = "1" ]; then
+  apply_patch 0038-audio-smmu-groups.patch            "$V4"
+  apply_patch 0039-full-adsp-ready.patch              "$V4"
+  apply_patch 0040-audio-quad-routing.patch           "$V4"
+  apply_patch 0041-audio-prime-dsp.patch              "$V4"
+  apply_patch 0042-audio-fault-recovery.patch         "$V4"
+  apply_patch 0043-audio-supply.patch                 "$V4"
+fi
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"

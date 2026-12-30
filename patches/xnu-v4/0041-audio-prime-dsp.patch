@@ -1,0 +1,874 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dr_Black <xiexinhua2006@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 41/45] audio: prime the DSP before enabling both WSA8845
+ speaker paths
+
+Skip the redundant silent output cycle. Require two checked completions and a full queue before PA enable, keep stop failures fenced, and treat a repeated fault as a failed start. Preserve the explicit self-test and the existing amplifier limits.
+
+(Pull request 105 on the EL2 tree.)
+---
+ tools/stage1-kc/native-audio/X1EAudioEngine.h | 418 ++++++++++++++----
+ .../native-audio/test_speaker_start.py        | 233 ++++++++++
+ .../native-display/X1EGopDisplay.cpp          |   2 +-
+ 3 files changed, 569 insertions(+), 84 deletions(-)
+ create mode 100644 tools/stage1-kc/native-audio/test_speaker_start.py
+
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index f488792..c545974 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -362,6 +362,14 @@ struct EngineState {
+     uint32_t ampDiag[4] = {}; // packed (otp<<24)|(err0<<16)|(err1<<8)|paStatus0
+     uint8_t  ampOtpId[4] = {};
+     bool     speakersActive = false;
++    bool     outputFenced = false, outputRejected = false, badPlaybackPeriod = false;
++    uint32_t diagValid = 0, sampleSeq = 0, paFault = 0, paUnknown = 0;
++    bool ampsReady = false;
++    uint32_t paAckPending = 0, paAckCount = 0, paAckLast = 0, paGuardFault = 0;
++    uint32_t routeBoot = UINT32_MAX, routePre = 0, routeOn = 0, routeReady = 0, routeOff = 0;
++    uint32_t irq0 = 0, irq1 = 0, sta1 = 0;
++    uint32_t phaseAt = 0, fsmAt = 0, primed = 0;
++    uint32_t paStarted = 0, paStartMask = 0, paStopMask = 0;
+     thread_call_t doutWatchdog = nullptr;
+     int32_t doutState = 0;
+     uint64_t doutProgressMs = 0;
+@@ -439,6 +447,8 @@ static void cancelDout()
+ 
+ static void sampleAmplifiers()
+ {
++    if (!x1eAudioGlinkIsUp()) return;
++    uint32_t diagMask = 0;
+     for (unsigned master = 0; master < 2; ++master) {
+         SwrMaster &bus = master ? gEng.swr2 : gEng.swr0;
+         if (!bus.mmio.va) continue;
+@@ -450,10 +460,12 @@ static void sampleAmplifiers()
+                 bus.readReg(dev, 0x122u + bank, &interval) && bus.readReg(dev, 0x124u + bank, &offset) &&
+                 bus.readReg(dev, 0x3430u, &pa) && bus.readReg(dev, 0x3435u, &state) &&
+                 bus.readReg(dev, 0x348bu, &wd);
+-            (void)bus.readReg(dev, 0x3438u, &err0);
+-            (void)bus.readReg(dev, 0x3439u, &err1);
+-            (void)bus.readReg(dev, 0x3076u, &paSt0);
+-            (void)bus.readReg(dev, 0x3880u, &otp0);
++
++            bool diagOK = bus.readReg(dev, 0x3438u, &err0);
++            if (!bus.readReg(dev, 0x3439u, &err1)) diagOK = false;
++            if (!bus.readReg(dev, 0x3076u, &paSt0)) diagOK = false;
++            if (!bus.readReg(dev, 0x3880u, &otp0)) diagOK = false;
++            if (diagOK) diagMask |= 1u << (2u * master + dev - 1u);
+             const uint32_t value = valid ? 0x80000000u | (uint32_t(state) << 16) |
+                 (uint32_t(offset) << 8) | ((interval == 7u) ? 8u : 0u) |
+                 ((wd & 1u) << 2) | ((pa & 1u) << 1) | (enabled & 1u) : 0u;
+@@ -464,6 +476,9 @@ static void sampleAmplifiers()
+             __atomic_store_n(&gEng.ampDiag[idx], diag, __ATOMIC_RELEASE);
+         }
+     }
++
++    __atomic_store_n(&gEng.diagValid, diagMask, __ATOMIC_RELEASE);
++    __atomic_add_fetch(&gEng.sampleSeq, 1u, __ATOMIC_RELEASE);
+ }
+ 
+ static void startDoutTrial()
+@@ -929,16 +944,16 @@ static void initVaMacro()
+     IOLog("X1EAudio: VA Macro configured (FS_BROADCAST_EN + DMIC0/1 shift4 + DMIC_SEL bit7 + HPF ungated)\n");
+ }
+ 
+-static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
++static bool initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
+ {
+     uint8_t otp0 = 0;
+-    (void)swr.readReg(dev, 0x3880u, &otp0);
++    if (!swr.readReg(dev, 0x3880u, &otp0)) return false;
+     const uint8_t variant = otp0 & 0x0Fu; // 0xC = WSA8845H, 0x5 = WSA8845, 0x0 = WSA8840
+     outOtpId = variant;
+ 
+     // Ensure PA & PDM watchdog are OFF during full chip register initialization
+-    swr.updateReg(dev, 0x3430u, 0x01u, 0x00u); // PA_FSM_EN = 0
+-    swr.updateReg(dev, 0x348Bu, 0x01u, 0x00u); // PDM_WD_CTL = 0
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3430u, 0x01u, 0x00u)) return false; // PA_FSM_EN = 0
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x348Bu, 0x01u, 0x00u)) return false; // PDM_WD_CTL = 0
+ 
+     // Complete WSA884x speaker-mode hardware register table (BOP/REF/Boost/CKWD/DSM/Class-H/OTP)
+     static const struct { uint16_t reg; uint8_t val; } kInitTable[] = {
+@@ -971,29 +986,31 @@ static void initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
+         { 0x38A8u, 0x20u }, // OTP_REG_40 (ISENSE_RESCAL=8)
+     };
+     for (unsigned i = 0; i < sizeof(kInitTable) / sizeof(kInitTable[0]); ++i)
+-        swr.writeReg(dev, kInitTable[i].reg, kInitTable[i].val);
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, kInitTable[i].reg, kInitTable[i].val)) return false;
+ 
+     // Mandatory Write-Only ANA_WO_CTL_0 (0x3504): DAC_CM_CLAMP_EN=1 | 0x0C | PA_AUX_GAIN
+     const uint8_t anaWo0 = (variant == 0x0Cu) ? 0x2Du : 0x1Du;
+-    swr.writeReg(dev, 0x3504u, anaWo0);
++    if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, 0x3504u, anaWo0)) return false;
+ 
+     // Speaker mode gain & sense parameters
+-    swr.updateReg(dev, 0x3021u, 0xE0u, 0x20u); // ISENSE2 = 12 dB
+-    swr.updateReg(dev, 0x3020u, 0xE0u, 0x80u); // VSENSE1 = -24 dB
+-    swr.updateReg(dev, 0x34B9u, 0x1Fu, 0x0Eu); // GAIN_RAMPING_MIN = 0 dB
+-    swr.updateReg(dev, 0x34B0u, 0x07u, 0x00u); // DRE_CTL_0 OFFSET = 0
+-    swr.updateReg(dev, 0x341Au, 0x02u, 0x00u); // CDC_PATH_MODE = normal speaker RXD
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3021u, 0xE0u, 0x20u)) return false; // ISENSE2 = 12 dB
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3020u, 0xE0u, 0x80u)) return false; // VSENSE1 = -24 dB
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x34B9u, 0x1Fu, 0x0Eu)) return false; // GAIN_RAMPING_MIN = 0 dB
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x34B0u, 0x07u, 0x00u)) return false; // DRE_CTL_0 OFFSET = 0
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x341Au, 0x02u, 0x00u)) return false; // CDC_PATH_MODE = normal speaker RXD
+ 
+     // Slave DP1..DP4 static PORTCTRL = Isochronous + Normal (0x00)
+-    swr.updateReg(dev, 0x102u, 0x0Fu, 0x00u);
+-    swr.updateReg(dev, 0x202u, 0x0Fu, 0x00u);
+-    swr.updateReg(dev, 0x302u, 0x0Fu, 0x00u);
+-    swr.updateReg(dev, 0x402u, 0x0Fu, 0x00u);
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x102u, 0x0Fu, 0x00u)) return false;
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x202u, 0x0Fu, 0x00u)) return false;
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x302u, 0x0Fu, 0x00u)) return false;
++    if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x402u, 0x0Fu, 0x00u)) return false;
++    return true;
+ }
+ 
+-static void setSwrPortsForPlayback(SwrMaster &swr, bool enable)
++static bool setSwrPortsForPlayback(SwrMaster &swr, bool enable)
+ {
+-    if (!swr.mmio.va) return;
++    if (!x1eAudioGlinkIsUp() || !swr.mmio.va || (swr.devStatus & 0x3cu) != 0x14u) return false;
++    bool ok = true;
+     const uint32_t curr = rd32(swr.mmio.va, 0x104Cu) & 1u;
+     const uint32_t next = curr ^ 1u;
+     const uint16_t sBankOff = next ? 0x10u : 0x00u;
+@@ -1012,32 +1029,178 @@ static void setSwrPortsForPlayback(SwrMaster &swr, bool enable)
+         if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+         const bool isWoofer = soundWireSlaveIsWoofer(swr.devIdByNum[1], swr.devIdByNum[2], dev);
+         // DP1: DAC (si=7, off1=1[Woofer]/2[Tweeter], ch=0x01)
+-        swr.writeReg(dev, (uint16_t)(0x122u + sBankOff), 0x07u);
+-        swr.writeReg(dev, (uint16_t)(0x124u + sBankOff), soundWireSlaveDpOffset(isWoofer, 1u));
+-        swr.writeReg(dev, (uint16_t)(0x120u + sBankOff), enable ? 0x01u : 0x00u);
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x122u + sBankOff), 0x07u)) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x124u + sBankOff), soundWireSlaveDpOffset(isWoofer, 1u))) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x120u + sBankOff), enable ? 0x01u : 0x00u)) ok = false;
+         // DP2: COMP (si=31, off1=3[Woofer]/4[Tweeter], ch=0x0F)
+-        swr.writeReg(dev, (uint16_t)(0x222u + sBankOff), 0x1Fu);
+-        swr.writeReg(dev, (uint16_t)(0x224u + sBankOff), soundWireSlaveDpOffset(isWoofer, 2u));
+-        swr.writeReg(dev, (uint16_t)(0x220u + sBankOff), enable ? 0x0Fu : 0x00u);
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x222u + sBankOff), 0x1Fu)) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x224u + sBankOff), soundWireSlaveDpOffset(isWoofer, 2u))) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x220u + sBankOff), enable ? 0x0Fu : 0x00u)) ok = false;
+         // DP3: BOOST (si=63, off1=5[Woofer]/21[Tweeter], ch=0x03)
+-        swr.writeReg(dev, (uint16_t)(0x322u + sBankOff), 0x3Fu);
+-        swr.writeReg(dev, (uint16_t)(0x324u + sBankOff), soundWireSlaveDpOffset(isWoofer, 3u));
+-        swr.writeReg(dev, (uint16_t)(0x320u + sBankOff), enable ? 0x03u : 0x00u);
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x322u + sBankOff), 0x3Fu)) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x324u + sBankOff), soundWireSlaveDpOffset(isWoofer, 3u))) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x320u + sBankOff), enable ? 0x03u : 0x00u)) ok = false;
+         // DP4: PBR (si=200, off1=0, ch=0x01)
+-        swr.writeReg(dev, (uint16_t)(0x422u + sBankOff), 0xC8u);
+-        swr.writeReg(dev, (uint16_t)(0x424u + sBankOff), 0x00u);
+-        swr.writeReg(dev, (uint16_t)(0x420u + sBankOff), enable ? 0x01u : 0x00u);
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x422u + sBankOff), 0xC8u)) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x424u + sBankOff), 0x00u)) ok = false;
++        if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, (uint16_t)(0x420u + sBankOff), enable ? 0x01u : 0x00u)) ok = false;
++    }
++
++    if (!x1eAudioGlinkIsUp() || (!ok && enable)) return false;
++    return swr.bankSwitch() && ((rd32(swr.mmio.va, 0x104cu) & 1u) == next) && ok;
++}
++
++// Yoga 83ED: after an apparently clean stop a WSA8845 can still report
++// ERR_COND0=2 with the PA off. Merely observing PA_EN on the following
++// stream is not evidence that the amplifier actually started.
++// The audio worker is the sole owner of the playback and PA sequencing.
++// Acknowledge a stale PA FSM latch only while the entire path is quiescent.
++// No interrupt masks, boost, current limits, fault masks or bypasses change.
++static bool clearStoppedPaLatches()
++{
++    if (!x1eAudioGlinkIsUp() || !gEng.ampsReady || gEng.spkRunning ||
++        gEng.speakersActive || gEng.paUnknown || gEng.outputFenced ||
++        gEng.paAckPending)
++        return false;
++    gEng.paAckLast = 0;
++    sampleAmplifiers();
++    if (!x1eAudioGlinkIsUp() || gEng.diagValid != 0xfu) return false;
++    uint32_t pending = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        const uint32_t state = __atomic_load_n(&gEng.ampState[i], __ATOMIC_ACQUIRE);
++        const uint32_t diag = __atomic_load_n(&gEng.ampDiag[i], __ATOMIC_ACQUIRE);
++        if ((state & 0x80000007u) != 0x80000000u) return false;
++        if (!(diag & 0x00ffff00u)) continue;
++        if (diag != 0x05020000u || (state & 0x00ff0000u) || gEng.ampOtpId[i] != 5u)
++            return false;
++        pending |= 1u << i;
++    }
++    if (!pending) return true;
++    if (__atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE) != 0) return false;
++    // At most one acknowledgement per affected device until a verified
++    // working start. Never pulse a still-enabled, unknown or missing PA.
++    uint8_t ctl[4] = {};
++    for (unsigned i = 0; i < 4; ++i) {
++        SwrMaster &bus = i < 2 ? gEng.swr0 : gEng.swr2;
++        const uint8_t dev = 1u + (i & 1u);
++        if (!x1eAudioGlinkIsUp() || !bus.mmio.va ||
++            (rd32(bus.mmio.va, 0x1090u) & 0x3cu) != 0x14u) return false;
++        uint8_t gain = 0;
++        if (!bus.readReg(dev, 0x34b1u, &gain) || (gain & 1u)) return false;
++        if ((pending & (1u << i)) && (!x1eAudioGlinkIsUp() ||
++            !bus.readReg(dev, 0x3431u, &ctl[i]) || (ctl[i] & 0x10u))) return false;
++    }
++    if (__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u) return false;
++    for (unsigned i = 0; i < 4; ++i) {
++        if (!(pending & (1u << i))) continue;
++        SwrMaster &bus = i < 2 ? gEng.swr0 : gEng.swr2;
++        const uint8_t dev = 1u + (i & 1u);
++        uint8_t pa = 1, err = 0;
++        if (!x1eAudioGlinkIsUp() || !bus.readReg(dev, 0x3430u, &pa) || (pa & 1u) ||
++            !x1eAudioGlinkIsUp() || !bus.readReg(dev, 0x3438u, &err) || err != 2u)
++            return false;
++        gEng.paAckPending |= 1u << i;
++        // The initial level was read low. Keep all other CTL0 bits intact.
++        if (!x1eAudioGlinkIsUp() || !bus.writeReg(dev, 0x3431u, (uint8_t)(ctl[i] | 0x10u)))
++            return false;
++        if (!x1eAudioGlinkIsUp() || !bus.writeReg(dev, 0x3431u, ctl[i])) {
++            // Do not leave the latch asserted on a transient full FIFO.
++            if (x1eAudioGlinkIsUp()) (void)bus.writeReg(dev, 0x3431u, ctl[i]);
++            return false;
++        }
++        uint8_t actual = 0;
++        if (!x1eAudioGlinkIsUp() || !bus.readReg(dev, 0x3431u, &actual) || actual != ctl[i])
++            return false;
++        gEng.paAckLast |= 1u << i;
++        ++gEng.paAckCount;
+     }
++    IOSleep(2);
++    sampleAmplifiers();
++    if (!x1eAudioGlinkIsUp() || gEng.diagValid != 0xfu) return false;
++    for (unsigned i = 0; i < 4; ++i) {
++        if ((gEng.ampState[i] & 0x80000007u) != 0x80000000u ||
++            (gEng.ampDiag[i] & 0x00ffff00u)) return false;
++    }
++    return true;
++}
++
++// Capture only documented fields programmed by initVaMacro/initWsaAndSwr.
++// Never replay a clock reset or touch power, boost or PA protection here.
++static uint32_t rxRouteStatus(bool restore)
++{
++    if (!x1eAudioGlinkIsUp() || !gEng.vaMap.va || !gEng.wsa0Map.va || !gEng.wsa2Map.va)
++        return UINT32_MAX;
++    const uintptr_t va = gEng.vaMap.va;
++    uint32_t mismatch = ((rd32(va,0u)&1u)?0u:1u) | ((rd32(va,4u)&1u)?0u:2u) |
++                        ((rd32(va,0x80u)&2u)?0u:4u);
++    if (restore && (mismatch || gEng.speakersActive || gEng.paUnknown ||
++        gEng.outputFenced || __atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE) || !gEng.spkRunning || !gEng.ampsReady))
++        return UINT32_MAX;
++    for (unsigned m = 0; m < 2; ++m) {
++        uintptr_t w = m ? gEng.wsa2Map.va : gEng.wsa0Map.va;
++        const unsigned shift = 3u + 13u*m;
++        if (!(rd32(w,0u)&1u) || !(rd32(w,4u)&1u) || (rd32(w,8u)&3u)!=1u ||
++            !(rd32(w,0x88u)&1u)) {
++            mismatch |= 1u<<shift;
++            if (restore) return UINT32_MAX;
++        }
++        for (unsigned ch=0; ch<2; ++ch) {
++            uint32_t rx=0x400u+ch*0x80u;
++            auto check = [&](unsigned bit,uint32_t reg,uint32_t mask,uint32_t val) {
++                const auto cur=rd32(w,reg);
++                if ((cur&mask)==val) return;
++                mismatch |= 1u<<(shift+1u+6u*ch+bit);
++                // Only restore the original mux and clock fields. A mute,
++                // reset or gain change belongs to the owner of that control.
++                if (restore && x1eAudioGlinkIsUp() && (bit==0 || bit==3 || (bit==4 && (cur&0xdfu)==4u)) && cur!=UINT32_MAX)
++                    wr32(w,reg,(cur&~mask)|val);
++            };
++            check(0,0x100u+8u*ch,15u,1u+ch);
++            check(1,rx+4u,2u,0u);
++            check(2,rx+8u,9u,9u);
++            check(3,rx+0x4cu,1u,1u);
++            check(4,rx,0x3fu,0x24u);
++            check(5,rx+0x14u,255u,0u);
++        }
++    }
++    return mismatch;
++}
+ 
+-    (void)swr.bankSwitch();
++// Playback graph START acknowledges the command, not the first PCM period.
++// Leave both PAs off while waiting for two validated completions from the
++// current generation. Continue draining capture on a duplex stream.
++static bool primeOutput()
++{
++    const uint32_t start = gEng.writeDone;
++    const uint64_t deadline = nowMs() + 80u;
++    while ((uint32_t)(gEng.writeDone - start) < 2u) {
++        if (!x1eAudioGlinkIsUp() || !gEng.spkRunning || gEng.badPlaybackPeriod ||
++            (__atomic_load_n(&gEng.ctrlReq,__ATOMIC_ACQUIRE)&4u) || nowMs() >= deadline)
++            return false;
++        X1EArAnswer answer;
++        if (popAnswer(answer, 5u)) handlePeriodAnswer(answer);
++    }
++    if (!x1eAudioGlinkIsUp() || gEng.playback.count != kInFlight) return false;
++    gEng.routeOn = rxRouteStatus(false);
++    if (gEng.routeOn && gEng.routeBoot==0u && !__atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE)) {
++        constexpr uint32_t repair = (25u<<4)|(25u<<10)|(25u<<17)|(25u<<23);
++        if (!(gEng.routeOn & ~repair)) (void)rxRouteStatus(true);
++    }
++    gEng.routeReady = rxRouteStatus(false);
++    return x1eAudioGlinkIsUp() && gEng.routeReady!=UINT32_MAX && !(gEng.routeReady & ~gEng.routeBoot) &&
++        !(__atomic_load_n(&gEng.ctrlReq,__ATOMIC_ACQUIRE)&4u);
+ }
+ 
+-static void enableSpeakersHardware()
++static bool enableSpeakersHardware()
+ {
+-    if (gEng.speakersActive) return;
++    if (gEng.speakersActive || !gEng.ampsReady || !x1eAudioGlinkIsUp()) return false;
++    uint64_t start = nowMs();
+     // 1. Activate Master + Slave SoundWire ports atomically via Broadcast Bank Switch (PDM stream now live)
+-    setSwrPortsForPlayback(gEng.swr0, true);
+-    setSwrPortsForPlayback(gEng.swr2, true);
++    if (!setSwrPortsForPlayback(gEng.swr0, true) ||
++        !setSwrPortsForPlayback(gEng.swr2, true)) {
++        gEng.paUnknown = 1u; // roll back partially enabled ports
++        return false;
++    }
+     // Mainline Linux lpass-wsa-macro.c (b2047b8cad): re-latch RX_VOL_CTL once interpolator & SoundWire clocks are live
+     for (unsigned m = 0; m < 2u; ++m) {
+         const uintptr_t w = m ? gEng.wsa2Map.va : gEng.wsa0Map.va;
+@@ -1045,52 +1208,99 @@ static void enableSpeakersHardware()
+         wr32(w, 0x414u, 0u);
+         wr32(w, 0x494u, 0u);
+     }
++    gEng.paUnknown = 1u;
++    if (!primeOutput())
++        return false;
++    ++gEng.primed;
++    gEng.phaseAt = (uint32_t)(nowMs() - start);
+     IOSleep(5); // let 2.4 MHz PDM stream settle before enabling PDM watchdog & PA FSM
+ 
+     // 2. WSA884x post_pmu -> PDM_WD_EN -> conservative static PA gain -> PA_FSM_EN
+     for (unsigned master = 0; master < 2; ++master) {
+         SwrMaster &swr = master ? gEng.swr2 : gEng.swr0;
+-        if (!swr.mmio.va) continue;
++        if (!swr.mmio.va) return false;
+         for (uint8_t dev = 1; dev <= 2; ++dev) {
+             if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+-            swr.updateReg(dev, 0x341Au, 0x02u, 0x00u); // Speaker RXD mode
+-            swr.updateReg(dev, 0x34B0u, 0xF0u, 0xF0u); // DRE_CTL_0 PROG_DELAY = 0xF
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x341Au, 0x02u, 0x00u)) return false; // Speaker RXD mode
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x34B0u, 0xF0u, 0xF0u)) return false; // DRE_CTL_0 PROG_DELAY = 0xF
+             // CURRENT_LIMIT: OVRD_EN=1 + limit=0x15 (0xD4) guarantees Boost current limit even if PBR is idle
+-            swr.updateReg(dev, 0x3091u, 0xFCu, 0xD4u);
+-            swr.updateReg(dev, 0x348Bu, 0x01u, 0x01u); // PDM_WD_CTL: enable watchdog after PDM is live
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3091u, 0xFCu, 0xD4u)) return false;
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x348Bu, 0x01u, 0x01u)) return false; // PDM_WD_CTL: enable watchdog after PDM is live
+             // DRE_CTL_1: static PA gain 0x12 (-6.0 dB safe audible level, matches UCM2 PA Volume=12) + CSR_GAIN_EN
+-            swr.writeReg(dev, 0x34B1u, (uint8_t)((0x12u << 1) | 0x01u));
+-            swr.updateReg(dev, 0x3430u, 0x01u, 0x01u); // PA_FSM_EN: global PA enable (last!)
++            if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, 0x34B1u, (uint8_t)((0x12u << 1) | 0x01u))) return false;
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3430u, 0x01u, 0x01u)) return false; // PA_FSM_EN: global PA enable (last!)
+         }
+     }
+     IOSleep(5);
+-    gEng.speakersActive = true;
++    if (!x1eAudioGlinkIsUp()) return false;
+     sampleAmplifiers();
++    for (unsigned i = 0; i < 4; ++i)
++        if ((__atomic_load_n(&gEng.ampState[i], __ATOMIC_ACQUIRE) & 0x8000000fu) != 0x8000000fu)
++            return false;
++    if (!x1eAudioGlinkIsUp() || gEng.diagValid != 0xfu) return false;
++    gEng.irq0 = gEng.irq1 = gEng.sta1 = 0;
++    gEng.fsmAt = 0;
++    gEng.paStartMask = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        const auto state = gEng.ampState[i];
++        const auto diag = gEng.ampDiag[i];
++        gEng.fsmAt |= ((state >> 16) & 255u) << (8u*i);
++        const SwrMaster &bus = i < 2 ? gEng.swr0 : gEng.swr2;
++        const bool isWoofer = soundWireSlaveIsWoofer(bus.devIdByNum[1], bus.devIdByNum[2], (uint8_t)(1u + (i & 1u)));
++        if (((state >> 8) & 0xffu) != soundWireSlaveDpOffset(isWoofer, 1u)) return false;
++        if (diag & 0x00ffff00u) gEng.paStartMask |= 1u << i;
++    }
++    if (gEng.paStartMask) {
++        for (unsigned i = 0; i < 4 && x1eAudioGlinkIsUp(); ++i) {
++            auto &bus = i < 2 ? gEng.swr0 : gEng.swr2;
++            uint8_t v = 0, dev = 1u+(i&1u);
++            if (bus.readReg(dev, 0x3436u, &v)) gEng.sta1 |= (uint32_t)v << (8u*i);
++            if (x1eAudioGlinkIsUp() && bus.readReg(dev, 0x3583u, &v)) gEng.irq0 |= (uint32_t)v << (8u*i);
++            if (x1eAudioGlinkIsUp() && bus.readReg(dev, 0x3584u, &v)) gEng.irq1 |= (uint32_t)v << (8u*i);
++        }
++        return false;
++    }
++    gEng.paAckPending = 0;
++    ++gEng.paStarted;
++    gEng.paUnknown = 0u;
++    gEng.speakersActive = true;
++    return true;
+ }
+ 
+-static void disableSpeakersHardware()
++static bool disableSpeakersHardware()
+ {
+-    if (!gEng.speakersActive) return;
++    if (!gEng.speakersActive && !gEng.paUnknown) return true;
++    bool ok = x1eAudioGlinkIsUp();
+     // Strict reverse order: mute -> PA_FSM_EN=0 -> PDM_WD_EN=0 -> disable SoundWire ports via Bank Switch
+     for (unsigned master = 0; master < 2; ++master) {
+         SwrMaster &swr = master ? gEng.swr2 : gEng.swr0;
+-        if (!swr.mmio.va) continue;
++        if (!swr.mmio.va) { ok = false; continue; }
+         for (uint8_t dev = 1; dev <= 2; ++dev) {
+             if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+-            swr.updateReg(dev, 0x34B1u, 0x01u, 0x00u); // CSR_GAIN_EN = 0
+-            swr.updateReg(dev, 0x3430u, 0x01u, 0x00u); // PA_FSM_EN = 0
+-            swr.updateReg(dev, 0x348Bu, 0x01u, 0x00u); // PDM_WD_CTL = 0
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x34B1u, 0x01u, 0x00u)) ok = false; // CSR_GAIN_EN = 0
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3430u, 0x01u, 0x00u)) ok = false; // PA_FSM_EN = 0
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x348Bu, 0x01u, 0x00u)) ok = false; // PDM_WD_CTL = 0
+         }
+     }
+     IOSleep(2);
+-    setSwrPortsForPlayback(gEng.swr0, false);
+-    setSwrPortsForPlayback(gEng.swr2, false);
++    if (!setSwrPortsForPlayback(gEng.swr0, false)) ok = false;
++    if (!setSwrPortsForPlayback(gEng.swr2, false)) ok = false;
+     gEng.speakersActive = false;
+     sampleAmplifiers();
++    for (unsigned i = 0; i < 4; ++i)
++        if ((__atomic_load_n(&gEng.ampState[i], __ATOMIC_ACQUIRE) & 0x80000007u) != 0x80000000u)
++            ok = false;
++    gEng.paStopMask = 0;
++    for (unsigned i = 0; i < 4; ++i)
++        if (gEng.ampDiag[i] & 0x00ffff00u) gEng.paStopMask |= 1u << i;
++    gEng.paUnknown = ok && x1eAudioGlinkIsUp() ? 0u : 1u;
++    return !gEng.paUnknown;
+ }
+ 
+ static void initWsaAndSwr()
+ {
++    gEng.ampsReady = false;
++    if (!x1eAudioGlinkIsUp() || (gEng.railMask & 3u) != 3u) return;
+     auto initWsaMacro = [](MmioMap &m, uint64_t phys) {
+         if (!m.open(phys, 0x1000u)) return;
+         const uintptr_t w = m.va;
+@@ -1147,15 +1357,13 @@ static void initWsaAndSwr()
+     }
+ 
+     auto initWsaSwr = [](SwrMaster &swr, uint64_t phys, unsigned baseIdx) {
+-        if (!swr.bringUp(phys)) return;
+-        for (uint8_t dev = 1; dev <= 2; ++dev) {
+-            if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+-            initWsa884xChip(swr, dev, gEng.ampOtpId[baseIdx + (dev - 1u)]);
+-        }
+-        // Leave SoundWire data ports & PA FSM OFF until startOutputPath() begins valid PDM stream
++        if (!x1eAudioGlinkIsUp() || !swr.bringUp(phys) || (swr.devStatus & 0x3cu) != 0x14u) return false;
++        for (uint8_t dev = 1; dev <= 2; ++dev)
++            if (!initWsa884xChip(swr, dev, gEng.ampOtpId[baseIdx + (dev - 1u)])) return false;
++        return true;
+     };
+-    initWsaSwr(gEng.swr0, kWsa0SwrPhys, 0u);
+-    initWsaSwr(gEng.swr2, kWsa2SwrPhys, 2u);
++    gEng.ampsReady = initWsaSwr(gEng.swr0, kWsa0SwrPhys, 0u) && initWsaSwr(gEng.swr2, kWsa2SwrPhys, 2u);
++    if (!gEng.ampsReady) { ++gEng.paFault; gEng.lastErr = -71; }
+     sampleAmplifiers();
+     gEng.stage = 50;
+     IOLog("X1EAudio: SWR0 ver=0x%x lnk=0x%x devs=0x%x n=%u | SWR2 ver=0x%x lnk=0x%x devs=0x%x n=%u otp=%x/%x/%x/%x\n",
+@@ -1237,8 +1445,9 @@ static bool spkGraphsCmd(uint32_t op)
+     uint8_t pkt[X1E_GPR_MAX_PACKET];
+     const uint32_t first = (op == X1E_AR_OP_GRAPH_STOP) ? X1E_AR_SG_PLAY : X1E_AR_SG_SPEAKER;
+     const uint32_t second = (first == X1E_AR_SG_PLAY) ? X1E_AR_SG_SPEAKER : X1E_AR_SG_PLAY;
+-    return sendCmdWait(pkt, x1e_ar_graph_cmd(pkt, sizeof(pkt), kGprPort, ++gEng.token, op, first), op) &&
+-           sendCmdWait(pkt, x1e_ar_graph_cmd(pkt, sizeof(pkt), kGprPort, ++gEng.token, op, second), op);
++    const bool ok = sendCmdWait(pkt, x1e_ar_graph_cmd(pkt, sizeof(pkt), kGprPort, ++gEng.token, op, first), op);
++    if (!ok && op != X1E_AR_OP_GRAPH_STOP) return false;
++    return sendCmdWait(pkt, x1e_ar_graph_cmd(pkt, sizeof(pkt), kGprPort, ++gEng.token, op, second), op) && ok;
+ }
+ 
+ static bool micGraphsCmd(uint32_t op)
+@@ -1327,30 +1536,59 @@ static void fillPeriods()
+         ++gEng.capAsked;
+ }
+ 
++static void haltOutput()
++{
++    if (gEng.ctl) __atomic_and_fetch(&gEng.ctl->state, ~X1EAudioOutputRunning, __ATOMIC_ACQ_REL);
++    gEng.spkRunning = 0u;
++    const bool off = disableSpeakersHardware();
++    // Stop both subgraphs even if the first STOP failed. DMA slots cannot
++    // be recycled until the DSP has acknowledged both commands.
++    const bool stopped = x1eAudioGlinkIsUp() && spkGraphsCmd(X1E_AR_OP_GRAPH_STOP);
++    if (stopped) gEng.playback = {};
++    if (!stopped || !off) {
++        gEng.outputFenced = true;
++        gEng.lastErr = -81;
++    }
++    if (gEng.outRing)
++        memset(gEng.outRing, 0, kRingFrames * kOutCh * 2u);
++    gEng.routeOff = rxRouteStatus(false);
++}
++
+ static void startOutputPath()
+ {
+-    if (gEng.spkRunning || !gEng.spkGraphOk) return;
+-    if (!spkGraphsCmd(X1E_AR_OP_GRAPH_PREPARE) || !spkGraphsCmd(X1E_AR_OP_GRAPH_START)) return;
++    if (gEng.spkRunning || !gEng.spkGraphOk || gEng.outputRejected || gEng.outputFenced) return;
++    gEng.outputRejected = true;
++    if (!gEng.ampsReady || !x1eAudioGlinkIsUp()) { gEng.lastErr = -71; return; }
++    gEng.routePre = rxRouteStatus(false);
++    if (!clearStoppedPaLatches()) {
++        ++gEng.paGuardFault;
++        gEng.lastErr = -83;
++        return;
++    }
++    if (!spkGraphsCmd(X1E_AR_OP_GRAPH_PREPARE) || !spkGraphsCmd(X1E_AR_OP_GRAPH_START)) {
++        gEng.lastErr = -76;
++        haltOutput();
++        return;
++    }
+     const uint64_t first = (framesNow() + kPeriodFrames - 1u) / kPeriodFrames;
+-    if (first > gEng.playNext)
+-        gEng.playNext = first;
+-    gEng.playback = {};
++    if (first > gEng.playNext) gEng.playNext = first;
++    gEng.badPlaybackPeriod = false;
+     gEng.spkRunning = 1u;
+-    if (gEng.ctl) __atomic_or_fetch(&gEng.ctl->state, X1EAudioOutputRunning, __ATOMIC_ACQ_REL);
+     fillPeriods();
+-    enableSpeakersHardware();
++    if (gEng.playback.count != kInFlight || !enableSpeakersHardware()) {
++        ++gEng.paFault;
++        gEng.lastErr = -71;
++        haltOutput();
++        return;
++    }
++    gEng.outputRejected = false;
++    gEng.lastErr = 0;
++    if (gEng.ctl) __atomic_or_fetch(&gEng.ctl->state, X1EAudioOutputRunning, __ATOMIC_ACQ_REL);
+ }
+ 
+ static void stopOutputPath()
+ {
+-    if (!gEng.spkRunning) return;
+-    disableSpeakersHardware();
+-    if (gEng.ctl) __atomic_and_fetch(&gEng.ctl->state, ~X1EAudioOutputRunning, __ATOMIC_ACQ_REL);
+-    gEng.spkRunning = 0u;
+-    gEng.playback = {};
+-    if (gEng.outRing)
+-        memset(gEng.outRing, 0, kRingFrames * kOutCh * 2u);
+-    spkGraphsCmd(X1E_AR_OP_GRAPH_STOP);
++    if (gEng.spkRunning) haltOutput();
+ }
+ 
+ static void startInputPath()
+@@ -1420,6 +1658,7 @@ static bool handlePeriodAnswer(const X1EArAnswer &answer)
+         if (!gEng.spkRunning || !gEng.playback.finish(answer.token))
+             return true;
+         if (answer.status || answer.address != kDspDmaAddr + (answer.token % kSlots) * kDspOutPeriodBytes) {
++            gEng.badPlaybackPeriod = true;
+             __atomic_add_fetch(&gEng.periodErrors, 1u, __ATOMIC_RELAXED);
+             if (__atomic_load_n(&gEng.doutState, __ATOMIC_ACQUIRE) == 1)
+                 cancelDout();
+@@ -1522,8 +1761,11 @@ static bool runStepGraphsAndServe()
+         gEng.stage = -62;
+         return false;
+     }
+-    if (gEng.spkGraphOk) {
+-        gEng.toneMode = (gEng.bootMode >= 4);
++    // Avoid a synthetic START/STOP before the first real playback. The
++    // explicit audible self-test still uses the normal PA startup checks.
++    if (gEng.ampsReady) gEng.routeBoot = rxRouteStatus(false);
++    if (gEng.spkGraphOk && gEng.bootMode >= 4) {
++        gEng.toneMode = true;
+         startOutputPath();
+         const uint64_t endMs = nowMs() + 500ULL;
+         while (nowMs() < endMs && !(__atomic_load_n(&gEng.ctrlReq, __ATOMIC_ACQUIRE) & 4u)) {
+@@ -1586,6 +1828,7 @@ static void workerThread(void *, wait_result_t)
+         const uint32_t sreq = __atomic_exchange_n(&gEng.stepReq, 0u, __ATOMIC_ACQ_REL);
+         const uint32_t creq = __atomic_exchange_n(&gEng.ctrlReq, 0u, __ATOMIC_ACQ_REL);
+         if (creq & 4u) {
++            gEng.outputRejected = false;
+             gEng.probes = {};
+             gEng.toneMode = false;
+             __atomic_store_n(&gEng.halWant, 0u, __ATOMIC_RELEASE);
+@@ -1641,6 +1884,8 @@ static void workerThread(void *, wait_result_t)
+                 cancelDout();
+         }
+ 
++        // Do not pulse or reopen the graph in a tight loop on a persistent fault.
++        if (!(want & 1u)) gEng.outputRejected = false;
+         if ((want & 1u) && !gEng.spkRunning) startOutputPath();
+         else if (!(want & 1u) && gEng.spkRunning) stopOutputPath();
+ 
+@@ -1664,7 +1909,9 @@ static inline void formatStatus(char *buf, size_t cap)
+         "swr2(v=0x%x,l=0x%x,d=0x%x,n=%u,id0=0x%llx,id1=0x%llx) "
+         "mh=0x%x gs=0x%x spk(ok=%u,run=%u,wr=%u/%u) mic(ok=%u,run=%u,rd=%u/%u,pk=%d,mn=%d,nz=%u) "
+         "gpr(rx=%u,op=0x%x,st=0x%x) hal=%u dout=%d periodErr=%u pcmNZ=%u doutFail=%u/0x%x/0x%x/0x%x "
+-        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x",
++        "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x"
++        " paFail=%u paUnknown=%u diagValid=%x sample=%u fenceOut=%u"
++        " paAck=%u/%x/%x paStart=%u/%x paStop=%x paBlock=%u rx=%x/%x/%x/%x/%x arm=%u/%u/%x irq=%x/%x/%x",
+         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
+         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
+         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
+@@ -1684,7 +1931,12 @@ static inline void formatStatus(char *buf, size_t cap)
+         __atomic_load_n(&gEng.ampState[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[1], __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gEng.ampState[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampState[3], __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gEng.ampDiag[0], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[1], __ATOMIC_ACQUIRE),
+-        __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE));
++        __atomic_load_n(&gEng.ampDiag[2], __ATOMIC_ACQUIRE), __atomic_load_n(&gEng.ampDiag[3], __ATOMIC_ACQUIRE),
++        gEng.paFault, gEng.paUnknown, gEng.diagValid, gEng.sampleSeq, (unsigned)gEng.outputFenced,
++        gEng.paAckCount, gEng.paAckLast, gEng.paAckPending, gEng.paStarted,
++        gEng.paStartMask, gEng.paStopMask, gEng.paGuardFault, gEng.routeBoot, gEng.routePre,
++        gEng.routeOn, gEng.routeReady, gEng.routeOff, gEng.primed, gEng.phaseAt, gEng.fsmAt,
++        gEng.irq0, gEng.irq1, gEng.sta1);
+ }
+ 
+ static inline void formatRegs(char *buf, size_t cap)
+diff --git a/tools/stage1-kc/native-audio/test_speaker_start.py b/tools/stage1-kc/native-audio/test_speaker_start.py
+new file mode 100644
+index 0000000..60dac91
+--- /dev/null
++++ b/tools/stage1-kc/native-audio/test_speaker_start.py
+@@ -0,0 +1,233 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++"""Run the playback guards from X1EAudioEngine.h against fake buses and completions."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++engine = Path(__file__).with_name("X1EAudioEngine.h").read_text(encoding="utf-8")
++
++
++def check(name, begin, end, before, after):
++    start = engine.index(begin)
++    code = engine[start:engine.index(end, start)]
++    with tempfile.TemporaryDirectory() as temp:
++        src = Path(temp) / (name + ".cpp")
++        src.write_text(before + code + after, encoding="utf-8")
++        exe = Path(temp) / (name + (".exe" if os.name == "nt" else ""))
++        subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++17", "-O1",
++                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++                        str(src), "-o", str(exe)], check=True)
++        subprocess.run([str(exe)], check=True, timeout=10)
++
++
++check("latch", "static bool clearStoppedPaLatches()", "// Capture only documented", r"""
++#include <cstdint>
++#include <cassert>
++#include <cstdio>
++#include <vector>
++#include <cstring>
++static unsigned IOs,drop,failNum,failMask;
++static bool live;
++static uint32_t link=0x14;
++static bool x1eAudioGlinkIsUp(){return live;}
++static uint32_t rd32(uintptr_t,uint32_t){return link;}
++static void IOSleep(int){}
++static std::vector<int> ops;
++struct SwrMaster {
++ struct {uintptr_t va=1;} mmio;
++ uint8_t gain[3]{},en[3]{},err[3]{},ctl[3]{};
++ bool readReg(unsigned d,unsigned reg,uint8_t *out){
++  assert(live);
++  ++IOs;
++  if(drop==IOs) live=false;
++  if(IOs==failNum) return false;
++  assert(reg==0x34b1||reg==0x3430||reg==0x3438||reg==0x3431);
++  *out=reg==0x34b1?gain[d]:reg==0x3430?en[d]:reg==0x3438?err[d]:ctl[d];
++  return true;
++ }
++ bool writeReg(unsigned d,unsigned reg,uint8_t x){
++  assert(live && reg==0x3431 && !(en[d]&1) && !(gain[d]&1));
++  ++IOs;
++  if(drop==IOs) live=false;
++  if(IOs==failNum || (!(x&16) && (failMask&1)))return false;
++  assert((x&~16)==(ctl[d]&~16));
++  ops.push_back(x);
++  if((ctl[d]&16)&&!(x&16)&&!(failMask&2))err[d]=0;
++  ctl[d]=x;return true;
++ }
++};
++struct Eng {
++ bool ampsReady=true,spkRunning=false,speakersActive=false,paUnknown=false;
++ uint32_t paAckCount=0,paAckLast=0,paAckPending=0,ctrlReq=0,doutState=0,diagValid=15;
++ uint32_t ampState[4]{},ampDiag[4]{},ampOtpId[4]{};
++ SwrMaster swr0,swr2;
++ bool outputFenced=false;
++} gEng;
++static SwrMaster& dev(unsigned i) {return i<2?gEng.swr0:gEng.swr2;}
++static void sampleAmplifiers(){
++ for(unsigned i=0;i<4;++i){
++   gEng.ampDiag[i]=(gEng.ampOtpId[i]<<24) | ((uint32_t)dev(i).err[1+(i&1)]<<16);
++ }
++}
++static void init(unsigned mask){
++ live=true;ops.clear();failNum=drop=IOs=failMask=0;link=0x14;gEng={};
++ for(unsigned i=0;i<4;++i){
++  gEng.ampState[i]=0x80000008|((1+(i&1))<<8);
++  gEng.ampOtpId[i]=5;dev(i).ctl[1+(i&1)]=0x25;
++  if(mask&(1u<<i))dev(i).err[1+(i&1)]=2;
++ }
++}
++""", r"""
++int main(){
++ for(unsigned mask=0;mask<16;++mask){
++  init(mask);assert(clearStoppedPaLatches());
++  assert(gEng.paAckPending==mask && gEng.paAckLast==mask);
++  assert(ops.size()==2*__builtin_popcount(mask));
++  for(unsigned i=0;i<4;++i)assert(!dev(i).err[1+(i&1)] && dev(i).ctl[1+(i&1)]==0x25);
++  if(mask)assert(!clearStoppedPaLatches());
++ }
++ unsigned all=IOs;
++ for(unsigned i=1;i<=all;++i){
++  init(15);failNum=i;assert(!clearStoppedPaLatches());
++  init(15);drop=i;assert(!clearStoppedPaLatches());
++ }
++ for(unsigned i=0;i<4;++i){
++  init(1);gEng.ampState[i]|=2;assert(!clearStoppedPaLatches()&&ops.empty());
++  init(1);dev(i).gain[1+(i&1)]=1;assert(!clearStoppedPaLatches()&&ops.empty());
++  init(1);dev(i).err[1+(i&1)]=3;assert(!clearStoppedPaLatches()&&ops.empty());
++  init(15);gEng.ampOtpId[i]=12;assert(!clearStoppedPaLatches()&&ops.empty());
++ }
++ init(15);gEng.speakersActive=true;assert(!clearStoppedPaLatches()&&ops.empty());
++ init(15);gEng.spkRunning=true;assert(!clearStoppedPaLatches()&&ops.empty());
++ init(15);gEng.diagValid=7;assert(!clearStoppedPaLatches()&&ops.empty());
++ init(15);link=0;assert(!clearStoppedPaLatches()&&ops.empty());
++ init(15);gEng.doutState=1;assert(!clearStoppedPaLatches()&&ops.empty());
++ init(15);gEng.ctrlReq=4;assert(!clearStoppedPaLatches()&&ops.empty());
++ init(1);failMask=2;assert(!clearStoppedPaLatches());
++ init(1);failMask=1;assert(!clearStoppedPaLatches());
++ dev(0).err[1]=0;failMask=0;
++ assert(!clearStoppedPaLatches());
++ printf("PASS 16 masks, 2x%u I/O failures or link changes, invalid device, PA, controls, sticky error and interrupted reset\n",all);
++}
++""")
++
++check("routes", "static uint32_t rxRouteStatus", "static bool enableSpeakersHardware", r"""
++#include <cassert>
++#include <cstdio>
++#include <cstdint>
++static bool online=true;
++static unsigned now=0, writes=0,fail=0, lost=0;
++static uint32_t reg[4][4096];
++struct mapped {uintptr_t va;};
++struct State{
++ mapped vaMap{1},wsa0Map{2},wsa2Map{3};
++ bool speakersActive=false,paUnknown=false,spkRunning=true,ampsReady=true;
++ bool outputFenced=false,badPlaybackPeriod=false;
++ struct {unsigned count=4;} playback;
++ uint32_t ctrlReq=0,writeDone=0,routeOn=0,routeBoot=0,routeReady=0,doutState=0;
++}gEng;
++struct X1EArAnswer {};
++constexpr int kInFlight=4;
++bool x1eAudioGlinkIsUp(){return online;}
++uint64_t nowMs(){return now;}
++uint32_t rd32(uintptr_t p,unsigned o){return reg[p][o];}
++void wr32(uintptr_t p,unsigned o,unsigned v){writes++;reg[p][o]=v;}
++bool popAnswer(X1EArAnswer&,unsigned n){now+=n; if(lost && now>=lost)online=false; return !fail;}
++void handlePeriodAnswer(X1EArAnswer&){gEng.writeDone++;}
++void init(){
++ online=true; gEng=State{}; writes=now=fail=lost=0;
++ reg[1][0]=reg[1][4]=1;reg[1][128]=2;
++ for(int i=2;i<=3;i++){
++ auto &w=reg[i];w[0]=w[4]=w[8]=w[0x88]=1;
++ for(int j=0;j<2;j++){
++ auto b=0x400+j*128;
++ w[256+j*8]=j+1;w[b]=0x24;w[b+4]=0;w[b+8]=9;w[b+0x4c]=1;w[b+20]=0;
++ }}
++}
++""", r"""
++int main(){
++ init();assert(primeOutput()&&now==10&&!writes);
++ init();gEng.badPlaybackPeriod=true;assert(!primeOutput()&&!writes);
++ init();fail=1;assert(!primeOutput()&&now==80);
++ init();lost=5;assert(!primeOutput()&&!writes);
++ init();gEng.ctrlReq=4;assert(!primeOutput()&&!writes);
++ init();gEng.writeDone=UINT32_MAX;assert(primeOutput());
++ init();reg[1][0x80]=0;assert(!primeOutput()&&!writes);
++ for(int i=2;i<=3;i++) for(int j=0;j<2;j++){
++  auto b=0x400+128*j;
++  init();reg[i][b]=4;reg[i][b+0x4c]=0;reg[i][256+j*8]=0;
++  assert(primeOutput()&&writes==3&&gEng.routeOn&&!gEng.routeReady);
++  init();reg[i][b]=0x34;assert(!primeOutput()&&!writes);
++  init();reg[i][b+20]=0x10;assert(!primeOutput()&&!writes);
++  init();reg[i][b]=4;gEng.doutState=1;assert(!primeOutput()&&!writes);
++  init();reg[i][b]=4;gEng.paUnknown=true;assert(!primeOutput()&&!writes);
++  init();reg[i][b]=4;gEng.speakersActive=true;assert(!primeOutput()&&!writes);
++ }
++ puts("PASS ready, timeout, loss, cancel, wrap, FS, 4x mux/clock, mute/gain, DOUT, PA state");
++}
++""")
++
++check("playback", "static void haltOutput()", "static void startInputPath()", r"""
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++enum { X1EAudioOutputRunning = 1, X1E_AR_OP_GRAPH_STOP, X1E_AR_OP_GRAPH_PREPARE,
++       X1E_AR_OP_GRAPH_START, kPeriodFrames = 480, kRingFrames = 4800,
++       kOutCh = 2, kInFlight = 4 };
++struct Control { unsigned state = 0; } control;
++struct Engine {
++    bool spkRunning = false, spkGraphOk = true, outputRejected = false;
++    bool outputFenced = false, ampsReady = true, badPlaybackPeriod = false;
++    unsigned routeOff = 0, routePre = 0, paGuardFault = 0, paFault = 0;
++    int lastErr = 0;
++    uint64_t playNext = 0;
++    struct { unsigned count = 0; } playback;
++    Control *ctl = &control;
++    void *outRing = nullptr;
++} gEng;
++bool goodStart = true, goodStop = true, goodAmp = true;
++unsigned starts = 0, stops = 0;
++bool x1eAudioGlinkIsUp() { return true; }
++bool clearStoppedPaLatches() { return true; }
++uint32_t rxRouteStatus(bool) { return 0; }
++uint64_t framesNow() { return 480; }
++void fillPeriods() { gEng.playback.count = kInFlight; }
++bool enableSpeakersHardware() {
++    assert(gEng.playback.count == kInFlight && !control.state);
++    return goodAmp;
++}
++bool disableSpeakersHardware() { return true; }
++bool spkGraphsCmd(unsigned op) {
++    if (op == X1E_AR_OP_GRAPH_STOP) { ++stops; return goodStop; }
++    if (op == X1E_AR_OP_GRAPH_START) { ++starts; return goodStart; }
++    return true;
++}
++""", r"""
++int main() {
++    startOutputPath();
++    assert(control.state && gEng.spkRunning);
++    stopOutputPath();
++    assert(!control.state && stops == 1 && !gEng.playback.count);
++    goodStart = false;
++    startOutputPath();
++    assert(!control.state && stops == 2 && !gEng.spkRunning);
++    goodStart = true;
++    gEng.outputRejected = false;
++    goodAmp = false;
++    startOutputPath();
++    assert(!control.state && !gEng.spkRunning && stops == 3);
++    startOutputPath();
++    assert(starts == 3);
++    gEng.outputRejected = false;
++    goodStop = false;
++    startOutputPath();
++    assert(gEng.outputFenced && gEng.playback.count == kInFlight);
++    gEng.outputRejected = false;
++    startOutputPath();
++    assert(starts == 4 && stops == 4 && !control.state);
++    puts("PASS start/stop, partial start, failure rollback, no retry, DMA fence");
++}
++""")
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 299c2cd..2d90ac1 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -4410,7 +4410,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_status, CTLTYPE_STRING | CTLFLAG_RD
+ static int x1eAudioStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+ {
+     (void)oidp; (void)arg1; (void)arg2;
+-    char out[832];
++    char out[1536];
+     x1e_audio::formatStatus(out, sizeof(out));
+     if (gX1EDisplay) gX1EDisplay->setProperty("X1EAudioStatus", out);
+     return SYSCTL_OUT(req, out, strlen(out) + 1u);

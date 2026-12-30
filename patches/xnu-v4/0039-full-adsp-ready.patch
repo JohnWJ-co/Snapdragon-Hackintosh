@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 39/45] display: report the full DSP firmware as ready, reset
+ ports plugged in early
+
+Audio, the USB storage hold and the services in user space wait for this state. A Thunderbolt device that was plugged in
+before UCSI started stays plain USB; reset such a port once.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-display/X1EGopDisplay.cpp          | 71 ++++++++++++++++---
+ tools/stage1-kc/native-display/X1EUcsi.h      | 64 +++++++++++++++--
+ .../native-display/test_typec_dp.cpp          | 56 +++++++++++++++
+ 3 files changed, 175 insertions(+), 16 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index d3558ff..1a08f83 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -2818,6 +2818,7 @@ static x1e_batt_policy::TimeState gX1EBattTime;
+ static x1e_batt::TypecPanSnap *gX1ETypecPan = nullptr;
+ static int32_t gX1ETypecPanEnable = 0;
+ static bool gX1EUcsiDeferred = false;
++static x1e_batt::UcsiReplug gX1EUcsiReplug; /* gX1EBattLock; only used under EL2 */
+ static AppleSmartBattery *gX1ESmartBattery = nullptr;
+ static AppleSmartBatteryPack *gX1ESmartBatteryPack = nullptr;
+ static AppleSmartBatteryBank *gX1ESmartBatteryBank = nullptr;
+@@ -3384,6 +3385,13 @@ static void x1eUcsiPollLocked(x1e_batt::UcsiSession &session, bool enabled, uint
+     if (session.timedOut(enabled, now)) {
+         IOLog("X1EUcsi: timeout st=%u cci=0x%x read=%d write=%d\n",
+               session.step, session.cci, session.reading, session.writing);
++        if (session.step == UcsiSession::ResetPort || session.step == UcsiSession::ResetPortAck) {
++            session.step = UcsiSession::Idle; /* no answer to a reset is no reason to give up the rest */
++            session.reading = session.writing = false;
++            session.notified = true;
++            clock_interval_to_deadline(5, NSEC_PER_SEC, &session.deadline);
++            return;
++        }
+         session.step = UcsiSession::Failed;
+         return;
+     }
+@@ -3568,10 +3576,44 @@ static void x1eUsbRouteLocked()
+ 
+ #if defined(X1E_EL2_NO_PAS)
+ static bool x1eAdspLinkCheck(uint32_t txTail);
++
++/* Under EL2 the DSP is never restarted, so the firmware that runs now is the one that stays. Only the full one offers FastRPC. Audio,
++ * USB storage and the services in user space wait for this stage, and Thunderbolt needs UCSI, which waits for it as well. */
++static void x1eAdspNoteFullLocked()
++{
++    if (x1e_adsp_pas::gPas.stage == x1e_adsp_pas::StGlinkUp ||
++        !strnstr(gX1EGlink.unknown_names, "fastrpcglink-apps-dsp", sizeof(gX1EGlink.unknown_names))) return;
++    strlcpy(x1e_adsp_pas::gPas.errClass, "OK", sizeof(x1e_adsp_pas::gPas.errClass));
++    strlcpy(x1e_adsp_pas::gPas.detail, "full firmware, started before EL2", sizeof(x1e_adsp_pas::gPas.detail));
++    __atomic_store_n(&x1e_adsp_pas::gPas.stage, x1e_adsp_pas::StGlinkUp, __ATOMIC_RELEASE);
++    gX1EUcsiDeferred = false;
++    IOLog("[x1e-adsp] the full firmware is running, UCSI and audio can start\n");
++}
++
++static void x1eUcsiReplugLocked(x1e_batt::TypecPanSnap &pan, uint64_t now)
++{
++    using x1e_batt::UcsiReplug;
++    if (gX1EUcsiReplug.started && !gX1EUcsiReplug.watched) return;
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(now, &ns);
++    const uint8_t number = gX1EUcsiReplug.poll(pan.ucsi, ns / 1000000ULL, [&](unsigned index) {
++        if (pan.ports[index].mux > 1u) return UcsiReplug::Used; /* a display or USB4 */
++        if (gX1EUsbRoutes[index].pending) return UcsiReplug::Unknown;
++        X1EUsbRouteBus bus(index);
++        if (!bus.powered()) return UcsiReplug::Unknown;
++        return ((bus.rootRd(0x420u) | bus.rootRd(0x430u)) & x1e_usb_route::kPortConnected) ? UcsiReplug::Used : UcsiReplug::Empty;
++    });
++    if (!number) return;
++    pan.ucsi.resetPort = number;
++    IOLog("X1EUcsi: port=%u was plugged in before UCSI and shows nothing on USB, resetting it once\n", number - 1u);
++}
+ #endif
+ static void x1eBattPollStepLocked()
+ {
+     if (!gX1EBattRunning) return;
++#if defined(X1E_EL2_NO_PAS)
++    x1eAdspNoteFullLocked();
++#endif
+     // Expire estimates even if the firmware has stopped replying altogether.
+     const bool woke = __atomic_exchange_n(&gX1EBattWakeReapply, 0, __ATOMIC_ACQ_REL) != 0;
+     if (woke) {
+@@ -3712,12 +3754,7 @@ static void x1eBattPollStepLocked()
+                     }
+                 }
+ #if defined(X1E_EL2_NO_PAS)
+-                /* Under EL2 the DSP is never restarted, so the firmware that runs now is the one that stays. Only the full one offers
+-                 * FastRPC, and it enters Thunderbolt and USB4 only after UCSI was set up. */
+-                if (gX1EUcsiDeferred && strnstr(gX1EGlink.unknown_names, "fastrpcglink-apps-dsp", sizeof(gX1EGlink.unknown_names))) {
+-                    gX1EUcsiDeferred = false;
+-                    IOLog("X1EUcsi: the full DSP firmware is running, starting UCSI\n");
+-                }
++                if (panMode == 3 && !gX1EUcsiDeferred) x1eUcsiReplugLocked(*tp, now);
+ #endif
+                 if (panMode >= 2 && !gX1EUcsiDeferred && tp->enableSent)
+                     x1eUcsiPollLocked(tp->ucsi, panMode == 3, now);
+@@ -3787,6 +3824,19 @@ static void x1eAdspLinkPublish()
+              l.report.valid, l.report.highest, l.gfsrBefore, l.gfsr, l.synr0, l.synr1);
+     if (gX1EDisplay) gX1EDisplay->setProperty("X1EAdspLink", b);
+     IOLog("[x1e-adsp] %s\n", b);
++    /* every entry for the DSP's IDs, for the drivers that use its other streams */
++    auto *base = l.map ? reinterpret_cast<volatile uint32_t *>(l.map->getVirtualAddress()) : nullptr;
++    if (!base || !gX1EDisplay) return;
++    size_t used = 0;
++    b[0] = 0;
++    for (uint32_t i = 0; i < (base[0x20u / 4u] & 0xffu); ++i) {
++        const uint32_t smr = base[(x1e_adsp_stream::kSmr + 4u * i) / 4u];
++        if (!(smr & x1e_adsp_stream::kValid) || (((smr ^ x1e_adsp_stream::kStream) & 0x7f00u) & ~(smr >> 16))) continue;
++        const int n = snprintf(b + used, sizeof(b) - used, "%s%u:%x>%x", used ? " " : "", i, smr, base[(x1e_adsp_stream::kS2cr + 4u * i) / 4u]);
++        if (n < 0 || size_t(n) >= sizeof(b) - used) break;
++        used += size_t(n);
++    }
++    gX1EDisplay->setProperty("X1EAdspStreams", b);
+ }
+ 
+ static bool x1eAdspLinkOpen(uint32_t txTail)
+@@ -4566,7 +4616,7 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
+                  __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0);
+     } else {
+         snprintf(out, sizeof(out),
+-            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,c1[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x])",
++            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,c1[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x]) rst=%x/%x",
+             __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0,
+             tp->enableSent ? 1 : 0, tp->rxTotal, tp->lastOpcode, tp->acksSent,
+             tp->ports[0].valid ? 1 : 0, tp->ports[0].orientation, tp->ports[0].mux, tp->ports[0].pinAssign, tp->ports[0].hpd ? 1 : 0, tp->ports[0].svid, tp->ports[0].extByte,
+@@ -4575,7 +4625,8 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
+             tp->ucsi.step, tp->ucsi.version ? 1 : 0, tp->ucsi.version, tp->ucsi.cci, tp->ucsi.rxLen, tp->ucsi.notifies, tp->ucsi.numConn, tp->ucsi.capAttr,
+             tp->ucsi.conn[0].connected ? 1 : 0, tp->ucsi.conn[0].partnerFlags, tp->ucsi.conn[0].partnerType, tp->ucsi.conn[0].altSvid[0], tp->ucsi.conn[0].altSvid[1], tp->ucsi.conn[0].altMid[0],
+             tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
+-            tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
++            tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0],
++            gX1EUcsiReplug.watched, gX1EUcsiReplug.resets);
+     }
+ #if X1E_USB4_HANDOFF
+     if (gX1EBattLock && gX1EDpConnectors.reserved) {
+@@ -5320,9 +5371,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+-#if !defined(X1E_EL2_NO_PAS) /* needs the full firmware */
+-    x1e_audio::startIfEnabled();
+-#endif
++    x1e_audio::startIfEnabled(); /* does nothing before the full firmware runs */
+ #if !defined(X1E_EL2_NO_PAS) /* the video engine needs its firmware started by TrustZone */
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_enable);
+diff --git a/tools/stage1-kc/native-display/X1EUcsi.h b/tools/stage1-kc/native-display/X1EUcsi.h
+index 607e541..f02a8eb 100644
+--- a/tools/stage1-kc/native-display/X1EUcsi.h
++++ b/tools/stage1-kc/native-display/X1EUcsi.h
+@@ -15,7 +15,8 @@ struct UcsiConnSnap {
+ struct UcsiSession {
+     enum Stage : uint8_t {
+         Start, Version, Reset, Enable, EnableAck, Capability, StatusAck,
+-        Status, ModesAck, Modes, Idle, Failed, Change, ChangeAck
++        Status, ModesAck, Modes, Idle, Failed, Change, ChangeAck,
++        ResetPort, ResetPortAck
+     };
+     static constexpr uint32_t kBusy = 1u << 28;
+     static constexpr uint32_t kAck = 1u << 29;
+@@ -33,6 +34,7 @@ struct UcsiSession {
+     uint32_t notifies;
+     uint32_t capAttr;
+     uint32_t changes;
++    uint8_t resetPort; /* connector number to reset when idle, 0 for none */
+     UcsiConnSnap conn[3];
+     bool reading;
+     bool writing;
+@@ -91,9 +93,17 @@ struct UcsiSession {
+             target = ModesAck;
+             return kCommandAck;
+         case Idle:
+-            if (!indicated()) return 0;
+-            target = Change;
+-            return 0x12u | (connector() << 16);
++            if (indicated()) {
++                target = Change;
++                return 0x12u | (connector() << 16);
++            }
++            if (!resetPort) return 0;
++            target = ResetPort;
++            return 0x03u | (uint32_t(resetPort) << 16) | (1u << 23); /* CONNECTOR_RESET, hard */
++        case ResetPort:
++            if (!done) return 0; /* also set when the reset was refused */
++            target = ResetPortAck;
++            return kCommandAck;
+         default:
+             return 0;
+         }
+@@ -104,6 +114,7 @@ struct UcsiSession {
+         if (step == Status) index = target == ModesAck ? 0u : index + 1u;
+         if (step == Modes) ++index;
+         if (step == Change) ++changes;
++        if (target == ResetPort) resetPort = 0;
+         step = target;
+         cci = 0;
+         writing = true;
+@@ -127,7 +138,7 @@ struct UcsiSession {
+             while (index < 2u * numConn && !conn[index / 2u].connected) index += 2u;
+             if (index >= 2u * numConn) step = Idle;
+         }
+-        if (step == ChangeAck && (cci & kAck)) step = Idle;
++        if ((step == ChangeAck || step == ResetPortAck) && (cci & kAck)) step = Idle;
+         if (!(cci & kDone) || (cci & kFailure)) return;
+         const uint8_t *msg = buf + 16;
+         const uint32_t size = (cci >> 8) & 255u;
+@@ -152,4 +163,47 @@ struct UcsiSession {
+     }
+ };
+ 
++/*
++ * A Thunderbolt device that is plugged in while the machine starts negotiates before UCSI is there, and the DSP then leaves it at
++ * plain USB until the next plug (measured). Where nothing appears on USB either, the port is reset once, which is the same as
++ * unplugging it. A port with a USB device, for example the stick the machine started from, and one with a charger are left alone.
++ */
++struct UcsiReplug {
++    enum Look : uint8_t { Unknown, Used, Empty };
++    static constexpr uint64_t kSettleMs = 6000u, kGiveUpMs = 20000u;
++    static constexpr uint8_t kPartnerIsHost = 1u; /* a DFP: chargers */
++
++    bool started;
++    uint8_t watched; /* one bit per connector */
++    uint8_t resets;
++    uint64_t since;
++
++    /* Call while the session is idle. look(index) says what is on USB there. Returns the connector number to reset, or 0. */
++    template <typename LookFn>
++    uint8_t poll(const UcsiSession &session, uint64_t nowMs, LookFn &&look) {
++        if (session.step != UcsiSession::Idle || session.resetPort) return 0;
++        const auto candidate = [&](unsigned i) {
++            return i < session.numConn && session.conn[i].connected && session.conn[i].partnerType != kPartnerIsHost;
++        };
++        if (!started) {
++            started = true;
++            since = nowMs;
++            for (unsigned i = 0; i < 3u; ++i) if (candidate(i)) watched |= uint8_t(1u << i);
++        }
++        for (unsigned i = 0; i < 3u; ++i) {
++            const uint8_t bit = uint8_t(1u << i);
++            if (!(watched & bit)) continue;
++            const Look now = candidate(i) ? look(i) : Used;
++            if (now == Used || nowMs - since >= kGiveUpMs) {
++                watched &= uint8_t(~bit);
++            } else if (now == Empty && nowMs - since >= kSettleMs) {
++                watched &= uint8_t(~bit);
++                resets |= bit;
++                return uint8_t(i + 1u);
++            }
++        }
++        return 0;
++    }
++};
++
+ }
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index decfb21..03fbcbd 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -829,6 +829,25 @@ void testUcsi()
+     assert(session.notified && !session.next(true, target));
+     receive(Session::kAck | 8u);
+     assert(!session.next(true, target));
++    session.resetPort = 2;
++    send(0x820003u);
++    assert(session.step == Session::ResetPort && !session.resetPort);
++    receive(Session::kBusy);
++    assert(!session.next(true, target));
++    receive(Session::kDone | 4u);
++    send(Session::kCommandAck);
++    receive(Session::kAck | 4u);
++    assert(session.step == Session::Idle);
++    send(0x20012u);                                       /* the plug that comes back */
++    receive(Session::kDone | 0x900u | 4u);
++    send(Session::kChangeAck);
++    receive(Session::kAck);
++    session.resetPort = 1;
++    send(0x810003u);
++    receive(Session::kDone | Session::kFailure);          /* refused: go on */
++    send(Session::kCommandAck);
++    receive(Session::kAck);
++    assert(session.step == Session::Idle && !session.next(true, target));
+     session.deadline = 100;
+     assert(!session.timedOut(true, 100));
+     session.reading = true;
+@@ -837,6 +856,42 @@ void testUcsi()
+     assert(session.step == Session::Failed && !session.next(true, target));
+ }
+ 
++void testUcsiReplug()
++{
++    using Session = x1e_batt::UcsiSession;
++    using Replug = x1e_batt::UcsiReplug;
++    Session s{};
++    s.numConn = 3;
++    s.conn[0] = {true, 1, 1, {}, {}};     /* charger */
++    s.conn[1] = {true, 1, 4, {}, {}};     /* Thunderbolt enclosure */
++    s.conn[2] = {true, 1, 2, {}, {}};     /* the stick the machine started from */
++    Replug::Look on[3] = {Replug::Empty, Replug::Empty, Replug::Used};
++    auto look = [&](unsigned i) { return on[i]; };
++    Replug r{};
++    s.step = Session::Status;
++    assert(!r.poll(s, 100, look) && !r.started);
++    s.step = Session::Idle;
++    assert(!r.poll(s, 1000, look) && r.watched == 2);     /* the stick is out at once, the charger never was in */
++    assert(!r.poll(s, 6999, look));
++    assert(r.poll(s, 7000, look) == 2 && !r.watched && r.resets == 2);
++    for (uint64_t t = 7000; t < 60000; t += 200) assert(!r.poll(s, t, look));
++    Replug late{};                                        /* something appears, or it is pulled */
++    assert(!late.poll(s, 0, look) && late.watched == 2);
++    on[1] = Replug::Used;
++    assert(!late.poll(s, 3000, look) && !late.watched);
++    on[1] = Replug::Empty;
++    Replug pulled{};
++    assert(!pulled.poll(s, 0, look));
++    s.conn[1].connected = false;
++    assert(!pulled.poll(s, 7000, look) && !pulled.resets);
++    s.conn[1].connected = true;                           /* plugged in later: nothing to do */
++    assert(!pulled.poll(s, 9000, look));
++    on[1] = Replug::Unknown;
++    Replug blind{};
++    for (uint64_t t = 0; t < 30000; t += 200) assert(!blind.poll(s, t, look));
++    assert(!blind.watched && !blind.resets);
++}
++
+ void testFastMirror()
+ {
+     using namespace x1e_typec_dp;
+@@ -1548,6 +1603,7 @@ int main()
+     assert(!displayUsbEnabled(0xe000e13) && !displayUsbEnabled(0xe000c03));
+     assert(displayUsbEnabled(0xe000e03));
+     testUcsi();
++    testUcsiReplug();
+     testPs8830Encode();
+     testEdidParser();
+     testAuxHeaders();

@@ -1,0 +1,431 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 43/45] audio: set the amplifiers for the supply they report
+
+Pull request 134 on the EL2 tree, with the lower undervoltage threshold for chips that report 3S.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-audio/X1EAudioEngine.h |  35 ++++-
+ tools/stage1-kc/native-audio/X1EWsaSupply.h   | 106 ++++++++++++++
+ .../native-audio/test_speaker_start.py        | 137 ++++++++++++++++++
+ .../native-audio/test_wsa_supply.cpp          |  55 +++++++
+ 4 files changed, 325 insertions(+), 8 deletions(-)
+ create mode 100644 tools/stage1-kc/native-audio/X1EWsaSupply.h
+ create mode 100644 tools/stage1-kc/native-audio/test_wsa_supply.cpp
+
+diff --git a/tools/stage1-kc/native-audio/X1EAudioEngine.h b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+index 29f3e8a..7902411 100644
+--- a/tools/stage1-kc/native-audio/X1EAudioEngine.h
++++ b/tools/stage1-kc/native-audio/X1EAudioEngine.h
+@@ -29,6 +29,7 @@
+ #include "X1ESoundWireDout.h"
+ #include "X1EAudioStreams.h"
+ #include "X1ESpeakerRecovery.h"
++#include "X1EWsaSupply.h"
+ #include "../native-display/X1EPlatformShared.h"
+ 
+ extern "C" {
+@@ -362,6 +363,8 @@ struct EngineState {
+     uint32_t ampState[4] = {};
+     uint32_t ampDiag[4] = {}; // packed (otp<<24)|(err0<<16)|(err1<<8)|paStatus0
+     uint8_t  ampOtpId[4] = {};
++    uint8_t  ampSupply[4] = {}; // kWsaSupply*
++    uint8_t  ampSupplyRaw[4] = {};
+     bool     speakersActive = false;
+     bool     outputFenced = false, outputRejected = false, badPlaybackPeriod = false;
+     uint32_t diagValid = 0, sampleSeq = 0, paFault = 0, paUnknown = 0;
+@@ -952,7 +955,7 @@ static void initVaMacro()
+     IOLog("X1EAudio: VA Macro configured (FS_BROADCAST_EN + DMIC0/1 shift4 + DMIC_SEL bit7 + HPF ungated)\n");
+ }
+ 
+-static bool initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
++static bool initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId, uint8_t &supply, uint8_t &supplyRaw)
+ {
+     uint8_t otp0 = 0;
+     if (!swr.readReg(dev, 0x3880u, &otp0)) return false;
+@@ -996,8 +999,19 @@ static bool initWsa884xChip(SwrMaster &swr, uint8_t dev, uint8_t &outOtpId)
+     for (unsigned i = 0; i < sizeof(kInitTable) / sizeof(kInitTable[0]); ++i)
+         if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, kInitTable[i].reg, kInitTable[i].val)) return false;
+ 
++    for (unsigned i = 0; i < 5u; ++i) { // the chip was only just reset
++        if (!x1eAudioGlinkIsUp() || !swr.readReg(dev, kWsaVphxStatus, &supplyRaw)) return false;
++        supply = wsaSupply(supplyRaw, supply);
++        if (supply) break;
++        IOSleep(1);
++    }
++    if (!wsaApplySupply(supply, [&](uint16_t reg, uint8_t mask, uint8_t val) {
++            return x1eAudioGlinkIsUp() && swr.updateReg(dev, reg, mask, val);
++        }))
++        return false;
++
+     // Mandatory Write-Only ANA_WO_CTL_0 (0x3504): DAC_CM_CLAMP_EN=1 | 0x0C | PA_AUX_GAIN
+-    const uint8_t anaWo0 = (variant == 0x0Cu) ? 0x2Du : 0x1Du;
++    const uint8_t anaWo0 = wsaAnaWo0(supply, (variant == 0x0Cu) ? 0x2Du : 0x1Du);
+     if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, 0x3504u, anaWo0)) return false;
+ 
+     // Speaker mode gain & sense parameters
+@@ -1244,8 +1258,9 @@ static bool enableSpeakersHardware()
+             if (((swr.devStatus >> (dev * 2u)) & 3u) != 1u) continue;
+             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x341Au, 0x02u, 0x00u)) return false; // Speaker RXD mode
+             if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x34B0u, 0xF0u, 0xF0u)) return false; // DRE_CTL_0 PROG_DELAY = 0xF
+-            // CURRENT_LIMIT: OVRD_EN=1 + limit=0x15 (0xD4) guarantees Boost current limit even if PBR is idle
+-            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3091u, 0xFCu, 0xD4u)) return false;
++            // CURRENT_LIMIT: OVRD_EN=1 guarantees the Boost current limit even if PBR is idle
++            const uint8_t limit = wsaCurrentLimit(gEng.ampSupply[2u * master + dev - 1u]);
++            if (!x1eAudioGlinkIsUp() || !swr.updateReg(dev, 0x3091u, 0xFCu, (uint8_t)(0x80u | (limit << 2)))) return false;
+             // INTR_CLEAR0/1: what a later fault reports must come from this playback
+             for (uint16_t reg = 0x3585u; reg <= 0x3586u; ++reg)
+                 if (!x1eAudioGlinkIsUp() || !swr.writeReg(dev, reg, 0xFFu) || !swr.writeReg(dev, reg, 0x00u)) return false;
+@@ -1376,8 +1391,10 @@ static void initWsaAndSwr()
+ 
+     auto initWsaSwr = [](SwrMaster &swr, uint64_t phys, unsigned baseIdx) {
+         if (!x1eAudioGlinkIsUp() || !swr.bringUp(phys) || (swr.devStatus & 0x3cu) != 0x14u) return false;
+-        for (uint8_t dev = 1; dev <= 2; ++dev)
+-            if (!initWsa884xChip(swr, dev, gEng.ampOtpId[baseIdx + (dev - 1u)])) return false;
++        for (uint8_t dev = 1; dev <= 2; ++dev) {
++            const unsigned i = baseIdx + (dev - 1u);
++            if (!initWsa884xChip(swr, dev, gEng.ampOtpId[i], gEng.ampSupply[i], gEng.ampSupplyRaw[i])) return false;
++        }
+         return true;
+     };
+     gEng.ampsReady = initWsaSwr(gEng.swr0, kWsa0SwrPhys, 0u) && initWsaSwr(gEng.swr2, kWsa2SwrPhys, 2u);
+@@ -2013,7 +2030,7 @@ static inline void formatStatus(char *buf, size_t cap)
+         "rdTimeouts=%u/%u bsw=%u/%u spkHw=%u amp=%x/%x/%x/%x diag=%x/%x/%x/%x"
+         " paFail=%u paUnknown=%u diagValid=%x sample=%u fenceOut=%u"
+         " paAck=%u/%x/%x paStart=%u/%x paStop=%x paBlock=%u rx=%x/%x/%x/%x/%x arm=%u/%u/%x irq=%x/%x/%x"
+-        " paReset=%u paCheck=%u paLost=%u",
++        " paReset=%u paCheck=%u paLost=%u supply=%u%u%u%u(%x/%x/%x/%x)",
+         gEng.bootMode, gEng.stage, gEng.lastErr, gEng.smmuMask, gEng.smmuBank,
+         (unsigned long long)gEng.dmaPa, gEng.prmMask, gEng.prmStatus, gEng.railMask,
+         gEng.swr0.version, gEng.swr0.linkStatus, gEng.swr0.devStatus, gEng.swr0.slaveCount,
+@@ -2038,7 +2055,9 @@ static inline void formatStatus(char *buf, size_t cap)
+         gEng.paAckCount, gEng.paAckLast, gEng.paAckPending, gEng.paStarted,
+         gEng.paStartMask, gEng.paStopMask, gEng.paGuardFault, gEng.routeBoot, gEng.routePre,
+         gEng.routeOn, gEng.routeReady, gEng.routeOff, gEng.primed, gEng.phaseAt, gEng.fsmAt,
+-        gEng.irq0, gEng.irq1, gEng.sta1, gEng.paResets, gEng.paChecks, gEng.paLost);
++        gEng.irq0, gEng.irq1, gEng.sta1, gEng.paResets, gEng.paChecks, gEng.paLost,
++        gEng.ampSupply[0], gEng.ampSupply[1], gEng.ampSupply[2], gEng.ampSupply[3],
++        gEng.ampSupplyRaw[0], gEng.ampSupplyRaw[1], gEng.ampSupplyRaw[2], gEng.ampSupplyRaw[3]);
+ }
+ 
+ static inline void formatRegs(char *buf, size_t cap)
+diff --git a/tools/stage1-kc/native-audio/X1EWsaSupply.h b/tools/stage1-kc/native-audio/X1EWsaSupply.h
+new file mode 100644
+index 0000000..62d05c7
+--- /dev/null
++++ b/tools/stage1-kc/native-audio/X1EWsaSupply.h
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++
++namespace x1e_audio {
++
++// WSA884x settings that depend on how many battery cells in series feed the
++// amplifier. The chip reports it in VPHX_SYS_EN_STATUS. The power-on defaults
++// are for a phone's single cell: on a laptop battery the undervoltage, current
++// and boost thresholds are off, and the amplifier drops out while playing.
++// Gain and overcurrent limits are left alone: they depend on the speakers.
++struct WsaField {
++    uint16_t reg;
++    uint8_t mask, val;
++};
++
++enum : uint8_t { kWsaSupplyUnknown = 0, kWsaSupply1S, kWsaSupply2S, kWsaSupply3S };
++
++static constexpr uint16_t kWsaVphxStatus = 0x3501u;
++
++// Read again after a bus reset it can hold values that name no supply.
++constexpr uint8_t wsaSupply(uint8_t status, uint8_t known)
++{
++    return known ? known : status <= kWsaSupply3S ? status : (uint8_t)kWsaSupplyUnknown;
++}
++
++// Every supply.
++static constexpr WsaField kWsaCommon[] = {
++    { 0x3006u, 0xFFu, 0x40u }, // UVLO_PROG1
++    { 0x3433u, 0xFFu, 0xC0u }, // PA_FSM_TIMER0
++    { 0x3460u, 0xFFu, 0x1Du }, // UVLO_DEGLITCH_CTL
++};
++
++// UVLO_PROG: the high nibble is the supply below which the PA does not start,
++// the low nibble the one that shuts it off while playing. The chip scales both
++// with the supply it reports. Measured on the 83ED: it reports 3S, where a step
++// is about 0.35 V, yet runs from two cells that dip to about 6.2 V when the CPU
++// is busy. The usual 0x77 then means about 6.9 V and every dip silences the
++// speakers. 0x33, the vendor's other value, is about 5.4 V.
++constexpr uint8_t wsaUvloProg(uint8_t supply)
++{
++    return supply == kWsaSupply3S ? 0x33u : 0x77u;
++}
++
++// More than one cell.
++static constexpr WsaField kWsaMultiCell[] = {
++    { 0x3040u, 0x01u, 0x00u }, // TOP_CTRL1: no lower overcurrent threshold at "low" battery
++};
++
++static constexpr WsaField kWsa2S[] = {
++    { 0x3045u, 0xFFu, 0x06u }, // DAC_VCM_CTRL_REG2
++    { 0x3046u, 0xFFu, 0x14u }, // DAC_VCM_CTRL_REG3
++    { 0x3047u, 0xFFu, 0x19u }, // DAC_VCM_CTRL_REG4
++    { 0x3048u, 0xFFu, 0x1Bu }, // DAC_VCM_CTRL_REG5
++    { 0x3049u, 0xFFu, 0x1Cu }, // DAC_VCM_CTRL_REG6
++    { 0x306Au, 0x02u, 0x02u }, // DAC_VCM_CTRL_REG7: final override
++    { 0x34D1u, 0xF0u, 0x20u }, // CLSH_CTL_1: SLR_MAX
++    { 0x34D2u, 0x1Fu, 0x13u }, // CLSH_V_HD_PA
++};
++
++// CURRENT_LIMIT field while playing.
++constexpr uint8_t wsaCurrentLimit(uint8_t supply)
++{
++    return supply == kWsaSupply3S ? 0x0Du : supply == kWsaSupply2S ? 0x11u : 0x15u;
++}
++
++// Class-H boost thresholds, volts x 100, for 21 dB system gain and 8 ohms.
++static constexpr uint16_t kWsaClshVth[3][15] = {
++    { 863, 918, 980, 1043, 1098, 1137, 1184, 1239, 1278, 1380, 1482, 1584, 1663, 1780, 2000 },
++    { 1098, 1161, 1224, 1278, 1341, 1380, 1420, 1482, 1522, 1600, 1686, 1765, 1843, 1922, 2000 },
++    { 1404, 1443, 1482, 1522, 1561, 1584, 1600, 1639, 1663, 1686, 1725, 1780, 1867, 1945, 2000 },
++};
++
++constexpr uint8_t wsaClshVth(uint8_t supply, unsigned i)
++{
++    return (uint8_t)((kWsaClshVth[supply ? supply - 1u : 0u][i] - 150u) * 255u / 2000u + 1u);
++}
++
++// ANA_WO_CTL_0 is write-only, so all of it goes in one write.
++constexpr uint8_t wsaAnaWo0(uint8_t supply, uint8_t gainBits)
++{
++    return (uint8_t)(gainBits | (supply ? 0xC0u : 0u)); // VPHX_SYS_EN
++}
++
++// write(reg, mask, val) returns false on a bus error.
++template <typename Write>
++bool wsaApplySupply(uint8_t supply, Write write)
++{
++    if (!supply)
++        return true;
++    if (!write((uint16_t)0x3005u, (uint8_t)0xFFu, wsaUvloProg(supply))) return false;
++    for (const WsaField &f : kWsaCommon)
++        if (!write(f.reg, f.mask, f.val)) return false;
++    if (supply == kWsaSupply1S)
++        return true;
++    for (const WsaField &f : kWsaMultiCell)
++        if (!write(f.reg, f.mask, f.val)) return false;
++    if (supply == kWsaSupply2S)
++        for (const WsaField &f : kWsa2S)
++            if (!write(f.reg, f.mask, f.val)) return false;
++    for (unsigned i = 0; i < 15u; ++i)
++        if (!write((uint16_t)(0x34E1u + i), (uint8_t)0xFFu, wsaClshVth(supply, i))) return false;
++    return true;
++}
++
++}
+diff --git a/tools/stage1-kc/native-audio/test_speaker_start.py b/tools/stage1-kc/native-audio/test_speaker_start.py
+index 6a5f11b..f988682 100644
+--- a/tools/stage1-kc/native-audio/test_speaker_start.py
++++ b/tools/stage1-kc/native-audio/test_speaker_start.py
+@@ -356,3 +356,140 @@ int main() {
+     puts("PASS steady playback, retry limits, fault while playing, bus errors, DMA fence, powered-off guards");
+ }
+ """)
++
++# Chip setup and start-up on a bus that keeps registers and can fail at any access.
++BUS = r"""
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <map>
++#include "X1ESpeakerRecovery.h"
++#include "X1EWsaSupply.h"
++using namespace x1e_audio;
++static bool link_ = true;
++static unsigned access_, failAt, slept;
++static bool x1eAudioGlinkIsUp() { return link_; }
++static void IOSleep(unsigned ms) { slept += ms; }
++struct SwrMaster {
++    struct { uintptr_t va = 1; } mmio;
++    uint32_t devStatus = 0x14;
++    uint64_t devIdByNum[3] = { 0, 0x21, 0x20 };
++    std::map<uint16_t, uint8_t> reg[3];
++    std::map<uint16_t, unsigned> at[3]; // last write, in bus order
++    bool cleared[3] = {};
++    unsigned supplyReads = 0, supplyValidAfter = 0;
++    bool step() { return ++access_ != failAt; }
++    bool readReg(uint8_t dev, uint16_t r, uint8_t *out) {
++        assert(dev >= 1 && dev <= 2);
++        if (!step()) return false;
++        *out = r == kWsaVphxStatus && supplyReads++ < supplyValidAfter ? 0x21 : reg[dev][r];
++        return true;
++    }
++    bool writeReg(uint8_t dev, uint16_t r, uint8_t v) {
++        assert(dev >= 1 && dev <= 2);
++        if (!step()) return false;
++        if (r == 0x3585 || r == 0x3586) cleared[dev] = v == 0 && reg[dev][r] == 0xff;
++        reg[dev][r] = v; at[dev][r] = access_;
++        return true;
++    }
++    bool updateReg(uint8_t dev, uint16_t r, uint8_t mask, uint8_t val) {
++        uint8_t cur = 0;
++        return readReg(dev, r, &cur) && writeReg(dev, r, (uint8_t)((cur & ~mask) | (val & mask)));
++    }
++};
++"""
++
++check("chip", "static bool initWsa884xChip", "static bool setSwrPortsForPlayback", BUS, r"""
++static SwrMaster bus;
++static uint8_t otp, supply, raw;
++static bool run(uint8_t status, uint8_t known, unsigned after = 0) {
++    bus = SwrMaster{}; access_ = slept = 0; link_ = true; supply = known; raw = 0xee;
++    bus.reg[1] = { { 0x3880, 5 }, { 0x3430, 1 }, { 0x348b, 1 }, { 0x3040, 0xd3 }, { 0x304c, 0xc6 }, { kWsaVphxStatus, status } };
++    bus.supplyValidAfter = after;
++    return initWsa884xChip(bus, 1, otp, supply, raw);
++}
++int main() {
++    unsigned total = 0;
++    for (uint8_t s = 0; s <= 4; ++s) {
++        failAt = 0;
++        assert(run(s, 0));
++        auto &r = bus.reg[1];
++        const bool named = s >= 1 && s <= 3;
++        assert(otp == 5 && raw == s && supply == (named ? s : 0) && bus.reg[2].empty());
++        assert(!(r[0x3430] & 1) && !(r[0x348b] & 1) && r[0x304c] == 0xc6); // amplifier off, overcurrent limit kept
++        assert(r[0x3504] == (named ? 0xdd : 0x1d));
++        assert(r.count(0x3005) == named && r.count(0x3045) == (s == 2));
++        // The per-supply thresholds come after the single-cell table.
++        assert(r[0x34e1] == wsaClshVth(supply, 0) && r[0x34ef] == wsaClshVth(supply, 14));
++        assert(bus.supplyReads == (named ? 1u : 5u) && slept == (named ? 0u : 5u));
++        total = access_;
++        for (failAt = 1; failAt <= total; ++failAt) assert(!run(s, 0));
++    }
++    failAt = 0;
++    assert(run(3, 0, 2) && supply == 3 && raw == 3 && bus.supplyReads == 3);
++    assert(run(0x21, 2) && supply == 2 && raw == 0x21 && bus.reg[1][0x3504] == 0xdd && bus.supplyReads == 1);
++    puts("PASS supply detection, retained after a bus reset, every bus failure");
++}
++""")
++
++check("enable", "static bool enableSpeakersHardware()", "static bool disableSpeakersHardware()", BUS + r"""
++struct Map { uintptr_t va = 0; };
++struct Engine {
++    bool speakersActive = false, ampsReady = true;
++    unsigned paUnknown = 0, primed = 0, phaseAt = 0, irq0 = 0, irq1 = 0, sta1 = 0, fsmAt = 0;
++    unsigned paStartMask = 0, paAckPending = 7, paStarted = 0;
++    uint32_t diagValid = 0xf, ampState[4]{}, ampDiag[4]{};
++    uint8_t ampSupply[4]{};
++    Map wsa0Map, wsa2Map;
++    SwrMaster swr0, swr2;
++} gEng;
++static uint64_t nowMs() { return 1; }
++static void wr32(uintptr_t, uint32_t, uint32_t) {}
++static bool setSwrPortsForPlayback(SwrMaster &, bool) { return true; }
++static bool primeOutput() { return true; }
++static bool soundWireSlaveIsWoofer(uint64_t, uint64_t, uint8_t dev) { return dev == 2; }
++static uint32_t soundWireSlaveDpOffset(bool woofer, unsigned) { return woofer ? 1u : 2u; }
++static unsigned badMask, causes;
++static void readFaultCauses() { ++causes; }
++static void sampleAmplifiers() {
++    for (unsigned i = 0; i < 4; ++i) {
++        gEng.ampState[i] = 0x802f000fu | (soundWireSlaveDpOffset(i & 1, 1) << 8);
++        gEng.ampDiag[i] = 0x050000b0u | (badMask >> i & 1 ? 0x20000u : 0u);
++    }
++}
++""", r"""
++static bool run(uint8_t supply) {
++    gEng = Engine{}; access_ = causes = 0; link_ = true;
++    for (auto &s : gEng.ampSupply) s = supply;
++    return enableSpeakersHardware();
++}
++int main() {
++    const uint8_t want[4] = { 0xd4, 0xd4, 0xc4, 0xb4 };
++    unsigned total = 0;
++    for (uint8_t supply = 0; supply < 4; ++supply) {
++        failAt = 0; badMask = 0;
++        assert(run(supply) && gEng.speakersActive && gEng.paStarted == 1 && !causes);
++        for (SwrMaster *bus : { &gEng.swr0, &gEng.swr2 })
++            for (unsigned dev = 1; dev <= 2; ++dev) {
++                auto &at = bus->at[dev];
++                assert(bus->reg[dev][0x3091] == want[supply] && bus->reg[dev][0x34b1] == 0x25);
++                assert(bus->reg[dev][0x3430] == 1 && bus->cleared[dev]);
++                for (uint16_t reg : { 0x3091, 0x3585, 0x3586, 0x348b, 0x34b1 }) assert(at[reg] && at[reg] < at[0x3430]);
++            }
++        total = access_;
++        for (failAt = 1; failAt <= total; ++failAt) assert(!run(supply) && !gEng.speakersActive && gEng.paUnknown);
++    }
++    failAt = 0;
++    for (uint8_t i = 0; i < 4; ++i) { // each amplifier uses its own limit
++        gEng = Engine{}; access_ = 0;
++        gEng.ampSupply[i] = 2;
++        assert(enableSpeakersHardware());
++        for (unsigned j = 0; j < 4; ++j)
++            assert((j < 2 ? gEng.swr0 : gEng.swr2).reg[1 + (j & 1)][0x3091] == (i == j ? 0xc4 : 0xd4));
++        badMask = 1u << i;
++        assert(!run(2) && !gEng.speakersActive && causes == 1 && gEng.paStartMask == badMask);
++        badMask = 0;
++    }
++    puts("PASS current limits, fault status cleared before the start, every bus failure");
++}
++""")
+diff --git a/tools/stage1-kc/native-audio/test_wsa_supply.cpp b/tools/stage1-kc/native-audio/test_wsa_supply.cpp
+new file mode 100644
+index 0000000..281a227
+--- /dev/null
++++ b/tools/stage1-kc/native-audio/test_wsa_supply.cpp
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: MIT
++#include "X1EWsaSupply.h"
++#include <cassert>
++#include <cstdio>
++#include <map>
++using namespace x1e_audio;
++
++int main()
++{
++    // The engine's own table already holds the single-cell thresholds.
++    const uint8_t oneCell[15] = { 0x5B, 0x62, 0x6A, 0x72, 0x79, 0x7E, 0x84, 0x8B, 0x90, 0x9D, 0xAA, 0xB7, 0xC1, 0xD0, 0xEC };
++    for (unsigned i = 0; i < 15; ++i) {
++        assert(wsaClshVth(kWsaSupply1S, i) == oneCell[i]);
++        assert(wsaClshVth(kWsaSupplyUnknown, i) == oneCell[i]);
++        assert(wsaClshVth(kWsaSupply2S, i) >= oneCell[i] && wsaClshVth(kWsaSupply3S, i) >= wsaClshVth(kWsaSupply2S, i));
++        for (uint8_t s = 1; s <= 3 && i; ++s) assert(wsaClshVth(s, i) >= wsaClshVth(s, i - 1));
++    }
++    assert(wsaClshVth(kWsaSupply2S, 0) == 0x79 && wsaClshVth(kWsaSupply3S, 0) == 0xA0);
++
++    for (unsigned s = 0; s < 256; ++s) {
++        const uint8_t got = wsaSupply((uint8_t)s, 0);
++        assert(got == (s >= 1 && s <= 3 ? s : 0));
++        for (uint8_t known = 1; known <= 3; ++known) assert(wsaSupply((uint8_t)s, known) == known);
++    }
++    assert(wsaCurrentLimit(0) == 0x15 && wsaCurrentLimit(1) == 0x15 && wsaCurrentLimit(2) == 0x11 && wsaCurrentLimit(3) == 0x0D);
++    assert(wsaAnaWo0(0, 0x1D) == 0x1D && wsaAnaWo0(2, 0x1D) == 0xDD && wsaAnaWo0(3, 0x2D) == 0xED);
++
++    for (uint8_t supply = 0; supply <= 3; ++supply) {
++        std::map<uint16_t, uint8_t> reg = { { 0x3040, 0xD3 }, { 0x34D1, 0x81 }, { 0x34D2, 0x0C }, { 0x306A, 0x00 } };
++        unsigned writes = 0;
++        auto put = [&](uint16_t r, uint8_t mask, uint8_t val) {
++            assert(!(val & ~mask));
++            assert(r != 0x304C && r != 0x34B1 && r != 0x3504 && r != 0x34B9); // overcurrent limit and gains
++            reg[r] = (uint8_t)((reg[r] & ~mask) | val);
++            ++writes;
++            return true;
++        };
++        assert(wsaApplySupply(supply, put));
++        if (!supply) { assert(!writes); continue; }
++        assert(reg[0x3005] == (supply == 3 ? 0x33 : 0x77) && reg[0x3006] == 0x40 && reg[0x3433] == 0xC0 && reg[0x3460] == 0x1D);
++        assert(reg[0x3040] == (supply == 1 ? 0xD3 : 0xD2));
++        assert(reg[0x34D1] == (supply == 2 ? 0x21 : 0x81) && reg[0x34D2] == (supply == 2 ? 0x13 : 0x0C));
++        assert(reg[0x306A] == (supply == 2 ? 0x02 : 0x00) && reg.count(0x3045) == (supply == 2 ? 1u : 0u));
++        if (supply == 2)
++            assert(reg[0x3045] == 0x06 && reg[0x3046] == 0x14 && reg[0x3047] == 0x19 && reg[0x3048] == 0x1B && reg[0x3049] == 0x1C);
++        for (unsigned i = 0; i < 15; ++i)
++            assert(supply == 1 ? !reg.count((uint16_t)(0x34E1 + i)) : reg[(uint16_t)(0x34E1 + i)] == wsaClshVth(supply, i));
++        for (unsigned stop = 1; stop <= writes; ++stop) { // stops at the first bus error
++            unsigned n = 0;
++            assert(!wsaApplySupply(supply, [&](uint16_t, uint8_t, uint8_t) { return ++n != stop; }));
++            assert(n == stop);
++        }
++    }
++    puts("wsa supply settings: PASS");
++}
