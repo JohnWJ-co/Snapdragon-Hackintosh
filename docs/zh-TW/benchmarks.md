@@ -191,3 +191,5 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 | `buffer_texture_rows.mm` | 緩衝區與紋理互相複製，含非 64 位元組對齊的列距 | `0 of N copies wrong`，最慢一次應在幾毫秒內 |
 | `random_passes.mm` | 隨機繪製、複製、上傳與 CPU 模型對比 | `0 of N cases wrong` |
 | `depth_reuse.mm` | 重新載入的深度不受先前畫面影響 | `0 cases wrong` |
+
+`texture_while_busy.mm` 檢查顯示卡忙碌時新建紋理要不要等目前這一幀畫完。中位數應低於 1 ms（83ED 修正前 1240 µs，修正後約 220 µs）。加上參數 `kill` 會反覆強制結束正在繪製的程式，並核對另一個程式的畫面；驅動有錯時可能當機，請先儲存檔案。

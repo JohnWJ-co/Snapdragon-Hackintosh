@@ -191,3 +191,5 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 | `buffer_texture_rows.mm` | 缓冲区与纹理互拷，含非 64 字节对齐的行距 | `0 of N copies wrong`，最慢一次应在几毫秒内 |
 | `random_passes.mm` | 随机绘制、拷贝、上传与 CPU 模型对比 | `0 of N cases wrong` |
 | `depth_reuse.mm` | 重新载入的深度不受早先画面影响 | `0 cases wrong` |
+
+`texture_while_busy.mm` 检查显卡忙时新建纹理要不要等当前这一帧画完。中位数应低于 1 ms（83ED 修复前 1240 µs，修复后约 220 µs）。加参数 `kill` 会反复强制结束正在绘制的程序，并核对另一个程序的画面；驱动有错时可能死机，请先保存文件。
