@@ -1,0 +1,44 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH 0045] x1e: avoid nested panic on contended vcputc_lock during debugger/panic output
+
+When any CPU panics while another CPU is mid-draw inside vcputc_options()
+(e.g. printing verbose boot lines to the 2944x1840 GOP framebuffer),
+DebuggerXCallEnter halts the holder of vcputc_lock. Subsequent calls to
+paniclog_append_noflush() -> console_write_unbuffered() record the first
+character into x1e_klog_buf and then call vcputc_options(c, true), which
+unconditionally calls lck_ticket_lock(&vcputc_lock) and triggers a nested
+ticket-spinlock timeout panic on every entry (CPUDEBUGGERCOUNT 1..5),
+leaving only "pNNNN" in the NVMe klog ring and hiding the primary panic
+string and backtrace.
+
+Follow bsd_log_lock() (osfmk/kern/printf.c): when poll ||
+kernel_debugger_entry_count > 0, acquire vcputc_lock with
+lck_ticket_lock_try() and return cleanly if contended. Because
+console_write_unbuffered() already wrote the byte into x1e_klog_buf before
+calling _cnputc(c, true), the complete panic string and backtrace are
+preserved in NVMe klog without nested-panic masking.
+---
+ osfmk/console/video_console.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1231,7 +1231,17 @@
+ vcputc_options(char c, __unused bool poll)
+ {
+ 	if (gc_initialized && gc_enabled) {
++#if defined(BCM2837)
++		if (poll || kernel_debugger_entry_count > 0) {
++			if (!lck_ticket_lock_try(&vcputc_lock, &vconsole_lck_grp)) {
++				return;
++			}
++		} else {
++			VCPUTC_LOCK_LOCK();
++		}
++#else
+ 		VCPUTC_LOCK_LOCK();
++#endif
+ 		if (gc_enabled) {
+ 			gc_hide_cursor(gc_x, gc_y);
+ 			gc_putchar(c);
