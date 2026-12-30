@@ -182,6 +182,8 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 
 要檢查運算著色器寫入不同 mip 層級的結果，請依 `tools/stage4-native-metal/probes/mip_writes.mm` 檔案開頭的指令編譯並執行。測試輪替綁定並切換管線，分別涵蓋 2、4、8 張紋理。12 行結果應全部為 `bad=0`。若第 0 層讀到較高層級的值，請檢查寫入是否仍指向紋理基準層。
 
+改動著色器編譯器時，再編譯並執行 `tools/stage4-native-metal/probes/short_loops.mm`（指令寫在檔案開頭）。它把同一批迴圈分別放在顯示卡和 CPU 上執行並逐一比對，應顯示 `0 kernels wrong`；前三項的耗時應當接近，差幾倍表示短迴圈沒有被展開。
+
 下面五個程式針對瀏覽器畫面破損和快取錯誤，編譯指令寫在各檔案開頭。它們自帶標準答案，不需要參考圖，傳回 0 即通過：
 
 | 程式（`tools/stage4-native-metal/probes/`） | 檢查內容 | 通過時的輸出 |
