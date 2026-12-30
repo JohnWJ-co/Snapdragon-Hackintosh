@@ -54,6 +54,10 @@ COMMON_FLAGS=(
   -isysroot "$SDK"
   -O2 -g -fPIC -fstack-protector-strong
 )
+CXX_INCLUDE_FLAGS=()
+if [[ -d "$SDK/usr/include/c++/v1" ]]; then
+  CXX_INCLUDE_FLAGS=(-cxx-isystem "$SDK/usr/include/c++/v1")
+fi
 
 echo "==> [1/5] Compiling air-to-nir (arm64e, NM_AIR_HAS_MESA=1, X1-85 enabled)..."
 python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
@@ -96,7 +100,7 @@ AIR_FLAGS=(
 for f in air_cache.cpp air_metadata.cpp air_to_nir.cpp air_to_nir_cabi.cpp bitcode_reader.cpp ir3_pipeline.cpp mtlb_parser.cpp; do
   unit="$SRC/cpp/air-to-nir/src/$f"
   if [[ -f "$OBJ/air/$f" ]]; then unit="$OBJ/air/$f"; fi
-  xcrun clang++ "${AIR_FLAGS[@]}" -c "$unit" -o "$OBJ/air_${f%.cpp}.o" &
+  xcrun clang++ "${COMMON_FLAGS[@]}" ${CXX_INCLUDE_FLAGS[@]+"${CXX_INCLUDE_FLAGS[@]}"} "${AIR_FLAGS[@]:${#COMMON_FLAGS[@]}}" -c "$unit" -o "$OBJ/air_${f%.cpp}.o" &
   compile_pids+=("$!")
 done
 
@@ -114,14 +118,14 @@ PM4_FLAGS=(
 for f in descriptors_a740.cpp emitter.cpp gmem_a740.cpp ib_writer.cpp sysmem_3d.cpp ubwc_a740.cpp; do
   unit="$SRC/cpp/pm4-a740/src/$f"
   if [[ -f "$OBJ/pm4/$f" ]]; then unit="$OBJ/pm4/$f"; fi
-  xcrun clang++ "${PM4_FLAGS[@]}" -c "$unit" -o "$OBJ/pm4_${f%.cpp}.o" &
+  xcrun clang++ "${COMMON_FLAGS[@]}" ${CXX_INCLUDE_FLAGS[@]+"${CXX_INCLUDE_FLAGS[@]}"} "${PM4_FLAGS[@]:${#COMMON_FLAGS[@]}}" -c "$unit" -o "$OBJ/pm4_${f%.cpp}.o" &
   compile_pids+=("$!")
 done
 
 echo "==> [3/5] Compiling RustPacBoundary.c & NativeAdrenoMetalV2.mm (arm64e)..."
 xcrun clang "${COMMON_FLAGS[@]}" -std=c11 -c "$SRC/objc/NativeAdrenoMetalV2/RustPacBoundary.c" -o "$OBJ/RustPacBoundary.o" &
 compile_pids+=("$!")
-xcrun clang++ "${COMMON_FLAGS[@]}" -std=c++20 -DX1E_PHOTOS_XR_TRACE="${X1E_PHOTOS_XR_TRACE:-0}" -fobjc-arc -Wno-deprecated-declarations \
+xcrun clang++ "${COMMON_FLAGS[@]}" ${CXX_INCLUDE_FLAGS[@]+"${CXX_INCLUDE_FLAGS[@]}"} -std=c++20 -DX1E_PHOTOS_XR_TRACE="${X1E_PHOTOS_XR_TRACE:-0}" -fobjc-arc -Wno-deprecated-declarations \
   -I"$OBJ" \
   -I"$OBJ/air" \
   -I"$SRC/objc/NativeAdrenoMetalV2" \
