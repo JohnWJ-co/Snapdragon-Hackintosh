@@ -59,6 +59,7 @@
 假设你已经按主线 `docs/zh-CN/install.md` 准备好了：
 - 本机唯一的 `config/machine.env`（由 `tools/gen-identity.py` 与 `sudo tools/detect-disk-layout.py --write` 生成）；
 - `macOS-DroidVM` 环境（`DVM_DIR`，默认 `~/Documents/Github/xnulinux-dvm`）；
+- 能从原来的启动项（EL1）正常进入桌面的 macOS 27.3 系统盘，已按 `docs/zh-CN/install.md` 装好显卡插件、Wi-Fi、蓝牙等组件。EL2 用的是同一套系统盘，这些组件不用重装；
 - 自行从 macOS 27.3（26C60）IPSW 提取并构建的 `build/26C60/kc-26C60-vma2.bin` 与 `trustcache`；
 - `build/IONetworkingFamily-188/`（Apple 开源 APSL-2.0 头文件）；
 - 本地 `/lib/firmware/qcom/`、`/lib/firmware/ath12k/WCN7850/hw2.0/`、`/lib/firmware/qca/` 固件；
@@ -117,6 +118,12 @@ bash tools/stage0-el2/prepare_v4_tree.sh
 
 该脚本自动从 `6861d82`（去掉 `0038`）生成 `xnu` 与 `platform` 树，并严格以 `--fuzz=0` 应用 `patches/xnu-v4/` 的全部补丁。`0025`–`0027` 是之后对 `/dev/x1evm` 的改动，每个文件一项功能。`0028` 让内存不足时的处理与 Mac 一致，见第五节第 5 条。
 
+第 6 步还要用到 Wi-Fi 驱动的源码，在新下载的仓库里要先准备一次（会下载固定版本的 Linux 等源码；已有 `build/ath12k/src` 时跳过）：
+
+```bash
+bash tools/stage5-wifi/prepare-ath12k.sh
+```
+
 ### 第 6 步：运行 `build_v5_clean.py` 生成 89 成员内核集合与 stage
 
 ```bash
@@ -132,6 +139,8 @@ python3 tools/stage0-el2/build_v5_clean.py \
 ```
 
 如需保留你现有的 `unixnu.toml` 并插入 `el2-v5` 菜单项，可追加 `--live-menu /path/to/your/unixnu.toml`（默认不修改原 `default`，加 `--set-default` 才会切换默认项）。如只想做只读 NVMe 试探，可追加 `--readonly-nvme`。
+
+信任缓存用你平时启动同一套系统盘的那一份。按 `docs/zh-CN/install.md` 第 6.2 节改过 `MenuBarAgent`（灵动岛）的，必须用当时带 `--extra` 生成的文件，否则改过的程序不能运行。
 
 环境变量 `X1E_KC_GROUPS` 可以再加入苹果自己的几组模块，默认一个都不加：`USB`（U 盘）、`DMG`（磁盘映像）、`NET`（SMB 和 NFS）、`SER`（DriverKit 串口；缺了它，外接磁盘不会出现在用户态）。例：`X1E_KC_GROUPS=USB,DMG,NET,SER`（`实测`）。脚本最后用 `check_kc_overlap.py` 核对各成员的地址没有重叠；重叠的内核能启动，但会随机死机（`实测`）。
 
@@ -223,6 +232,24 @@ python3 tools/stage0-el2/build_v5_clean.py \
 - **现在**（`代码`）：页表随虚拟机实际用到的内存增长，每次加 256 KiB，不要求连续。监控器用完页表内存时返回 `-4`，内核用 `0xC6007849` 逐页补给它。虚拟机占用的内存只受物理内存和交换空间限制。
 - `debug.x1e_vm_max_per_vm_mib` 和 `debug.x1e_vm_max_total_mib` 只限制页表和 vCPU 页，与虚拟机的内存大小无关。
 - 后来补给的页不在监控器的重叠检查范围内。它们由内核从自己的内存里分配，不会属于任何进程，而虚拟机只能得到进程的内存。
+- **虚拟机软件要用的库**（`实测`）：苹果的 `Hypervisor.framework` 不能在这里使用，要换成 `tools/stage0-el2/hvlib/`。在任意一台装有 Xcode 命令行工具的 Mac 上编译，再传到 Yoga：
+
+  ```bash
+  bash tools/stage0-el2/hvlib/build-framework-macos.sh build/x1ehv
+  tar -C build -cf - x1ehv | ssh user@<Yoga 的 IP> 'tar -C /tmp -xf -'
+  ```
+
+  在 Yoga 的终端里安装，先退出所有虚拟机软件：
+
+  ```bash
+  sudo install -d -o root -g wheel /usr/local/lib
+  [ -e /usr/local/lib/x1ehv ] && sudo mv /usr/local/lib/x1ehv /usr/local/lib/x1ehv-old
+  sudo cp -R /tmp/x1ehv /usr/local/lib/x1ehv
+  sudo chown -R root:wheel /usr/local/lib/x1ehv
+  sysctl -n kern.hv_support     # 从 EL2 启动项进入时应为 1
+  ```
+
+  之后照常打开 VMPal、OrbStack、MuMu，不用改应用。回退：删除 `/usr/local/lib/x1ehv`。从 EL1 启动项进入时，内核不会用到它。
 - **两个补丁要一起用**：新内核配旧监控器时，创建虚拟机会失败；旧内核配新监控器应当可用（`代码`，未测）。
 - **结果**（QEMU，`离线`）：三台虚拟机同时运行，每台的内存是物理内存的 4 倍、各 4 个 vCPU，数据没有错误（`dmtest`，`dm-press=9`）；改动前第一台就被拒绝。
 - **结果**（真机，`实测`，83ED，32 GB）：VMPal 的 Windows、OrbStack（Debian 和一个容器）、三个 MuMu 虚拟机同时运行，内存压力为正常级别，没有用到交换文件。没有跑性能测试。
