@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 44/45] typec: go by the port status of the DSP for the early
+ reset
+
+UCSI reports what was plugged in before it as not connected (measured), so the check never picked a port. Needs 20 % of
+battery, because the port may be the charger's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-display/X1EGopDisplay.cpp |  7 ++++---
+ tools/stage1-kc/native-display/X1EUcsi.h         | 15 ++++++++++-----
+ tools/stage1-kc/native-display/test_typec_dp.cpp | 11 ++++++-----
+ 3 files changed, 20 insertions(+), 13 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 2d90ac1..50012d1 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -3594,10 +3594,11 @@ static void x1eUcsiReplugLocked(x1e_batt::TypecPanSnap &pan, uint64_t now)
+ {
+     using x1e_batt::UcsiReplug;
+     if (gX1EUcsiReplug.started && !gX1EUcsiReplug.watched) return;
++    if (!gX1EBattSnap.statusValid || gX1EBattSnap.percent < 20) return; /* it may be the charger that goes away for a moment */
+     uint64_t ns = 0;
+     absolutetime_to_nanoseconds(now, &ns);
+     const uint8_t number = gX1EUcsiReplug.poll(pan.ucsi, ns / 1000000ULL, [&](unsigned index) {
+-        if (pan.ports[index].mux > 1u) return UcsiReplug::Used; /* a display or USB4 */
++        if (!pan.ports[index].valid || pan.ports[index].mux != 1u) return UcsiReplug::Used; /* empty, a display or USB4 */
+         if (gX1EUsbRoutes[index].pending) return UcsiReplug::Unknown;
+         X1EUsbRouteBus bus(index);
+         if (!bus.powered()) return UcsiReplug::Unknown;
+@@ -4641,7 +4642,7 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
+                  __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0);
+     } else {
+         snprintf(out, sizeof(out),
+-            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,c1[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x]) rst=%x/%x",
++            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,c1[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x]) rst=%x/%x/%x",
+             __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0,
+             tp->enableSent ? 1 : 0, tp->rxTotal, tp->lastOpcode, tp->acksSent,
+             tp->ports[0].valid ? 1 : 0, tp->ports[0].orientation, tp->ports[0].mux, tp->ports[0].pinAssign, tp->ports[0].hpd ? 1 : 0, tp->ports[0].svid, tp->ports[0].extByte,
+@@ -4651,7 +4652,7 @@ static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
+             tp->ucsi.conn[0].connected ? 1 : 0, tp->ucsi.conn[0].partnerFlags, tp->ucsi.conn[0].partnerType, tp->ucsi.conn[0].altSvid[0], tp->ucsi.conn[0].altSvid[1], tp->ucsi.conn[0].altMid[0],
+             tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
+             tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0],
+-            gX1EUcsiReplug.watched, gX1EUcsiReplug.resets);
++            gX1EUcsiReplug.watched, gX1EUcsiReplug.resets, tp->ucsi.resetCci);
+     }
+ #if X1E_USB4_HANDOFF
+     if (gX1EBattLock && gX1EDpConnectors.reserved) {
+diff --git a/tools/stage1-kc/native-display/X1EUcsi.h b/tools/stage1-kc/native-display/X1EUcsi.h
+index f02a8eb..7a48e42 100644
+--- a/tools/stage1-kc/native-display/X1EUcsi.h
++++ b/tools/stage1-kc/native-display/X1EUcsi.h
+@@ -35,6 +35,7 @@ struct UcsiSession {
+     uint32_t capAttr;
+     uint32_t changes;
+     uint8_t resetPort; /* connector number to reset when idle, 0 for none */
++    uint32_t resetCci; /* what the DSP said to the last reset */
+     UcsiConnSnap conn[3];
+     bool reading;
+     bool writing;
+@@ -139,6 +140,7 @@ struct UcsiSession {
+             if (index >= 2u * numConn) step = Idle;
+         }
+         if ((step == ChangeAck || step == ResetPortAck) && (cci & kAck)) step = Idle;
++        if (step == ResetPort && (cci & kDone)) resetCci = cci;
+         if (!(cci & kDone) || (cci & kFailure)) return;
+         const uint8_t *msg = buf + 16;
+         const uint32_t size = (cci >> 8) & 255u;
+@@ -166,7 +168,9 @@ struct UcsiSession {
+ /*
+  * A Thunderbolt device that is plugged in while the machine starts negotiates before UCSI is there, and the DSP then leaves it at
+  * plain USB until the next plug (measured). Where nothing appears on USB either, the port is reset once, which is the same as
+- * unplugging it. A port with a USB device, for example the stick the machine started from, and one with a charger are left alone.
++ * unplugging it. A port with a USB device, for example the stick the machine started from, is left alone. A charger is only known when
++ * UCSI reports it, and UCSI calls everything that was there before it "not connected" (measured), so a charger may be cut off for a
++ * moment. The caller has to look after the battery.
+  */
+ struct UcsiReplug {
+     enum Look : uint8_t { Unknown, Used, Empty };
+@@ -182,18 +186,19 @@ struct UcsiReplug {
+     template <typename LookFn>
+     uint8_t poll(const UcsiSession &session, uint64_t nowMs, LookFn &&look) {
+         if (session.step != UcsiSession::Idle || session.resetPort) return 0;
+-        const auto candidate = [&](unsigned i) {
+-            return i < session.numConn && session.conn[i].connected && session.conn[i].partnerType != kPartnerIsHost;
++        const auto see = [&](unsigned i) -> Look {
++            if (i >= session.numConn || (session.conn[i].connected && session.conn[i].partnerType == kPartnerIsHost)) return Used;
++            return look(i);
+         };
+         if (!started) {
+             started = true;
+             since = nowMs;
+-            for (unsigned i = 0; i < 3u; ++i) if (candidate(i)) watched |= uint8_t(1u << i);
++            for (unsigned i = 0; i < 3u; ++i) if (see(i) != Used) watched |= uint8_t(1u << i);
+         }
+         for (unsigned i = 0; i < 3u; ++i) {
+             const uint8_t bit = uint8_t(1u << i);
+             if (!(watched & bit)) continue;
+-            const Look now = candidate(i) ? look(i) : Used;
++            const Look now = see(i);
+             if (now == Used || nowMs - since >= kGiveUpMs) {
+                 watched &= uint8_t(~bit);
+             } else if (now == Empty && nowMs - since >= kSettleMs) {
+diff --git a/tools/stage1-kc/native-display/test_typec_dp.cpp b/tools/stage1-kc/native-display/test_typec_dp.cpp
+index 03fbcbd..7641a4b 100644
+--- a/tools/stage1-kc/native-display/test_typec_dp.cpp
++++ b/tools/stage1-kc/native-display/test_typec_dp.cpp
+@@ -835,6 +835,7 @@ void testUcsi()
+     receive(Session::kBusy);
+     assert(!session.next(true, target));
+     receive(Session::kDone | 4u);
++    assert(session.resetCci == (Session::kDone | 4u));
+     send(Session::kCommandAck);
+     receive(Session::kAck | 4u);
+     assert(session.step == Session::Idle);
+@@ -863,8 +864,8 @@ void testUcsiReplug()
+     Session s{};
+     s.numConn = 3;
+     s.conn[0] = {true, 1, 1, {}, {}};     /* charger */
+-    s.conn[1] = {true, 1, 4, {}, {}};     /* Thunderbolt enclosure */
+-    s.conn[2] = {true, 1, 2, {}, {}};     /* the stick the machine started from */
++    s.conn[1] = {};                       /* Thunderbolt enclosure, there before UCSI */
++    s.conn[2] = {};                       /* the stick the machine started from; UCSI does not know it */
+     Replug::Look on[3] = {Replug::Empty, Replug::Empty, Replug::Used};
+     auto look = [&](unsigned i) { return on[i]; };
+     Replug r{};
+@@ -882,9 +883,9 @@ void testUcsiReplug()
+     on[1] = Replug::Empty;
+     Replug pulled{};
+     assert(!pulled.poll(s, 0, look));
+-    s.conn[1].connected = false;
+-    assert(!pulled.poll(s, 7000, look) && !pulled.resets);
+-    s.conn[1].connected = true;                           /* plugged in later: nothing to do */
++    on[1] = Replug::Used;
++    assert(!pulled.poll(s, 5000, look) && !pulled.resets);
++    on[1] = Replug::Empty;                                /* plugged in later: nothing to do */
+     assert(!pulled.poll(s, 9000, look));
+     on[1] = Replug::Unknown;
+     Replug blind{};
