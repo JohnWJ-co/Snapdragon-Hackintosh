@@ -43,7 +43,8 @@ def node(name, **kw): return [[["name", name.encode() + b"\0"], *([k.replace("__
 
 def tree():
     from build_x1e_adt import build_adt
-    t, _ = parse(build_adt(a.window_gib, el2=not a.keep_outside, for_kc=bool(a.ramdisk), lp_sip0=2 if a.ramdisk else 0, include_addon=bool(a.addon))); chosen, io, cpus = child(t, "chosen"), child(t, "arm-io"), child(t, "cpus")
+    t, _ = parse(build_adt(a.window_gib, for_kc=bool(a.ramdisk), lp_sip0=2 if a.ramdisk else 0, include_addon=bool(a.addon))); chosen, io, cpus = child(t, "chosen"), child(t, "arm-io"), child(t, "cpus")
+    if not a.keep_outside: chosen[0] = [q for q in chosen[0] if q[0] != "darwinboot-memory-outside"]
     put(chosen, "dram-size", struct.pack("<Q", a.dram_size_gib << 30)); cpus[1] = cpus[1][:a.smp]
     for i, c in enumerate(cpus[1]): put(c, "reg", struct.pack("<I", i))
     put(io, "ranges", struct.pack("<QQQ", 0, 0x08000000, 0x02000000)); intc = child(io, "intc")
