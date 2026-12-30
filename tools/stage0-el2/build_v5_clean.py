@@ -471,7 +471,8 @@ def check_usbc_gop_obj(obj_path) -> None:
         if bad in names:
             sys.exit(f"USB-C VIOLATION: forbidden symbol {bad!r} in {obj_path}")
     strings = sp.check_output(["strings", str(obj_path)], text=True)
-    for need in ("X1EBattery: boot-init", "X1EUsbRoute: port", "X1EAdspLink", "idle sleep blocked under EL2"):
+    for need in ("X1EBattery: boot-init", "X1EUsbRoute: port", "X1EAdspLink", "idle sleep blocked under EL2",
+                 "firmware started without TrustZone"):
         if need not in strings:
             sys.exit(f"USB-C: {need!r} is missing from {obj_path}")
     print("USB-C display driver OK (no secure monitor calls, no watchdog frames)")

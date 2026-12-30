@@ -256,7 +256,7 @@ python3 tools/stage0-el2/build_v5_clean.py \
 - **结果**（QEMU，`离线`）：三台虚拟机同时运行，每台的内存是物理内存的 4 倍、各 4 个 vCPU，数据没有错误（`dmtest`，`dm-press=9`）；改动前第一台就被拒绝。
 - **结果**（真机，`实测`，83ED，32 GB）：VMPal 的 Windows、OrbStack（Debian 和一个容器）、三个 MuMu 虚拟机同时运行，内存压力为正常级别，没有用到交换文件。没有跑性能测试。
 
-### 7. 怎样启用 USB-C、外接屏、电池、雷电 3 和声音？（`0031`–`0045`）
+### 7. 怎样启用 USB-C、外接屏、电池、雷电 3、声音和视频硬解？（`0031`–`0048`）
 
 **先装好 EL1 的组件**：EL2 与 EL1 共用同一套系统盘，下面这些在 `docs/zh-CN/install.md` 里都有装法，已装过就不用重装。
 
@@ -265,6 +265,7 @@ python3 tools/stage0-el2/build_v5_clean.py \
 | 声音 | `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/` 里的固件，`/Library/Audio/Plug-Ins/HAL/X1EAudio.driver` |
 | 外接屏 | `x1e-dp0d` 和 `org.x1e.dp0.plist`，`x1e-display-ready.sh` 和 `org.x1e.display-ready.plist` |
 | 充电上限 | `x1e-smc-boot.sh` 和 `com.x1e.smc-enable.plist` |
+| 视频硬解 | 固件 `qcvss8380.mbn`，**配套的新版** `x1e-vt-encoderd`，见下面“视频硬解” |
 
 **编译**：驱动补丁要用单独的源码树，默认构建不受影响。USB4 微码要从你自己的 Windows 驱动里提取，不要提交。
 
@@ -296,6 +297,31 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.audio-boot.plist
 
 日志在 `/var/log/x1e-audio-boot.log`。回退：删除这两个文件并重启。
 
+**视频硬解**（`0046`–`0048`）：
+
+1. 固件 `qcvss8380.mbn` 放在 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/`，与声音固件同一个目录。来自 Linux 的 `/lib/firmware/qcom/x1e80100/LENOVO/83ED/`（与真机所用的逐字节相同，`实测`）。不要提交。
+2. `x1e-vt-encoderd` 要从 `USBC=1` 生成的源码树编译。`0046` 改了它和内核之间的接口，用仓库根目录里的旧源码编译出来的不能配这个内核。在任意一台装有 Xcode 命令行工具的 Mac 上：
+
+   ```bash
+   cd build/xnu-v4-usbc/tools/stage1-kc/native-video/daemon
+   F="-std=c++20 -fobjc-arc -O2 -I.. -I. -framework Foundation -framework IOKit -framework CoreMedia -framework CoreVideo -framework VideoToolbox"
+   clang++ -arch arm64 -arch arm64e $F x1e_vt_encoderd.mm -o x1e-vt-encoderd
+   codesign --force --sign - x1e-vt-encoderd
+   ```
+
+   把 `x1e-vt-encoderd` 和同目录的 `com.x1e.vt-encoderd.plist` 传到 Yoga，在那里安装，然后重启：
+
+   ```bash
+   sudo install -d -o root -g wheel /usr/local/libexec
+   sudo install -o root -g wheel -m 755 x1e-vt-encoderd /usr/local/libexec/
+   sudo install -o root -g wheel -m 644 com.x1e.vt-encoderd.plist /Library/LaunchDaemons/
+   ```
+
+   它与 EL1 内核共用。新版配没有这些改动的 EL1 内核没有测过，安装前先留一份旧版：`sudo cp -p /usr/local/libexec/x1e-vt-encoderd /usr/local/libexec/x1e-vt-encoderd.old`。
+3. 检查：`sysctl -n debug.x1e_vpu_status`。正常是 `st=20 err=0`，播放时 `dec=` 增加；停播几秒后显示 `OFF until the next session`，这是空闲断电。启动失败时，末尾的 `no start: …` 列出要一起反馈的寄存器。
+
+为什么不走 TrustZone（`实测` + `上游文档`）：X1E 上 TrustZone 只验签，给视频处理器映射固件、解除复位的是 Gunyah。EL2 下没有 Gunyah，按 EL1 的方式启动时每个调用都返回 0，但处理器始终没有应答（`实测`）。所以 `0047` 由驱动自己装入固件，用 SMMU 流 `0x1942` 映射到地址 0，设好固件的地址范围，再解除复位。Linux 的提交 “arm64: dts: qcom: x1-el2: Disable IRIS for now” 说明了这一点。全程没有安全调用。
+
 **为什么要查全部 SMMU 登记位**（`实测`）：没有 Gunyah 时，APPS SMMU 有 154 个登记位，ADSP 的那一条在第 145 位。只查前 128 个就会给同一个流再登记一条，ADSP 的每次访问都会出错，占掉两个核心，整机掉帧。
 
 **检查**：
@@ -311,6 +337,8 @@ ioreg -l -w0 | grep X1EAdspLink
 - 开机前就插着的雷电盒能认出来，但链路可能建不起来，要重插一次（`实测`）。`0045` 会先复位重定时器，再不行就让固件重新连接该口（`待验证`）。
 - 链路刚接通就断开时，macOS 会弹出“初始化磁盘”。只点“忽略”，**不要点“初始化”**，稍等硬盘会重新出现（`实测`）。`0045` 等链路稳定一秒后才发布硬盘（`待验证`）。
 - 不要在 EL2 上运行 `spindump`，它曾让机器崩溃重启（`实测`，出现在 ADSP 出错占满核心时，之后没有再试）。
-- 视频硬解、摄像头和睡眠不在这个内核里。EL1 下装过 `x1e-vt-encoderd` 的，请用本分支重新编译安装：旧版找不到视频驱动时每秒写一行日志，并且不断重新启动（`实测`）。
+- 摄像头和睡眠不在这个内核里。
+- 视频硬解没有测过的：硬件编码、睡眠、长时间播放。4K 10 位 HEVC 在 60 帧播放时，300 帧里有几帧晚到 50 毫秒以上（`实测`），原因未查。
+- 从没有视频驱动的内核启动时，旧版 `x1e-vt-encoderd` 每秒写一行日志，并且不断重新启动（`实测`）；新版会安静等待。
 
 **回退**：在启动菜单里选原来的启动项，磁盘上没有别的改动。

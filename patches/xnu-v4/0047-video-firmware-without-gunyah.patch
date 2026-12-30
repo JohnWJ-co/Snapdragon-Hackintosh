@@ -1,0 +1,749 @@
+From ade6b5830b8c4b8849463626dc8b36cc31ed51a6 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:53:07 -0800
+Subject: [PATCH 47/47] video: start the firmware of the video engine without
+ Gunyah
+
+On X1E, TrustZone only checks the firmware of the video processor. Gunyah then
+maps it for the processor and takes the processor out of reset. Under the EL2
+monitor nobody does. Measured on a Yoga Slim 7x: every call of the start
+returns 0, no SMMU fault, and the processor never answers.
+
+Start it without TrustZone, as Linux does for Venus: copy the image, map it at
+address 0 of its own stream (0x1942), set the address ranges of the firmware,
+release the reset. The commit "arm64: dts: qcom: x1-el2: Disable IRIS for now"
+reports that this works on X1E without Gunyah. The driver makes no secure
+monitor call under EL2. Going idle puts the processor back in reset.
+
+If it does not start, debug.x1e_vpu_status shows the registers that say why.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-display/X1EGopDisplay.cpp          |   4 -
+ tools/stage1-kc/native-video/X1EVpu33Engine.h | 279 +++++++++++++-----
+ .../native-video/X1EVpuFirmwarePath.h         | 113 +++++++
+ tools/stage1-kc/native-video/X1EVpuPower.h    |  10 +
+ .../native-video/test_vpu_firmware_path.cpp   |  91 ++++++
+ 5 files changed, 413 insertions(+), 84 deletions(-)
+ create mode 100644 tools/stage1-kc/native-video/X1EVpuFirmwarePath.h
+ create mode 100644 tools/stage1-kc/native-video/test_vpu_firmware_path.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 249e0ae..c70fae2 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -5425,7 +5425,6 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_audio_chmask);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_regs);
+     x1e_audio::startIfEnabled(); /* does nothing before the full firmware runs */
+-#if !defined(X1E_EL2_NO_PAS) /* the video engine needs its firmware started by TrustZone */
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_enable);
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_armio_compat);
+@@ -5433,7 +5432,6 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_vpu_ctrl);
+     sysctl_register_oid(&sysctl__debug_x1e_vpu_sleep_stats);
+     sysctl_register_oid(&sysctl__debug_x1e_video_idle_ms);
+-#endif
+     sysctl_register_oid(&sysctl__debug_x1e_typec_status);
+     sysctl_register_oid(&sysctl__debug_x1e_typec_log);
+     sysctl_register_oid(&sysctl__debug_x1e_flip_status);
+@@ -5472,9 +5470,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+         gX1EUcsiDeferred = typecPan == 3u;
+         __atomic_store_n(&gX1ETypecPanEnable, static_cast<int32_t>(typecPan), __ATOMIC_RELEASE);
+     }
+-#if !defined(X1E_EL2_NO_PAS)
+     x1e_vtpv::publish();
+-#endif
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
+     x1eAlsPublishStart();
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Engine.h b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+index 357c5d3..2169f5d 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Engine.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+@@ -30,6 +30,7 @@
+ #include "../native-display/QcomMdt.h"
+ #include "../native-display/QcomRpmh.h"
+ #include "../native-display/QcomScm.h"
++#include "X1EVpuFirmwarePath.h"
+ #include "../native-display/X1EPlatformShared.h"
+ #include "X1EDecSlots.h"
+ #include "X1EVpu33Hfi.h"
+@@ -250,6 +251,12 @@ struct EngineState {
+ 
+     bool     clocksUp  = false;
+     bool     smmuReady = false;
++
++    /* Without Gunyah: the context bank and the tables the firmware fetches through (X1EVpuFirmwarePath.h) */
++    uint32_t fwBank = 0xFFFFFFFFu;
++    IOBufferMemoryDescriptor *fwPt[2u + fwpath::kL3Max] = {};
++    uint64_t *fwVa[2u + fwpath::kL3Max] = {};
++    uint64_t fwPa[2u + fwpath::kL3Max] = {};
+     bool     fwAuthed  = false;
+     bool     ucMapped  = false;
+     bool     ctrlInited = false;
+@@ -1043,6 +1050,98 @@ static void smmuTlbiAll()
+         IODelay(1);
+ }
+ 
++static uint32_t findUnusedBank(const uint64_t used[2], uint32_t banks)
++{
++    for (int b = static_cast<int>(banks) - 1; b >= 1; --b) {
++        if ((used[b / 64] >> (b % 64)) & 1ULL) continue;
++        const uint32_t cbOff = (gVpu.smmuPages + static_cast<uint32_t>(b)) * gVpu.smmuPgSz;
++        if (!(gVpu.smmu.rd32(cbOff) & 1u)) return static_cast<uint32_t>(b);
++    }
++    return 0xFFFFFFFFu;
++}
++
++static bool routeStream(uint32_t groups, uint16_t sid, uint32_t bank)
++{
++    const fwpath::Match m = fwpath::findStream([](uint32_t off) { return gVpu.smmu.rd32(off); }, groups, sid);
++    IOLog("[x1e-vpu33] stream %#x: entry %d %s smr=%#x s2cr=%#x matches=%u -> cb %u\n", sid, m.slot, m.existed ? "existed" : "new",
++          m.smr, m.s2cr, m.entries, bank);
++    if (m.slot < 0 || m.entries > 1u) return false;
++    const uint32_t at = 4u * static_cast<uint32_t>(m.slot);
++    gVpu.smmu.wr32(fwpath::kS2crBase + at, bank & 0xFFu);          /* S2CR: translate via cb */
++    gVpu.smmu.wr32(fwpath::kSmrBase + at, fwpath::kSmrValid | sid); /* SMR: valid, exact SID */
++    return true;
++}
++
++#if defined(X1E_EL2_NO_PAS)
++/* The processor's view of its own firmware: address 0 is the start of the image's memory, and there is nothing else. */
++static bool setupFirmwareStream(uint32_t groups, const uint64_t usedBanks[2], uint32_t banks)
++{
++    for (unsigned i = 0; i < 2u + fwpath::kL3Max; ++i)
++        if (!gVpu.fwPt[i] && !allocPtPage(gVpu.fwPt[i], gVpu.fwVa[i], gVpu.fwPa[i])) return false;
++    if (!fwpath::buildTables(gVpu.fwVa[0], gVpu.fwVa[1], &gVpu.fwVa[2], gVpu.fwPa[1], &gVpu.fwPa[2], X1E_VPU33_FW_CARVEOUT_PA,
++                             X1E_VPU33_FW_CARVEOUT_SIZE))
++        return false;
++    for (unsigned i = 0; i < 2u + fwpath::kL3Max; ++i) cacheCleanRange(gVpu.fwVa[i], 4096u);
++
++    const uint32_t bank = findUnusedBank(usedBanks, banks);
++    if (bank == 0xFFFFFFFFu) return false;
++    const uint32_t cbOff = (gVpu.smmuPages + bank) * gVpu.smmuPgSz, asid = bank & 0xFFu;
++    gVpu.smmu.wr32(0x1800u + 4u * bank, 1u);          /* as for the data streams, see setupAppsSmmu() */
++    gVpu.smmu.wr32(0x1000u + 4u * bank, 0x0001F300u);
++    gVpu.smmu.wr32(cbOff + 0x00u, 0u);
++    gVpu.smmu.wr32(cbOff + 0x38u, fwpath::kMair);
++    gVpu.smmu.wr32(cbOff + 0x3Cu, 0u);
++    gVpu.smmu.wr32(cbOff + 0x10u, 0x00038002u);
++    gVpu.smmu.wr32(cbOff + 0x30u, 0x0080351Cu);
++    gVpu.smmu.wr32(cbOff + 0x20u, static_cast<uint32_t>(gVpu.fwPa[0] & 0xFFFFFFFFu));
++    gVpu.smmu.wr32(cbOff + 0x24u, static_cast<uint32_t>(gVpu.fwPa[0] >> 32) | (asid << 16));
++    gVpu.smmu.wr32(cbOff + 0x28u, 0u);
++    gVpu.smmu.wr32(cbOff + 0x2Cu, asid << 16);
++    gVpu.smmu.wr32(cbOff + 0x34u, 0u);
++    gVpu.smmu.wr32(cbOff + 0x58u, 0xFFFFFFFFu);
++    gVpu.fwBank = bank;
++    smmuTlbiAll();
++    gVpu.smmu.wr32(cbOff + 0x00u, 0x00001027u);
++    /* What Gunyah left for the video block, for the log only */
++    for (uint32_t i = 0; i < groups; ++i) {
++        const uint32_t smr = gVpu.smmu.rd32(fwpath::kSmrBase + 4u * i);
++        if ((smr & fwpath::kSmrValid) && (smr & 0x7FFFu) >= fwpath::kVideoSidFirst && (smr & 0x7FFFu) <= fwpath::kVideoSidLast)
++            IOLog("[x1e-vpu33] entry %u: smr=%#x s2cr=%#x\n", i, smr, gVpu.smmu.rd32(fwpath::kS2crBase + 4u * i));
++    }
++    const bool ok = routeStream(groups, fwpath::kFirmwareSid, bank);
++    smmuTlbiAll();
++    return ok;
++}
++
++static bool startProcessorLocked()
++{
++    const auto rd = [](uint32_t off) { return gVpu.vpu.rd32(off); };
++    const uint32_t was = rd(fwpath::kReset), wasEnd = rd(fwpath::kFwEnd);
++    unsigned kept = 0;
++    const bool ok = fwpath::startProcessor(rd, [](uint32_t off, uint32_t v) { gVpu.vpu.wr32(off, v); }, X1E_VPU33_FW_CARVEOUT_SIZE, kept);
++    IOLog("[x1e-vpu33] processor: reset %#x -> %#x, firmware 0..%#x -> 0..%#x, %u of 6 addresses kept, status %#x\n", was, rd(fwpath::kReset), wasEnd,
++          rd(fwpath::kFwEnd), kept, rd(X1E_VPU_TZ_CPU_STATUS));
++    return ok;
++}
++
++static void stopProcessorLocked()
++{
++    if (gVpu.clocksUp && gVpu.vpu.va) fwpath::stopProcessor([](uint32_t off, uint32_t v) { gVpu.vpu.wr32(off, v); });
++}
++
++/* Everything that tells why the processor did not answer. debug.x1e_vpu_status shows it without a kernel log. */
++static void startFailedLocked(uint32_t st)
++{
++    const uint32_t cb = (gVpu.smmuPages + gVpu.fwBank) * gVpu.smmuPgSz, uc = (gVpu.smmuPages + gVpu.smmuBank) * gVpu.smmuPgSz;
++    char text[sizeof(gVpu.detail)];
++    snprintf(text, sizeof(text), "no start: st=%#x rst=%#x cpu=%#x fw=%#x np=%#x-%#x gfsr=%#x/%#x fw.fsr=%#x@%#x uc.fsr=%#x@%#x", st,
++             gVpu.vpu.rd32(fwpath::kReset), gVpu.vpu.rd32(X1E_VPU_TZ_CPU_STATUS), gVpu.vpu.rd32(fwpath::kFwEnd),
++             gVpu.vpu.rd32(fwpath::kNonPixelStart), gVpu.vpu.rd32(fwpath::kNonPixelEnd), gVpu.smmu.rd32(0x48u), gVpu.smmu.rd32(0x54u),
++             gVpu.smmu.rd32(cb + 0x58u), gVpu.smmu.rd32(cb + 0x60u), gVpu.smmu.rd32(uc + 0x58u), gVpu.smmu.rd32(uc + 0x60u));
++    setFail(22, -110, text);
++}
++#endif /* X1E_EL2_NO_PAS */
++
+ static bool setupAppsSmmu()
+ {
+     if (gVpu.smmuReady) return true;
+@@ -1056,7 +1155,7 @@ static bool setupAppsSmmu()
+     const uint32_t banks  = idr1 & 0xFFu;
+     const uint32_t pages  = 1u << (((idr1 >> 28) & 7u) + 1u);
+     const uint32_t pgSz   = (idr1 & (1u << 31)) ? 65536u : 4096u;
+-    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u || groups > 128u ||
++    if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u ||
+         banks < 2u || banks > 128u || (uint64_t)(pages + banks) * pgSz > kAppsSmmuSize) {
+         return false;
+     }
+@@ -1100,14 +1199,7 @@ static bool setupAppsSmmu()
+         }
+     }
+ 
+-    uint32_t bank = 0xFFFFFFFFu;
+-    for (int b = static_cast<int>(banks) - 1; b >= 1; --b) {
+-        if ((usedBanks[b / 64] >> (b % 64)) & 1ULL) continue;
+-        const uint32_t cbOff = (pages + static_cast<uint32_t>(b)) * pgSz;
+-        if (gVpu.smmu.rd32(cbOff + 0x00u) & 1u) continue;
+-        bank = static_cast<uint32_t>(b);
+-        break;
+-    }
++    const uint32_t bank = findUnusedBank(usedBanks, banks);
+     if (bank == 0xFFFFFFFFu) return false;
+ 
+     const uint32_t cbOff = (pages + bank) * pgSz;
+@@ -1134,30 +1226,17 @@ static bool setupAppsSmmu()
+     const uint16_t kSids[2] = { X1E_VPU33_SMMU_SID_CORE, X1E_VPU33_SMMU_SID_AUX };
+     uint32_t smMask = 0u;
+     for (uint32_t s = 0; s < 2u; ++s) {
+-        uint32_t slot = 0xFFFFFFFFu, freeSlot = 0xFFFFFFFFu;
+-        for (uint32_t i = 0; i < groups; ++i) {
+-            const uint32_t smr = gVpu.smmu.rd32(0x800u + 4u * i);
+-            if (!(smr & 0x80000000u)) {
+-                if (freeSlot == 0xFFFFFFFFu) freeSlot = i;
+-                continue;
+-            }
+-            const uint32_t smrId   = smr & 0x7FFFu;
+-            const uint32_t smrMask = (smr >> 16) & 0x7FFFu;
+-            if (((smrId ^ kSids[s]) & ~smrMask) == 0u) {
+-                slot = i;
+-                break;
+-            }
+-        }
+-        if (slot == 0xFFFFFFFFu) slot = freeSlot;
+-        if (slot == 0xFFFFFFFFu) continue;
+-        gVpu.smmu.wr32(0xC00u + 4u * slot, bank & 0xFFu);             /* S2CR: translate via cb */
+-        gVpu.smmu.wr32(0x800u + 4u * slot, 0x80000000u | kSids[s]);   /* SMR: valid, exact SID */
++        if (!routeStream(groups, kSids[s], bank)) continue;
+         smMask |= (1u << s);
+     }
+     gVpu.smmuMask = smMask;
+     smmuTlbiAll();
+ 
+     gVpu.smmuReady = (smMask == 3u);
++#if defined(X1E_EL2_NO_PAS)
++    usedBanks[bank / 64u] |= 1ULL << (bank % 64u);
++    if (gVpu.smmuReady && !setupFirmwareStream(groups, usedBanks, banks)) gVpu.smmuReady = false;
++#endif
+     IOLog("[x1e-vpu33] APPS SMMU ready=%u cb=%u mask=%#x l1Pa=%#llx l2Pa=%#llx SCR0=%#x GFSR=%#x CB_FSR=%#x (SIDs 0x1940,0x1947)\n",
+           gVpu.smmuReady ? 1u : 0u, bank, smMask,
+           (unsigned long long)gVpu.l1Pa, (unsigned long long)gVpu.l2Pa[1],
+@@ -1284,6 +1363,47 @@ struct HeapMdtImage {
+ };
+ constexpr vm_offset_t kFileStackBytes = 9u * 1024u; /* below this a read from the disk may run over the end of the stack */
+ 
++/* Copy the ELF load segments into the video@87700000 carveout. Match Linux iris_fw_load: zero all 7 MiB first. */
++static int placeImage(const QcomMdtImage &mdt, void *file)
++{
++    MmioWin carveW{};
++    if (!carveW.open(X1E_VPU33_FW_CARVEOUT_PA, X1E_VPU33_FW_CARVEOUT_SIZE, kIOMapWriteCombineCache)) {
++        setFail(17, -12, "carveout map failed");
++        return -12;
++    }
++    mmioZeroSafe(carveW.va, X1E_VPU33_FW_CARVEOUT_SIZE);
++    constexpr size_t kChunk = 256u * 1024u;
++    uint8_t *bounce = static_cast<uint8_t *>(IOMalloc(kChunk));
++    int loadRc = bounce ? 0 : -12;
++    for (unsigned i = 0; !loadRc && i < mdt.count; ++i) {
++        const QcomMdtSegment &s = mdt.segment[i];
++        if (!s.load) continue;
++        uint64_t at = 0;
++        if (qcom_mdt_place(&mdt, i, X1E_VPU33_FW_CARVEOUT_PA, X1E_VPU33_FW_CARVEOUT_SIZE, &at) != 0) {
++            loadRc = -7;
++            break;
++        }
++        volatile uint8_t *to = carveW.va + at;
++        for (uint64_t done = 0; !loadRc && done < s.file_size;) {
++            const size_t n = (s.file_size - done < kChunk) ? static_cast<size_t>(s.file_size - done) : kChunk;
++            if (x1e_adsp_fw_read(file, s.file_offset + done, bounce, n) != 0) { loadRc = -5; break; }
++            mmioCopySafe(to + done, bounce, n);
++            done += n;
++        }
++        if (!loadRc && s.memory_size > s.file_size)
++            mmioZeroSafe(to + s.file_size, static_cast<size_t>(s.memory_size - s.file_size));
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++    if (bounce) IOFree(bounce, kChunk);
++    carveW.close();
++
++    if (loadRc != 0) {
++        setFail(18, loadRc, "segment load failed");
++        return loadRc;
++    }
++    return 0;
++}
++
+ __attribute__((noinline)) static int loadAndAuthFirmwareLocked()
+ {
+     if (gVpu.fwAuthed) return 0;
+@@ -1316,6 +1436,21 @@ __attribute__((noinline)) static int loadAndAuthFirmwareLocked()
+         return -5;
+     }
+ 
++#if defined(X1E_EL2_NO_PAS)
++    rc = placeImage(mdt, file);
++    x1e_adsp_fw_close(file);
++    if (rc != 0) return rc;
++    gVpu.smmu.wr32(0x48u, gVpu.smmu.rd32(0x48u)); /* so that a fault from here on is the firmware's */
++    if (!startProcessorLocked()) {
++        setFail(19, -5, "the video processor stays in reset");
++        return -5;
++    }
++    gVpu.fwAuthed = true;
++    gVpu.stage = 9;
++    strlcpy(gVpu.detail, "firmware started without TrustZone", sizeof(gVpu.detail));
++    IOLog("[x1e-vpu33] %s\n", gVpu.detail);
++    return 0;
++#else
+     /* Check PAS 9 support */
+     ScmResult sup = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED,
+                              qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+@@ -1359,12 +1494,15 @@ __attribute__((noinline)) static int loadAndAuthFirmwareLocked()
+ 
+     IOByteCount metaSegLen = 0;
+     const uint64_t metaPa = static_cast<uint64_t>(metaDesc->getPhysicalSegment(0, &metaSegLen));
++    const auto releaseMeta = [&] {
++        metaDesc->complete(kIODirectionInOut);
++        metaDesc->release();
++    };
+     ScmResult rInit = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_INIT_IMAGE,
+                                qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0),
+                                X1E_VPU33_PAS_ID, metaPa, 0, 0);
+     if (!scmOk(rInit)) {
+-        metaDesc->complete(kIODirectionInOut);
+-        metaDesc->release();
++        releaseMeta();
+         x1e_adsp_fw_close(file);
+         setFail(15, static_cast<int32_t>(rInit.x0), "PAS_INIT_IMAGE(9) failed");
+         return -1;
+@@ -1378,8 +1516,7 @@ __attribute__((noinline)) static int loadAndAuthFirmwareLocked()
+                                   qcom_scm_args(3, 0, 0, 0),
+                                   X1E_VPU33_PAS_ID, X1E_VPU33_FW_CARVEOUT_PA, setupSpan, 0);
+         if (!scmOk(rMem)) {
+-            metaDesc->complete(kIODirectionInOut);
+-            metaDesc->release();
++            releaseMeta();
+             x1e_adsp_fw_close(file);
+             setFail(16, static_cast<int32_t>(rMem.x0), "PAS_MEM_SETUP(9) failed");
+             return -2;
+@@ -1387,55 +1524,18 @@ __attribute__((noinline)) static int loadAndAuthFirmwareLocked()
+     }
+ 
+     /* 3. Copy ELF load segments into video@87700000 carveout */
+-    MmioWin carveW{};
+-    if (!carveW.open(X1E_VPU33_FW_CARVEOUT_PA, X1E_VPU33_FW_CARVEOUT_SIZE, kIOMapWriteCombineCache)) {
+-        metaDesc->complete(kIODirectionInOut);
+-        metaDesc->release();
+-        x1e_adsp_fw_close(file);
+-        setFail(17, -12, "carveout map failed");
+-        return -12;
+-    }
+-    /* Match Linux iris_fw_load: zero the entire 7 MiB video carveout before loading ELF segments */
+-    mmioZeroSafe(carveW.va, X1E_VPU33_FW_CARVEOUT_SIZE);
+-    constexpr size_t kChunk = 256u * 1024u;
+-    uint8_t *bounce = static_cast<uint8_t *>(IOMalloc(kChunk));
+-    int loadRc = bounce ? 0 : -12;
+-    for (unsigned i = 0; !loadRc && i < mdt.count; ++i) {
+-        const QcomMdtSegment &s = mdt.segment[i];
+-        if (!s.load) continue;
+-        uint64_t at = 0;
+-        if (qcom_mdt_place(&mdt, i, X1E_VPU33_FW_CARVEOUT_PA, X1E_VPU33_FW_CARVEOUT_SIZE, &at) != 0) {
+-            loadRc = -7;
+-            break;
+-        }
+-        volatile uint8_t *to = carveW.va + at;
+-        for (uint64_t done = 0; !loadRc && done < s.file_size;) {
+-            const size_t n = (s.file_size - done < kChunk) ? static_cast<size_t>(s.file_size - done) : kChunk;
+-            if (x1e_adsp_fw_read(file, s.file_offset + done, bounce, n) != 0) { loadRc = -5; break; }
+-            mmioCopySafe(to + done, bounce, n);
+-            done += n;
+-        }
+-        if (!loadRc && s.memory_size > s.file_size)
+-            mmioZeroSafe(to + s.file_size, static_cast<size_t>(s.memory_size - s.file_size));
+-    }
+-    __asm__ volatile("dsb sy" ::: "memory");
+-    if (bounce) IOFree(bounce, kChunk);
+-    carveW.close();
++    rc = placeImage(mdt, file);
+     x1e_adsp_fw_close(file);
+-
+-    if (loadRc != 0) {
+-        metaDesc->complete(kIODirectionInOut);
+-        metaDesc->release();
+-        setFail(18, loadRc, "segment load failed");
+-        return loadRc;
++    if (rc != 0) {
++        releaseMeta();
++        return rc;
+     }
+ 
+     /* 4. PAS_AUTH_AND_RESET(9) */
+     ScmResult rAuth = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET,
+                                qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+                                X1E_VPU33_PAS_ID, 0, 0, 0);
+-    metaDesc->complete(kIODirectionInOut);
+-    metaDesc->release();
++    releaseMeta();
+     if (!scmOk(rAuth)) {
+         setFail(19, static_cast<int32_t>(rAuth.x0), "PAS_AUTH_AND_RESET(9) failed");
+         return -3;
+@@ -1458,6 +1558,7 @@ __attribute__((noinline)) static int loadAndAuthFirmwareLocked()
+              (long long)rMp.x0);
+     IOLog("[x1e-vpu33] %s\n", gVpu.detail);
+     return 0;
++#endif
+ }
+ 
+ static int allocAndInitUcRegionLocked()
+@@ -1573,7 +1674,11 @@ static int triggerCtrlInitLocked()
+     if (st == 0u || (st & X1E_VPU_CTRL_ERR_MASK) != 0u || (st & 1u) == 0u) {
+         IOLog("[x1e-vpu33] CTRL_INIT fail: st=%#x fsr=%#x far=%#llx intr=%#x x2r=%#x\n",
+               st, smmuFsr, (unsigned long long)smmuFar, intrSt, x2rpmh);
++#if defined(X1E_EL2_NO_PAS)
++        startFailedLocked(st);
++#else
+         setFail(22, -110, "VPU CTRL_STATUS boot timeout/error");
++#endif
+         return -110;
+     }
+ 
+@@ -1968,6 +2073,8 @@ static bool stillSuspendedLocked()
+     return gVpu.systemSuspended && !(gVpu.idleOff && powerUpAgainLocked() == 0);
+ }
+ 
++static int resetVpuHardwareLocked(bool force);
++
+ static int ensureReadyLocked()
+ {
+     if (stillSuspendedLocked()) return -16;
+@@ -1985,7 +2092,8 @@ static int ensureReadyLocked()
+     if (rc != 0) return rc;
+     rc = loadAndAuthFirmwareLocked();
+     if (rc != 0) return rc;
+-    return enableSwOnAndSysInitLocked();
++    rc = enableSwOnAndSysInitLocked();
++    return rc;
+ }
+ 
+ /* =========================================================================
+@@ -2735,6 +2843,15 @@ static void dropSessionsLocked()
+     }
+ }
+ 
++static ScmResult stopFirmware()
++{
++#if defined(X1E_EL2_NO_PAS)
++    return ScmResult{ 0, 0 }; /* its power is off, and it was put in reset before that */
++#else
++    return scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, QCOM_SCM_VAL, 0, 0), X1E_VPU33_PAS_ID, 0, 0, 0);
++#endif
++}
++
+ static int resetVpuHardwareLocked(bool force)
+ {
+     if (!force) {
+@@ -2750,6 +2867,9 @@ static int resetVpuHardwareLocked(bool force)
+     dropSessionsLocked();
+ 
+     uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
++#if defined(X1E_EL2_NO_PAS)
++    stopProcessorLocked();
++#endif
+     const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
+     IODelay(2000);
+ 
+@@ -2760,9 +2880,7 @@ static int resetVpuHardwareLocked(bool force)
+                   mvs0cGdsc, mvs0Gdsc);
+             return -5;
+         }
+-        ScmResult rShut = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN,
+-                                   qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+-                                   X1E_VPU33_PAS_ID, 0, 0, 0);
++        ScmResult rShut = stopFirmware();
+         IOLog("[x1e-vpu33] hot-reset PAS_SHUTDOWN(9) x0=%lld x1=%#llx\n",
+               (long long)rShut.x0, (unsigned long long)rShut.x1);
+         IODelay(5000);
+@@ -2834,6 +2952,9 @@ static int powerDownForSleepLocked(bool force)
+     }
+ 
+     uint32_t mvs0cGdsc = 0u, mvs0Gdsc = 0u;
++#if defined(X1E_EL2_NO_PAS)
++    stopProcessorLocked();
++#endif
+     const bool collapsedOk = powerOffVpuLocked(&mvs0cGdsc, &mvs0Gdsc);
+     IODelay(1000);
+ 
+@@ -2844,9 +2965,7 @@ static int powerDownForSleepLocked(bool force)
+                   mvs0cGdsc, mvs0Gdsc);
+             return -5;
+         }
+-        ScmResult rShut = scmCall4(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN,
+-                                   qcom_scm_args(1, QCOM_SCM_VAL, 0, 0),
+-                                   X1E_VPU33_PAS_ID, 0, 0, 0);
++        ScmResult rShut = stopFirmware();
+         IOLog("[x1e-vpu33] sleep PAS_SHUTDOWN(9) x0=%lld x1=%#llx\n",
+               (long long)rShut.x0, (unsigned long long)rShut.x1);
+         IODelay(2000);
+diff --git a/tools/stage1-kc/native-video/X1EVpuFirmwarePath.h b/tools/stage1-kc/native-video/X1EVpuFirmwarePath.h
+new file mode 100644
+index 0000000..9627ab1
+--- /dev/null
++++ b/tools/stage1-kc/native-video/X1EVpuFirmwarePath.h
+@@ -0,0 +1,113 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * X1EVpuFirmwarePath.h: what Gunyah does for the video firmware, for a system that runs without it.
++ *
++ * On X1E, Gunyah starts the video processor: TrustZone only checks the image, then Gunyah maps it for the processor, which fetches its code
++ * through a stream of the APPS SMMU of its own, from address 0, and takes the processor out of reset. Under the EL2 monitor nobody does.
++ * Measured on a Yoga Slim 7x: TrustZone accepts the image and answers 0 to every step of the start, and the processor stays silent.
++ *
++ * The processor can be started without TrustZone: copy the image, map it, say which addresses belong to the firmware, release the reset.
++ * Linux does this for its Venus driver, and commit c0f045e303e0 ("arm64: dts: qcom: x1-el2: Disable IRIS for now") reports that the same
++ * works on X1E without Gunyah. Facts (sequence and register numbers) from there; no code taken.
++ *
++ * Nothing here touches hardware: the caller supplies the register access, as test_vpu_firmware_path.cpp does.
++ */
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_vpu33 {
++namespace fwpath {
++
++/* The stream of the firmware. The devicetrees for the Dell XPS 9345 (X1E80100) without Gunyah and for SM8750 name 0x1942. The ACPI table of
++ * the Yoga (IORT) agrees: of 0x1940 to 0x1945 it leaves out only this one. */
++constexpr uint16_t kFirmwareSid = 0x1942u;
++constexpr uint16_t kVideoSidFirst = 0x1940u, kVideoSidLast = 0x194Fu;
++
++/* Registers of the video block that Gunyah or TrustZone would set. Addresses are the processor's own. Below the end of the content
++ * protection area it may only run firmware, and with an empty non-pixel area everything above is ordinary memory. */
++constexpr uint32_t kReset = 0xC1000u; /* bit 0 holds the processor in reset */
++constexpr uint32_t kProtectedStart = 0xC1020u, kProtectedEnd = 0xC1024u, kFwStart = 0xC1028u, kFwEnd = 0xC102Cu, kNonPixelStart = 0xC1030u,
++                   kNonPixelEnd = 0xC1034u;
++
++/* True if the processor is out of reset. kept: how many of the six addresses read back as written. */
++template <typename Read, typename Write>
++static inline bool startProcessor(Read rd, Write wr, uint32_t bytes, unsigned &kept)
++{
++    const uint32_t set[][2] = { { kFwStart, 0u }, { kFwEnd, bytes }, { kProtectedStart, 0u }, { kProtectedEnd, bytes }, { kNonPixelStart, bytes },
++                                { kNonPixelEnd, bytes } };
++    for (const auto &r : set) wr(r[0], r[1]);
++    kept = 0;
++    for (const auto &r : set) kept += rd(r[0]) == r[1];
++    wr(kReset, 0u);
++    return !(rd(kReset) & 1u);
++}
++
++template <typename Write>
++static inline void stopProcessor(Write wr) { wr(kReset, 1u); }
++
++/* Stream matching. Without Gunyah the APPS SMMU has 154 groups, and an entry for a stream may sit above 127 (measured for the audio DSP).
++ * All have to be searched: two entries for one stream are a conflict. New entries go below 128. */
++constexpr uint32_t kSmrBase = 0x800u, kS2crBase = 0xC00u, kSmrValid = 0x80000000u, kMaxGroups = 0xFFu;
++
++struct Match {
++    int slot;           /* entry to use, -1: none left */
++    bool existed;
++    uint32_t smr, s2cr; /* what was there */
++    unsigned entries;   /* how many matched, more than 1 is a conflict */
++};
++
++static inline bool matches(uint32_t smr, uint16_t sid)
++{
++    return (smr & kSmrValid) && (((smr ^ sid) & 0x7FFFu & ~(smr >> 16)) == 0u);
++}
++
++template <typename Read>
++static inline Match findStream(Read rd, uint32_t groups, uint16_t sid)
++{
++    Match m = { -1, false, 0u, 0u, 0u };
++    int unused = -1;
++    for (uint32_t i = 0; i < groups && i < kMaxGroups; ++i) {
++        const uint32_t smr = rd(kSmrBase + 4u * i);
++        if (!(smr & kSmrValid)) {
++            if (unused < 0 && i < 128u) unused = static_cast<int>(i);
++            continue;
++        }
++        if (!matches(smr, sid)) continue;
++        if (!m.entries++) {
++            m.slot = static_cast<int>(i);
++            m.existed = true;
++            m.smr = smr;
++            m.s2cr = rd(kS2crBase + 4u * i);
++        }
++    }
++    if (m.slot < 0) m.slot = unused;
++    return m;
++}
++
++/* Page tables: address 0 of the firmware is the start of its memory. One table for each level up to L2, one L3 for every 2 MiB. */
++constexpr unsigned kL3Max = 4u;
++/* Attribute 0, privileged read and write, executable, outer shareable, accessed. A page the unprivileged side may write is never fetched
++ * from by the privileged one, therefore not the 0x743 of the data pages. */
++constexpr uint64_t kPage = 0x603ULL, kTable = 0x3ULL, kAddress = 0xFFFFFFFFF000ULL;
++constexpr uint32_t kMair = 0x44u; /* not cached: the image is written through an uncached mapping */
++
++static inline bool buildTables(uint64_t *l1, uint64_t *l2, uint64_t *const l3[kL3Max], uint64_t l2Pa, const uint64_t l3Pa[kL3Max],
++                               uint64_t pa, uint64_t bytes)
++{
++    if (!l1 || !l2 || !bytes || ((pa | bytes | l2Pa) & 0xFFFu) || bytes > kL3Max * 0x200000ULL) return false;
++    for (unsigned i = 0; i < 512u; ++i) l1[i] = l2[i] = 0u;
++    for (unsigned t = 0; t < kL3Max; ++t) {
++        if (!l3[t] || (l3Pa[t] & 0xFFFu)) return false;
++        for (unsigned i = 0; i < 512u; ++i) {
++            const uint64_t at = t * 0x200000ULL + i * 0x1000ULL;
++            l3[t][i] = at < bytes ? ((pa + at) & kAddress) | kPage : 0u;
++        }
++        if (t * 0x200000ULL < bytes) l2[t] = (l3Pa[t] & kAddress) | kTable;
++    }
++    l1[0] = (l2Pa & kAddress) | kTable;
++    return true;
++}
++
++} /* namespace fwpath */
++} /* namespace x1e_vpu33 */
+diff --git a/tools/stage1-kc/native-video/X1EVpuPower.h b/tools/stage1-kc/native-video/X1EVpuPower.h
+index 1cc7c6b..f4c2ba0 100644
+--- a/tools/stage1-kc/native-video/X1EVpuPower.h
++++ b/tools/stage1-kc/native-video/X1EVpuPower.h
+@@ -94,14 +94,24 @@ static bool settle()
+ /* SCM BOOT SET_REMOTE_STATE, remote 0 (video). */
+ static int remote(bool resume)
+ {
++#if defined(X1E_EL2_NO_PAS)
++    if (resume) return startProcessorLocked() ? 0 : -5;
++    stopProcessorLocked();
++    return 0;
++#else
+     const ScmResult r = scmCall4(0x01u, 0x0au, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_VAL, 0), resume ? 1u : 0u, 0, 0, 0);
+     return r.x0 ? static_cast<int>(r.x0) : static_cast<int32_t>(r.x1);
++#endif
+ }
+ 
+ /* The context bank belongs to the apps SMMU, not to the video block. A sleep that took its supply leaves it blank. */
+ static bool smmuKept()
+ {
+     const uint32_t cb = (gVpu.smmuPages + gVpu.smmuBank) * gVpu.smmuPgSz;
++#if defined(X1E_EL2_NO_PAS)
++    const uint32_t fw = (gVpu.smmuPages + gVpu.fwBank) * gVpu.smmuPgSz;
++    if (!(gVpu.smmu.rd32(fw) & 1u) || gVpu.smmu.rd32(fw + 0x20u) != static_cast<uint32_t>(gVpu.fwPa[0] & 0xFFFFFFFFu)) return false;
++#endif
+     return (gVpu.smmu.rd32(cb) & 1u) && gVpu.smmu.rd32(cb + 0x20u) == static_cast<uint32_t>(gVpu.l1Pa & 0xFFFFFFFFu);
+ }
+ 
+diff --git a/tools/stage1-kc/native-video/test_vpu_firmware_path.cpp b/tools/stage1-kc/native-video/test_vpu_firmware_path.cpp
+new file mode 100644
+index 0000000..51cc007
+--- /dev/null
++++ b/tools/stage1-kc/native-video/test_vpu_firmware_path.cpp
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined test_vpu_firmware_path.cpp && ./a.out
++#undef NDEBUG
++#include "X1EVpuFirmwarePath.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include <utility>
++#include <vector>
++
++using namespace x1e_vpu33::fwpath;
++
++struct Smmu {
++    std::vector<uint32_t> reg = std::vector<uint32_t>(0x400);
++    unsigned reads = 0;
++    void set(unsigned i, uint32_t smr, uint32_t s2cr) { reg[(kSmrBase + 4 * i) / 4] = smr; reg[(kS2crBase + 4 * i) / 4] = s2cr; }
++};
++
++// What the processor sees at an address, the way the SMMU walks (T0SZ 28: the walk starts at L1)
++static uint64_t walk(uint64_t va, const uint64_t *l1, const uint64_t *l2, uint64_t l2Pa, uint64_t *const l3[], const uint64_t l3Pa[])
++{
++    const uint64_t a = l1[(va >> 30) & 63];
++    if ((a & 3) != 3) return 0;
++    assert((a & kAddress) == l2Pa);
++    const uint64_t b = l2[(va >> 21) & 511];
++    if ((b & 3) != 3) return 0;
++    for (unsigned t = 0; t < kL3Max; ++t)
++        if ((b & kAddress) == l3Pa[t]) return l3[t][(va >> 12) & 511];
++    assert(!"table");
++    return 0;
++}
++
++int main()
++{
++    // Streams
++    Smmu s;
++    auto rd = [&](uint32_t off) { ++s.reads; return s.reg.at(off / 4); };
++    Match m = findStream(rd, 154, kFirmwareSid);
++    assert(m.slot == 0 && !m.existed && !m.entries);
++    for (unsigned i = 0; i < 20; ++i) s.set(i, kSmrValid | (0x100 + i), i);
++    m = findStream(rd, 154, kFirmwareSid);
++    assert(m.slot == 20 && !m.existed);
++    s.set(145, kSmrValid | 0x1942, 0x20000);            // left above 127
++    m = findStream(rd, 154, kFirmwareSid);
++    assert(m.slot == 145 && m.existed && m.s2cr == 0x20000 && m.entries == 1);
++    assert(findStream(rd, 128, kFirmwareSid).slot == 20); // a scan that stops at 128 would add the conflicting one
++    s.set(140, kSmrValid | 0x00070000u | 0x1940, 7);    // one entry for 0x1940 to 0x1947
++    m = findStream(rd, 154, kFirmwareSid);
++    assert(m.slot == 140 && m.entries == 2);
++    assert(findStream(rd, 154, 0x1948).slot == 20);
++    for (unsigned i = 0; i < 154; ++i) s.set(i, kSmrValid | (0x100 + i), 0);
++    s.set(150, 0, 0);
++    assert(findStream(rd, 154, kFirmwareSid).slot == -1); // free, but not below 128
++    s.set(9, 0x1942, 0);                                 // the number alone does not make an entry
++    m = findStream(rd, 154, kFirmwareSid);
++    assert(m.slot == 9 && !m.existed);
++
++    // Processor: the ranges first, the reset last
++    std::vector<std::pair<uint32_t, uint32_t>> log;
++    uint32_t reg[0x40 / 4] = {}, reset = 1, locked = 0;
++    unsigned kept = 9;
++    auto r = [&](uint32_t off) { return off == kReset ? reset : reg[(off - 0xC1000) / 4]; };
++    auto w = [&](uint32_t off, uint32_t v) { log.push_back({ off, v }); if (off == kReset) reset = v; else if (off != locked) reg[(off - 0xC1000) / 4] = v; };
++    assert(startProcessor(r, w, 0x700000, kept) && kept == 6 && !reset && log.size() == 7 && log.back().first == kReset);
++    assert(!r(kFwStart) && r(kFwEnd) == 0x700000 && !r(kProtectedStart) && r(kProtectedEnd) == 0x700000);
++    assert(r(kNonPixelStart) == 0x700000 && r(kNonPixelEnd) == 0x700000);
++    stopProcessor(w);
++    assert(reset == 1);
++    memset(reg, 0, sizeof(reg));
++    locked = kFwEnd;
++    assert(startProcessor(r, w, 0x700000, kept) && kept == 5);
++    auto stuck = [&](uint32_t off, uint32_t v) { if (off != kReset) w(off, v); };
++    reset = 1;
++    assert(!startProcessor(r, stuck, 0x700000, kept));
++
++    // Tables
++    static uint64_t l1[512], l2[512], t[kL3Max][512];
++    uint64_t *const l3[kL3Max] = { t[0], t[1], t[2], t[3] };
++    const uint64_t l3Pa[kL3Max] = { 0xE10001000, 0xE10002000, 0xE10003000, 0xE10004000 };
++    memset(l1, 0xA5, sizeof(l1)); memset(l2, 0xA5, sizeof(l2)); memset(t, 0xA5, sizeof(t));
++    assert(buildTables(l1, l2, l3, 0xE10000000, l3Pa, 0x87700000, 0x700000));
++    for (uint64_t va = 0; va < 0x1000000; va += 0x1000) {
++        const uint64_t e = walk(va, l1, l2, 0xE10000000, l3, l3Pa);
++        assert(va < 0x700000 ? (e & kAddress) == 0x87700000 + va && (e & 0xFFF) == 0x603 && !(e >> 48) : !e);
++    }
++    assert(!walk(0x40000000, l1, l2, 0xE10000000, l3, l3Pa) && !walk(0xFC0000000, l1, l2, 0xE10000000, l3, l3Pa));
++    assert(!buildTables(l1, l2, l3, 0xE10000000, l3Pa, 0x87700000, 0x801000));
++    assert(!buildTables(l1, l2, l3, 0xE10000000, l3Pa, 0x87700100, 0x700000));
++    assert(!buildTables(l1, nullptr, l3, 0xE10000000, l3Pa, 0x87700000, 0x700000));
++    puts("vpu firmware path: ok");
++}
+-- 
+2.50.1 (Apple Git-155)
+
