@@ -54,12 +54,17 @@
      // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
      // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
      if (gSelfIpi) { signalCPU (this); }
-@@ -639,7 +641,7 @@
+@@ -639,7 +641,12 @@
        armcpu_irq_phase=4;
        if (ipi_handler != nullptr) { ipi_handler (); }
        armcpu_irq_phase=5;
 -    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
 +    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + ARMCPU_SMP_SLOTS) {
++      const uint32_t spiId = static_cast<uint32_t> (id & 0xffffff);
++      if (gDist != 0) {
++        write32 (gDist, 0x280 + (spiId / 32) * 4, 1U << (spiId % 32));
++        __asm__ volatile ("dsb sy" ::: "memory");
++      }
        armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
        armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
        armcpu_irq_phase = 4;
