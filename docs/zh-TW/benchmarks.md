@@ -179,6 +179,6 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 
 改動涉及 GPU 或顯示時，必須同時執行 `tools/stage4-native-metal/probes/pixel_regression.m`，結果須為 21/21 通過。只提升跑分卻破壞繪製正確性的 PR 不會被接受。
 
-改動涉及半透明、模糊或 `[[color(n)]]` 讀取時，再執行同一目錄下的 `framebuffer_fetch_order.mm`、`transient_attachments.mm`、`transient_sizes.mm` 和 `backdrop_vibrancy.mm`。編譯指令寫在各檔案開頭，傳回 0 即通過。前三個加上 `WS=1` 再執行一次，可以走到只對 WindowServer 啟用的程式碼路徑。`backdrop_vibrancy` 的標準值取自 Apple M4 Pro。
+改動涉及半透明、模糊或 `[[color(n)]]` 讀取時，再執行同一目錄下的 `framebuffer_fetch_order.mm`、`transient_attachments.mm`、`transient_sizes.mm` 和 `backdrop_vibrancy.mm`。編譯指令寫在各檔案開頭，傳回 0 即通過。前三個加上 `WS=1` 再執行一次，可以走到只對 WindowServer 啟用的程式碼路徑。`window_backdrop.mm` 測整個視窗都是半透明時的速度：加上 `WS=1` 執行，比較兩個版本的耗時和畫面摘要。`backdrop_vibrancy` 的標準值取自 Apple M4 Pro。
 
 要檢查運算著色器寫入不同 mip 層級的結果，請依 `tools/stage4-native-metal/probes/mip_writes.mm` 檔案開頭的指令編譯並執行。測試輪替綁定並切換管線，分別涵蓋 2、4、8 張紋理。12 行結果應全部為 `bad=0`。若第 0 層讀到較高層級的值，請檢查寫入是否仍指向紋理基準層。

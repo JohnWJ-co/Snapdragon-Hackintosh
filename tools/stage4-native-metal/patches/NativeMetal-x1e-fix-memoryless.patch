@@ -9,7 +9,10 @@ framebuffer fetch, as on Apple GPUs. X1-85 has to back that texture with DDR, so
 - a memoryless texture taken from the pool keeps its UBWC flags, because its contents are undefined anyway,
 - in WindowServer all of them share one block of memory. The pool only helps when the size repeats, and while windows
   or menus scale it is new on every frame; a real allocation then took 2 ms at 1440x900 and 7.6 ms at full screen.
-Regression tests: probes/transient_attachments.mm, probes/transient_sizes.mm, probes/backdrop_vibrancy.mm
+  The block keeps UBWC: vibrancy over a whole window writes and reads color(1) for every pixel, and with TILE6_3 that
+  pass took 1.5 ms longer at 2944x1840. The FFI accepts UBWC inside a heap only when the caller asks for it.
+Regression tests: probes/transient_attachments.mm, probes/transient_sizes.mm, probes/backdrop_vibrancy.mm,
+probes/window_backdrop.mm (speed)
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
 index f1a1107..f654296 100644
@@ -105,7 +108,7 @@ index f684043..d618775 100644
      bool mrt_srgb[8]{};
      bool mrt_active[8]{};
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 76def40..167709a 100644
+index 76def40..8ad481e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -2308,9 +2308,14 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
@@ -176,13 +179,17 @@ index 76def40..167709a 100644
      NMV2IoSurfaceRoot *_iosurfaceRoot; // Live refcounted direct IOSurface root BO holder
      NMV2ScanoutUbwcRoot *_scanoutUbwcRoot; // G4e: Sidecar GPU-owned UBWC 4.0 root BO
      NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
-@@ -8626,6 +8655,13 @@ - (BOOL)_allocateOffset:(uint64_t *)outOffset
+@@ -8626,6 +8655,17 @@ - (BOOL)_allocateOffset:(uint64_t *)outOffset
                    align:(uint64_t)align
           explicitOffset:(NSUInteger)explicitOff
        hasExplicitOffset:(BOOL)hasExplicit;
 +- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
 +                                 explicitOffset:(NSUInteger)explicitOff
 +                              hasExplicitOffset:(BOOL)hasExplicit;
++- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
++                                 explicitOffset:(NSUInteger)explicitOff
++                              hasExplicitOffset:(BOOL)hasExplicit
++                                           ubwc:(BOOL)wantUbwc;
 ++ (id<MTLTexture>)_scratchTextureForState:(NMV2DeviceState *)st
 +                                      device:(id<MTLDevice>)device
 +                                  descriptor:(MTLTextureDescriptor *)desc
@@ -190,7 +197,7 @@ index 76def40..167709a 100644
  - (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size;
  @end
  
-@@ -12205,7 +12241,7 @@ - (MTLResourceOptions)resourceOptions {
+@@ -12205,7 +12245,7 @@ - (MTLResourceOptions)resourceOptions {
  }
  - (MTLResourceOptions)unfilteredResourceOptions { return [self resourceOptions]; }
  - (NSUInteger)protectionOptions { return 0; }
@@ -199,7 +206,7 @@ index 76def40..167709a 100644
  - (NSUInteger)heapOffset { return _heapOffset; }
  - (uint64_t)_currentPurgeGen {
      return _purgeGen.load(std::memory_order_acquire);
-@@ -13510,6 +13546,30 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+@@ -13510,6 +13550,31 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
      memcpy(outDwords, localDesc, sizeof(localDesc));
      return YES;
  }
@@ -212,7 +219,8 @@ index 76def40..167709a 100644
 +    hd.storageMode = MTLStorageModePrivate;
 +    hd.size = (NSUInteger)_heapAllocSize;
 +    NMV2Heap *heap = (NMV2Heap *)[_device newHeapWithDescriptor:hd];
-+    NMV2Texture *own = heap ? (NMV2Texture *)[heap _newHeapTextureWithDescriptor:_desc explicitOffset:0 hasExplicitOffset:YES] : nil;
++    NMV2Texture *own = heap ? (NMV2Texture *)[heap _newHeapTextureWithDescriptor:_desc explicitOffset:0 hasExplicitOffset:YES
++                                                                                             ubwc:_layout == NM_LAYOUT_UBWC_4] : nil;
 +    if (!own) return NO;
 +    NMV2_LOCK_RAW(_purgeLock) {
 +        std::swap(_res, own->_res);
@@ -230,7 +238,29 @@ index 76def40..167709a 100644
  - (void)dealloc {
      if (_tier2TexSlot != 0u) {
          NMV2DeviceState *st = nm_v2_state(_device);
-@@ -14074,6 +14134,57 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+@@ -13914,6 +13979,13 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+ - (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                  explicitOffset:(NSUInteger)explicitOff
+                               hasExplicitOffset:(BOOL)hasExplicit {
++    return [self _newHeapTextureWithDescriptor:desc explicitOffset:explicitOff hasExplicitOffset:hasExplicit ubwc:NO];
++}
++// ubwc: only for memory whose contents nobody expects to keep. The flag plane is not initialized here.
++- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
++                                 explicitOffset:(NSUInteger)explicitOff
++                              hasExplicitOffset:(BOOL)hasExplicit
++                                           ubwc:(BOOL)wantUbwc {
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+@@ -13936,6 +14008,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+ 
+     const uint16_t heapColorLayout = isDepthStencil
+         ? NM_LAYOUT_LINEAR
++        : wantUbwc ? (uint16_t)NM_LAYOUT_UBWC_4
+         : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
+ 
+     if (is3D && mips > 1) {
+@@ -14074,6 +14147,69 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
      nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
      return tex;
  }
@@ -244,23 +274,35 @@ index 76def40..167709a 100644
 +                                      device:(id<MTLDevice>)device
 +                                  descriptor:(MTLTextureDescriptor *)desc
 +                                      format:(uint16_t)fmt {
++    // UBWC matters here: vibrancy over a whole window writes and reads this attachment for every pixel, and without
++    // compression that pass takes 1.5 ms longer at 2944x1840. Stale flags are harmless, because a pass may only read
++    // the pixels that it wrote itself.
++    static const BOOL sNoUbwc = []() -> BOOL {
++        const char *e = getenv("NATIVE_METAL_DISABLE_UBWC");
++        return e && e[0] == '1';
++    }();
++    NmA740Ubwc4Layout ubwc{};
 +    NmA740Tiled63Layout tiled{};
-+    if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1u, 1u, &tiled) != NM_EMIT_OK ||
-+        tiled.total_bo_bytes > 128ULL * 1024ULL * 1024ULL) {
++    const BOOL useUbwc = !sNoUbwc && desc.width >= NM_A740_UBWC_MIN_WIDTH &&
++        nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK;
++    if (!useUbwc &&
++        nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1u, 1u, &tiled) != NM_EMIT_OK) {
 +        return nil;
 +    }
++    const uint64_t bytes = useUbwc ? (uint64_t)ubwc.total_bo_bytes : (uint64_t)tiled.total_bo_bytes;
++    if (bytes > 128ULL * 1024ULL * 1024ULL) return nil;
 +    NMV2Heap *heap = nil;
 +    NMV2_LOCK_RAW(st->_scratchLock) {
 +        heap = st->_scratchHeap;
 +        st->_scratchLastUseNs = nm_v2_uptime_ns();
 +    }
-+    if (!heap || heap->_res.size_bytes < tiled.total_bo_bytes) {
++    if (!heap || heap->_res.size_bytes < bytes) {
 +        // Outside the lock: a failing allocation purges the pools, which takes _scratchLock.
 +        const uint64_t have = heap ? heap->_res.size_bytes : 0ULL;
 +        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
 +        hd.type = MTLHeapTypePlacement;
 +        hd.storageMode = MTLStorageModePrivate;
-+        hd.size = (NSUInteger)std::max<uint64_t>((tiled.total_bo_bytes + 0xFFFFFULL) & ~0xFFFFFULL,
++        hd.size = (NSUInteger)std::max<uint64_t>((bytes + 0xFFFFFULL) & ~0xFFFFFULL,
 +                                                 std::min<uint64_t>(have * 2ULL, 48ULL * 1024ULL * 1024ULL));
 +        heap = (NMV2Heap *)[device newHeapWithDescriptor:hd];
 +        if (!heap) return nil;
@@ -274,7 +316,7 @@ index 76def40..167709a 100644
 +        old = nil;
 +        [st _scheduleIoSurfaceSweepForDeadlineNs:nm_v2_uptime_ns() + kNMV2OwnedTexPoolIdleTtlNs];
 +    }
-+    NMV2Texture *tex = (NMV2Texture *)[heap _newHeapTextureWithDescriptor:desc explicitOffset:0 hasExplicitOffset:YES];
++    NMV2Texture *tex = (NMV2Texture *)[heap _newHeapTextureWithDescriptor:desc explicitOffset:0 hasExplicitOffset:YES ubwc:useUbwc];
 +    if (!tex) {
 +        // The block does not survive a GPU reset. Use a real allocation now and make a new block next time.
 +        NMV2_LOCK_RAW(st->_scratchLock) {
@@ -288,7 +330,7 @@ index 76def40..167709a 100644
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
      return [self _newHeapTextureWithDescriptor:desc explicitOffset:0 hasExplicitOffset:NO];
  }
-@@ -22576,6 +22687,18 @@ - (void)waitUntilCompleted {
+@@ -22576,6 +22712,18 @@ - (void)waitUntilCompleted {
              }
              return nil;
          }
@@ -307,7 +349,7 @@ index 76def40..167709a 100644
          if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
              NMV2_LOCK(self) {
                  _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"color attachment texture is GPU read-only");
-@@ -31103,12 +31226,13 @@ - (BOOL)supportsImageBlocks { return NO; }
+@@ -31103,12 +31251,13 @@ - (BOOL)supportsImageBlocks { return NO; }
  // returning YES for continuous-corner masks and generic fallback blending.
  - (BOOL)supportsProgrammableBlending { return YES; }
  - (BOOL)isFramebufferReadSupported { return YES; }
@@ -327,7 +369,7 @@ index 76def40..167709a 100644
  - (BOOL)supportsPlacementHeaps { return YES; }
  - (BOOL)isPlacementHeapSupported { return YES; }
  - (BOOL)supportsResourceHeaps { return YES; }
-@@ -31208,6 +31332,7 @@ - (void)unloadShaderCaches {
+@@ -31208,6 +31357,7 @@ - (void)unloadShaderCaches {
      dropStitched = nil;
      [st _releaseIdleShaderAndSdsSlabs];
      [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
@@ -335,7 +377,7 @@ index 76def40..167709a 100644
      [st _trimExpiredTransientBosAtNs:UINT64_MAX];
      if (st->_dev) {
          nm_v2_device_purge_pools(st->_dev);
-@@ -31921,6 +32046,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -31921,6 +32071,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
      // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
      //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
@@ -348,7 +390,7 @@ index 76def40..167709a 100644
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
-@@ -31951,7 +32082,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -31951,7 +32107,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                             outInfo:&info
                            outEpoch:&poolEpoch]) {
              // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!
@@ -361,3 +403,43 @@ index 76def40..167709a 100644
                                                  info.token_kind, info.token_flags,
                                                  (uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                                  (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index 45282f7..25094e4 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -643,6 +643,9 @@ impl ResourceRegistry {
+ 
+         let mut vis = heap.descriptor.visibility;
+         vis.capability_flags |= visibility_flags::ALIASED_IN_HEAP;
++        if layout == ImageLayout::Ubwc4 {
++            vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
++        }
+ 
+         let desc = NmResourceDescriptor {
+             token: sub_token,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8d02a9b..51a1052 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2143,12 +2143,18 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+             ImageLayout::Linear
+         } else if layout == ImageLayout::Tiled6_3 as u16 {
+             ImageLayout::Tiled6_3
++        } else if layout == ImageLayout::Ubwc4 as u16
++            && metal_plan::compute_ubwc4_layout(width, height, pixel_format, 1, 1, 1)
++                .is_some_and(|u| u.pixel_pitch == stride_bytes && size_bytes >= u.total_bo_bytes)
++        {
++            // Nothing resets the flag plane here, so aliased contents would be decoded with the flags of
++            // another texture. Only for memory whose contents are undefined when a pass starts (the shared
++            // block of the memoryless targets); MTLHeap textures of an app use Linear or TILE6_3.
++            ImageLayout::Ubwc4
+         } else {
+-            // Contract 7: UBWC_4 sub-range aliasing inside a heap is unsafe without explicit
+-            // flag-plane resets; require Linear or TILE6_3 inside MTLHeap.
+             return NM_V2_ERR_UNSUPPORTED;
+         };
+-        let eff_align = if img_layout == ImageLayout::Tiled6_3 {
++        let eff_align = if img_layout != ImageLayout::Linear {
+             align_bytes.max(4096)
+         } else {
+             align_bytes.max(64)
