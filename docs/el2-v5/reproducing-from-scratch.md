@@ -51,6 +51,7 @@
   - `0001-xnu-el2-v4.patch` 已经包含 `0048`（`nullfs`）、`0049`（`GPA/APA` PAuth/FPAC）、`0050`（快速 timebase）、`0051`（批量 refmod 清理）、`0052`（大匿名 `mmap` 自然对齐）对 XNU 源码的全部改动。
   - `0017` / `0018` / `0022` / `0023` / `0024` 只是 `build/xnu-v4/patches/xnu-x1e/0048..0052` 的归档补丁文件，**切勿再次应用到 `xnu/` 源码树**。
 - **`0020` / `0021` 目标目录**：这两份补丁对应 `tools/stage1-kc/native-gpu/X1ESurfaceFence.h` 与 `tools/stage1-kc/native-gpu/test_scanout_fences.cpp`（不在 `native-display/` 下）。
+- **`0049`**：在上述补丁之外另加，改 `X1EAdrenoService.cpp`，要在 `0019` 之后应用，脚本会自动处理。中间的编号留给其它 PR。
 
 ---
 

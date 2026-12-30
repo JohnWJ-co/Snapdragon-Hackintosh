@@ -82,7 +82,7 @@ apply_patch() {
   patch -s -p1 --fuzz=0 -d "$target" -i "$PDIR/$name"
 }
 
-echo "==> Applying all 24 patches from patches/xnu-v4/ (strict --fuzz=0)..."
+echo "==> Applying all patches from patches/xnu-v4/ (strict --fuzz=0)..."
 apply_patch 0001-xnu-el2-v4.patch               "$V4/build/xnu-x1e/xnu"
 apply_patch 0002-platform-el2-v4.patch          "$V4/build/xnu-x1e/platform"
 apply_patch 0003-nvme-readonly.patch            "$V4/tools/stage1-kc/native-nvme"
@@ -105,8 +105,9 @@ apply_patch 0018-xnu-patch-0049-commpage-pauth.patch "$V4/patches/xnu-x1e"
 apply_patch 0019-gpu-service-manifest-wait.patch     "$V4/tools/stage1-kc/native-gpu"
 apply_patch 0020-gpu-surface-fence-wait.patch        "$V4/tools/stage1-kc/native-gpu"
 apply_patch 0021-gpu-scanout-fences-test.patch       "$V4/tools/stage1-kc/native-gpu"
+apply_patch 0049-gpu-client-lock.patch               "$V4"   # after 0019, same file
 apply_patch 0022-xnu-patch-0050-fast-timebase.patch  "$V4/patches/xnu-x1e"
 apply_patch 0023-xnu-patch-0051-batched-refmod.patch "$V4/patches/xnu-x1e"
 apply_patch 0024-xnu-patch-0052-mmap-align.patch     "$V4/patches/xnu-x1e"
 
-echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + 24 patches from patches/xnu-v4/)"
+echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"
