@@ -191,3 +191,5 @@ The five programs below cover broken browser drawing and cache errors. The build
 | `buffer_texture_rows.mm` | Copies between buffers and textures, including row pitches that are not a multiple of 64 bytes | `0 of N copies wrong`; the slowest copy should take a few milliseconds |
 | `random_passes.mm` | Random drawing, copies and uploads compared with a CPU model | `0 of N cases wrong` |
 | `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |
+
+If your change touches how textures are made on an IOSurface, also build and run `tools/stage4-native-metal/probes/large_surface_reuse.mm` (the command is in its header). The GPU and the CPU take turns writing surfaces of up to 145 MB, with a new texture every time; it should end with `PASS`. The first row should be a few milliseconds a lap; tens of milliseconds mean that a large surface is mapped again for every texture.

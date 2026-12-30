@@ -191,3 +191,5 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 | `buffer_texture_rows.mm` | 緩衝區與紋理互相複製，含非 64 位元組對齊的列距 | `0 of N copies wrong`，最慢一次應在幾毫秒內 |
 | `random_passes.mm` | 隨機繪製、複製、上傳與 CPU 模型對比 | `0 of N cases wrong` |
 | `depth_reuse.mm` | 重新載入的深度不受先前畫面影響 | `0 cases wrong` |
+
+改動 IOSurface 紋理的匯入或快取時，再編譯並執行 `tools/stage4-native-metal/probes/large_surface_reuse.mm`（指令寫在檔案開頭）。它讓顯示卡和 CPU 輪流讀寫最大 145 MB 的畫布，每次都新建紋理，最後應顯示 `PASS`；第一行應為每圈幾毫秒，到幾十毫秒表示大畫布每次都被重新映射。
