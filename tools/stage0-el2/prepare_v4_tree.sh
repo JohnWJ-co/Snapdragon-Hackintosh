@@ -134,6 +134,7 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0042-audio-fault-recovery.patch         "$V4"
   apply_patch 0043-audio-supply.patch                 "$V4"
   apply_patch 0044-typec-early-port-reset.patch       "$V4"
+  apply_patch 0045-usb4-link-recovery.patch           "$V4"
 fi
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"

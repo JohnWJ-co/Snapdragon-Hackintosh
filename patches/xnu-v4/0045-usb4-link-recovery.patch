@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:23 -0800
+Subject: [PATCH 45/45] usb4: recover a link that does not train, show a disk
+ only when the link holds
+
+An enclosure that was plugged in at boot was found, but its link never
+trained until the cable was pulled. The retimer kept what the boot
+firmware had set up, and no retry reset it on any port but one.
+
+- Pulse the reset pin of the retimer before the first link on a port.
+- After a failed try, reset the retimer. After a second one, let the
+  Type-C firmware reset the connector (Thunderbolt 3 only, at most twice
+  per cable, battery at 20 % or more).
+- Register the disk after the link has held for a second and the disk
+  still answers. A disk that vanished while macOS read its partition map
+  brought up the question whether to initialize it.
+- debug.x1e_usb4_history: the last cable and link changes of each port.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-display/X1EGopDisplay.cpp          | 24 ++++++
+ tools/stage1-kc/native-display/X1EUcsi.h      |  1 +
+ tools/stage1-kc/native-usb4/X1EUsb4.cpp       | 33 +++++++
+ .../stage1-kc/native-usb4/X1EUsb4NvmeBlock.h  |  3 +-
+ tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h | 85 ++++++++++++++++++-
+ tools/stage1-kc/native-usb4/X1EUsb4Recover.h  | 76 +++++++++++++++++
+ .../native-usb4/test_usb4_recover.cpp         | 80 +++++++++++++++++
+ 7 files changed, 299 insertions(+), 3 deletions(-)
+ create mode 100644 tools/stage1-kc/native-usb4/X1EUsb4Recover.h
+ create mode 100644 tools/stage1-kc/native-usb4/test_usb4_recover.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index 50012d1..994b4dd 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -6940,6 +6940,30 @@ IOReturn XnuDisplay::callPlatformFunction(const OSSymbol *functionName, bool wai
+             setProperty("X1EUsb4ClaimedPorts", (unsigned long long)claimed, 32);
+             return ok ? kIOReturnSuccess : kIOReturnBusy;
+         }
++        // param1 = a port that USB4 has claimed. The registers of its retimer are lost.
++        if (functionName->isEqualTo("X1EUsb4RetimerResetV1")) {
++            const uintptr_t index = reinterpret_cast<uintptr_t>(param1);
++            if (index >= x1e_typec_dp::kPortCount) return kIOReturnBadArgument;
++            if (!gX1EBattLock) return kIOReturnNotReady;
++            IOLockLock(gX1EBattLock);
++            const bool claimed = (__atomic_load_n(&gX1EDpConnectors.claimed, __ATOMIC_ACQUIRE) >> index) & 1u;
++            const int error = claimed ? X1EUsbRouteBus(uint32_t(index)).retimerReset() : EBUSY;
++            IOLockUnlock(gX1EBattLock);
++            return !error ? kIOReturnSuccess : claimed ? kIOReturnIOError : kIOReturnBusy;
++        }
++        // param1 = port. Asks the Type-C firmware for what pulling the cable and plugging it in again does. Not for a port that may
++        // be charging a low battery.
++        if (functionName->isEqualTo("X1EUsb4ReplugV1")) {
++            const uintptr_t index = reinterpret_cast<uintptr_t>(param1);
++            if (index >= x1e_typec_dp::kPortCount) return kIOReturnBadArgument;
++            auto *tp = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE);
++            if (!tp || !gX1EBattLock) return kIOReturnNotReady;
++            IOLockLock(gX1EBattLock);
++            const bool ok = tp->ucsi.canReset(uint8_t(index)) && gX1EBattSnap.statusValid && gX1EBattSnap.percent >= 20;
++            if (ok) tp->ucsi.resetPort = uint8_t(index + 1u);
++            IOLockUnlock(gX1EBattLock);
++            return ok ? kIOReturnSuccess : kIOReturnNotReady;
++        }
+         if (functionName->isEqualTo("X1EUsb4PanPortV1")) {
+             const uintptr_t portIdx = reinterpret_cast<uintptr_t>(param1);
+             if (portIdx >= 3u || !param2 || !param3) return kIOReturnBadArgument;
+diff --git a/tools/stage1-kc/native-display/X1EUcsi.h b/tools/stage1-kc/native-display/X1EUcsi.h
+index 7a48e42..cbf5582 100644
+--- a/tools/stage1-kc/native-display/X1EUcsi.h
++++ b/tools/stage1-kc/native-display/X1EUcsi.h
+@@ -44,6 +44,7 @@ struct UcsiSession {
+ 
+     bool active() const { return step != Idle && step != Failed && step != Start; }
+     uint32_t connector() const { return (cci >> 1) & 127u; }
++    bool canReset(uint8_t port) const { return step == Idle && !resetPort && port < numConn; }
+     bool indicated() const { return connector() && connector() <= numConn; }
+     bool timedOut(bool enabled, uint64_t now) const {
+         return deadline && now >= deadline && (reading || writing || (enabled && active()));
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4.cpp b/tools/stage1-kc/native-usb4/X1EUsb4.cpp
+index c7884a2..fa5bba9 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4.cpp
++++ b/tools/stage1-kc/native-usb4/X1EUsb4.cpp
+@@ -187,6 +187,7 @@ constexpr uint32_t handbackSamples(Handback why)
+     return why == Handback::Dp ? 4u : why == Handback::Usb3 ? 8u : why == Handback::Empty ? 12u : 2u;
+ }
+ uint32_t gPortHandbackSamples[kPortCount] = {};
++uint32_t gPortPanSeen[kPortCount] = {};
+ Handback gPortHandback[kPortCount] = {};
+ int32_t gR1LastCmd = 0;
+ volatile uint32_t gAutoStop = 0u;
+@@ -263,6 +264,10 @@ void autoPlugWorker(void *, wait_result_t)
+             uint32_t panWord = 0u, panExt = 0u;
+             const bool panOk = ctx->queryPanPort(p, panWord, panExt);
+             const auto info = x1e_typec_dp::unpackPort(panWord);
++            if (panOk && panWord != gPortPanSeen[p]) {
++                gPortPanSeen[p] = panWord;
++                ctx->history.add(x1e_usb4_r1::R1Context::uptimeMs(), "cable", panWord, panExt);
++            }
+             // After a USB4 cable is pulled the controller stays in standby for a moment, for a quick re-plug. When something else comes
+             // into the port, or nothing, shut it down and hand the PHY and the retimer back to USB3 and DP. Without that the USB2 side of
+             // the next dock comes up first, and a network adapter behind it stays there. Last case: Thunderbolt 3 after USB4 or back.
+@@ -621,6 +626,27 @@ int usb4StatusSysctl SYSCTL_HANDLER_ARGS
+     return err;
+ }
+ 
++#if X1E_USB4_R1
++int usb4HistorySysctl SYSCTL_HANDLER_ARGS
++{
++    static constexpr size_t kOutCap = 6144u;
++    char *out = static_cast<char *>(IOMalloc(kOutCap));
++    if (!out) return ENOMEM;
++    size_t n = size_t(snprintf(out, kOutCap, "now %llu ms\n", (unsigned long long)x1e_usb4_r1::R1Context::uptimeMs()));
++    for (uint32_t p = 0u; p < kPortCount; ++p) {
++        if (!gR1Ports[p]) continue;
++        gR1Ports[p]->history.each([&](const x1e_usb4::LinkHistory::Event &e) {
++            const int m = snprintf(out + n, kOutCap - n, "p%u %u %s %#x %#x\n", p, e.ms, e.what, e.a, e.b);
++            if (m > 0 && n + size_t(m) < kOutCap) n += size_t(m);
++        });
++    }
++    out[n] = 0;
++    const int err = SYSCTL_OUT(req, out, n + 1u);
++    IOFree(out, kOutCap);
++    return err;
++}
++#endif
++
+ int enqueueWorker(int value)
+ {
+     if (!gLock || !gCtrl) return ENXIO;
+@@ -920,6 +946,12 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_u1_cycle,
+                   nullptr, 0, usb4CycleSysctl, "I",
+                   "X1E USB4 U1 power/probe/off cycle runner (1..100, Port 0 only)");
+ 
++#if X1E_USB4_R1
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_history,
++                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, usb4HistorySysctl, "A",
++                  "The last cable and link changes of each port, uptime in ms");
++#endif
+ #if X1E_USB4_HANDOFF
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb4_preflight,
+                   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+@@ -1020,6 +1052,7 @@ bool X1EUsb4::start(IOService *provider)
+ #endif
+ #if X1E_USB4_R1
+         sysctl_register_oid(&sysctl__debug_x1e_usb4_ctrl);
++        sysctl_register_oid(&sysctl__debug_x1e_usb4_history);
+ #if X1E_USB4_LAB
+         sysctl_register_oid(&sysctl__debug_x1e_usb4_bcm);
+         sysctl_register_oid(&sysctl__debug_x1e_usb4_nvme_tm);
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4NvmeBlock.h b/tools/stage1-kc/native-usb4/X1EUsb4NvmeBlock.h
+index a8b1eb5..c28bab9 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4NvmeBlock.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4NvmeBlock.h
+@@ -1202,8 +1202,7 @@ inline bool X1EUsb4NvmeBlock::start(IOService *provider)
+     setMaxXferMiB(true, kTbNvmeWriteXferMiB);
+     setProperty(kIOMaximumSegmentAddressableBitCountKey, 48ULL, 32);
+     setProperty("IOUnit", 1ULL, 32);
+-    registerService();
+-    return true;
++    return true; /* the owner calls registerService() once the link has settled */
+ }
+ 
+ inline void X1EUsb4NvmeBlock::stop(IOService *provider)
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+index 1eca219..bad78e8 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+@@ -27,6 +27,7 @@
+ #include "X1EUsb4Retimer.h"
+ #include "X1EUsb4RegLog.h"
+ #include "X1EUsb4Lab.h"
++#include "X1EUsb4Recover.h"
+ #include "X1EUsb4XDomain.h"
+ #include "X1EUsb4Ip.h"
+ #include "X1EUsb4Cable.h"
+@@ -910,6 +911,9 @@ struct R1Context {
+     uint32_t reconnectFailStreak = 0u;
+     bool dpRetimerPending = false; // Survives transient claims until a link or the one reset attempt.
+     uint32_t dpRetimerResets = 0u;
++    x1e_usb4::LinkRecovery recovery;
++    x1e_usb4::LinkHistory history;
++    bool retimerFresh = false; // Its reset pin has been pulsed since the boot firmware used it.
+     bool retimerRetry = false; // One manual pulse, consumed by the next retry under portLock.
+     uint64_t lastHealthCheckNs = 0ULL;
+     uint64_t reconnectCooldownUntilNs = 0ULL;
+@@ -1361,6 +1365,57 @@ struct R1Context {
+         return ns;
+     }
+ 
++    static uint64_t uptimeMs() { return monotonicNs() / 1000000ULL; }
++
++    // The display driver owns the reset pins of the retimers and the Type-C firmware session.
++    bool askDisplay(const char *function, const char *what)
++    {
++        OSDictionary *match = IOService::serviceMatching("AppleParavirtDisplay");
++        IOService *disp = match ? IOService::copyMatchingService(match) : nullptr;
++        if (match) match->release();
++        if (!disp) return false;
++        const IOReturn kr = disp->callPlatformFunction(function, false, reinterpret_cast<void *>(uintptr_t(targetPort)),
++                                                       nullptr, nullptr, nullptr);
++        disp->release();
++        history.add(uptimeMs(), what, uint32_t(kr), recovery.fails);
++        IOLog("[x1e-usb4-hp] p%u %s kr=%#x after %u failed tries\n", targetPort, what, unsigned(kr), unsigned(recovery.fails));
++        return kr == kIOReturnSuccess;
++    }
++
++    // Loses the registers of the retimer, so ps8830SwitchToUsb4() has to follow.
++    void resetRetimer()
++    {
++        if (!retimerIdle() || (boot.connected && r1McuDisconnect(bus, boot) != 0)) return;
++        if (askDisplay("X1EUsb4RetimerResetV1", "retimer-reset")) retimerFresh = true;
++    }
++
++    // Is the cable still USB4 and lane 0 in CL0? Without an answer from either there is no reason to say no.
++    bool linkHolds()
++    {
++        uint32_t word = 0u, ext = 0u;
++        if (queryPanPort(targetPort, word, ext) && x1e_typec_dp::unpackPort(word).mux != 4u) return false;
++        const uint8_t off0 = resolveLaneCapOff(2u);
++        uint32_t cs[2] = {};
++        if (ringLock) IOLockLock(ringLock);
++        const bool ok = ctl && ctl->isStarted() && ctl->readConfig(ConfigRead{0, off0, 2, 2, 0, Space::Adapter}, cs, 50000u);
++        if (ringLock) IOLockUnlock(ringLock);
++        return !ok || LaneStatus(cs[1]).state == 2u;
++    }
++
++    // The disk is ready but not visible yet. If the link does not hold, take everything down and connect again.
++    void showDiskWhenSettled()
++    {
++        x1e_usb4::LinkSettle settle(uptimeMs());
++        x1e_usb4::LinkSettle::State state;
++        while ((state = settle.poll(uptimeMs(), linkHolds())) == x1e_usb4::LinkSettle::Wait) IOSleep(100u);
++        const bool answers = state == x1e_usb4::LinkSettle::Steady && nvmeBlock->queryFeatures() != -6 &&
++                             (nvmeBlock->fFeat[3] >> 24) != 0xEEu && !nvmeBlock->isDisconnected(); // [3]: number of queues, every disk has it
++        history.add(uptimeMs(), answers ? "disk" : "disk-unstable", settle.breaks, lane0Cs[1]);
++        IOLog("[x1e-usb4-ds] p%u disk %s, link breaks=%u\n", targetPort, answers ? "shown" : "held back", settle.breaks);
++        if (answers) nvmeBlock->registerService();
++        else __atomic_store_n(&hpUnplugSimulated, true, __ATOMIC_RELEASE);
++    }
++
+     // 热插拔优雅拆链（绝不塌陷 GDSC，绝不在持有 ringLock 时调用；先发 ThunderboltIP Logout 保护对端 DART）
+     void handleHotplugDetach()
+     {
+@@ -1423,6 +1478,7 @@ struct R1Context {
+         healthBadStreak = 0u;
+         hpUnplugSimulated = false;
+         hotplugDisconnects++;
++        history.add(uptimeMs(), "detached", hotplugDisconnects, panWord);
+         reconnectCooldownUntilNs = monotonicNs() + 500000000ULL;
+         boot.step = "detached";
+         if (ringLock) IOLockUnlock(ringLock);
+@@ -1529,6 +1585,7 @@ struct R1Context {
+         if (!cablePresent) {
+             tbt3NoGen3 = false;
+             reconnectFailStreak = 0u;
++            recovery.unplugged(uptimeMs());
+             reconnectCooldownUntilNs = monotonicNs() + 250000000ULL;
+             return;
+         }
+@@ -1546,6 +1603,17 @@ struct R1Context {
+         IOLog("[x1e-usb4-hp] p%u re-attach detected pan=%#x ori=%u svid=%#x, running auto-negotiation\n",
+               targetPort, curPan, unsigned(ori), unsigned(panSvid));
+ 
++        x1e_usb4::LinkRecovery::Action action = recovery.next(panIsTbt3(curPan));
++        if (action == x1e_usb4::LinkRecovery::Replug) {
++            if (askDisplay("X1EUsb4ReplugV1", "replug")) {
++                recovery.replugged(uptimeMs());
++                reconnectCooldownUntilNs = monotonicNs() + 3000000000ULL;
++                return;
++            }
++            action = x1e_usb4::LinkRecovery::ResetRetimer;
++        }
++        if (action == x1e_usb4::LinkRecovery::ResetRetimer) resetRetimer();
++
+         if (ringLock) IOLockLock(ringLock);
+         panWord = curPan;
+         panExt = curExt;
+@@ -1663,6 +1731,8 @@ struct R1Context {
+                 hotplugProtectUntilNs = monotonicNs() + 5000000000ULL;
+                 healthBadStreak = 0u;
+                 reconnectFailStreak = 0u;
++                recovery.up();
++                history.add(uptimeMs(), "computer", lastBondSpeedGbps, lane0Cs[1]);
+                 lastHealthCheckNs = monotonicNs();
+                 hotplugReconnects++;
+                 boot.step = "link-up";
+@@ -1677,6 +1747,8 @@ struct R1Context {
+                     hotplugProtectUntilNs = monotonicNs() + 5000000000ULL;
+                     healthBadStreak = 0u;
+                     reconnectFailStreak = 0u;
++                    recovery.up();
++                    history.add(uptimeMs(), "device", lastBondSpeedGbps, lane0Cs[1]);
+                     lastHealthCheckNs = monotonicNs();
+                     hotplugReconnects++;
+                     boot.step = "ds-ready";
+@@ -1688,7 +1760,9 @@ struct R1Context {
+                     const uint32_t shift = (reconnectFailStreak > 1u) ? ((reconnectFailStreak - 1u < 4u) ? (reconnectFailStreak - 1u) : 4u) : 0u;
+                     uint64_t backoffMs = 1500ULL << shift;
+                     if (backoffMs > 20000ULL) backoffMs = 20000ULL;
++                    history.add(uptimeMs(), "no-answer", reconnectFailStreak, lane0Cs[1]);
+                     if (panSvid == 0x8087u && dropTbt3Link()) backoffMs = 300ULL;
++                    else recovery.failed();
+                     reconnectCooldownUntilNs = monotonicNs() + backoffMs * 1000000ULL;
+                     IOLog("[x1e-usb4-hp] p%u re-attach downstream enum failed (streak=%u), retry in %llu ms\n",
+                           targetPort, reconnectFailStreak, static_cast<unsigned long long>(backoffMs));
+@@ -1696,6 +1770,8 @@ struct R1Context {
+             }
+         } else {
+             reconnectFailStreak++;
++            recovery.failed();
++            history.add(uptimeMs(), "no-link", reconnectFailStreak, lane0Cs[1]);
+             const uint32_t shift = (reconnectFailStreak > 1u) ? ((reconnectFailStreak - 1u < 4u) ? (reconnectFailStreak - 1u) : 4u) : 0u;
+             uint64_t backoffMs = 1500ULL << shift;
+             if (backoffMs > 20000ULL) backoffMs = 20000ULL;
+@@ -2855,6 +2931,7 @@ struct R1Context {
+                                                        : (svcParent ? svcParent : static_cast<IOService *>(tbCtrl));
+                     if (blk->init(nullptr) && blk->attach(blkParent) && blk->start(blkParent)) {
+                         nvmeBlock = blk;
++                        blk->registerService();
+                         ok = true;
+                         IOLog("[x1e-usb4-ds] p%u NVMe block attached (step7): \"%s\"\n", targetPort, blk->fProduct);
+                     } else {
+@@ -2934,6 +3011,7 @@ struct R1Context {
+                     IOLog("[x1e-usb4-ds] p%u NVMe block attached: \"%s\" %llu MiB (Gen%u x%u)\n",
+                           targetPort, blk->fProduct, (blk->fBlocks * blk->fBlockSize) >> 20,
+                           unsigned(ne.pcieLinkSpeed), unsigned(ne.pcieLinkWidth));
++                    showDiskWhenSettled();
+                 } else {
+                     blk->detach(blkParent);
+                     blk->release();
+@@ -4256,6 +4334,7 @@ struct R1Context {
+             monitorPendingConnection();
+             return 0;
+         }
++        if (!retimerFresh) resetRetimer();
+         switchRetimerToUsb4(ori, activeRetimer);
+         IOLog("[x1e-usb4-r2] PS8830 rc=%d before=%02x.%02x.%02x target=%02x.%02x.%02x after=%02x.%02x.%02x\n",
+               ps8830Rc, psBefore[0], psBefore[1], psBefore[2],
+@@ -4430,8 +4509,9 @@ struct R1Context {
+             if (!isXDomainPeer) {
+                 const bool attached = attachDownstreamDevice();
+                 const bool silent = !xdom.rxUuidReq && !xdom.rxUuidResp && !xdom.peerUuidValid;
++                history.add(uptimeMs(), attached ? "device" : "no-answer", lastBondSpeedGbps, lane0Cs[1]);
+                 if (!attached && silent && panSvid == 0x8087u) {
+-                    (void)dropTbt3Link();
++                    if (!dropTbt3Link()) recovery.failed();
+                     monitorPendingConnection();
+                     return 0;
+                 }
+@@ -4444,6 +4524,7 @@ struct R1Context {
+                     ensureNetIfAndLink(true);
+                 if (usb4Net) usb4Net->setLinkSpeedGbps(lastBondSpeedGbps);
+             }
++            recovery.up();
+             __atomic_store_n(&linkActive, true, __ATOMIC_RELEASE);
+             hotplugMonitorEnabled = true;
+             lastUnplugSeen = xdom.rxUnplugCount;
+@@ -4456,6 +4537,8 @@ struct R1Context {
+             startKeepaliveThread();
+         } else {
+             // Run 34: 首插未进 CL0 也必须启动热插拔守护线程，杜绝该口永久变砖
++            recovery.failed();
++            history.add(uptimeMs(), "no-link", 0u, lane0Cs[1]);
+             monitorPendingConnection();
+         }
+         return 0;
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4Recover.h b/tools/stage1-kc/native-usb4/X1EUsb4Recover.h
+new file mode 100644
+index 0000000..c746a86
+--- /dev/null
++++ b/tools/stage1-kc/native-usb4/X1EUsb4Recover.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* What to try when the cable reports USB4 or Thunderbolt but the link does not come up, and a short history of what happened. */
++#pragma once
++#include <stdint.h>
++
++namespace x1e_usb4 {
++
++/* The first try on a port follows whatever the boot firmware left in the retimer, and an enclosure keeps its own state over a warm
++ * restart. Neither changes by trying again, so each failure asks for more: first the reset pin of the retimer, then a reset of the
++ * connector by the Type-C firmware, which for the enclosure is the same as pulling the cable. */
++struct LinkRecovery {
++    enum Action : uint8_t { None, ResetRetimer, Replug };
++    static constexpr uint8_t kMaxReplugs = 2u;
++    static constexpr uint64_t kOwnUnplugMs = 15000u; /* a cable that goes away sooner after a replug went away because of it */
++
++    uint8_t fails = 0u;
++    uint8_t replugs = 0u;
++    uint64_t replugMs = 0u;
++
++    void failed() { if (fails < 255u) ++fails; }
++    void up() { fails = replugs = 0u; }
++    void unplugged(uint64_t nowMs) {
++        fails = 0u;
++        if (nowMs - replugMs >= kOwnUnplugMs) replugs = 0u;
++    }
++    /* Before the next try. Only Thunderbolt 3 devices get the replug: the other end of a USB4 cable may be a computer. */
++    Action next(bool thunderbolt3) const {
++        if (!fails) return None;
++        return thunderbolt3 && fails >= 2u && replugs < kMaxReplugs ? Replug : ResetRetimer;
++    }
++    void replugged(uint64_t nowMs) {
++        ++replugs;
++        fails = 0u;
++        replugMs = nowMs;
++    }
++};
++
++/* The disk is shown to the system after the link has held this long without a break. A disk that goes away while macOS reads its
++ * partition map brings up the question whether to initialize it. */
++struct LinkSettle {
++    enum State : uint8_t { Wait, Steady, Unstable };
++    static constexpr uint64_t kSteadyMs = 1000u, kGiveUpMs = 6000u;
++
++    uint64_t start, good;
++    uint32_t breaks = 0u;
++
++    explicit LinkSettle(uint64_t nowMs) : start(nowMs), good(nowMs) {}
++    State poll(uint64_t nowMs, bool linkOk) {
++        if (!linkOk) {
++            good = nowMs;
++            ++breaks;
++        }
++        if (linkOk && nowMs - good >= kSteadyMs) return Steady;
++        return nowMs - start >= kGiveUpMs ? Unstable : Wait;
++    }
++};
++
++/* Kept in memory: the system log starts late and drops kernel messages in busy moments. */
++struct LinkHistory {
++    static constexpr uint32_t kDepth = 32u;
++    struct Event { uint32_t ms; uint32_t a, b; const char *what; };
++    Event events[kDepth] = {};
++    uint32_t count = 0u;
++
++    void add(uint64_t nowMs, const char *what, uint32_t a = 0u, uint32_t b = 0u) {
++        const uint32_t slot = __atomic_fetch_add(&count, 1u, __ATOMIC_ACQ_REL) % kDepth;
++        events[slot] = Event{ uint32_t(nowMs), a, b, what };
++    }
++    template <typename Fn> void each(Fn &&fn) const {
++        const uint32_t n = __atomic_load_n(&count, __ATOMIC_ACQUIRE);
++        for (uint32_t i = n > kDepth ? n - kDepth : 0u; i < n; ++i)
++            if (events[i % kDepth].what) fn(events[i % kDepth]);
++    }
++};
++
++} // namespace x1e_usb4
+diff --git a/tools/stage1-kc/native-usb4/test_usb4_recover.cpp b/tools/stage1-kc/native-usb4/test_usb4_recover.cpp
+new file mode 100644
+index 0000000..8438e85
+--- /dev/null
++++ b/tools/stage1-kc/native-usb4/test_usb4_recover.cpp
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Host test: the steps after a failed link, the wait before a disk is shown, the history. */
++#include "X1EUsb4Recover.h"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++using namespace x1e_usb4;
++
++static void testRecovery()
++{
++    LinkRecovery r;
++    assert(r.next(true) == LinkRecovery::None);
++    r.failed();
++    assert(r.next(true) == LinkRecovery::ResetRetimer && r.next(false) == LinkRecovery::ResetRetimer);
++    r.failed();
++    assert(r.next(true) == LinkRecovery::Replug && r.next(false) == LinkRecovery::ResetRetimer);
++
++    /* The replug makes the cable go away; that must not refill the budget. */
++    uint64_t now = 100000u;
++    for (unsigned round = 0; round < LinkRecovery::kMaxReplugs; ++round) {
++        assert(r.next(true) == LinkRecovery::Replug);
++        r.replugged(now);
++        r.unplugged(now + 700u);
++        assert(r.next(true) == LinkRecovery::None);
++        r.failed();
++        assert(r.next(true) == LinkRecovery::ResetRetimer);
++        r.failed();
++        now += 40000u;
++    }
++    for (unsigned i = 0; i < 1000u; ++i) {
++        assert(r.next(true) == LinkRecovery::ResetRetimer);
++        r.failed();
++    }
++    /* Somebody pulls the cable: the next device starts afresh. */
++    r.unplugged(now);
++    assert(r.next(true) == LinkRecovery::None && !r.replugs);
++    r.failed();
++    r.failed();
++    assert(r.next(true) == LinkRecovery::Replug);
++    r.up();
++    assert(r.next(true) == LinkRecovery::None && !r.replugs);
++}
++
++static void testSettle()
++{
++    LinkSettle good(5000u);
++    for (uint64_t t = 5000u; t < 6000u; t += 100u) assert(good.poll(t, true) == LinkSettle::Wait);
++    assert(good.poll(6000u, true) == LinkSettle::Steady && !good.breaks);
++
++    LinkSettle once(0u);
++    assert(once.poll(900u, false) == LinkSettle::Wait);
++    assert(once.poll(1800u, true) == LinkSettle::Wait);
++    assert(once.poll(1900u, true) == LinkSettle::Steady && once.breaks == 1u);
++
++    LinkSettle bad(0u);
++    LinkSettle::State state = LinkSettle::Wait;
++    uint64_t t = 0u;
++    for (; state == LinkSettle::Wait; t += 100u) state = bad.poll(t, (t / 100u) % 8u != 0u);
++    assert(state == LinkSettle::Unstable && t <= LinkSettle::kGiveUpMs + 100u);
++}
++
++static void testHistory()
++{
++    LinkHistory h;
++    unsigned seen = 0;
++    h.each([&](const LinkHistory::Event &) { ++seen; });
++    assert(!seen);
++    for (uint32_t i = 0; i < 40u; ++i) h.add(i, "x", i);
++    uint32_t expect = 40u - LinkHistory::kDepth;
++    h.each([&](const LinkHistory::Event &e) { assert(e.a == expect && e.ms == expect && !strcmp(e.what, "x")); ++expect; });
++    assert(expect == 40u);
++}
++
++int main()
++{
++    testRecovery();
++    testSettle();
++    testHistory();
++    puts("usb4 recover: ok");
++}

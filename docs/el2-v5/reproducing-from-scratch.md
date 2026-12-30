@@ -256,7 +256,7 @@ python3 tools/stage0-el2/build_v5_clean.py \
 - **结果**（QEMU，`离线`）：三台虚拟机同时运行，每台的内存是物理内存的 4 倍、各 4 个 vCPU，数据没有错误（`dmtest`，`dm-press=9`）；改动前第一台就被拒绝。
 - **结果**（真机，`实测`，83ED，32 GB）：VMPal 的 Windows、OrbStack（Debian 和一个容器）、三个 MuMu 虚拟机同时运行，内存压力为正常级别，没有用到交换文件。没有跑性能测试。
 
-### 7. 怎样启用 USB-C、外接屏、电池、雷电 3 和声音？（`0031`–`0044`）
+### 7. 怎样启用 USB-C、外接屏、电池、雷电 3 和声音？（`0031`–`0045`）
 
 **先装好 EL1 的组件**：EL2 与 EL1 共用同一套系统盘，下面这些在 `docs/zh-CN/install.md` 里都有装法，已装过就不用重装。
 
@@ -302,13 +302,14 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.audio-boot.plist
 
 ```bash
 sysctl -n debug.x1e_typec_status debug.x1e_usb4_status debug.x1e_audio_status
+sysctl -n debug.x1e_usb4_history   # 每个口最近的插拔、建链和恢复记录
 ioreg -l -w0 | grep X1EAdspLink
 ```
 
 **已知问题**：
 
-- 开机前就插着的雷电盒能认出来，但链路可能建不起来，要重插一次（`实测`）。
-- 链路刚接通就断开时，macOS 会弹出“初始化磁盘”。只点“忽略”，**不要点“初始化”**，稍等硬盘会重新出现（`实测`）。
+- 开机前就插着的雷电盒能认出来，但链路可能建不起来，要重插一次（`实测`）。`0045` 会先复位重定时器，再不行就让固件重新连接该口（`待验证`）。
+- 链路刚接通就断开时，macOS 会弹出“初始化磁盘”。只点“忽略”，**不要点“初始化”**，稍等硬盘会重新出现（`实测`）。`0045` 等链路稳定一秒后才发布硬盘（`待验证`）。
 - 不要在 EL2 上运行 `spindump`，它曾让机器崩溃重启（`实测`，出现在 ADSP 出错占满核心时，之后没有再试）。
 - 视频硬解、摄像头和睡眠不在这个内核里。EL1 下装过 `x1e-vt-encoderd` 的，请用本分支重新编译安装：旧版找不到视频驱动时每秒写一行日志，并且不断重新启动（`实测`）。
 
