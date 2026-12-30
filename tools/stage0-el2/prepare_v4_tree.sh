@@ -137,6 +137,7 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0045-usb4-link-recovery.patch           "$V4"
   apply_patch 0046-video-many-sessions-idle-off.patch "$V4"
   apply_patch 0047-video-firmware-without-gunyah.patch "$V4"
+  apply_patch 0051-video-av1-hidden-pictures.patch    "$V4"
   apply_patch 0048-sandbox-grant-video-decoder.patch  "$V4/build/xnu-x1e/xnu"
 fi
 

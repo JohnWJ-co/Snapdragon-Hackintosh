@@ -1,0 +1,427 @@
+From e70339ccd615f2a07e371c0504c633220e8a9518 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:46:44 -0800
+Subject: [PATCH] video: return an image for hidden AV1 pictures sent on their
+ own
+
+FFmpeg hands every coded AV1 picture to VideoToolbox as a sample of its own and expects an
+image for each, also for hidden reference pictures. The VPU has no output for those, so the
+sample came back as dropped. Players then restart the session, which loses the references,
+and no later picture decodes. Append a frame header with show_existing_frame to such samples.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-video/daemon/X1EAv1Hidden.h        | 172 ++++++++++++++++++
+ .../native-video/daemon/X1EVtDecoder.h        |  12 +-
+ .../daemon/build-daemon-on-mac.sh             |   1 +
+ .../native-video/test_av1_hidden.cpp          |  90 +++++++++
+ .../native-video/test_hidden_pictures.mm      |  18 +-
+ 5 files changed, 287 insertions(+), 6 deletions(-)
+ create mode 100644 tools/stage1-kc/native-video/daemon/X1EAv1Hidden.h
+ create mode 100644 tools/stage1-kc/native-video/test_av1_hidden.cpp
+
+diff --git a/tools/stage1-kc/native-video/daemon/X1EAv1Hidden.h b/tools/stage1-kc/native-video/daemon/X1EAv1Hidden.h
+new file mode 100644
+index 0000000..b872c44
+--- /dev/null
++++ b/tools/stage1-kc/native-video/daemon/X1EAv1Hidden.h
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// FFmpeg gives VideoToolbox every coded AV1 picture as a sample of its own, hidden reference pictures as well, and wants an
++// image back for each (measured on an M4: Apple's decoder returns one). The VPU has no output for a picture that is not
++// shown. An AV1 stream can show a decoded picture later with a frame header that holds show_existing_frame and the number of
++// the reference slot. Such a header behind a sample of hidden pictures makes the VPU deliver the last one.
++//
++// The result is for the VPU only: its firmware also shows a picture with showable_frame = 0 (measured). Apple's decoder
++// refuses that, as the specification demands.
++//
++// Written from the AV1 bitstream specification, sections 5.5 (sequence header) and 5.9.2 (uncompressed header).
++#pragma once
++#include <cstdint>
++#include <vector>
++
++namespace x1e_av1 {
++
++struct Bits {
++    const uint8_t *p;
++    uint64_t n, at = 0;  // in bits
++    bool bad = false;
++    Bits(const uint8_t *d, uint64_t bytes) : p(d), n(bytes * 8u) {}
++    uint32_t get(uint32_t count) {
++        uint32_t v = 0;
++        while (count--) {
++            if (at >= n) { bad = true; return 0; }
++            v = (v << 1) | ((p[at >> 3] >> (7u - (at & 7u))) & 1u);
++            ++at;
++        }
++        return v;
++    }
++    bool flag() { return get(1) != 0u; }
++    void uvlc() {
++        uint32_t zeros = 0;
++        while (!bad && !flag()) if (++zeros == 32u) return;
++        get(zeros);
++    }
++};
++
++struct Seq {  // what the start of a frame header depends on
++    bool valid = false;
++    bool decoderModel = false, equalInterval = false, frameIds = false;
++    uint8_t removalBits = 0, presentationBits = 0, idBits = 0, orderBits = 0;
++    uint8_t screenTools = 0, integerMv = 0;  // 2: each frame says
++    uint8_t points = 0;
++    bool pointModel[32]{};
++    uint16_t pointIdc[32]{};
++
++    bool parse(const uint8_t *body, uint64_t size) {
++        *this = Seq{};
++        Bits b(body, size);
++        b.get(3);                            // seq_profile
++        b.get(1);                            // still_picture
++        if (b.flag()) return false;          // reduced_still_picture_header: never hidden
++        uint32_t delayBits = 0;
++        if (b.flag()) {                      // timing_info_present_flag
++            b.get(32); b.get(32);
++            equalInterval = b.flag();
++            if (equalInterval) b.uvlc();
++            decoderModel = b.flag();
++            if (decoderModel) {
++                delayBits = b.get(5) + 1u;
++                b.get(32);
++                removalBits = uint8_t(b.get(5) + 1u);
++                presentationBits = uint8_t(b.get(5) + 1u);
++            }
++        }
++        const bool displayDelay = b.flag();
++        points = uint8_t(b.get(5) + 1u);
++        for (uint32_t i = 0; i < points; ++i) {
++            pointIdc[i] = uint16_t(b.get(12));
++            if (b.get(5) > 7u) b.get(1);     // seq_tier
++            if (decoderModel && (pointModel[i] = b.flag())) { b.get(delayBits); b.get(delayBits); b.get(1); }
++            if (displayDelay && b.flag()) b.get(4);
++        }
++        const uint32_t w = b.get(4) + 1u, h = b.get(4) + 1u;
++        b.get(w); b.get(h);
++        frameIds = b.flag();
++        if (frameIds) { const uint32_t delta = b.get(4) + 2u; idBits = uint8_t(b.get(3) + delta + 1u); }
++        b.get(3);                            // 128x128 superblocks, filter intra, intra edge filter
++        b.get(4);                            // interintra, masked, warped, dual filter
++        const bool orderHint = b.flag();
++        if (orderHint) b.get(2);
++        screenTools = b.flag() ? 2u : uint8_t(b.get(1));
++        integerMv = !screenTools || b.flag() ? 2u : uint8_t(b.get(1));
++        if (orderHint) orderBits = uint8_t(b.get(3) + 1u);
++        return valid = !b.bad;
++    }
++};
++
++// The reference slot that holds a hidden picture after it is decoded, or -1 if it cannot be shown.
++static inline int hiddenSlot(const Seq &s, const uint8_t *body, uint64_t size, uint32_t temporal, uint32_t spatial, bool extension,
++                             uint32_t &frameId) {
++    if (!s.valid) return -1;
++    Bits b(body, size);
++    if (b.flag()) return -1;                 // show_existing_frame
++    const uint32_t type = b.get(2);
++    if (b.flag()) return -1;                 // show_frame
++    b.get(1);                                // showable_frame
++    if (type == 0u) return -1;               // showing a hidden key frame would load all reference slots with it
++    const bool resilient = type == 3u || b.flag();
++    b.get(1);                                // disable_cdf_update
++    if ((s.screenTools == 2u ? b.flag() : s.screenTools != 0u) && s.integerMv == 2u) b.get(1);
++    frameId = s.frameIds ? b.get(s.idBits) : 0u;
++    if (type != 3u) b.get(1);                // frame_size_override_flag
++    b.get(s.orderBits);
++    if (type == 1u && !resilient) b.get(3);  // primary_ref_frame
++    if (s.decoderModel && b.flag())
++        for (uint32_t i = 0; i < s.points; ++i) {
++            const uint32_t idc = s.pointIdc[i];
++            if (s.pointModel[i] && (!idc || !extension || (((idc >> temporal) & 1u) && ((idc >> (spatial + 8u)) & 1u))))
++                b.get(s.removalBits);
++        }
++    const uint32_t refresh = type == 3u ? 0xFFu : b.get(8);
++    if (b.bad || !refresh) return -1;
++    return __builtin_ctz(refresh);
++}
++
++// unit: checked OBUs, each inside the buffer. Appends the header if all pictures in the unit are hidden and the last one can be
++// shown. Keeps the sequence header for the units after it.
++static inline bool showHidden(Seq &seq, const uint8_t *unit, uint32_t n, std::vector<uint8_t> &out) {
++    const uint8_t *last = nullptr;
++    uint64_t lastSize = 0;
++    uint8_t ext = 0;
++    bool hasExt = false, shown = false;
++    for (uint32_t at = 0; at < n;) {
++        const uint8_t head = unit[at++];
++        const uint32_t type = (head >> 3) & 15u;
++        const bool e = (head & 4u) != 0u;
++        if (e && at >= n) return false;
++        const uint8_t x = e ? unit[at++] : 0u;
++        uint64_t size = 0;
++        if (head & 2u) {
++            for (uint32_t k = 0; ; ++k) {
++                if (at >= n || k == 8u) return false;
++                const uint8_t v = unit[at++];
++                size |= uint64_t(v & 0x7Fu) << (7u * k);
++                if (!(v & 0x80u)) break;
++            }
++        } else size = n - at;
++        if (size > n - at) return false;
++        if (type == 1u) (void)seq.parse(unit + at, size);
++        if ((type == 3u || type == 6u) && size) {
++            const uint8_t f = unit[at];
++            shown |= (f & 0x80u) || (f & 0x10u);
++            last = unit + at; lastSize = size; ext = x; hasExt = e;
++        }
++        at += uint32_t(size);
++    }
++    if (!last || shown) return false;
++    uint32_t id = 0;
++    const int slot = hiddenSlot(seq, last, lastSize, ext >> 5, (ext >> 3) & 3u, hasExt, id);
++    if (slot < 0) return false;
++    uint8_t body[12]{};
++    uint32_t bit = 0;
++    const auto put = [&](uint32_t v, uint32_t count) {
++        while (count--) { body[bit >> 3] |= uint8_t(((v >> count) & 1u) << (7u - (bit & 7u))); ++bit; }
++    };
++    put(1u, 1);
++    put(uint32_t(slot), 3);
++    if (seq.decoderModel && !seq.equalInterval) put(0u, seq.presentationBits);
++    if (seq.frameIds) put(id, seq.idBits);
++    put(1u, 1);                              // trailing bit
++    const uint8_t bytes = uint8_t((bit + 7u) >> 3);
++    out.push_back(hasExt ? 0x1Eu : 0x1Au);   // OBU_FRAME_HEADER with a size
++    if (hasExt) out.push_back(ext);
++    out.push_back(bytes);
++    out.insert(out.end(), body, body + bytes);
++    return true;
++}
++
++}  // namespace x1e_av1
+diff --git a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+index 206cbdc..253823d 100644
+--- a/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
++++ b/tools/stage1-kc/native-video/daemon/X1EVtDecoder.h
+@@ -12,6 +12,8 @@
+  * per explicit user authorization.
+  */
+ #pragma once
++
++#include "X1EAv1Hidden.h"
+ /* 标准 C++/Foundation/ABI 头文件由 x1e_vt_encoderd.mm 在命名空间外引入 */
+ 
+ namespace x1e_vt_dec {
+@@ -804,7 +806,7 @@ static inline bool validateAv1Tu(const uint8_t *p, uint32_t n, const DecStreamCo
+ 
+ static inline bool normalizeAuToAnnexB(const uint8_t *src, uint32_t len, const DecStreamConfig &cfg,
+                                        bool forcePrependParams, std::vector<uint8_t> &out,
+-                                       uint32_t &pictures) {
++                                       uint32_t &pictures, x1e_av1::Seq &av1Seq) {
+     pictures = 1u;
+     if (cfg.hfiCodec == 3u) {
+         if (!validateVp9Au(src, len, cfg, pictures)) return false;
+@@ -819,7 +821,12 @@ static inline bool normalizeAuToAnnexB(const uint8_t *src, uint32_t len, const D
+             if (cfg.configObus.size() + len > kMaxDecAuBytes) return false;
+             out.insert(out.end(), cfg.configObus.begin(), cfg.configObus.end());
+         }
++        if (!av1Seq.valid && !hasSeq && !cfg.configObus.empty()) {
++            std::vector<uint8_t> none;
++            (void)x1e_av1::showHidden(av1Seq, cfg.configObus.data(), uint32_t(cfg.configObus.size()), none);
++        }
+         out.insert(out.end(), src, src + len);
++        if (x1e_av1::showHidden(av1Seq, src, len, out)) ++pictures;
+         return out.size() <= kMaxDecAuBytes;
+     }
+     if (!src || len <= cfg.nalLenSize || len > kMaxDecAuBytes) return false;
+@@ -919,6 +926,7 @@ private:
+     bool     gone = false;      /* the app has left, or its answers can no longer be read: do not wait for any */
+     bool     faulted = false;
+     bool     firstAuSubmitted = false;
++    x1e_av1::Seq av1Seq;        /* of the sequence header seen last, for samples of hidden pictures only */
+ 
+     uint64_t nextHostReq = 1;
+     bool     finishWanted = false;
+@@ -1599,7 +1607,7 @@ public:
+             item.dfl = dfl;
+             item.dfrmReq = h.request;
+             const bool needPrefix = !firstAuSubmitted;
+-            if (!normalizeAuToAnnexB(sdat.body, sdat.size, cfg, needPrefix, item.annexB, item.pictures)) {
++            if (!normalizeAuToAnnexB(sdat.body, sdat.size, cfg, needPrefix, item.annexB, item.pictures, av1Seq)) {
+                 logSessionErr("dfrm reject normalize len=%u nalLen=%u", sdat.size, cfg.nalLenSize);
+                 sendStatusReply(h.type, h.request, -12902, true, 0u);
+                 return;
+diff --git a/tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh b/tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh
+index 19a6778..6631264 100755
+--- a/tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh
++++ b/tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh
+@@ -11,6 +11,7 @@ echo "==> Syncing x1e-vt-encoderd sources to $MAC_HOST:$REMOTE_DIR..."
+ ssh "$MAC_HOST" "rm -rf $REMOTE_DIR && mkdir -p $REMOTE_DIR/daemon"
+ scp -q "$ROOT/tools/stage1-kc/native-video/X1EVideoParavirtAbi.h" "$MAC_HOST:$REMOTE_DIR/"
+ scp -q "$ROOT/tools/stage1-kc/native-video/daemon/HevcMultiTileDpbRewriter.h" \
++       "$ROOT/tools/stage1-kc/native-video/daemon/X1EAv1Hidden.h" \
+        "$ROOT/tools/stage1-kc/native-video/daemon/X1EEmitWindow.h" \
+        "$ROOT/tools/stage1-kc/native-video/daemon/X1EPixelConvert.h" \
+        "$ROOT/tools/stage1-kc/native-video/daemon/X1EVpu33Limits.h" \
+diff --git a/tools/stage1-kc/native-video/test_av1_hidden.cpp b/tools/stage1-kc/native-video/test_av1_hidden.cpp
+new file mode 100644
+index 0000000..86b53b5
+--- /dev/null
++++ b/tools/stage1-kc/native-video/test_av1_hidden.cpp
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// c++ -std=c++20 -fsanitize=address,undefined test_av1_hidden.cpp -o /tmp/test-av1-hidden && /tmp/test-av1-hidden
++#ifdef NDEBUG
++#error This test requires assertions
++#endif
++#include "daemon/X1EAv1Hidden.h"
++#include <cassert>
++#include <cstdio>
++#include <random>
++using Bytes = std::vector<uint8_t>;
++
++struct Put {
++    Bytes d; uint32_t bit = 0;
++    Put &operator()(uint32_t v, uint32_t n) {
++        while (n--) { if (!(bit & 7u)) d.push_back(0); d.back() |= uint8_t(((v >> n) & 1u) << (7u - (bit & 7u))); ++bit; }
++        return *this;
++    }
++};
++static Bytes obu(uint32_t type, const Bytes &b, int ext = -1) {
++    Bytes o{uint8_t(type << 3 | (ext >= 0 ? 4 : 0) | 2)};
++    if (ext >= 0) o.push_back(uint8_t(ext));
++    o.push_back(uint8_t(b.size())); o.insert(o.end(), b.begin(), b.end()); return o;
++}
++static Bytes join(std::initializer_list<Bytes> l) { Bytes o; for (auto &x : l) o.insert(o.end(), x.begin(), x.end()); return o; }
++
++struct Kind { bool model, ids, tools, order; };
++static Bytes seq(const Kind &k) {
++    Put p; p(0, 3)(0, 1)(0, 1)(k.model, 1);
++    if (k.model) p(1, 32)(30, 32)(0, 1)(1, 1)(9, 5)(1, 32)(6, 5)(4, 5);   // removal 7 bits, presentation 5 bits
++    p(0, 1)(0, 5)(0, 12)(8, 5)(0, 1);
++    if (k.model) p(1, 1)(3, 10)(3, 10)(0, 1);
++    p(10, 4)(10, 4)(1079, 11)(1919, 11)(k.ids, 1);
++    if (k.ids) p(3, 4)(2, 3);                                             // 8 bits
++    p(7, 3)(15, 4)(k.order, 1);
++    if (k.order) p(3, 2);
++    if (k.tools) p(1, 1)(1, 1); else p(0, 1)(0, 1);
++    if (k.order) p(6, 3);
++    p(1, 1)(0, 20);
++    return p.d;
++}
++static Bytes frame(const Kind &k, uint32_t type, bool show, bool showable, uint32_t refresh, uint32_t id = 0) {
++    Put p; p(0, 1)(type, 2)(show, 1);
++    if (!show) p(showable, 1);
++    if (type != 3) p(0, 1);
++    p(0, 1);
++    if (k.tools) p(1, 1)(0, 1);
++    if (k.ids) p(id, 8);
++    if (type != 3) p(0, 1);
++    if (k.order) p(5, 7);
++    if (type == 1) p(3, 3);
++    if (k.model) p(1, 1)(77, 7);
++    if (type != 3) p(refresh, 8);
++    p(0, 8)(0x155, 32);
++    return p.d;
++}
++
++int main() {
++    for (int bits = 0; bits < 16; ++bits) {
++        const Kind k{bool(bits & 1), bool(bits & 2), bool(bits & 4), bool(bits & 8)};
++        for (uint32_t type = 1; type < 4; ++type) for (uint32_t slot = 0; slot < 8; ++slot) for (int able = 0; able < 2; ++able) {
++            x1e_av1::Seq s; Bytes out;
++            assert(!x1e_av1::showHidden(s, seq(k).data(), 0, out));
++            const Bytes first = join({obu(2, {}), obu(1, seq(k)), obu(6, frame(k, 0, true, false, 0xFF))});
++            assert(!x1e_av1::showHidden(s, first.data(), uint32_t(first.size()), out) && out.empty() && s.valid);
++            const Bytes u = obu(6, frame(k, type, false, able, 1u << slot | 0x80u, 0xA5));
++            assert(x1e_av1::showHidden(s, u.data(), uint32_t(u.size()), out));
++            Put w; w(1, 1)(type == 3 ? 0 : slot, 3);
++            if (k.model) w(0, 5);
++            if (k.ids) w(0xA5, 8);
++            w(1, 1);
++            assert(out == obu(3, w.d));
++        }
++        // Left alone: a shown picture, one behind hidden ones, a hidden key frame, a picture that no slot keeps, no sequence header.
++        x1e_av1::Seq s; Bytes out; const Bytes q = obu(1, seq(k)); x1e_av1::showHidden(s, q.data(), uint32_t(q.size()), out);
++        const Bytes h = obu(6, frame(k, 1, false, true, 4)), v = obu(6, frame(k, 1, true, false, 4));
++        for (const Bytes &u : {v, join({h, h, v}), join({h, obu(3, {0xA8})}), obu(6, frame(k, 0, false, true, 0xFF)), obu(6, frame(k, 1, false, true, 0))})
++            assert(!x1e_av1::showHidden(s, u.data(), uint32_t(u.size()), out) && out.empty());
++        x1e_av1::Seq none; assert(!x1e_av1::showHidden(none, h.data(), uint32_t(h.size()), out) && out.empty());
++        const Bytes e = obu(6, frame(k, 1, false, true, 4), 0x28);        // layers: the header keeps the extension byte
++        assert(x1e_av1::showHidden(s, e.data(), uint32_t(e.size()), out) && out[0] == 0x1E && out[1] == 0x28);
++    }
++    std::mt19937 r(1); // Damaged input must stay inside the buffer (address sanitizer).
++    for (int i = 0; i < 300000; ++i) {
++        const Kind k{bool(r() & 1), bool(r() & 1), bool(r() & 1), bool(r() & 1)};
++        Bytes u = join({obu(1, seq(k)), obu(6, frame(k, 1, false, true, 4))}), out; x1e_av1::Seq s;
++        for (int j = 0; j < 3; ++j) u[r() % u.size()] = uint8_t(r());
++        u.resize(1 + r() % u.size()); u.shrink_to_fit(); x1e_av1::showHidden(s, u.data(), uint32_t(u.size()), out); assert(out.size() < 16);
++    }
++    puts("PASS hidden AV1 pictures sent on their own");
++}
+diff --git a/tools/stage1-kc/native-video/test_hidden_pictures.mm b/tools/stage1-kc/native-video/test_hidden_pictures.mm
+index f76bbf0..51f7061 100644
+--- a/tools/stage1-kc/native-video/test_hidden_pictures.mm
++++ b/tools/stage1-kc/native-video/test_hidden_pictures.mm
+@@ -19,6 +19,8 @@
+     const bool av1;
+     const unsigned hidden;  // hidden pictures reported before the shown one
+     const bool shown;       // the shown picture arrives
++    const bool alone;       // AV1: the sample is one hidden picture, as FFmpeg sends it
++    uint32_t submitted_ = 0;
+     uint8_t uuid[16]{};
+     x1e_vt_dec::DecoderSession session;
+     std::atomic<bool> done{false};
+@@ -27,7 +29,7 @@
+     Clock::time_point submitted{};
+     std::chrono::milliseconds took{0};
+ 
+-    HiddenTest(bool a, unsigned h, bool s) : av1(a), hidden(h), shown(s), session(7, 1, uuid, cc(a ? "av01" : "vp09"), *this) {}
++    HiddenTest(bool a, unsigned h, bool s, bool o = false) : av1(a), hidden(h), shown(s), alone(o), session(7, 1, uuid, cc(a ? "av01" : "vp09"), *this) {}
+ 
+     void send(WireBuilder w) {
+         WireHeader h{};
+@@ -56,7 +58,9 @@ bool sendToGuest(uint32_t, const uint8_t *data, uint32_t n) override {
+     }
+     bool decOpen(const X1EVtVpuDecOpenReq &, uint32_t &slot) override { slot = 1; return true; }
+     void decClose(uint32_t) override {}
+-    int decSubmit(uint32_t, const uint8_t *, uint32_t, uint64_t token) override {
++    int decSubmit(uint32_t, const uint8_t *p, uint32_t n, uint64_t token) override {
++        submitted_ = n;
++        if (alone) assert(n > 3u && p[n - 3u] == 0x1A && p[n - 2u] == 1 && p[n - 1u] == 0xA8);  // show slot 2
+         submitted = Clock::now();
+         queued = token;
+         return 1;
+@@ -83,7 +87,10 @@ void run(bool wantImage, int minMs, int maxMs) {
+         put32(fmt.buf.data() + 32, (1280u << 16) | 720u);
+         const uint8_t av1C[4] = {0x81, 0x05, 0x0C, 0};
+         const uint8_t vpcC[12] = {1, 0, 0, 0, 0, 31, 0x82, 1, 1, 1, 0, 0};
+-        if (av1) fmt.atom(cc("av1C"), av1C, sizeof av1C);
++        // The same with a sequence header behind it: order hints of 7 bits, everything else plain.
++        const uint8_t av1Cseq[] = {0x81, 0x05, 0x0C, 0, 0x0A, 0x0D, 0x00, 0x00, 0x00, 0x42, 0xAA, 0x1B, 0xF7, 0xF7, 0xFE, 0x68, 0x00, 0x00, 0x00};
++        if (av1 && alone) fmt.atom(cc("av1C"), av1Cseq, sizeof av1Cseq);
++        else if (av1) fmt.atom(cc("av1C"), av1C, sizeof av1C);
+         else fmt.atom(cc("vpcC"), vpcC, sizeof vpcC);
+         fmt.end(0);
+         WireBuilder start(cc("dsta"), 0, uuid, 10);
+@@ -94,7 +101,9 @@ void run(bool wantImage, int minMs, int maxMs) {
+         const unsigned count = hidden + (shown || av1 ? 1u : 0u);
+         std::vector<uint8_t> unit;
+         if (av1) unit = {0x12, 0};
+-        for (unsigned i = 0; i < count; ++i) {
++        // Inter picture, hidden, refreshes slot 2.
++        if (alone) unit.insert(unit.end(), {0x32, 0x09, 0x28, 0x0A, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x55, 0x40});
++        for (unsigned i = 0; i < count && !alone; ++i) {
+             const uint8_t obu[] = {0x32, 1, 0x20}, vp9[] = {0x84, 0, 0, 0};
+             if (av1) unit.insert(unit.end(), obu, obu + sizeof obu);
+             else unit.insert(unit.end(), vp9, vp9 + sizeof vp9);
+@@ -130,6 +139,7 @@ int main() {
+         HiddenTest(true, 1, true).run(true, 0, 200);
+         HiddenTest(true, 3, true).run(true, 0, 200);
+         HiddenTest(true, 1, false).run(false, 450, 1000);  // damaged: given up after half a second
++        HiddenTest(true, 1, true, true).run(true, 0, 200); // a hidden picture on its own comes back as an image
+         HiddenTest(false, 0, true).run(true, 0, 200);
+         HiddenTest(false, 1, true).run(true, 0, 200);      // a superframe
+         HiddenTest(false, 2, true).run(true, 0, 200);
+-- 
+2.50.1 (Apple Git-155)
+

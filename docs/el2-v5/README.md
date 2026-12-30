@@ -37,7 +37,7 @@
 | **T13（EL2 4K 外屏 & USB4）** | `patches/xnu-v4-experiments/t13-usbc-el2.patch`、`t13-members-allowlist.txt`、`build_v5_usbc_r1_kc.py` | 离线 90 成员构建 + 4.3/4.4 QEMU 双回归（未上机） | 去掉 `X1E_V4_MINIMAL_GOP`，加 `X1E_EL2_NO_GWDT=1`、`X1E_EL2_NO_SLEEP=1`、`X1E_EL2_DEFAULTS=1`，无 `0x1c840000`/`0x1c850000` |
 | **虚拟机与内存** | `patches/xnu-v4/0025..0030`、`patches/efi/el2-m1/0006..0008`、`hvlib/` | QEMU + 靶机实测通过 | VMPal 的 Windows、OrbStack、三个 MuMu 虚拟机同时运行；内存按需分配，压缩与交换和 Mac 一致 |
 | **USB-C、外接屏、电池、雷电 3、声音** | `patches/xnu-v4/0031..0045`、`tools/stage0-el2/switch/adsp_start.h`、`build_v5_clean.py --usbc` | 主机单测 + QEMU + 靶机实测通过 | 基于 T13 与 #132、#133、#134（含 #89、#105），完整版 ADSP 由 `el2boot.efi` 在切换前启动；步骤和已知问题见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 7 条 |
-| **视频硬解** | `patches/xnu-v4/0046..0048`、`build_v5_clean.py --usbc` | 主机单测 + QEMU + 靶机实测通过 | H.264 / HEVC / VP9 / AV1，最高测到 4K 10 位；没有 Gunyah，由驱动自己启动视频处理器，零安全调用；要配套新版 `x1e-vt-encoderd`，步骤见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 7 条 |
+| **视频硬解** | `patches/xnu-v4/0046..0048`、`0051`、`build_v5_clean.py --usbc` | 主机单测 + QEMU + 靶机实测通过 | H.264 / HEVC / VP9 / AV1，最高测到 4K 10 位；没有 Gunyah，由驱动自己启动视频处理器，零安全调用；要配套新版 `x1e-vt-encoderd`，步骤见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 7 条 |
 | **T14（EL2 NPU 策略）** | `tools/stage0-el2/x1epil/x1e_dsp_takeover.h` | 离线策略单测通过（未上机） | 区分 `0x0c00` bypass 与 `0x0c01+` translate，强制 `x1e_cdsp_keep=2` |
 | **T10（Metal 四项预研）** | [t10-metal4-rt-mesh-fnptr-research.md](t10-metal4-rt-mesh-fnptr-research.md) | 纯调研完成（未改 `supports*`） | 函数指针 3 探针、Turnip `ray_query` 与 MTL4/Mesh 回退分析 |
 
