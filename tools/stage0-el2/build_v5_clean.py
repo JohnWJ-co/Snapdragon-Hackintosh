@@ -178,6 +178,11 @@ GPU_FW_FILES = (
     pathlib.Path("/lib/firmware/qcom/gen70500_sqe.fw"),
     pathlib.Path("/lib/firmware/qcom/x1e80100/LENOVO/83ED/qcdxkmsuc8380.mbn"),
 )
+# The full audio DSP firmware, which el2boot.efi starts before the switch (--usbc).
+ADSP_FW_FILES = (
+    pathlib.Path("/lib/firmware/qcom/x1e80100/LENOVO/83ED/adsp_dtbs.elf"),
+    pathlib.Path("/lib/firmware/qcom/x1e80100/LENOVO/83ED/qcadsp8380.mbn"),
+)
 WIFI_FW_DIR = pathlib.Path("/lib/firmware/ath12k/WCN7850/hw2.0")
 BT_FW_DIR = pathlib.Path("/lib/firmware/qca")
 
@@ -298,28 +303,40 @@ def toml_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def build_usb_menu_text() -> str:
+def menu_args(usbc: bool) -> str:
+    """The el2-v5 line of the menu. --usbc: start the full DSP firmware, and turn on USB-C, displays, USB4 and the
+    built-in panel's own identity. Three Bluetooth arguments that only repeat the defaults make room for them."""
+    line = EL2_V5_ARGS
+    if usbc:
+        for default in (" x1e-bt-irq=1", " x1e-bt-vsc-shim=1", " x1e-bt-coex=1"):
+            assert line.count(default) == 1, default
+            line = line.replace(default, "")
+        assert line.startswith("el2boot.efi ")
+        line = "el2boot.efi adsp=\\EFI\\UniXNU\\EL2B\\adsp" + line[len("el2boot.efi"):] + " x1e-backlight=1 x1e-ext=2 x1e-usb4=7 x1e-dp-auto=3"
+    size = len(line.encode("utf-8"))
+    if size >= 1023:
+        sys.exit(f"ERROR: el2-v5 boot args too long ({size} B >= 1023 B)")
+    return line
+
+
+def build_usb_menu_text(boot_args: str) -> str:
     tmpl = HERE / "el2-menu-template.toml"
     text = tmpl.read_text()
     cfg = tomllib.loads(text)
     entries = [e for e in cfg.get("entry", []) if e.get("id") == "el2-v5"]
     if len(entries) != 1:
         sys.exit(f"ERROR: expected exactly one 'el2-v5' entry in {tmpl}")
-    args_bytes = len(entries[0]["args"].encode("utf-8"))
-    if args_bytes >= 1023:
-        sys.exit(f"ERROR: el2-v5 boot args too long ({args_bytes} B >= 1023 B)")
     if entries[0]["args"] != EL2_V5_ARGS:
         sys.exit(f"ERROR: el2-menu-template.toml el2-v5 args drifted from EL2_V5_ARGS")
+    text = text.replace(toml_escape(EL2_V5_ARGS), toml_escape(boot_args))
+    assert [e["args"] for e in tomllib.loads(text)["entry"] if e.get("id") == "el2-v5"] == [boot_args]
     return text
 
 
-def merge_live_menu(live_text: str, set_default: bool) -> str:
+def merge_live_menu(live_text: str, set_default: bool, boot_args: str) -> str:
     live_cfg = tomllib.loads(live_text)
     if any(e.get("id") == "el2-v5" for e in live_cfg.get("entry", [])):
         sys.exit("ERROR: --live-menu already contains an entry with id='el2-v5'")
-    args_bytes = len(EL2_V5_ARGS.encode("utf-8"))
-    if args_bytes >= 1023:
-        sys.exit(f"ERROR: el2-v5 boot args too long ({args_bytes} B >= 1023 B)")
     entry_block = (
         '[[entry]]\n'
         'id = "el2-v5"\n'
@@ -327,7 +344,7 @@ def merge_live_menu(live_text: str, set_default: bool) -> str:
         'type = "efi"\n'
         'path = "EL2B/el2boot.efi"\n'
         'dtb = "EL2B/e0a.dtb"\n'
-        f'args = "{toml_escape(EL2_V5_ARGS)}"\n'
+        f'args = "{toml_escape(boot_args)}"\n'
         'enabled = true\n\n'
     )
     first_pos = live_text.find("[[entry]]")
@@ -563,18 +580,19 @@ def main() -> None:
 
     env_vals = parse_machine_env(args.machine_env.resolve())
     laa_prefix = format_laa_prefix(env_vals["X1E_MAC_PREFIX"])
-    usb_menu_text = build_usb_menu_text()
+    boot_args = menu_args(args.usbc)
+    usb_menu_text = build_usb_menu_text(boot_args)
     merged_menu_text = None
     if args.live_menu is not None:
         if not args.live_menu.is_file():
             sys.exit(f"ERROR: --live-menu not found: {args.live_menu}")
-        merged_menu_text = merge_live_menu(args.live_menu.read_text(), args.set_default)
+        merged_menu_text = merge_live_menu(args.live_menu.read_text(), args.set_default, boot_args)
 
     if (v4_dir / "tools/stage1-kc/native-display/X1EUsbRoute.h").is_file() != args.usbc and (v4_dir / "tools").is_dir():
         sys.exit("ERROR: --usbc needs a tree made with USBC=1 bash tools/stage0-el2/prepare_v4_tree.sh, and a build without it needs one made without")
 
     print(f"Machine env OK: {args.machine_env} (X1E_MAC_PREFIX={env_vals['X1E_MAC_PREFIX']} -> {laa_prefix}, readonly_nvme={args.readonly_nvme})")
-    print(f"Boot args OK: {len(EL2_V5_ARGS.encode('utf-8'))} B (< 1023 B)")
+    print(f"Boot args OK: {len(boot_args.encode('utf-8'))} B (< 1023 B)")
 
     # Prerequisite audit
     net_hdrs = ROOT / "build/IONetworkingFamily-188/IOEthernetController.h"
@@ -599,7 +617,8 @@ def main() -> None:
         ("BT firmware dir", BT_FW_DIR.is_dir(), f"install QCA BT firmware under {BT_FW_DIR}"),
     ]
     if args.usbc:
-        checks.append(("USB4 microcode", (ROOT / "build/usb4/x1e-usb4-uc.bin").is_file(), "extract build/usb4/x1e-usb4-uc.bin as for X1E_USB4=1"))
+        checks.append(("USB4 microcode", (ROOT / "build/usb4/x1e-usb4-uc.bin").is_file(), "tools/usb4/extract-uc-fw.sh <read-only Windows>/Windows/System32/drivers/QcUsb4Filter8380.sys"))
+        checks += [(f"ADSP fw {fw.name}", fw.is_file(), check_firmware_hint(fw)) for fw in ADSP_FW_FILES]
     for fw in GPU_FW_FILES:
         checks.append((f"GPU fw {fw.name}", fw.is_file(), check_firmware_hint(fw)))
 
@@ -837,6 +856,17 @@ def main() -> None:
     if merged_menu_text is not None:
         order.append("el2.toml")
     manifest = "".join(f"{sha256_file(stage / fn)}  {fn}\n" for fn in order)
+    # Not in the default menu's boot path: the first hardware check, and the DSP firmware of --usbc.
+    extra = [(ROOT / "build/el2-build/sltest.efi", "sltest.efi")]
+    if args.usbc:
+        extra += [(fw, f"adsp/{fw.name}") for fw in ADSP_FW_FILES]
+    for src, name in extra:
+        if src.is_file():
+            (stage / name).parent.mkdir(exist_ok=True)
+            shutil.copyfile(src, stage / name)
+            manifest += f"{sha256_file(stage / name)}  {name}\n"
+        else:
+            print(f"NOTE: {src} not found, {name} is not in the stage")
     (stage / "manifest.txt").write_text(manifest)
     print(f"=== {stage / 'manifest.txt'} ===")
     print(manifest.strip())
