@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 33/45] usb4: hand a port back when it is empty or used for
+ USB3
+
+Pull request 132 on the EL2 tree.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-usb4/X1EUsb4.cpp | 31 ++++++++++++++++++-------
+ 1 file changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4.cpp b/tools/stage1-kc/native-usb4/X1EUsb4.cpp
+index 8d1db7e..32cd8ae 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4.cpp
++++ b/tools/stage1-kc/native-usb4/X1EUsb4.cpp
+@@ -179,8 +179,15 @@ IOLock *gPortLocks[kPortCount] = {};
+ IOLock *gHwInitLock = nullptr;
+ volatile uint32_t gPortBusy[kPortCount] = {};
+ uint32_t gPortAutoAttempts[kPortCount] = {};
+-uint32_t gPortDpSamples[kPortCount] = {};
+-constexpr uint32_t kDpHandbackSamples = 4u;     // 连续 1 s，避开协商过程中的瞬时状态
++// Why a port in standby has to be shut down, and how many samples (250 ms each) have to agree. Every USB4 device reports USB3 for a
++// moment before it enters its tunnel mode, so that takes longer than DP. An empty port waits longest, for a quick re-plug.
++enum class Handback : uint8_t { None, Dp, Usb3, Empty };
++constexpr uint32_t handbackSamples(Handback why)
++{
++    return why == Handback::Dp ? 4u : why == Handback::Usb3 ? 8u : 12u;
++}
++uint32_t gPortHandbackSamples[kPortCount] = {};
++Handback gPortHandback[kPortCount] = {};
+ int32_t gR1LastCmd = 0;
+ volatile uint32_t gAutoStop = 0u;
+ volatile uint32_t gAutoRunning = 0u;
+@@ -256,10 +263,16 @@ void autoPlugWorker(void *, wait_result_t)
+             uint32_t panWord = 0u, panExt = 0u;
+             const bool panOk = ctx->queryPanPort(p, panWord, panExt);
+             const auto info = x1e_typec_dp::unpackPort(panWord);
+-            // USB4 线拔掉后控制器保持待命。若同一个口改插了显示器，就关掉它并把口交还给 DP。
+-            const bool wantsDp = panOk && ctx->portClaimed && info.mux == 2u && info.svid == 0xff01u;
+-            gPortDpSamples[p] = wantsDp ? gPortDpSamples[p] + 1u : 0u;
+-            if (gPortDpSamples[p] >= kDpHandbackSamples) {
++            // After a USB4 cable is pulled the controller stays in standby for a moment, for a quick re-plug. When something else comes
++            // into the port, or nothing, shut it down and hand the PHY and the retimer back to USB3 and DP. Without that the USB2 side of
++            // the next dock comes up first, and a network adapter behind it stays there.
++            const Handback why = !panOk || !ctx->portClaimed ? Handback::None :
++                info.mux == 2u && info.svid == 0xff01u ? Handback::Dp :
++                (info.mux == 1u || info.mux == 3u) && !ctx->dockTraffic() ? Handback::Usb3 :
++                panWord == 0u && !ctx->dockTraffic() ? Handback::Empty : Handback::None;
++            gPortHandbackSamples[p] = why != Handback::None && why == gPortHandback[p] ? gPortHandbackSamples[p] + 1u : why != Handback::None;
++            gPortHandback[p] = why;
++            if (why != Handback::None && gPortHandbackSamples[p] >= handbackSamples(why)) {
+                 uint32_t idle = 0u;
+                 if (!__atomic_compare_exchange_n(&gPortBusy[p], &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                     continue;
+@@ -268,8 +281,10 @@ void autoPlugWorker(void *, wait_result_t)
+                     __atomic_store_n(&gPortBusy[p], 0u, __ATOMIC_RELEASE);
+                     continue;
+                 }
+-                gPortDpSamples[p] = 0u;
+-                IOLog("[x1e-usb4-auto] p%u now carries DP Alt Mode (pan=%#x), releasing the port\n", p, panWord);
++                gPortHandbackSamples[p] = 0u;
++                gPortAutoAttempts[p] = 0u;
++                IOLog("[x1e-usb4-auto] p%u now carries %s (pan=%#x), releasing the port\n", p,
++                      why == Handback::Dp ? "DP Alt Mode" : why == Handback::Usb3 ? "USB3" : "nothing", panWord);
+                 ctx->shutdown();
+                 if (const uint32_t serial = ctx->readSocSerial()) ctx->publishIdlePanel(gService, serial);
+                 updateStatusCacheFromPort(int(p));

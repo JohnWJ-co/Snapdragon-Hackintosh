@@ -115,5 +115,15 @@ apply_patch 0027-hv-table-pool.patch            "$V4/build/xnu-x1e/xnu"
 apply_patch 0028-vm-macos-compressor.patch      "$V4/build/xnu-x1e/xnu"
 apply_patch 0029-hv-tables-on-demand.patch      "$V4/build/xnu-x1e/xnu"   # needs patches/efi/el2-m1/0008
 apply_patch 0030-work-interval-instances.patch  "$V4/build/xnu-x1e/xnu"
+# Drivers for build_v5_clean.py --usbc: USB-C, external displays, battery, USB4 and sound. Off by default: a build without --usbc stays as it was.
+if [ "${USBC:-0}" = "1" ]; then
+  apply_patch 0031-el2-full-display-driver.patch      "$V4"
+  apply_patch 0032-usb3-typec-route.patch             "$V4"
+  apply_patch 0033-usb4-port-handback.patch           "$V4"
+  apply_patch 0034-usb4-tb3-device.patch              "$V4"
+  apply_patch 0035-usb4-rx-idle.patch                 "$V4"
+  apply_patch 0036-adsp-from-before-el2.patch         "$V4"
+  apply_patch 0037-typec-ucsi-dp-auto.patch           "$V4"
+fi
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"

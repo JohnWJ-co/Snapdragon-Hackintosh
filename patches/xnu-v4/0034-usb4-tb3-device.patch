@@ -1,0 +1,749 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 34/45] usb4: support Thunderbolt 3 devices
+
+Pull request 133 on the EL2 tree.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-usb4/X1EUsb4.cpp       | 12 ++--
+ tools/stage1-kc/native-usb4/X1EUsb4Cable.h    |  7 ++
+ .../stage1-kc/native-usb4/X1EUsb4Downstream.h | 51 +++++++++-----
+ .../stage1-kc/native-usb4/X1EUsb4McuRuntime.h | 15 +++-
+ .../stage1-kc/native-usb4/X1EUsb4NhiRuntime.h |  9 ++-
+ .../stage1-kc/native-usb4/X1EUsb4PcieTunnel.h | 21 ++++++
+ tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h | 62 +++++++++++++----
+ tools/stage1-kc/native-usb4/X1EUsb4Retimer.h  |  8 ++-
+ tools/stage1-kc/native-usb4/test_usb4_r1.cpp  | 32 +++++++--
+ tools/stage1-kc/native-usb4/test_usb4_r3.cpp  | 68 ++++++++++++++++++-
+ 10 files changed, 237 insertions(+), 48 deletions(-)
+
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4.cpp b/tools/stage1-kc/native-usb4/X1EUsb4.cpp
+index 32cd8ae..c7884a2 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4.cpp
++++ b/tools/stage1-kc/native-usb4/X1EUsb4.cpp
+@@ -181,10 +181,10 @@ volatile uint32_t gPortBusy[kPortCount] = {};
+ uint32_t gPortAutoAttempts[kPortCount] = {};
+ // Why a port in standby has to be shut down, and how many samples (250 ms each) have to agree. Every USB4 device reports USB3 for a
+ // moment before it enters its tunnel mode, so that takes longer than DP. An empty port waits longest, for a quick re-plug.
+-enum class Handback : uint8_t { None, Dp, Usb3, Empty };
++enum class Handback : uint8_t { None, Dp, Usb3, Empty, OtherTunnel };
+ constexpr uint32_t handbackSamples(Handback why)
+ {
+-    return why == Handback::Dp ? 4u : why == Handback::Usb3 ? 8u : 12u;
++    return why == Handback::Dp ? 4u : why == Handback::Usb3 ? 8u : why == Handback::Empty ? 12u : 2u;
+ }
+ uint32_t gPortHandbackSamples[kPortCount] = {};
+ Handback gPortHandback[kPortCount] = {};
+@@ -265,11 +265,12 @@ void autoPlugWorker(void *, wait_result_t)
+             const auto info = x1e_typec_dp::unpackPort(panWord);
+             // After a USB4 cable is pulled the controller stays in standby for a moment, for a quick re-plug. When something else comes
+             // into the port, or nothing, shut it down and hand the PHY and the retimer back to USB3 and DP. Without that the USB2 side of
+-            // the next dock comes up first, and a network adapter behind it stays there.
++            // the next dock comes up first, and a network adapter behind it stays there. Last case: Thunderbolt 3 after USB4 or back.
+             const Handback why = !panOk || !ctx->portClaimed ? Handback::None :
+                 info.mux == 2u && info.svid == 0xff01u ? Handback::Dp :
+                 (info.mux == 1u || info.mux == 3u) && !ctx->dockTraffic() ? Handback::Usb3 :
+-                panWord == 0u && !ctx->dockTraffic() ? Handback::Empty : Handback::None;
++                panWord == 0u && !ctx->dockTraffic() ? Handback::Empty :
++                ctx->needsOtherPhyMode(panWord) ? Handback::OtherTunnel : Handback::None;
+             gPortHandbackSamples[p] = why != Handback::None && why == gPortHandback[p] ? gPortHandbackSamples[p] + 1u : why != Handback::None;
+             gPortHandback[p] = why;
+             if (why != Handback::None && gPortHandbackSamples[p] >= handbackSamples(why)) {
+@@ -284,7 +285,8 @@ void autoPlugWorker(void *, wait_result_t)
+                 gPortHandbackSamples[p] = 0u;
+                 gPortAutoAttempts[p] = 0u;
+                 IOLog("[x1e-usb4-auto] p%u now carries %s (pan=%#x), releasing the port\n", p,
+-                      why == Handback::Dp ? "DP Alt Mode" : why == Handback::Usb3 ? "USB3" : "nothing", panWord);
++                      why == Handback::Dp ? "DP Alt Mode" : why == Handback::Usb3 ? "USB3" :
++                      why == Handback::Empty ? "nothing" : "the other tunnel mode", panWord);
+                 ctx->shutdown();
+                 if (const uint32_t serial = ctx->readSocSerial()) ctx->publishIdlePanel(gService, serial);
+                 updateStatusCacheFromPort(int(p));
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4Cable.h b/tools/stage1-kc/native-usb4/X1EUsb4Cable.h
+index 90f582b..dfb20cf 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4Cable.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4Cable.h
+@@ -12,6 +12,13 @@ struct Cable {
+     bool valid() const { return eudo != 0; }
+ };
+ 
++// A tunnel under the Intel SVID is Thunderbolt 3, any other one is USB4.
++inline bool panIsTbt3(uint32_t word)
++{
++    const auto p = x1e_typec_dp::unpackPort(word);
++    return p.valid && p.mux == 4u && p.svid == 0x8087u;
++}
++
+ inline Cable usb4Cable(uint32_t word, uint32_t ext)
+ {
+     const auto p = x1e_typec_dp::unpackPort(word);
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4Downstream.h b/tools/stage1-kc/native-usb4/X1EUsb4Downstream.h
+index c222d09..8bbec99 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4Downstream.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4Downstream.h
+@@ -103,6 +103,10 @@ struct DownstreamRouterInfo {
+     char     deviceName[64] = {};
+ 
+     const char *step = "idle";
++
++    // The upper three bits are the USB4 version. Thunderbolt 3 routers have values such as 0x02 and 0x10 here, and none of the
++    // registers from ROUTER_CS_5 on.
++    bool usb4() const { return (usb4Version >> 5) != 0u; }
+ };
+ 
+ inline void dsStrCopy(char *dst, size_t cap, const char *src)
+@@ -186,8 +190,10 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
+     if (route == 0ULL) return false;
+ 
+     uint32_t cs[9] = {};
+-    if (!ctl.readConfig(ConfigRead{route, 0u, 9u, 0u, 0u, Space::Router}, cs, timeoutUs))
++    uint8_t ingress = 0u;
++    if (!ctl.readConfig(ConfigRead{route, 0u, 9u, 0u, 0u, Space::Router}, cs, timeoutUs, &ingress))
+         return false;
++    memcpy(out.rawCs, cs, sizeof(cs));
+ 
+     const uint16_t vid = uint16_t(cs[0] & 0xFFFFu);
+     const uint16_t did = uint16_t((cs[0] >> 16) & 0xFFFFu);
+@@ -195,23 +201,23 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
+         out.step = "bad-vid";
+         return false;
+     }
+-    const uint8_t upAdp = uint8_t((cs[1] >> 8) & 0x3Fu);
++    out.vendor = vid;
++    out.device = did;
++    out.usb4Version = uint8_t((cs[4] >> 24) & 0xFFu);
++    // A Thunderbolt 3 router does not know its upstream adapter until somebody writes it there (tb_cfg_get_upstream_port).
++    const uint8_t ownUp = uint8_t((cs[1] >> 8) & 0x3Fu);
++    const uint8_t upAdp = (out.usb4() && ownUp != 0u) || ingress == 0u ? ownUp : ingress;
+     const uint8_t maxAdp = uint8_t((cs[1] >> 14) & 0x3Fu);
+     if (maxAdp == 0u || maxAdp >= 64u || upAdp == 0u || upAdp > maxAdp) {
+         out.step = "bad-cs1";
+         return false;
+     }
+ 
+-    // 先填充基础身份字段，保证即便后续 write-topo / read-topo 失败也能打印已读到的 CS0..8
+-    memcpy(out.rawCs, cs, sizeof(cs));
+-    out.vendor = vid;
+-    out.device = did;
+     out.revision = uint8_t((cs[1] >> 24) & 0xFFu);
+     out.upstreamPort = upAdp;
+     out.maxAdapter = maxAdp;
+     out.depth = uint8_t((cs[1] >> 20) & 0x7u);
+     out.cmUsb4Version = uint8_t((cs[4] >> 8) & 0xFFu);
+-    out.usb4Version = uint8_t((cs[4] >> 24) & 0xFFu);
+     // 与 discoverRoot() 及真 MacBook IOThunderboltSwitchUSB4 保持一致（cs[7] 为高 32 位，cs[8] 为低 32 位）
+     out.uid = (uint64_t(cs[7]) << 32) | uint64_t(cs[8]);
+ 
+@@ -222,10 +228,10 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
+ 
+     out.step = "write-topo";
+     uint32_t cfg[4] = {
+-        (cs[1] & ~(0x7u << 20)) | (uint32_t(targetDepth & 7u) << 20),
++        (cs[1] & ~((0x7u << 20) | (0x3Fu << 8))) | (uint32_t(targetDepth & 7u) << 20) | (uint32_t(upAdp) << 8),
+         uint32_t(route & 0xFFFFFFFFULL),
+         uint32_t((route >> 32) & 0x00FFFFFFULL) | (1u << 31),
+-        (out.usb4Version != 0u)
++        out.usb4()
+             ? ((cs[4] & 0xFF000000u) | (0x10u << 8) | 0xFFu)
+             : ((cs[4] & ~0xFFu) | 0xFFu)
+     };
+@@ -272,9 +278,6 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
+             }
+             if (p == out.upLane0) {
+                 out.upLane0Cap = lcap;
+-            } else if (out.upLane1 == 0u && (p == out.upLane0 + 1u || (out.upLane0 > 1u && p == out.upLane0 - 1u))) {
+-                out.upLane1 = p;
+-                out.upLane1Cap = lcap;
+             }
+         } else if (info.type == kAdpTypePcieUp && out.pcieUpPort == 0u) {
+             out.pcieUpPort = p;
+@@ -285,6 +288,15 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
+         }
+     }
+ 
++    // Lane 1 follows lane 0, a router with a second port has another pair before or after them.
++    const unsigned pair[] = {upAdp + 1u, upAdp - 1u};
++    for (unsigned p : pair) {
++        if (p == 0u || p > maxAdp || out.adapters[p].type != kAdpTypeLane) continue;
++        out.upLane1 = uint8_t(p);
++        out.upLane1Cap = out.adapters[p].laneCapOff;
++        break;
++    }
++
+     // 初始化当前速率/宽度（基于上游 Lane 0）
+     if (out.upLane0 > 0u && out.adapters[out.upLane0].laneCs0 != 0u) {
+         const LaneStatus ls(out.adapters[out.upLane0].laneCs1);
+@@ -304,7 +316,7 @@ inline bool enumerateDownstreamRouter(Ctl &ctl, uint64_t route, DownstreamRouter
+ template <class Ctl>
+ inline bool writeDownstreamUsb4PtoCv(Ctl &ctl, DownstreamRouterInfo &dev, uint32_t timeoutUs = 200000u)
+ {
+-    if (dev.usb4Version == 0u) { dev.configReady = true; return true; } // TBT3 无需 CS5 CV
++    if (!dev.usb4()) { dev.configReady = true; return true; } // TBT3 无需 CS5 CV
+     uint32_t cs5 = dev.rawCs[5];
+     (void)ctl.readConfig(ConfigRead{dev.route, 5u, 1u, 0u, 0u, Space::Router}, &cs5, timeoutUs);
+     const uint32_t nextCs5 = (cs5 & ~(1u << 23)) | (1u << 24) | (1u << 31);
+@@ -318,7 +330,7 @@ inline bool writeDownstreamUsb4PtoCv(Ctl &ctl, DownstreamRouterInfo &dev, uint32
+ template <class Ctl>
+ inline bool pollDownstreamUsb4ConfigReady(Ctl &ctl, DownstreamRouterInfo &dev, uint32_t timeoutUs = 100000u)
+ {
+-    if (dev.usb4Version == 0u) { dev.configReady = true; return true; }
++    if (!dev.usb4()) { dev.configReady = true; return true; }
+     uint32_t cs6 = 0u;
+     if (!ctl.readConfig(ConfigRead{dev.route, 6u, 1u, 0u, 0u, Space::Router}, &cs6, timeoutUs))
+         return false;
+@@ -469,6 +481,11 @@ inline bool readDownstreamDrom(Ctl &ctl, DownstreamRouterInfo &dev, DelayFn dela
+     dev.dromFailStep = "none";
+     dev.dromLastOp = 0u;
+     dev.dromRawLen = 0u;
++    if (!dev.usb4()) { // no router operations, and other capabilities at their offsets
++        dev.dromFailStep = "tbt3";
++        fillFallbackRouterNames(dev);
++        return false;
++    }
+     // 先读前 16 B（4 DW）获取声明长度
+     if (!usb4RouterOpDromReadChunk(ctl, dev.route, 0u, 4u, buf, delayMs, timeoutUs, &dev.dromLastOp)) {
+         dev.dromFailStep = "hdr-op";
+@@ -544,8 +561,10 @@ inline bool enablePcieTunnelPaths(Ctl &ctl,
+     const uint8_t hostLaneCr = computeSafePciePathCredits(hostLaneTotalBuf, hostLaneNfcBuf, laneDesired);
+     const auto &devUpLane = dev.adapters[dev.upLane0];
+     const auto &devPcie = dev.adapters[dev.pcieUpPort];
+-    const uint8_t devLaneCr = computeSafePciePathCredits(devUpLane.totalBuffers, devUpLane.nfcBuffers, laneDesired);
+-    const uint8_t devPcieCr = computeSafePciePathCredits(devPcie.totalBuffers, devPcie.nfcBuffers, 7u);
++    // Thunderbolt 3 routers have fixed credits (tb_pci_init_credits).
++    const uint8_t devLaneCr = dev.usb4() ? computeSafePciePathCredits(devUpLane.totalBuffers, devUpLane.nfcBuffers, laneDesired)
++                                         : uint8_t(laneDesired / 2u);
++    const uint8_t devPcieCr = dev.usb4() ? computeSafePciePathCredits(devPcie.totalBuffers, devPcie.nfcBuffers, 7u) : 7u;
+ 
+     const uint16_t off = uint16_t(kTbPciHopId * 2u);
+     uint32_t cs[2] = {};
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4McuRuntime.h b/tools/stage1-kc/native-usb4/X1EUsb4McuRuntime.h
+index 4f5058f..616718d 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4McuRuntime.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4McuRuntime.h
+@@ -146,6 +146,7 @@ struct R1BootState {
+     uint32_t sharedOff = 0;
+     uint8_t  rxEqUsed = 0u;
+     bool     phyReverse = false;
++    bool     phyTbt3 = false;   // the PHY runs with the Thunderbolt 3 values
+     uint32_t presetCmd = 0;
+     uint32_t presetMbox = 0;
+     uint32_t connectCmd = 0;
+@@ -166,7 +167,8 @@ struct R1BootState {
+ //   phyRd/phyWr, auxRd/auxWr, hasAux(), votePhyRails(), udelay(us), regPicture(port, point, usb4PhyOn)
+ template <class Bus, class Hash>
+ inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, size_t fwSize, Hash sha256,
+-                               uint32_t serial, bool reverse, R1BootState &st, uint8_t rxEqOverride = 0u)
++                               uint32_t serial, bool reverse, R1BootState &st, uint8_t rxEqOverride = 0u,
++                               bool tbt3 = false)
+ {
+     const QmpSnapshot phySaved = st.phySaved; // a restart without a power-off must not copy USB4's own state
+     const SidebandSnapshot pinsSaved = st.pinsSaved;
+@@ -533,7 +535,8 @@ inline int32_t r1ColdStartPort(Bus &bus, uint32_t portIdx, const uint8_t *fw, si
+     const uint8_t rxEq = (rxEqOverride != 0u) ? rxEqOverride : cfg->boardRxEq;
+     st.rxEqUsed = rxEq;
+     st.phyReverse = reverse;
+-    st.phyErr = qmpUsb4PowerOn(bus, rxEq, reverse, false, phyDiag);
++    st.phyTbt3 = tbt3;
++    st.phyErr = qmpUsb4PowerOn(bus, rxEq, reverse, tbt3, phyDiag);
+     st.phyPcsStatus    = phyDiag.pcsStatus;
+     st.phySerdesCmn    = phyDiag.cmnStatus;
+     st.phySerdesCReady = phyDiag.cReadyStatus;
+@@ -620,11 +623,17 @@ inline uint32_t encodeMcuConnectCmd(LinkProtoMode mode, uint8_t orientation, boo
+            (1u << 10) | ((activeRetimer ? 1u : 0u) << 11) | ((gen3 ? 1u : 0u) << 13);
+ }
+ 
+-inline unsigned buildNegotiationPlan(uint16_t panSvid, bool preferGen3, LinkNegotiationStep out[5])
++// tbt3NoGen3: this Thunderbolt 3 device did not answer at 20 Gb/s per lane.
++inline unsigned buildNegotiationPlan(uint16_t panSvid, bool preferGen3, LinkNegotiationStep out[5], bool tbt3NoGen3 = false)
+ {
+     if (!out) return 0u;
+     if (panSvid == 0x8087u) {
+         // Thunderbolt 3 / 经转接器 Thunderbolt 2
++        if (tbt3NoGen3) {
++            out[0] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2" };
++            out[1] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2-r" };
++            return 2u;
++        }
+         out[0] = { LinkProtoMode::Tbt3, true,  1800u, "tbt3-gen3" };
+         out[1] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2" };
+         out[2] = { LinkProtoMode::Tbt3, false, 2200u, "tbt3-gen2-r" };
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4NhiRuntime.h b/tools/stage1-kc/native-usb4/X1EUsb4NhiRuntime.h
+index 9c30685..f48430c 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4NhiRuntime.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4NhiRuntime.h
+@@ -167,7 +167,8 @@ public:
+             stats_.lastEventWords[i] = (len >= (i + 1u) * 4u) ? readBE(buf + i * 4u) : 0u;
+     }
+ 
+-    bool readConfig(ConfigRead req, uint32_t *out, uint32_t timeoutUs = 500000u)
++    // ingress: the adapter of the answering router that the request came in through.
++    bool readConfig(ConfigRead req, uint32_t *out, uint32_t timeoutUs = 500000u, uint8_t *ingress = nullptr)
+     {
+         if (!started_ || !out) return false;
+         req.sequence = seq_;
+@@ -215,9 +216,11 @@ public:
+ 
+                 bool matched = false;
+                 if (!(flags & 0x50u) && len <= kRing0BufSize && pdf == 1u) {
+-                    uint8_t ingress = 0;
+-                    if (req.decode(1u, rbuf, len, out, req.words, ingress))
++                    uint8_t from = 0;
++                    if (req.decode(1u, rbuf, len, out, req.words, from)) {
+                         matched = true;
++                        if (ingress) *ingress = from;
++                    }
+                 } else if (pdf != 1u) {
+                     recordEvent(uint8_t(pdf), rbuf, len);
+                 }
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4PcieTunnel.h b/tools/stage1-kc/native-usb4/X1EUsb4PcieTunnel.h
+index 7439f8f..8fdf52f 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4PcieTunnel.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4PcieTunnel.h
+@@ -995,6 +995,26 @@ private:
+               lastId, bridgeLink);
+     }
+ 
++    // The SSD behind a Thunderbolt 3 controller leaves reset only when the tunnel is up. Wait for the link of a downstream port,
++    // unless its slot is empty.
++    void waitPortLink(uint8_t bus, uint8_t dev, uint8_t fn)
++    {
++        const uint8_t cap = findPcieCapCfg(bus, dev, fn);
++        if (!cap) return;
++        const uint32_t flags = cfgRd32(bus, dev, fn, cap) >> 16;
++        if (((flags >> 4) & 15u) != 6u || !(cfgRd32(bus, dev, fn, uint16_t(cap + 0x0Cu)) & (1u << 20))) return;
++        if ((flags & 0x100u) && !(cfgRd32(bus, dev, fn, uint16_t(cap + 0x18u)) & (1u << 22))) return;
++        unsigned ms = 0u;
++        uint32_t link = 0u;
++        for (; ms < 1000u; ms += 10u) {
++            link = cfgRd32(bus, dev, fn, uint16_t(cap + 0x10u));
++            if (link & (1u << 29)) break;
++            IOSleep(10u);
++        }
++        if (link & (1u << 29)) IOSleep(100u);
++        IOLog("[x1e-usb4-pcie] port %02x:%02x.%u link=%#x after %u ms\n", bus, dev, fn, link >> 16, ms);
++    }
++
+     void scanBus(uint8_t bus)
+     {
+         if (bus > 4u) return;
+@@ -1029,6 +1049,7 @@ private:
+                     cfgWr32(bus, dev, fn, 0x20u, computeRootMemWindowReg(bridgeMemStart, memEnd_ - bridgeMemStart));
+                     cfgWr32(bus, dev, fn, 0x24u, 0x0000FFF0u);
+                     cfgWr16(bus, dev, fn, 0x04u, 0x0006u);
++                    if (id != 0x24631b21u) waitPortLink(bus, dev, fn);
+                     scanBus(sec);
+                     const uint8_t sub = uint8_t(nextBus_ - 1u);
+                     cfgWr32(bus, dev, fn, 0x18u, uint32_t(bus) | (uint32_t(sec) << 8) | (uint32_t(sub) << 16));
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+index fb3bac6..83d8fa2 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+@@ -29,6 +29,7 @@
+ #include "X1EUsb4Lab.h"
+ #include "X1EUsb4XDomain.h"
+ #include "X1EUsb4Ip.h"
++#include "X1EUsb4Cable.h"
+ #include "X1EUsb4Net.h"
+ #define X1E_USB4_KERNEL 1
+ #include "X1EUsb4Downstream.h"
+@@ -960,6 +961,7 @@ struct R1Context {
+     bool pathsEnabled = false;
+     // 对端宣告 E2E 时按接收端的 credit 建立路径，分片上限由 X1EUsb4Ip.h 单独约束。
+     bool tbipE2eAllowed = true; // 默认打开（与 kTbNetLocalPrtcstnsDefault 一致），ctrl=15 关闭 / ctrl=16 打开
++    bool tbt3NoGen3 = false;       // until this cable is unplugged
+     bool hotplugPreferGen3 = true; // ctrl=17 改为优先 Gen2（20G 链路，排查 Gen3 信号完整性），ctrl=18 恢复
+     bool tbipE2eActive = false;
+     // 对端 Login 先于其 XDomain 属性读完到达时，暂缓建 Path（见 setupTbIpPathsLocked 注释）
+@@ -1521,6 +1523,7 @@ struct R1Context {
+         const auto p = x1e_typec_dp::unpackPort(curPan);
+         const bool cablePresent = panOk && p.valid && (p.mux == 4u);
+         if (!cablePresent) {
++            tbt3NoGen3 = false;
+             reconnectFailStreak = 0u;
+             reconnectCooldownUntilNs = monotonicNs() + 250000000ULL;
+             return;
+@@ -1529,6 +1532,10 @@ struct R1Context {
+             reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
+             return;
+         }
++        if (needsOtherPhyMode(curPan)) {   // the auto worker restarts the port
++            reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
++            return;
++        }
+         const uint8_t ori = panOk ? p.orientation : 0u;
+         const bool activeRetimer = panOk ? (((curExt >> 3) & 1u) != 0u) : false;
+         const uint16_t panSvid = panOk ? p.svid : 0u;
+@@ -1577,7 +1584,7 @@ struct R1Context {
+         if (ringLock) IOLockUnlock(ringLock);
+ 
+         LinkNegotiationStep plan[5] = {};
+-        const unsigned nSteps = buildNegotiationPlan(panSvid, hotplugPreferGen3, plan);
++        const unsigned nSteps = buildNegotiationPlan(panSvid, hotplugPreferGen3, plan, tbt3NoGen3);
+         const uint8_t off0 = resolveLaneCapOff(2u);
+         bool up = false;
+         bool confirmedCld = false;
+@@ -1677,6 +1684,7 @@ struct R1Context {
+                     const uint32_t shift = (reconnectFailStreak > 1u) ? ((reconnectFailStreak - 1u < 4u) ? (reconnectFailStreak - 1u) : 4u) : 0u;
+                     uint64_t backoffMs = 1500ULL << shift;
+                     if (backoffMs > 20000ULL) backoffMs = 20000ULL;
++                    if (panSvid == 0x8087u && dropTbt3Link()) backoffMs = 300ULL;
+                     reconnectCooldownUntilNs = monotonicNs() + backoffMs * 1000000ULL;
+                     IOLog("[x1e-usb4-hp] p%u re-attach downstream enum failed (streak=%u), retry in %llu ms\n",
+                           targetPort, reconnectFailStreak, static_cast<unsigned long long>(backoffMs));
+@@ -2597,9 +2605,8 @@ struct R1Context {
+         if (ringLock) IOLockUnlock(ringLock);
+         if (!enumOk) {
+             const NhiRing0Stats &st = ctl->stats();
+-            IOLog("[x1e-usb4-ds] p%u enumerate route=2 failed step=%s vid=%04x:%04x cs1..6=%08x %08x %08x %08x %08x %08x to=%u err=%u\n",
+-                  targetPort, devRouter.step, devRouter.vendor, devRouter.device,
+-                  devRouter.rawCs[1], devRouter.rawCs[2], devRouter.rawCs[3],
++            IOLog("[x1e-usb4-ds] p%u enumerate route=2 failed step=%s cs0..6=%08x %08x %08x %08x %08x %08x %08x to=%u err=%u\n",
++                  targetPort, devRouter.step, devRouter.rawCs[0], devRouter.rawCs[1], devRouter.rawCs[2], devRouter.rawCs[3],
+                   devRouter.rawCs[4], devRouter.rawCs[5], devRouter.rawCs[6],
+                   st.timeouts, st.errors);
+             snprintf(devSummary, sizeof(devSummary), "enum-fail:%s", devRouter.step);
+@@ -2615,7 +2622,7 @@ struct R1Context {
+               devRouter.rawCs[5], devRouter.rawCs[6]);
+ 
+         // USB4 Router 必须显式置位 ROUTER_CS_5.PTO | CV 并等待 CS_6.CR 就绪，防止硬盘盒看门狗 10s 后退回 USB3
+-        if (devRouter.usb4Version != 0u) {
++        if (devRouter.usb4()) {
+             bool ptoCvOk = false;
+             if (ringLock) IOLockLock(ringLock);
+             ptoCvOk = writeDownstreamUsb4PtoCv(*ctl, devRouter, 200000u);
+@@ -3238,6 +3245,7 @@ struct R1Context {
+         };
+         uint32_t initPanW = 0u, initPanE = 0u;
+         const bool initPanOk = queryPanPort(targetPort, initPanW, initPanE);
++        const bool initTbt3 = initPanOk && panIsTbt3(initPanW);
+         const bool initRev = initPanOk && (x1e_typec_dp::unpackPort(initPanW).mux != 0u) &&
+                              (x1e_typec_dp::unpackPort(initPanW).orientation != 0u);
+ 
+@@ -3254,11 +3262,11 @@ struct R1Context {
+             IOFree(fw, fwLen);
+             boot.step = "dma-alloc-failed"; boot.err = -102; return -102;
+         }
+-        const int32_t rc = r1ColdStartPort(bus, targetPort, fw, fwLen, hashFn, serial, initRev, boot, desiredRxEq);
++        const int32_t rc = r1ColdStartPort(bus, targetPort, fw, fwLen, hashFn, serial, initRev, boot, desiredRxEq, initTbt3);
+         if (hwInitLock) IOLockUnlock(hwInitLock);
+         IOFree(fw, fwLen);
+-        IOLog("[x1e-usb4-r1] coldStart rc=%d step=%s rev=%d rxEq=%#x rpmh=%#x gdscr=%#x cfg=%#x caps=%#x phyMode=%#x clamp=%#x pcs=%#x phyAux=%#x phyComAux=%#x serdesCmn=%#x cReady=%#x comAfter=%#x pipe=%#x/%#x/%#x/%#x bcr=%#x/%#x mcuSt=%#x mcuCtl=%#x shared=%#x preset=%#x/%#x\n",
+-              rc, boot.step, boot.phyReverse ? 1 : 0, unsigned(boot.rxEqUsed), boot.rpmhVoteMask, boot.gdscr, boot.cfgGdscr, boot.hostCaps, boot.phyMode, boot.phyClamp,
++        IOLog("[x1e-usb4-r1] coldStart rc=%d step=%s rev=%d tbt3=%d rxEq=%#x rpmh=%#x gdscr=%#x cfg=%#x caps=%#x phyMode=%#x clamp=%#x pcs=%#x phyAux=%#x phyComAux=%#x serdesCmn=%#x cReady=%#x comAfter=%#x pipe=%#x/%#x/%#x/%#x bcr=%#x/%#x mcuSt=%#x mcuCtl=%#x shared=%#x preset=%#x/%#x\n",
++              rc, boot.step, boot.phyReverse ? 1 : 0, boot.phyTbt3 ? 1 : 0, unsigned(boot.rxEqUsed), boot.rpmhVoteMask, boot.gdscr, boot.cfgGdscr, boot.hostCaps, boot.phyMode, boot.phyClamp,
+               boot.phyPcsStatus, boot.phyAuxCbcr, boot.phyComAuxCbcr, boot.phySerdesCmn,
+               boot.phySerdesCReady, boot.phyComModeAfter,
+               boot.phyPipeDiag[0], boot.phyPipeDiag[1], boot.phyPipeDiag[2], boot.phyPipeDiag[3],
+@@ -3385,7 +3393,15 @@ struct R1Context {
+ 
+     void switchRetimerToUsb4(uint8_t ori, bool activeRetimer)
+     {
+-        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter);
++        ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, panIsTbt3(panWord), psBefore, psTarget, psAfter);
++    }
++
++    // The PHY takes its Thunderbolt 3 or USB4 values when it is powered up, so a port in standby has to start again for the other kind.
++    // The monitor runs on a thread that shutdown() waits for, so only the auto worker may do that.
++    bool needsOtherPhyMode(uint32_t word) const
++    {
++        const auto port = x1e_typec_dp::unpackPort(word);
++        return treeValid && port.valid && port.mux == 4u && panIsTbt3(word) != boot.phyTbt3 && !dockTraffic();
+     }
+ 
+     bool retimerIdle()
+@@ -3435,7 +3451,7 @@ struct R1Context {
+                 ++dpRetimerResets;
+                 if (!sameUsb4Cable()) return false;
+             }
+-            ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, psBefore, psTarget, psAfter, true);
++            ps8830Rc = ps8830SwitchToUsb4(bus, ori, activeRetimer, panIsTbt3(panWord), psBefore, psTarget, psAfter, true);
+             if (ps8830Rc != 0) return false;
+         }
+         IOSleep(300u);
+@@ -4111,6 +4127,19 @@ struct R1Context {
+         return false;
+     }
+ 
++    // A Thunderbolt 3 link that is up but leads nowhere. True if the next try will use another speed: the enclosure trained at
++    // 20 Gb/s per lane and then did not answer (measured), at 10 Gb/s it does.
++    bool dropTbt3Link()
++    {
++        const bool stepDown = !tbt3NoGen3 && (boot.connectCmd & (1u << 13)) && strncmp(devRouter.step, "read-cs", 8) == 0;
++        if (stepDown) tbt3NoGen3 = true;
++        if (ringLock) IOLockLock(ringLock);
++        const int32_t rc = r1McuDisconnect(bus, boot);
++        if (ringLock) IOLockUnlock(ringLock);
++        IOLog("[x1e-usb4-hp] p%u Thunderbolt 3 link dropped after %s, rc=%d gen3=%u\n", targetPort, devRouter.step, rc, !tbt3NoGen3);
++        return stepDown;
++    }
++
+     void monitorPendingConnection()
+     {
+         __atomic_store_n(&linkActive, false, __ATOMIC_RELEASE);
+@@ -4121,7 +4150,7 @@ struct R1Context {
+         hotplugMonitorEnabled = true;
+         reconnectCooldownUntilNs = monotonicNs() + 1000000000ULL;
+         startKeepaliveThread();
+-        IOLog("[x1e-usb4-hp] p%u initial connect did not reach CL0, hotplug monitor armed for retry\n", targetPort);
++        IOLog("[x1e-usb4-hp] p%u initial connect failed, hotplug monitor armed for retry\n", targetPort);
+     }
+ 
+     int32_t connectLink(IOService *parent, bool forceGen2 = false, bool preferGen3 = false)
+@@ -4200,7 +4229,7 @@ struct R1Context {
+         }
+ 
+         // 2. PS8830 切到 USB4 模式（Port 2 = GENI I2C2 @ 0x00B84000, addr 0x08）
+-        if (!sameUsb4Cable()) {
++        if (!sameUsb4Cable() || needsOtherPhyMode(panWord)) {
+             monitorPendingConnection();
+             return 0;
+         }
+@@ -4265,6 +4294,7 @@ struct R1Context {
+         // 5. Run 24: 雷电 2 / 3 / 4 多协议多速率自动协商（按 PAN SVID 规划顺序，优先 Gen3 40G，自动降级 20G / TBT3 / TBT2）
+         const uint16_t panSvid = x1e_typec_dp::unpackPort(panWord).svid;
+         LinkNegotiationStep plan[5] = {};
++        tbt3NoGen3 = false;
+         const unsigned nSteps = buildNegotiationPlan(panSvid, preferGen3, plan);
+         const uint8_t off0 = resolveLaneCapOff(2u);
+         const uint8_t off1 = resolveLaneCapOff(3u);
+@@ -4375,7 +4405,13 @@ struct R1Context {
+         if (up) {
+             dpRetimerPending = false;
+             if (!isXDomainPeer) {
+-                (void)attachDownstreamDevice();
++                const bool attached = attachDownstreamDevice();
++                const bool silent = !xdom.rxUuidReq && !xdom.rxUuidResp && !xdom.peerUuidValid;
++                if (!attached && silent && panSvid == 0x8087u) {
++                    (void)dropTbt3Link();
++                    monitorPendingConnection();
++                    return 0;
++                }
+             } else {
+                 const uint32_t gbps = calcNegotiatedSpeedGbps(lane0Cs[1]);
+                 if (gbps > 0u) lastBondSpeedGbps = gbps;
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4Retimer.h b/tools/stage1-kc/native-usb4/X1EUsb4Retimer.h
+index e6a0259..93a4788 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4Retimer.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4Retimer.h
+@@ -147,15 +147,17 @@ inline int ps8830SetSafe(I2cBus &io, uint32_t settleUs = 50000u)
+     return 0;
+ }
+ 
++// Thunderbolt 3 and USB4 have their own mode bit in register 2 (Linux ps883x.c). With the USB4 bit a Thunderbolt 3 device is seen
++// over PD, but its lanes never leave CLd (measured with a Thunderbolt 3 NVMe enclosure).
+ template <class I2cBus>
+-inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetimer,
++inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetimer, bool tbt3,
+                               uint8_t outBefore[3], uint8_t outTarget[3], uint8_t outAfter[3],
+                               bool forceReset = false)
+ {
+     for (int i = 0; i < 3; ++i) { outBefore[i] = outTarget[i] = outAfter[i] = 0u; }
+     outTarget[0] = uint8_t(1u | ((orientation & 1u) << 1) | ((activeRetimer ? 1u : 0u) << 2));
+     outTarget[1] = 0x00u;
+-    outTarget[2] = 0x80u;
++    outTarget[2] = tbt3 ? 0x01u : 0x80u;
+ 
+     const uint8_t reg0 = 0x00u;
+     int rc = geniI2cXfer(io, kPs8830Addr, &reg0, 1u, outBefore, 3u);
+@@ -167,7 +169,7 @@ inline int ps8830SwitchToUsb4(I2cBus &io, uint8_t orientation, bool activeRetime
+     const bool wasConnected = (outBefore[0] & 0x01u) != 0u;
+     const bool flipChanged  = wasConnected && ((outBefore[0] & 0x02u) != (outTarget[0] & 0x02u));
+     const bool legacyActive = ((outBefore[0] & 0x20u) != 0u) || (outBefore[1] != 0u) ||
+-                              (wasConnected && ((outBefore[2] & 0x80u) == 0u));
++                              (wasConnected && outBefore[2] != outTarget[2]);
+     const bool needCleanReset = forceReset || flipChanged || legacyActive;
+     if (needCleanReset) {
+         rc = ps8830SetSafe(io, 50000u);
+diff --git a/tools/stage1-kc/native-usb4/test_usb4_r1.cpp b/tools/stage1-kc/native-usb4/test_usb4_r1.cpp
+index 7608601..775310a 100644
+--- a/tools/stage1-kc/native-usb4/test_usb4_r1.cpp
++++ b/tools/stage1-kc/native-usb4/test_usb4_r1.cpp
+@@ -542,6 +542,7 @@ int main()
+         b2.auxMapped = false;
+         R1BootState st2{};
+         assert(r1ColdStartPort(b2, 2u, fw.data(), fw.size(), fakeHash, 0x12345678u, false, st2) == 0);
++        assert(!st2.phyTbt3 && (b2.phyRd(kQmpUsb4SerdesOff + 0x0ccu) & 0xFFu) == 0x62u);
+         assert((b2.tcsrRd(kTcsrUsb4_2ClkrefEn) & 1u) == 1u);
+         assert((b2.tcsrRd(kTcsrRouteOff) & (1u << 2)) != 0u);
+         assert((b2.tlmmRd(181u * 0x1000u) & kTlmmFuncMask) == (1u << kTlmmFuncShift));
+@@ -552,6 +553,12 @@ int main()
+         r1PowerOffPort(b2, 2u, st2);
+         assert(b2.rtrRd(kRouterMcuShared) == 0u);
+ 
++        // The same port again for a Thunderbolt 3 device: only the PHY values differ.
++        assert(r1ColdStartPort(b2, 2u, fw.data(), fw.size(), fakeHash, 0x12345678u, true, st2, 0u, true) == 0);
++        assert(st2.phyTbt3 && (b2.phyRd(kQmpUsb4SerdesOff + 0x0ccu) & 0xFFu) == 0x15u &&
++               (b2.phyRd(kQmpUsb4SerdesOff + 0x140u) & 0xFFu) == 0x54u);
++        r1PowerOffPort(b2, 2u, st2);
++
+         // Port 1 冷启动（QMP=0xFDA000, I2C=0xB9C000, TCSR_USB4_1_CLKREF_EN, ROUTE BIT(1), GPIO 172/173/174, RX EQ 0x6F, SID 0x1480, ldod2）
+         assert(kPortCfg1.qmpPhys == 0x00FDA000ULL && kPortCfg1.i2cPhys == 0x00B9C000ULL &&
+                kPortCfg1.smmuSid == 0x1480u && kPortCfg1.auxPhys == 0ULL);
+@@ -646,14 +653,14 @@ int main()
+             uint32_t lastDelayUs = 0u;
+         } i2c;
+         uint8_t bef[3]{}, tgt[3]{}, aft[3]{};
+-        assert(ps8830SwitchToUsb4(i2c, 1u, false, bef, tgt, aft) == 0);
++        assert(ps8830SwitchToUsb4(i2c, 1u, false, false, bef, tgt, aft) == 0);
+         assert(bef[0] == 0x21u && tgt[0] == 0x03u && tgt[1] == 0x00u && tgt[2] == 0x80u);
+         assert(aft[0] == tgt[0] && aft[1] == tgt[1] && aft[2] == tgt[2]);
+         assert(i2c.lastDelayUs == 200000u);
+         // 再次切换到相同模式应仅等待 30 ms，且不触发清零脉冲
+         i2c.writes.clear();
+         i2c.delays.clear();
+-        assert(ps8830SwitchToUsb4(i2c, 1u, false, bef, tgt, aft) == 0);
++        assert(ps8830SwitchToUsb4(i2c, 1u, false, false, bef, tgt, aft) == 0);
+         assert(i2c.lastDelayUs == 30000u);
+         assert(i2c.writes.size() == 3u);
+         assert(i2c.writes[0] == 0x0100u && i2c.writes[1] == 0x0280u && i2c.writes[2] == 0x0003u);
+@@ -662,7 +669,7 @@ int main()
+         i2c.regs[0] = 0x23u; i2c.regs[1] = 0x85u; i2c.regs[2] = 0x00u;
+         i2c.writes.clear();
+         i2c.delays.clear();
+-        assert(ps8830SwitchToUsb4(i2c, 0u, false, bef, tgt, aft) == 0);
++        assert(ps8830SwitchToUsb4(i2c, 0u, false, false, bef, tgt, aft) == 0);
+         assert(bef[0] == 0x23u && bef[1] == 0x85u && bef[2] == 0x00u);
+         assert(aft[0] == 0x01u && aft[1] == 0x00u && aft[2] == 0x80u);
+         assert(i2c.writes.size() == 6u);
+@@ -673,12 +680,25 @@ int main()
+         // 2. 同态但 forceReset=true 必须触发安全清零脉冲并等 200ms
+         i2c.writes.clear();
+         i2c.delays.clear();
+-        assert(ps8830SwitchToUsb4(i2c, 0u, false, bef, tgt, aft, true) == 0);
++        assert(ps8830SwitchToUsb4(i2c, 0u, false, false, bef, tgt, aft, true) == 0);
+         assert(i2c.writes.size() == 6u);
+         assert(i2c.writes[0] == 0x0200u && i2c.writes[1] == 0x0100u && i2c.writes[2] == 0x0000u);
+         assert(i2c.writes[3] == 0x0100u && i2c.writes[4] == 0x0280u && i2c.writes[5] == 0x0001u);
+         assert(i2c.delays.size() == 2u && i2c.delays[0] == 50000u && i2c.delays[1] == 200000u);
+ 
++        // Thunderbolt 3 has its own bit in register 2. Changing between the two modes clears the retimer first, staying in one does not.
++        for (const bool tbt3 : {true, true, false, true}) {
++            const bool changes = i2c.regs[2] != (tbt3 ? 0x01u : 0x80u);
++            i2c.writes.clear();
++            i2c.delays.clear();
++            assert(ps8830SwitchToUsb4(i2c, 1u, true, tbt3, bef, tgt, aft) == 0);
++            assert(aft[0] == 0x07u && aft[1] == 0x00u && aft[2] == (tbt3 ? 0x01u : 0x80u));
++            assert(i2c.writes.size() == (changes ? 6u : 3u) && i2c.lastDelayUs == (changes ? 200000u : 30000u));
++        }
++        assert(x1e_usb4::panIsTbt3(x1e_typec_dp::packPort(1, 4, 0, 0x8087, false)));
++        assert(!x1e_usb4::panIsTbt3(x1e_typec_dp::packPort(1, 4, 0, 0xff00, false)));
++        assert(!x1e_usb4::panIsTbt3(x1e_typec_dp::packPort(1, 1, 0, 0x8087, false)) && !x1e_usb4::panIsTbt3(0u));
++
+         // 3. 独立调用 ps8830SetSafe 必须按 2->1->0 清零并等待指定 settleUs
+         i2c.writes.clear();
+         i2c.delays.clear();
+@@ -1344,6 +1364,10 @@ int main()
+                    plan[3].mode == LinkProtoMode::Tbt3 && plan[3].gen3);
+             assert(buildNegotiationPlan(0x8087u, true, plan) == 4u &&
+                    plan[0].mode == LinkProtoMode::Tbt3 && plan[0].gen3);
++            // After a link at 20 Gb/s per lane that did not answer
++            assert(buildNegotiationPlan(0x8087u, true, plan, true) == 2u);
++            for (unsigned i = 0u; i < 2u; ++i) assert(plan[i].mode == LinkProtoMode::Tbt3 && !plan[i].gen3);
++            assert(buildNegotiationPlan(0xFF00u, true, plan, true) == 5u && plan[0].gen3);
+ 
+             assert(calcNegotiatedSpeedGbps(0x4414001cu) == 0u);  // CLd
+             assert(calcNegotiatedSpeedGbps(0x4818001cu) == 10u); // CL0 Gen2 x1
+diff --git a/tools/stage1-kc/native-usb4/test_usb4_r3.cpp b/tools/stage1-kc/native-usb4/test_usb4_r3.cpp
+index 51092bb..556493a 100644
+--- a/tools/stage1-kc/native-usb4/test_usb4_r3.cpp
++++ b/tools/stage1-kc/native-usb4/test_usb4_r3.cpp
+@@ -31,6 +31,7 @@ struct MockCtl {
+     bool opSupported = true;
+     bool enforceRouteDepth = true;
+     uint32_t crPolls = 0u;
++    uint8_t ingress = 1u;
+ 
+     void set(uint64_t route, Space sp, uint8_t port, uint16_t off, uint32_t v)
+     {
+@@ -42,9 +43,10 @@ struct MockCtl {
+         return (it == regs.end()) ? 0u : it->second;
+     }
+ 
+-    bool readConfig(const ConfigRead &r, uint32_t *out, uint32_t /*timeoutUs*/ = 100000u)
++    bool readConfig(const ConfigRead &r, uint32_t *out, uint32_t /*timeoutUs*/ = 100000u, uint8_t *from = nullptr)
+     {
+         if (!out) return false;
++        if (from) *from = ingress;
+         // 模拟 USB4 路由门控，route=2 在 V=1 时要求 Depth=1。
+         if (enforceRouteDepth && r.route == 2ULL) {
+             const uint32_t cs1 = get(2ULL, Space::Router, 0u, 1u);
+@@ -250,6 +252,69 @@ static void testDownstreamEnumBondDrom()
+     printf("[PASS] testDownstreamEnumBondDrom\n");
+ }
+ 
++// An enclosure with a two-port Thunderbolt 3 controller, plugged in at its second port (adapters 3 and 4).
++static void testThunderbolt3Router()
++{
++    for (const uint32_t version : {0u, 2u, 0x10u}) {
++        MockCtl ctl;
++        setupMockAsm2464(ctl);
++        ctl.ingress = 3u;
++        ctl.set(2ULL, Space::Router, 0u, 0u, (0x15D3u << 16) | 0x8086u);
++        // CS1 as after power up: no upstream adapter, or the one of an earlier cable
++        ctl.set(2ULL, Space::Router, 0u, 1u, (2u << 24) | (6u << 14) | ((version ? 1u : 0u) << 8) | 5u);
++        ctl.set(2ULL, Space::Router, 0u, 4u, (version << 24) | 0x5A00u);
++        ctl.set(2ULL, Space::Router, 0u, 5u, 0x12345678u);
++        for (uint8_t p = 1u; p <= 4u; ++p) {
++            ctl.set(2ULL, Space::Adapter, p, 1u, 0x13u);
++            ctl.set(2ULL, Space::Adapter, p, 2u, kAdpTypeLane);
++            ctl.set(2ULL, Space::Adapter, p, 4u, (120u << 20) | 4u);
++            ctl.set(2ULL, Space::Adapter, p, 0x13u, 0x003C0117u);
++            ctl.set(2ULL, Space::Adapter, p, 0x14u, p >= 3u ? 0x4818001Cu : 0x1C000000u);
++        }
++        ctl.set(2ULL, Space::Adapter, 6u, 1u, 0x20u);
++        ctl.set(2ULL, Space::Adapter, 6u, 2u, kAdpTypePcieUp);
++        ctl.set(2ULL, Space::Adapter, 6u, 4u, 12u << 20);
++        ctl.set(2ULL, Space::Adapter, 6u, 0x20u, kAdpCapPcie << 8);
++
++        DownstreamRouterInfo dev{};
++        assert(enumerateDownstreamRouter(ctl, 2ULL, dev));
++        assert(!dev.usb4() && dev.upstreamPort == 3u && dev.upLane0 == 3u && dev.upLane1 == 4u && dev.upLane1Cap == 0x13u);
++        assert(dev.pcieUpPort == 6u && dev.pcieUpCap == 0x20u && dev.linkSpeedGbps == 10u);
++        assert(ctl.get(2ULL, Space::Router, 0u, 1u) == ((2u << 24) | (1u << 20) | (6u << 14) | (3u << 8) | 5u));
++        assert(ctl.get(2ULL, Space::Router, 0u, 3u) == (1u << 31));
++        assert(ctl.get(2ULL, Space::Router, 0u, 4u) == ((version << 24) | 0x5AFFu));
++
++        // Nothing past CS4 is a USB4 register here.
++        const size_t before = ctl.writes.size();
++        assert(writeDownstreamUsb4PtoCv(ctl, dev) && pollDownstreamUsb4ConfigReady(ctl, dev) && dev.configReady);
++        assert(!readDownstreamDrom(ctl, dev, [](uint32_t) {}) && strcmp(dev.dromFailStep, "tbt3") == 0);
++        assert(ctl.writes.size() == before && ctl.get(2ULL, Space::Router, 0u, 5u) == 0x12345678u);
++        assert(strcmp(dev.vendorName, "Intel") == 0);
++
++        const uint16_t off = kTbPciHopId * 2u;
++        const auto credits = [&](uint8_t port) { return (ctl.get(2ULL, Space::Path, port, off) >> 17) & 0x7Fu; };
++        assert(enablePcieTunnelPaths(ctl, 4u, 0x10u, 2u, 16u, 0u, 86u, 4u, dev));
++        assert(credits(3u) == 16u && credits(6u) == 7u);
++        dev.bonded = true;
++        assert(enablePcieTunnelPaths(ctl, 4u, 0x10u, 2u, 16u, 0u, 86u, 4u, dev));
++        assert(credits(3u) == 32u && credits(6u) == 7u);
++    }
++    // Not even the answer names an adapter: still refused, but the words are kept for the log.
++    MockCtl ctl;
++    setupMockAsm2464(ctl);
++    ctl.ingress = 0u;
++    ctl.set(2ULL, Space::Router, 0u, 1u, 4u << 14);
++    DownstreamRouterInfo dev{};
++    assert(!enumerateDownstreamRouter(ctl, 2ULL, dev) && strcmp(dev.step, "bad-cs1") == 0);
++    assert(dev.rawCs[0] == ((0x2464u << 16) | 0x174Cu) && dev.rawCs[1] == (4u << 14) && dev.vendor == 0x174Cu);
++    // A USB4 router keeps the adapter it names.
++    MockCtl own;
++    setupMockAsm2464(own);
++    own.ingress = 2u;
++    assert(enumerateDownstreamRouter(own, 2ULL, dev) && dev.usb4() && dev.upLane0 == 1u && dev.upLane1 == 2u);
++    printf("[PASS] testThunderbolt3Router\n");
++}
++
+ static void testPcieTunnelPaths()
+ {
+     MockCtl ctl;
+@@ -384,6 +449,7 @@ static void testPcieTunnelHwTableAndNvmeMath()
+ int main()
+ {
+     testDownstreamEnumBondDrom();
++    testThunderbolt3Router();
+     testPcieTunnelPaths();
+     testPcieTunnelHwTableAndNvmeMath();
+     printf("ALL R3 HOST TESTS PASS\n");

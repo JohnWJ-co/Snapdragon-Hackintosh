@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 31/45] display: build the full driver for EL2 (Type-C,
+ external displays, battery)
+
+Switches for a build without watchdog frames, secure monitor calls and sleep, from the T13 experiment of this branch.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../native-display/X1EExternalDisplay.h       |  4 +--
+ .../native-display/X1EGopDisplay.cpp          | 33 ++++++++++++++++---
+ 2 files changed, 30 insertions(+), 7 deletions(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EExternalDisplay.h b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+index d28e5d0..2443fe9 100644
+--- a/tools/stage1-kc/native-display/X1EExternalDisplay.h
++++ b/tools/stage1-kc/native-display/X1EExternalDisplay.h
+@@ -175,7 +175,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
+         IOLockUnlock(link->lock);
+         return kIOReturnOffline;
+     }
+-#if !defined(X1E_V4_MINIMAL_GOP)
++#if !defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_EL2_NO_GWDT)
+     if (!gX1EWdogLock || !IOLockTryLock(gX1EWdogLock)) {
+         IOLockUnlock(link->lock);
+         return kIOReturnBusy;
+@@ -253,7 +253,7 @@ IOReturn XnuDisplay::switchExternalRate(uint32_t hz)
+     }
+     scheduleNextVBL();
+     int disarmError = 0;
+-#if !defined(X1E_V4_MINIMAL_GOP)
++#if !defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_EL2_NO_GWDT)
+     if (ownTimer) {
+         for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+             if (attempt) IOSleep(1);
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index d41932b..77daf99 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -65,7 +65,11 @@
+ 
+ extern "C" int x1e_boot_wdog_get(void);
+ extern "C" void x1e_boot_wdog_disarm(void);
++#if defined(X1E_EL2_NO_SLEEP)
++static inline bool x1e_sleep_enabled(void) { return false; }
++#else
+ extern "C" bool x1e_sleep_enabled(void);
++#endif
+ extern "C" void (* volatile x1e_klog_flush_fn)(void);
+ extern "C" int x1e_get_cpu_busy_idle(unsigned int cpu_id, uint64_t *busy_mach, uint64_t *idle_mach);
+ extern "C" int ml_get_cpu_number(uint32_t phys_id);
+@@ -1173,7 +1177,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_boot_wdog, CTLTYPE_INT | CTLFLAG_RW | CT
+ //   debug.x1e_hb_wdog : renewable kernel thread_call watchdog (seconds; 0=off, 15..3600=arm/renew)
+ //   debug.x1e_hw_wdog : ARM SBSA GWDT hardware watchdog
+ // ============================================================================
+-#if !defined(X1E_V4_MINIMAL_GOP)
++#if !defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_EL2_NO_GWDT)
+ static constexpr uint64_t kX1EGwdtCtrlPhys    = 0x1c840000ULL;
+ static constexpr uint64_t kX1EGwdtRefreshPhys = 0x1c850000ULL;
+ static constexpr uint64_t kX1EGwdtFrameSize   = 0x1000ULL;
+@@ -1181,7 +1185,7 @@ static constexpr uint32_t kX1EGwdtOffset      = 19200000u * 100u;
+ #endif
+ 
+ static IOLock *gX1EWdogLock = nullptr;
+-#if !defined(X1E_V4_MINIMAL_GOP)
++#if !defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_EL2_NO_GWDT)
+ static IOMemoryMap *gX1EGwdtRefreshMap = nullptr;
+ static IOMemoryMap *gX1EGwdtCtrlMap = nullptr;
+ static volatile uint32_t *gX1EGwdtRefreshReg = nullptr;
+@@ -1192,7 +1196,7 @@ static volatile int gX1EHbWdogSecs = 0;
+ static uint64_t gX1EHbWdogDeadlineAbs = 0;
+ static thread_call_t gX1EHbWdogCall = nullptr;
+ 
+-#if !defined(X1E_V4_MINIMAL_GOP)
++#if !defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_EL2_NO_GWDT)
+ static bool x1eGwdtMapLocked()
+ {
+     if (gX1EGwdtRefreshReg && gX1EGwdtCtrlReg)
+@@ -1278,7 +1282,7 @@ static int x1eHbWdogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
+     }
+     __atomic_store_n(&gX1EHbWdogSecs, value, __ATOMIC_RELEASE);
+     gX1EHbWdogDeadlineAbs = dl;
+-#if !defined(X1E_V4_MINIMAL_GOP)
++#if !defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_EL2_NO_GWDT)
+     if (__atomic_load_n(&gX1EHwWdogState, __ATOMIC_ACQUIRE) == 1 && gX1EGwdtRefreshReg) {
+         gX1EGwdtRefreshReg[0] = 1u;
+         __builtin_arm_dsb(0xf);
+@@ -1292,7 +1296,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hb_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLF
+             nullptr, 0, x1eHbWdogSysctl, "I",
+             "X1E renewable heartbeat watchdog (seconds; write 0 to disarm, 15..3600 to arm/renew)");
+ 
+-#if !defined(X1E_V4_MINIMAL_GOP)
++#if !defined(X1E_V4_MINIMAL_GOP) && !defined(X1E_EL2_NO_GWDT)
+ static int x1eSetHardwareWatchdogLocked(int value)
+ {
+     if (!x1eGwdtMapLocked()) return EIO;
+@@ -4969,7 +4973,9 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     return;
+ #endif
+ #else
++#if !defined(X1E_EL2_NO_GWDT)
+     sysctl_register_oid(&sysctl__debug_x1e_hw_wdog);
++#endif
+     sysctl_register_oid(&sysctl__debug_x1e_edp_aux);
+     sysctl_register_oid(&sysctl__debug_x1e_brightness);
+     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_probe);
+@@ -5016,7 +5022,11 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_edid);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_dpudump);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_mirror_opt);
++#if defined(X1E_EL2_DEFAULTS)
++    int dpAuto = 3;
++#else
+     int dpAuto = 0;
++#endif
+     if (PE_parse_boot_argn("x1e-dp-auto", &dpAuto, sizeof(dpAuto)) && dpAuto >= 1 && dpAuto <= 3)
+         __atomic_store_n(&gX1EDp0Auto, dpAuto, __ATOMIC_RELEASE);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_port);
+@@ -5030,7 +5040,11 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
+     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
+     {
++#if defined(X1E_EL2_DEFAULTS)
++        uint32_t typecPan = 3;
++#else
+         uint32_t typecPan = 0;
++#endif
+         PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
+         if (typecPan > 3u) typecPan = 2u;
+         gX1EUcsiDeferred = typecPan == 3u;
+@@ -5050,8 +5064,13 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     if (gX1ELidPollCall)
+         x1eLidPollTick(nullptr, nullptr);
+     {
++#if defined(X1E_EL2_DEFAULTS)
++        uint32_t battMode = 1;
++        uint32_t qrtrProbe = 1;
++#else
+         uint32_t battMode = 0;
+         uint32_t qrtrProbe = 0;
++#endif
+         uint32_t qrtrServloc = 1;
+         uint32_t adspPas = 0;
+         PE_parse_boot_argn("x1e-batt", &battMode, sizeof(battMode));
+@@ -5185,7 +5204,11 @@ bool XnuDisplay::start(IOService *provider)
+ {
+     if (fPanel) return startExternalHead(provider);
+ #if X1E_USB4_HANDOFF
++#if defined(X1E_EL2_DEFAULTS)
++    uint32_t portMask = 7;
++#else
+     uint32_t portMask = 0;
++#endif
+     PE_parse_boot_argn("x1e-usb4", &portMask, sizeof(portMask));
+     gX1EDpConnectors.reserved = x1e_usb4::reserveAtBoot(portMask);
+     // 旧的单口实验保留到重启。多口模式下由 USB4 驱动在接管某个口时申请、关闭后归还（X1EUsb4PortClaimV1），

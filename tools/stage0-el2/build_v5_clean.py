@@ -12,6 +12,7 @@ build/el2-v5-clean/).
 """
 import argparse
 import hashlib
+import json
 import importlib.util
 import os
 import pathlib
@@ -442,6 +443,90 @@ def link_kernel(v4_dir: pathlib.Path, out_dir: pathlib.Path, dvm_dir: pathlib.Pa
     sys.exit("ERROR: kernel segment addresses did not converge in 4 attempts")
 
 
+def check_usbc_gop_obj(obj_path) -> None:
+    """The full display driver under the EL2 monitor: no watchdog frames, no secure monitor calls, and the features are there."""
+    text = sp.check_output(["llvm-objdump", "-d", "--no-show-raw-insn", str(obj_path)], text=True)
+    calls = [line for line in text.splitlines() if re.search(r"\t(smc|hvc)\b", line)]
+    if calls:
+        sys.exit(f"USB-C VIOLATION: {len(calls)} secure monitor or hypervisor calls in {obj_path}:\n" + "\n".join(calls[:5]))
+    names = sp.check_output(["llvm-nm", "--demangle", str(obj_path)], text=True)
+    for bad in ("x1eGwdtMapLocked", "x1eSetHardwareWatchdogLocked"):
+        if bad in names:
+            sys.exit(f"USB-C VIOLATION: forbidden symbol {bad!r} in {obj_path}")
+    strings = sp.check_output(["strings", str(obj_path)], text=True)
+    for need in ("X1EBattery: boot-init", "X1EUsbRoute: port", "X1EAdspLink", "idle sleep blocked under EL2"):
+        if need not in strings:
+            sys.exit(f"USB-C: {need!r} is missing from {obj_path}")
+    print("USB-C display driver OK (no secure monitor calls, no watchdog frames)")
+
+
+def compile_usb4(compile_obj, nroot: pathlib.Path, tree: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
+    kdir = tree / "tools/stage1-kc"
+    usb4_dir = kdir / "native-usb4"
+    disp_inc = kdir / "native-display"
+    net_inc = work / "inc-net"
+    d = nroot / "X1EUsb4"
+    d.mkdir(parents=True, exist_ok=True)
+    rpmh_o = d / "QcomRpmh.o"
+    svc_o = d / "X1EUsb4.o"
+    flags = [
+        f"-I{usb4_dir}", f"-I{disp_inc}", f"-I{net_inc}",
+        "-DX1E_USB4_HANDOFF=1", "-DX1E_USB4_FW_CHECK=1",
+        "-DX1E_USB4_ID_CHECK=1", "-DX1E_USB4_COLD_CHECK=1",
+        "-DX1E_USB4_R1=1", "-DX1E_EL2_NO_GWDT=1",
+    ]
+    compile_obj(disp_inc / "QcomRpmh.c", rpmh_o, extra_flags=[f"-I{usb4_dir}", f"-I{disp_inc}"], is_c=True)
+    compile_obj(usb4_dir / "X1EUsb4.cpp", svc_o, extra_flags=flags)
+    objs = [str(rpmh_o), str(svc_o)]
+    (d / "objects.json").write_text(json.dumps(objs, indent=2) + "\n")
+    manifest = {
+        "name": "X1EUsb4",
+        "bundle": "com.x1e.driver.Usb4",
+        "version": "1.0.0",
+        "objects": str(d / "objects.json"),
+        "start": "_x1e_usb4_start",
+        "stop": "_x1e_usb4_stop",
+        "libraries": {
+            "com.apple.kpi.iokit": "18.0.0",
+            "com.apple.kpi.libkern": "18.0.0",
+            "com.apple.kpi.mach": "18.0.0",
+            "com.apple.kpi.bsd": "18.0.0",
+            "com.apple.kpi.private": "18.0.0",
+            "com.apple.kpi.unsupported": "18.0.0",
+            "com.apple.iokit.IONetworkingFamily": "1.0.0b1",
+            "com.apple.iokit.IOStorageFamily": "1.0.0",
+        },
+        "personalities": {
+            "X1EUsb4": {
+                "CFBundleIdentifier": "com.x1e.driver.Usb4",
+                "IOClass": "X1EUsb4",
+                "IOProviderClass": "IOResources",
+                "IOResourceMatch": "IOKit",
+                "IOMatchCategory": "X1EUsb4",
+            },
+            "X1EUsb4UsbHoldASM246x": {
+                "CFBundleIdentifier": "com.x1e.driver.Usb4",
+                "IOClass": "X1EUsb4UsbHold",
+                "IOProviderClass": "IOUSBHostInterface",
+                "idVendor": 0x174C,
+                "idProduct": 0x2463,
+                "bInterfaceNumber": 0,
+                "bConfigurationValue": 1,
+                "IOProbeScore": 100000,
+            },
+        },
+        "vtable": [
+            {"class": "X1EUsb4Net", "base": "IOEthernetController",
+             "base_kext": "com.apple.iokit.IONetworkingFamily", "slots": 400, "ignore_slots": [16]},
+            {"class": "X1EUsb4NvmeBlock", "base": "IOBlockStorageDevice",
+             "base_kext": "com.apple.iokit.IOStorageFamily", "slots": 150, "ignore_slots": [16]},
+        ],
+    }
+    mp = d / "X1EUsb4.json"
+    mp.write_text(json.dumps(manifest, indent=2) + "\n")
+    return mp
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Clean standalone EL2 V5 kernel collection & stage builder.")
     ap.add_argument("--v4-dir", type=pathlib.Path, default=ROOT / "build/xnu-v4", help="Reconstructed xnu-v4 tree (default: build/xnu-v4)")
@@ -458,6 +543,8 @@ def main() -> None:
     ap.add_argument("--live-menu", type=pathlib.Path, default=None, help="Optional existing unixnu.toml to merge el2-v5 into -> stage/el2.toml")
     ap.add_argument("--set-default", action="store_true", help="With --live-menu, set default='el2-v5' in stage/el2.toml")
     ap.add_argument("--readonly-nvme", action="store_true", help="Compile X1ENVMeBlock with -DX1E_NVME_READONLY=1")
+    ap.add_argument("--usbc", action="store_true",
+                    help="Full display driver (USB-C orientation, external displays, battery), USB4 and sound; needs a tree made with USBC=1 and build/usb4/x1e-usb4-uc.bin")
     ap.add_argument("--out-dir", type=pathlib.Path, default=ROOT / "build/el2-v5-clean")
     ap.add_argument("--check", action="store_true", help="Validate machine.env, menus, and prerequisites without compiling")
     ap.add_argument("--strict", action="store_true", help="With --check, exit non-zero if any prerequisite is missing")
@@ -482,6 +569,9 @@ def main() -> None:
         if not args.live_menu.is_file():
             sys.exit(f"ERROR: --live-menu not found: {args.live_menu}")
         merged_menu_text = merge_live_menu(args.live_menu.read_text(), args.set_default)
+
+    if (v4_dir / "tools/stage1-kc/native-display/X1EUsbRoute.h").is_file() != args.usbc and (v4_dir / "tools").is_dir():
+        sys.exit("ERROR: --usbc needs a tree made with USBC=1 bash tools/stage0-el2/prepare_v4_tree.sh, and a build without it needs one made without")
 
     print(f"Machine env OK: {args.machine_env} (X1E_MAC_PREFIX={env_vals['X1E_MAC_PREFIX']} -> {laa_prefix}, readonly_nvme={args.readonly_nvme})")
     print(f"Boot args OK: {len(EL2_V5_ARGS.encode('utf-8'))} B (< 1023 B)")
@@ -508,6 +598,8 @@ def main() -> None:
         ("Wi-Fi firmware dir", WIFI_FW_DIR.is_dir(), f"install WCN7850 firmware under {WIFI_FW_DIR}"),
         ("BT firmware dir", BT_FW_DIR.is_dir(), f"install QCA BT firmware under {BT_FW_DIR}"),
     ]
+    if args.usbc:
+        checks.append(("USB4 microcode", (ROOT / "build/usb4/x1e-usb4-uc.bin").is_file(), "extract build/usb4/x1e-usb4-uc.bin as for X1E_USB4=1"))
     for fw in GPU_FW_FILES:
         checks.append((f"GPU fw {fw.name}", fw.is_file(), check_firmware_hint(fw)))
 
@@ -633,6 +725,10 @@ def main() -> None:
         *EXTRA_KEEP,
     ]
     p4.GOP_EXTRA_DEFINES = ["-DX1E_V4_ALLOW_DPU=1", "-DX1E_V4_ALLOW_PERF=1"]
+    if args.usbc:
+        p4.GOP_EXTRA_DEFINES += ["-DX1E_EL2_NO_GWDT=1", "-DX1E_EL2_NO_SLEEP=1", "-DX1E_EL2_NO_PAS=1",
+                                 "-DX1E_EL2_DEFAULTS=1", "-DX1E_USB4_HANDOFF=1"]
+        p4.check_p4_gop_obj = check_usbc_gop_obj
     base_compile = p4.make_compiler()
 
     def compile_obj(src, dst, *c_args, extra_flags=(), **c_kwargs):
@@ -643,6 +739,8 @@ def main() -> None:
                 ef.append(f"-DX1E_LAA_PREFIX={laa_prefix}")
             else:
                 ef.append(flag)
+        if args.usbc and src_name == "X1EGopDisplay.cpp":
+            ef.remove("-DX1E_V4_MINIMAL_GOP=1")
         if src_name == "X1EEAN.cpp":
             ef.append("-DX1E_PUBLISH_IONVRAM=1")
         return base_compile(src, dst, *c_args, extra_flags=ef, **c_kwargs)
@@ -653,12 +751,15 @@ def main() -> None:
     manifests.extend(w1.compile_wifi_kexts(compile_obj, out_dir / "native"))
     manifests.append(bt.compile_bluetooth_kext(compile_obj, out_dir / "native"))
 
+    if args.usbc:
+        manifests.append(compile_usb4(compile_obj, out_dir / "native", v4_dir, work))
+
     ean_strs = sp.check_output(["strings", str(out_dir / "native/X1EEAN/X1EEAN.o")], text=True)
     assert "published IONVRAM resource" in ean_strs, "X1EEAN missing IONVRAM publish!"
     gop_strs = sp.check_output(["strings", str(out_dir / "native/X1EGopDisplay/X1EGopDisplay.o")], text=True)
-    assert "DPU beam sync on" in gop_strs and "G4b Plan-A CB" in gop_strs and "V4 perf GOP mode active" in gop_strs
+    assert "DPU beam sync on" in gop_strs and "G4b Plan-A CB" in gop_strs and ("V4 perf GOP mode active" in gop_strs) != args.usbc
     assert "slowmax=%u gaveup=%llu" in gop_strs, "PR 137 strings missing from X1EGopDisplay.o!"
-    for bad in ("x1e_hw_wdog", "[X1E-HW-WDOG]", "auto-disarming x1e_boot_wdog"):
+    for bad in (() if args.usbc else ("x1e_hw_wdog",)) + ("[X1E-HW-WDOG]", "auto-disarming x1e_boot_wdog"):
         assert bad not in gop_strs, f"GOP VIOLATION: forbidden string {bad!r}!"
     svc_strs = sp.check_output(["strings", str(out_dir / "native/X1EAdrenoProbe/X1EAdrenoService.o")], text=True)
     assert "X1EGpuManifestTooMany" in svc_strs and "X1EGpuManifestUnresolved" in svc_strs, "PR 145 strings missing!"
@@ -668,15 +769,17 @@ def main() -> None:
     p4.build_kc(image, seg, manifests, kc_out)
     sp.run([sys.executable, str(ROOT / "tools/stage0-el2/check_kc_overlap.py"), str(kc_out)], check=True)
     have = set(p4.members(kc_out.read_bytes()))
-    if have != EXPECTED_89_MEMBERS:
+    usb4 = {"com.x1e.driver.Usb4"} if args.usbc else set()
+    expected = EXPECTED_89_MEMBERS | usb4
+    if have != expected:
         sys.exit(
-            f"ERROR: KC member mismatch ({len(have)} vs expected {len(EXPECTED_89_MEMBERS)}):\n"
-            f"  +{sorted(have - EXPECTED_89_MEMBERS)}\n"
-            f"  -{sorted(EXPECTED_89_MEMBERS - have)}"
+            f"ERROR: KC member mismatch ({len(have)} vs expected {len(expected)}):\n"
+            f"  +{sorted(have - expected)}\n"
+            f"  -{sorted(expected - have)}"
         )
     got_native = {x for x in have if x.startswith("com.x1e.")}
-    assert got_native == bt.ALLOWED_NATIVE, f"native kext mismatch: {sorted(got_native)}"
-    bad = [x for x in have if x not in p4.ALLOWED_APPLE_DEP_LIBS and x not in EXTRA_KEEP and any(s in x for s in bt.FORBIDDEN_MEMBER_SUBSTRINGS)]
+    assert got_native == bt.ALLOWED_NATIVE | usb4, f"native kext mismatch: {sorted(got_native)}"
+    bad = [x for x in have if x not in p4.ALLOWED_APPLE_DEP_LIBS and x not in EXTRA_KEEP and x not in usb4 and any(s in x for s in bt.FORBIDDEN_MEMBER_SUBSTRINGS)]
     assert not bad, f"FORBIDDEN hardware kexts in KC: {bad}"
 
     shutil.copyfile(tc_path, f"{kc_out}.trustcache")
@@ -689,6 +792,7 @@ def main() -> None:
         "--bt-fw-dir", str(BT_FW_DIR),
         "--bundle", "/nonexistent",
         "--join", str(join_file) if join_file.is_file() else "/nonexistent",
+        *(["--usb4-uc"] if args.usbc else []),
         str(addon_path),
     ], check=True)
     raw = addon_path.read_bytes()

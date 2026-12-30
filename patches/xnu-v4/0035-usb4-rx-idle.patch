@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tinnci <23432137+Tinnci@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 35/45] fix(usb4): eliminate 400 us timeout busy-spin and 1 ms
+ pause loop in rxDeliverEntry
+
+(Part of pull request 126.)
+---
+ tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h | 46 +++++++++++-----
+ tools/stage1-kc/native-usb4/X1EUsb4RxPolicy.h | 38 ++++++++++++++
+ .../native-usb4/test_usb4_rx_policy.cpp       | 52 +++++++++++++++++++
+ 3 files changed, 124 insertions(+), 12 deletions(-)
+ create mode 100644 tools/stage1-kc/native-usb4/X1EUsb4RxPolicy.h
+ create mode 100644 tools/stage1-kc/native-usb4/test_usb4_rx_policy.cpp
+
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+index 83d8fa2..1d1d416 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+@@ -31,6 +31,7 @@
+ #include "X1EUsb4Ip.h"
+ #include "X1EUsb4Cable.h"
+ #include "X1EUsb4Net.h"
++#include "X1EUsb4RxPolicy.h"
+ #define X1E_USB4_KERNEL 1
+ #include "X1EUsb4Downstream.h"
+ #include "X1EUsb4PcieTunnel.h"
+@@ -1056,6 +1057,8 @@ struct R1Context {
+         reasmNextIdx = 0u;
+         if (rxQueue) rxQueue->reset();
+         __atomic_store_n(&rxDeliverPause, false, __ATOMIC_RELEASE);
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        if (rxQueue) thread_wakeup(reinterpret_cast<event_t>(rxQueue));
+     }
+ 
+     static bool netTxCallback(void *ctx, const uint8_t *eth, uint16_t len)
+@@ -1911,12 +1914,31 @@ struct R1Context {
+         auto *self = static_cast<R1Context *>(arg);
+         __atomic_store_n(&self->rxDeliverExited, 0u, __ATOMIC_RELEASE);
+         IOLog("[x1e-usb4-r6] p%u rxDeliver thread started\n", self->targetPort);
+-        unsigned idleStreak = 0u;
++        uint32_t idleStreak = x1e_usb4_rx::kBurstSpinLimit; // Start sleep-ready; only spin after real RX frames
+         const uint8_t *ptrs[32]{};
+         uint32_t lens[32]{};
+         while (__atomic_load_n(&self->rxDeliverRun, __ATOMIC_ACQUIRE)) {
+-            if (__atomic_load_n(&self->rxDeliverPause, __ATOMIC_ACQUIRE) || !self->rxQueue || !self->usb4Net) {
+-                IOSleep(1u);
++            const bool pausedOrDetached =
++                __atomic_load_n(&self->rxDeliverPause, __ATOMIC_ACQUIRE) || !self->rxQueue || !self->usb4Net;
++            if (pausedOrDetached) {
++                const auto act = x1e_usb4_rx::nextWait(false, false, false, true, idleStreak);
++                idleStreak = act.nextIdleStreak;
++                if (self->rxQueue) {
++                    assert_wait_timeout(reinterpret_cast<event_t>(self->rxQueue), THREAD_UNINT,
++                                        act.sleepMs, NSEC_PER_MSEC);
++                    __atomic_store_n(&self->rxDeliverSleeping, 1u, __ATOMIC_SEQ_CST);
++                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++                    if (!__atomic_load_n(&self->rxDeliverRun, __ATOMIC_ACQUIRE) ||
++                        (!__atomic_load_n(&self->rxDeliverPause, __ATOMIC_ACQUIRE) && self->usb4Net)) {
++                        __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
++                        clear_wait(current_thread(), THREAD_AWAKENED);
++                    } else {
++                        thread_block(THREAD_CONTINUE_NULL);
++                        __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
++                    }
++                } else {
++                    IOSleep(act.sleepMs);
++                }
+                 continue;
+             }
+             __atomic_store_n(&self->rxDeliverActive, 1u, __ATOMIC_RELEASE);
+@@ -1954,13 +1976,15 @@ struct R1Context {
+                 }
+             }
+             __atomic_store_n(&self->rxDeliverActive, 0u, __ATOMIC_RELEASE);
+-            if (did > 0u) {
+-                idleStreak = 0u;
+-            } else if (idleStreak < 400u) {
+-                idleStreak++;
+-                IODelay(1u);
+-            } else {
+-                assert_wait_timeout(reinterpret_cast<event_t>(self->rxQueue), THREAD_UNINT, 5u, NSEC_PER_MSEC);
++            const bool queueNonEmpty = !self->rxQueue->small.isEmpty() || !self->rxQueue->big.isEmpty();
++            const bool linkUp = __atomic_load_n(&self->linkActive, __ATOMIC_RELAXED);
++            const auto act = x1e_usb4_rx::nextWait(did > 0u, queueNonEmpty, linkUp, false, idleStreak);
++            idleStreak = act.nextIdleStreak;
++            if (act.spinUs > 0u) {
++                IODelay(act.spinUs);
++            } else if (act.sleepMs > 0u) {
++                assert_wait_timeout(reinterpret_cast<event_t>(self->rxQueue), THREAD_UNINT,
++                                    act.sleepMs, NSEC_PER_MSEC);
+                 __atomic_store_n(&self->rxDeliverSleeping, 1u, __ATOMIC_SEQ_CST);
+                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                 if (!self->rxQueue->small.isEmpty() || !self->rxQueue->big.isEmpty() ||
+@@ -1968,11 +1992,9 @@ struct R1Context {
+                     !__atomic_load_n(&self->rxDeliverRun, __ATOMIC_ACQUIRE)) {
+                     __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
+                     clear_wait(current_thread(), THREAD_AWAKENED);
+-                    idleStreak = 0u;
+                 } else {
+                     thread_block(THREAD_CONTINUE_NULL);
+                     __atomic_store_n(&self->rxDeliverSleeping, 0u, __ATOMIC_RELEASE);
+-                    idleStreak = 0u;
+                 }
+             }
+         }
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4RxPolicy.h b/tools/stage1-kc/native-usb4/X1EUsb4RxPolicy.h
+new file mode 100644
+index 0000000..9244ee5
+--- /dev/null
++++ b/tools/stage1-kc/native-usb4/X1EUsb4RxPolicy.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EUsb4RxPolicy.h: Clean-room event-driven wait/spin policy for the USB4
++// ThunderboltIP RX delivery thread (`x1e-usb4-pN-rx`). Eliminates idle timeout
++// busy-spinning while keeping microsecond burst coalescing during active RX.
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_usb4_rx {
++
++static constexpr uint32_t kBurstSpinLimit  = 200u;  // 200 us burst window ONLY after real RX work
++static constexpr uint32_t kPausedSleepMs   = 100u;  // safety timeout while paused/detached (event-woken)
++static constexpr uint32_t kActiveIdleMs    = 250u;  // safety timeout when link up & queue empty (event-woken)
++static constexpr uint32_t kDetachedIdleMs  = 1000u; // safety timeout when link down (event-woken)
++
++struct WaitAction {
++    uint32_t spinUs;         // >0: short IODelay burst spin after real packet delivery
++    uint32_t sleepMs;        // >0: assert_wait_timeout duration (event-woken on rxQueue)
++    uint32_t nextIdleStreak; // carried across iterations; NEVER reset on empty timeout!
++};
++
++static inline WaitAction nextWait(bool didWork,
++                                  bool queueNonEmpty,
++                                  bool linkActive,
++                                  bool pausedOrDetached,
++                                  uint32_t idleStreak)
++{
++    if (pausedOrDetached)
++        return { 0u, kPausedSleepMs, kBurstSpinLimit };
++    if (didWork || queueNonEmpty)
++        return { 0u, 0u, 0u };
++    if (idleStreak < kBurstSpinLimit)
++        return { 1u, 0u, idleStreak + 1u };
++    return { 0u, linkActive ? kActiveIdleMs : kDetachedIdleMs, kBurstSpinLimit };
++}
++
++} // namespace x1e_usb4_rx
+diff --git a/tools/stage1-kc/native-usb4/test_usb4_rx_policy.cpp b/tools/stage1-kc/native-usb4/test_usb4_rx_policy.cpp
+new file mode 100644
+index 0000000..40ce889
+--- /dev/null
++++ b/tools/stage1-kc/native-usb4/test_usb4_rx_policy.cpp
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan/UBSan unit tests for X1EUsb4RxPolicy.h
++#include "X1EUsb4RxPolicy.h"
++
++#include <cassert>
++#include <cstdio>
++
++using namespace x1e_usb4_rx;
++
++int main()
++{
++    // 1. Cold/idle start (idleStreak = kBurstSpinLimit) sleeps immediately with ZERO busy-spin.
++    {
++        auto a = nextWait(false, false, false, false, kBurstSpinLimit);
++        assert(a.spinUs == 0u && a.sleepMs == kDetachedIdleMs && a.nextIdleStreak == kBurstSpinLimit);
++
++        // After a timeout wakeup with empty queue, nextIdleStreak stays at kBurstSpinLimit -> ZERO spin!
++        auto b = nextWait(false, false, true, false, a.nextIdleStreak);
++        assert(b.spinUs == 0u && b.sleepMs == kActiveIdleMs && b.nextIdleStreak == kBurstSpinLimit);
++    }
++
++    // 2. Paused or missing usb4Net sleeps 100 ms (not 1 ms!) and preserves zero-spin state.
++    {
++        auto a = nextWait(false, false, true, true, 0u);
++        assert(a.spinUs == 0u && a.sleepMs == kPausedSleepMs && a.nextIdleStreak == kBurstSpinLimit);
++    }
++
++    // 3. Delivering real frames resets burst window and spins kBurstSpinLimit us for back-to-back packets.
++    {
++        auto a = nextWait(true, false, true, false, kBurstSpinLimit);
++        assert(a.spinUs == 0u && a.sleepMs == 0u && a.nextIdleStreak == 0u);
++
++        uint32_t streak = a.nextIdleStreak;
++        for (uint32_t i = 0; i < kBurstSpinLimit; ++i) {
++            auto s = nextWait(false, false, true, false, streak);
++            assert(s.spinUs == 1u && s.sleepMs == 0u && s.nextIdleStreak == i + 1u);
++            streak = s.nextIdleStreak;
++        }
++        // Once burst window expires, enters long event-driven sleep.
++        auto done = nextWait(false, false, true, false, streak);
++        assert(done.spinUs == 0u && done.sleepMs == kActiveIdleMs && done.nextIdleStreak == kBurstSpinLimit);
++    }
++
++    // 4. Non-empty queue wakes immediately without spinning or sleeping.
++    {
++        auto a = nextWait(false, true, true, false, kBurstSpinLimit);
++        assert(a.spinUs == 0u && a.sleepMs == 0u && a.nextIdleStreak == 0u);
++    }
++
++    std::printf("test_usb4_rx_policy: ALL PASSED\n");
++    return 0;
++}

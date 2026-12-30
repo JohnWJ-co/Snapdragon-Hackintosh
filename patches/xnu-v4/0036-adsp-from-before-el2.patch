@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 36/45] display: use the DSP that ran before the switch to EL2
+
+TrustZone starts no DSP under EL2, so the driver takes over the one that runs. Its SMMU stream 0x1000 has to bypass.
+Without Gunyah the SMMU has 154 stream matching groups, and the entry of the firmware is among those above 127
+(measured: 145). A second entry for the same stream is a conflict: every access of the DSP faults, which cost two
+cores. Search all of them, change only the entry that is there, and undo it when the DSP does not answer.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-display/X1EAdspPas.h   |   9 ++
+ .../stage1-kc/native-display/X1EAdspStream.h  | 130 ++++++++++++++++++
+ .../native-display/X1EGopDisplay.cpp          | 127 ++++++++++++++++-
+ .../native-display/test_adsp_stream.cpp       |  90 ++++++++++++
+ tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h |   5 +-
+ tools/stage1-kc/native-video/X1EVpu33Engine.h |   4 +
+ 6 files changed, 357 insertions(+), 8 deletions(-)
+ create mode 100644 tools/stage1-kc/native-display/X1EAdspStream.h
+ create mode 100644 tools/stage1-kc/native-display/test_adsp_stream.cpp
+
+diff --git a/tools/stage1-kc/native-display/X1EAdspPas.h b/tools/stage1-kc/native-display/X1EAdspPas.h
+index f22eb6a..1868ea4 100644
+--- a/tools/stage1-kc/native-display/X1EAdspPas.h
++++ b/tools/stage1-kc/native-display/X1EAdspPas.h
+@@ -233,6 +233,10 @@ struct ScmRet {
+     uint32_t resumes;
+ };
+ 
++#if defined(X1E_EL2_NO_PAS)
++/* Under the EL2 monitor the DSP that UEFI started has to stay: TrustZone no longer starts one. No call leaves this file. */
++static ScmRet scmCall(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t) { return { -1, 0, 0 }; }
++#else
+ static ScmRet scmCall(uint32_t cmd, uint32_t arginfo, uint32_t pasId, uint64_t b, uint64_t c)
+ {
+     ScmRet r = { -1, 0, 0 };
+@@ -276,6 +280,7 @@ static ScmRet scmCall(uint32_t cmd, uint32_t arginfo, uint32_t pasId, uint64_t b
+           static_cast<long long>(r.x0), static_cast<unsigned long long>(r.x1), r.resumes);
+     return r;
+ }
++#endif
+ 
+ static inline bool scmOk(const ScmRet &r) { return r.x0 == 0 && r.x1 == 0; }
+ 
+@@ -1253,6 +1258,10 @@ static int runIsolatedStep(int step)
+ 
+ static inline int triggerMode(int mode)
+ {
++#if defined(X1E_EL2_NO_PAS)
++    (void)mode;
++    return ENOTSUP;
++#endif
+     if (mode != 1 && mode != 2 && !(mode >= 10 && mode <= 15))
+         return EINVAL;
+     int32_t expected = 0;
+diff --git a/tools/stage1-kc/native-display/X1EAdspStream.h b/tools/stage1-kc/native-display/X1EAdspStream.h
+new file mode 100644
+index 0000000..1db3d8a
+--- /dev/null
++++ b/tools/stage1-kc/native-display/X1EAdspStream.h
+@@ -0,0 +1,130 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * X1EAdspStream.h: let the audio DSP reach memory without the page tables that Gunyah left behind.
++ *
++ * Gunyah points the DSP's stream (0x1000, with 0x1080 next to it) of the APPS SMMU at its own stage 2 context bank. Under our EL2
++ * monitor Gunyah is gone, the DSP keeps running the firmware that UEFI started, and nobody looks after that bank any more. The
++ * stream has to bypass translation instead (Linux 8ba94ea5c001 says the same for this path). Stage 2 mapped 1:1, so the DSP sees
++ * the same addresses before and after.
++ *
++ * This SMMU has 154 stream matching groups without Gunyah, and the ones above 127 work like the rest (Linux qcom_smmu_cfg_probe()).
++ * All of them have to be searched: a second entry for a stream that has one is a conflict, and then every access of the DSP faults.
++ * Measured: that took two cores' worth of time.
++ *
++ * Only an entry within the DSP's own IDs (0x1000 to 0x10ff) is changed. All other entries are left alone. undo() takes it back.
++ */
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_adsp_stream {
++
++static constexpr uint32_t kStream = 0x1000u;
++static constexpr uint32_t kStreamMask = 0x80u;
++static constexpr uint32_t kDspMask = 0xffu;
++static constexpr uint32_t kGroups = 256u; /* what fits between the two register files */
++static constexpr uint32_t kNewGroups = 128u; /* a new entry only goes where the architecture has one */
++static constexpr uint32_t kSmr = 0x800u, kS2cr = 0xc00u;
++static constexpr uint32_t kValid = 1u << 31;
++static constexpr uint32_t kTypeMask = 3u << 16, kTypeBypass = 1u << 16;
++
++enum class Result : uint8_t { AlreadyBypass, Changed, Added, Shared, NoSlot, Unsupported, Refused };
++
++struct Report {
++    Result result;
++    uint32_t slot; /* the first entry that covers the stream */
++    uint32_t smr, before, after;
++    uint32_t matches, valid, highest;
++    struct { uint32_t slot, before; } changed[4];
++    uint32_t changes;
++};
++
++static inline bool covers(uint32_t smr, uint32_t stream)
++{
++    return (smr & kValid) && !(((smr ^ stream) & 0x7fffu) & ~((smr >> 16) & 0x7fffu));
++}
++
++template <typename Read, typename Write>
++static inline Report bypass(Read &&rd, Write &&wr)
++{
++    Report out = {};
++    out.result = Result::Unsupported;
++    out.slot = ~0u;
++    const uint32_t idr0 = rd(0x20u);
++    uint32_t groups = idr0 & 0xffu;
++    if (!(idr0 & (1u << 27)) || !groups) return out; /* no stream matching */
++    if (groups > kGroups) groups = kGroups;
++
++    uint32_t spare = ~0u;
++    bool found = false;
++    for (uint32_t i = 0; i < groups; ++i) {
++        const uint32_t smr = rd(kSmr + 4u * i);
++        if (!(smr & kValid)) {
++            if (spare == ~0u && i < kNewGroups) spare = i;
++            continue;
++        }
++        out.valid++;
++        out.highest = i;
++        if (!covers(smr, kStream) && !covers(smr, kStream | kStreamMask)) continue;
++        const uint32_t before = rd(kS2cr + 4u * i);
++        if (!found) {
++            out.slot = i;
++            out.smr = smr;
++            out.before = out.after = before;
++            out.result = Result::AlreadyBypass;
++        }
++        found = true;
++        out.matches++;
++        if ((before & kTypeMask) == kTypeBypass) continue;
++        if (((smr >> 16) & 0x7fffu & ~kDspMask) || ((smr & 0x7fffu) & ~kDspMask) != kStream) {
++            out.result = Result::Shared;
++            return out;
++        }
++        if (out.changes == sizeof(out.changed) / sizeof(out.changed[0])) {
++            out.result = Result::Refused;
++            return out;
++        }
++        out.changed[out.changes].slot = i;
++        out.changed[out.changes].before = before;
++        out.changes++;
++        wr(kS2cr + 4u * i, kTypeBypass);
++        const uint32_t after = rd(kS2cr + 4u * i);
++        if (i == out.slot) out.after = after;
++        if ((after & kTypeMask) != kTypeBypass) {
++            out.result = Result::Refused;
++            return out;
++        }
++        out.result = Result::Changed;
++    }
++    if (found) return out;
++    if (spare == ~0u) {
++        out.result = Result::NoSlot;
++        return out;
++    }
++    out.slot = spare;
++    out.smr = kValid | (kStreamMask << 16) | kStream;
++    out.before = rd(kS2cr + 4u * spare);
++    wr(kS2cr + 4u * spare, kTypeBypass);
++    wr(kSmr + 4u * spare, out.smr);
++    out.after = rd(kS2cr + 4u * spare);
++    if (rd(kSmr + 4u * spare) != out.smr || (out.after & kTypeMask) != kTypeBypass) {
++        wr(kSmr + 4u * spare, 0u);
++        wr(kS2cr + 4u * spare, out.before);
++        out.result = Result::Refused;
++        return out;
++    }
++    out.result = Result::Added;
++    return out;
++}
++
++template <typename Write>
++static inline void undo(const Report &r, Write &&wr)
++{
++    if (r.result == Result::Added) {
++        wr(kSmr + 4u * r.slot, 0u);
++        wr(kS2cr + 4u * r.slot, r.before);
++    }
++    for (uint32_t i = 0; i < r.changes; ++i) wr(kS2cr + 4u * r.changed[i].slot, r.changed[i].before);
++}
++
++} // namespace x1e_adsp_stream
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index f635917..d849eb8 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -59,6 +59,7 @@
+ #include "X1EAmbientLight.h"
+ #include "X1EFastRpcStd.h"
+ #include "X1EAdspPas.h"
++#include "X1EAdspStream.h"
+ #include "X1EPlatformShared.h"
+ #include "X1EIomfbSwapCompat.h"
+ #include "../native-audio/X1EAudioEngine.h"
+@@ -1351,6 +1352,25 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hw_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLF
+             "X1E ARM SBSA GWDT hardware watchdog (requires heartbeat, 0=off, 1=arm)");
+ #endif /* !defined(X1E_V4_MINIMAL_GOP) */
+ 
++#if defined(X1E_EL2_NO_GWDT)
++/* Under the EL2 monitor the watchdog frames must not be touched. x1e-dp0d arms this one around every change of an external display
++ * and does nothing without it, so the heartbeat timer stands in: it is already armed here and restarts the machine by itself. */
++static volatile int gX1ESoftWdogState = 0;
++
++static int x1eSoftWdogSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
++{
++    int value = __atomic_load_n(&gX1ESoftWdogState, __ATOMIC_ACQUIRE);
++    const int error = sysctl_handle_int(oidp, &value, 0, req);
++    if (error || !req->newptr) return error;
++    if ((value != 0 && value != 1) || (value && !__atomic_load_n(&gX1EHbWdogSecs, __ATOMIC_ACQUIRE))) return EINVAL;
++    __atomic_store_n(&gX1ESoftWdogState, value, __ATOMIC_RELEASE);
++    return 0;
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hw_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++            nullptr, 0, x1eSoftWdogSysctl, "I",
++            "X1E stand-in for the hardware watchdog under EL2 (requires heartbeat, 0=off, 1=arm)");
++#endif
++
+ static int gX1EEdpAuxState = 0;
+ static IOLock *gX1EEdpAuxLock = nullptr;
+ static uint16_t gX1EBrightnessMaxRaw = 2047u;
+@@ -3546,6 +3566,9 @@ static void x1eUsbRouteLocked()
+     }
+ }
+ 
++#if defined(X1E_EL2_NO_PAS)
++static bool x1eAdspLinkCheck(uint32_t txTail);
++#endif
+ static void x1eBattPollStepLocked()
+ {
+     if (!gX1EBattRunning) return;
+@@ -3559,6 +3582,12 @@ static void x1eBattPollStepLocked()
+         gX1EBattNeedLimit = true;
+         for (auto &port : gX1EUsbRoutes) port.recheck();
+     }
++#if defined(X1E_EL2_NO_PAS)
++    if (!x1eAdspLinkCheck(*gX1EGlink.tx.tail)) {
++        gX1EBattRunning = false;
++        return;
++    }
++#endif
+     if (woke || gX1EBattTime.expire(mach_absolute_time())) {
+         if (!gX1EBattTime.statusDeadline) gX1EBattSnap.amperageMa = 0;
+         x1eBattPublishServicesLocked();
+@@ -3726,6 +3755,80 @@ static void x1eBattTimerCb(thread_call_param_t, thread_call_param_t)
+     }
+ }
+ 
++#if defined(X1E_EL2_NO_PAS)
++/*
++ * The DSP that UEFI started is all there is under EL2. It has to answer within a second and a half after its stream was opened.
++ * If it does not, the SMMU gets its old entries back and nothing here talks to the DSP until the next start of the machine.
++ */
++static struct {
++    IOMemoryMap *map;
++    x1e_adsp_stream::Report report;
++    uint32_t gfsrBefore, gfsr, synr0, synr1, waitedMs, tail;
++    uint64_t start, deadline;
++    enum : int { Untried, Waiting, Answers, GaveUp } state;
++} gX1EAdspLink;
++
++static void x1eAdspLinkPublish()
++{
++    static const char *const states[] = { "untried", "waiting", "answers", "gave up" };
++    const auto &l = gX1EAdspLink;
++    char b[320];
++    snprintf(b, sizeof(b), "%s after %u ms; stream result=%u slot=%d smr=%#x s2cr=%#x->%#x matches=%u changes=%u valid=%u highest=%u; "
++             "gfsr %#x->%#x synr=%#x,%#x", states[l.state], l.waitedMs, static_cast<unsigned>(l.report.result),
++             static_cast<int>(l.report.slot), l.report.smr, l.report.before, l.report.after, l.report.matches, l.report.changes,
++             l.report.valid, l.report.highest, l.gfsrBefore, l.gfsr, l.synr0, l.synr1);
++    if (gX1EDisplay) gX1EDisplay->setProperty("X1EAdspLink", b);
++    IOLog("[x1e-adsp] %s\n", b);
++}
++
++static bool x1eAdspLinkOpen(uint32_t txTail)
++{
++    auto &l = gX1EAdspLink;
++    if (l.state != l.Untried) return l.state != l.GaveUp;
++    IODeviceMemory *memory = IODeviceMemory::withRange(0x15000000ULL, 0x1000ULL);
++    l.map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    OSSafeReleaseNULL(memory);
++    if (!l.map) return false;
++    auto *base = reinterpret_cast<volatile uint32_t *>(l.map->getVirtualAddress());
++    l.tail = txTail;
++    l.gfsrBefore = base[0x48u / 4u];
++    l.report = x1e_adsp_stream::bypass(
++        [&](uint32_t off) { return base[off / 4u]; },
++        [&](uint32_t off, uint32_t value) { base[off / 4u] = value; __builtin_arm_dsb(0xf); });
++    using x1e_adsp_stream::Result;
++    const Result r = l.report.result;
++    l.state = r == Result::AlreadyBypass || r == Result::Changed || r == Result::Added ? l.Waiting : l.GaveUp;
++    if (l.state == l.GaveUp)
++        x1e_adsp_stream::undo(l.report, [&](uint32_t off, uint32_t value) { base[off / 4u] = value; __builtin_arm_dsb(0xf); });
++    l.start = mach_absolute_time();
++    clock_interval_to_deadline(1500, kMillisecondScale, &l.deadline);
++    x1eAdspLinkPublish();
++    return l.state == l.Waiting;
++}
++
++/* False: stop. txTail is how far the DSP has read. */
++static bool x1eAdspLinkCheck(uint32_t txTail)
++{
++    auto &l = gX1EAdspLink;
++    if (l.state != l.Waiting) return l.state == l.Answers;
++    const uint64_t now = mach_absolute_time();
++    const bool answered = txTail != l.tail;
++    if (!answered && now < l.deadline) return true;
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(now - l.start, &ns);
++    l.waitedMs = static_cast<uint32_t>(ns / 1000000ULL);
++    auto *base = reinterpret_cast<volatile uint32_t *>(l.map->getVirtualAddress());
++    l.gfsr = base[0x48u / 4u];
++    l.synr0 = base[0x50u / 4u];
++    l.synr1 = base[0x54u / 4u];
++    l.state = answered ? l.Answers : l.GaveUp;
++    if (l.state == l.GaveUp)
++        x1e_adsp_stream::undo(l.report, [&](uint32_t off, uint32_t value) { base[off / 4u] = value; __builtin_arm_dsb(0xf); });
++    x1eAdspLinkPublish();
++    return l.state == l.Answers;
++}
++#endif
++
+ static int x1eBattStartLocked()
+ {
+     if (gX1EBattRunning) return 0;
+@@ -3754,6 +3857,10 @@ static int x1eBattStartLocked()
+         return ENODEV;
+ 
+     volatile uint32_t *desc = reinterpret_cast<volatile uint32_t *>(smem + gDesc.offset);
++#if defined(X1E_EL2_NO_PAS)
++    if (!x1eAdspLinkOpen(desc[0])) return EIO; /* only where there is a DSP */
++    IOLog("[x1e-adsp] GLINK as found: tx %u/%u rx %u/%u\n", desc[1], desc[0], desc[3], desc[2]);
++#endif
+     QcomGlinkFifo txFifo = { &desc[1], &desc[0], smem + gTx.offset, gTx.size };
+     QcomGlinkFifo rxFifo = { &desc[3], &desc[2], gRx.found ? (smem + gRx.offset) : nullptr, gRx.found ? gRx.size : 0u };
+     qcom_glink_init(&gX1EGlink, txFifo, rxFifo, x1eGlinkKick, nullptr);
+@@ -5172,9 +5279,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     return;
+ #endif
+ #else
+-#if !defined(X1E_EL2_NO_GWDT)
+     sysctl_register_oid(&sysctl__debug_x1e_hw_wdog);
+-#endif
+     sysctl_register_oid(&sysctl__debug_x1e_edp_aux);
+     sysctl_register_oid(&sysctl__debug_x1e_brightness);
+     sysctl_register_oid(&sysctl__debug_x1e_cpufreq_probe);
+@@ -5207,12 +5312,16 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
+     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
++#if !defined(X1E_EL2_NO_PAS) /* needs the full firmware */
+     x1e_audio::startIfEnabled();
++#endif
++#if !defined(X1E_EL2_NO_PAS) /* the video engine needs its firmware started by TrustZone */
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_enable);
+     sysctl_register_oid(&sysctl__debug_x1e_vtpv_armio_compat);
+     sysctl_register_oid(&sysctl__debug_x1e_vpu_status);
+     sysctl_register_oid(&sysctl__debug_x1e_vpu_ctrl);
++#endif
+     sysctl_register_oid(&sysctl__debug_x1e_typec_status);
+     sysctl_register_oid(&sysctl__debug_x1e_typec_log);
+     sysctl_register_oid(&sysctl__debug_x1e_flip_status);
+@@ -5250,13 +5359,23 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+         gX1EUcsiDeferred = typecPan == 3u;
+         __atomic_store_n(&gX1ETypecPanEnable, static_cast<int32_t>(typecPan), __ATOMIC_RELEASE);
+     }
++#if !defined(X1E_EL2_NO_PAS)
+     x1e_vtpv::publish();
++#endif
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
+     x1eAlsPublishStart();
+     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
+     gX1ELidSysctlRegistered = true;
+     (void)x1eReadLidOpenRaw();
++#if defined(X1E_EL2_NO_SLEEP)
++    /* A battery makes macOS sleep when idle, and nothing here can wake up again. */
++    if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
++        const IOPMDriverAssertionID awake = rd->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit,
++                                                                  kIOPMDriverAssertionLevelOn, gX1EDisplay, "x1e: no sleep under EL2");
++        IOLog("[x1e-sleep] idle sleep blocked under EL2 (assertion %#llx)\n", static_cast<unsigned long long>(awake));
++    }
++#endif
+     if (!gX1ESleepNotifier)
+         gX1ESleepNotifier = registerPrioritySleepWakeInterest(x1eSystemSleepWakeHandler, nullptr, nullptr);
+     if (!gX1ELidPollCall)
+@@ -5404,11 +5523,7 @@ bool XnuDisplay::start(IOService *provider)
+ {
+     if (fPanel) return startExternalHead(provider);
+ #if X1E_USB4_HANDOFF
+-#if defined(X1E_EL2_DEFAULTS)
+-    uint32_t portMask = 7;
+-#else
+     uint32_t portMask = 0;
+-#endif
+     PE_parse_boot_argn("x1e-usb4", &portMask, sizeof(portMask));
+     gX1EDpConnectors.reserved = x1e_usb4::reserveAtBoot(portMask);
+     // 旧的单口实验保留到重启。多口模式下由 USB4 驱动在接管某个口时申请、关闭后归还（X1EUsb4PortClaimV1），
+diff --git a/tools/stage1-kc/native-display/test_adsp_stream.cpp b/tools/stage1-kc/native-display/test_adsp_stream.cpp
+new file mode 100644
+index 0000000..c9ba30d
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_adsp_stream.cpp
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: MIT */
++/* clang++ -std=c++17 -Wall -Wextra -Werror test_adsp_stream.cpp -o /tmp/t && /tmp/t */
++#include <cassert>
++#include <cstdio>
++#include <map>
++#include <vector>
++#include "X1EAdspStream.h"
++
++using namespace x1e_adsp_stream;
++
++struct Smmu {
++    std::map<uint32_t, uint32_t> reg;
++    std::vector<uint32_t> writes;
++    bool readOnly = false;
++    Smmu() { reg[0x20] = 0x7c017e9a; } /* read on the machine: 154 groups */
++    void entry(uint32_t slot, uint32_t smr, uint32_t s2cr) { reg[0x800 + 4 * slot] = smr; reg[0xc00 + 4 * slot] = s2cr; }
++    Report run()
++    {
++        return bypass([&](uint32_t off) { assert((off < 0xa68 || off >= 0xc00) && off < 0xe68); return reg[off]; },
++                      [&](uint32_t off, uint32_t value) { writes.push_back(off); if (!readOnly) reg[off] = value; });
++    }
++};
++
++int main()
++{
++    { /* what Gunyah leaves: the stream goes through context bank 3 */
++        Smmu s;
++        s.entry(3, 0x80001420, 3); s.entry(9, 0x80801000, 3); s.entry(10, 0x80001001, 3);
++        const Report r = s.run();
++        assert(r.result == Result::Changed && r.slot == 9 && r.before == 3 && r.after == 0x10000);
++        assert(s.writes.size() == 1 && s.reg[0xc00 + 12] == 3 && s.reg[0xc00 + 40] == 3);
++        s.writes.clear();
++        assert(s.run().result == Result::AlreadyBypass && s.writes.empty());
++    }
++    { /* the entry is one of those above 127, the free ones below stay free */
++        Smmu s;
++        s.entry(3, 0x80001420, 3); s.entry(131, 0x80801000, 3);
++        const auto old = s.reg;
++        const Report r = s.run();
++        assert(r.result == Result::Changed && r.slot == 131 && r.matches == 1 && r.valid == 2 && r.highest == 131);
++        assert(s.writes.size() == 1 && s.reg[0xc00 + 4 * 131] == 0x10000);
++        undo(r, [&](uint32_t off, uint32_t value) { s.reg[off] = value; });
++        for (const auto &e : old) assert(s.reg[e.first] == e.second);
++    }
++    { /* a wider entry for the DSP's IDs, and one in bypass */
++        Smmu s;
++        s.entry(140, 0x80ff1000, 3);
++        assert(s.run().result == Result::Changed && s.reg[0xc00 + 4 * 140] == 0x10000);
++        Smmu b;
++        b.entry(140, 0x80801000, 0x100ff);
++        const Report r = b.run();
++        assert(r.result == Result::AlreadyBypass && b.writes.empty() && !r.changes);
++    }
++    { /* one entry per ID */
++        Smmu s;
++        s.entry(1, 0x80001000, 3); s.entry(2, 0x80001080, 3);
++        assert(s.run().result == Result::Changed && s.reg[0xc04] == 0x10000 && s.reg[0xc08] == 0x10000);
++    }
++    { /* an entry that also covers other devices stays */
++        Smmu s;
++        s.entry(4, 0x81ff1000, 3);
++        assert(s.run().result == Result::Shared && s.writes.empty());
++    }
++    { /* no entry: take the first free one */
++        Smmu s;
++        s.entry(0, 0x80001420, 3);
++        const Report r = s.run();
++        assert(r.result == Result::Added && r.slot == 1 && s.reg[0x804] == 0x80801000 && s.reg[0xc04] == 0x10000);
++        assert(s.writes.size() == 2 && s.writes[0] == 0xc04); /* the type first, then the match */
++        undo(r, [&](uint32_t off, uint32_t value) { s.reg[off] = value; });
++        assert(!s.reg[0x804] && !s.reg[0xc04]);
++    }
++    { /* full table */
++        Smmu s;
++        for (uint32_t i = 0; i < 128; ++i) s.entry(i, 0x80002000 + i, 3);
++        assert(s.run().result == Result::NoSlot && s.writes.empty());
++    }
++    { /* writes are ignored */
++        Smmu s;
++        s.readOnly = true;
++        s.entry(9, 0x80801000, 3);
++        assert(s.run().result == Result::Refused);
++    }
++    { /* no stream matching */
++        Smmu s;
++        s.reg[0x20] = 0;
++        assert(s.run().result == Result::Unsupported && s.writes.empty());
++    }
++    puts("adsp stream: ok");
++}
+diff --git a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+index 1d1d416..1eca219 100644
+--- a/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
++++ b/tools/stage1-kc/native-usb4/X1EUsb4R1Kernel.h
+@@ -638,11 +638,12 @@ struct R1KernelBus {
+         const uint32_t idr0 = smmu.rd(0x20u);
+         const uint32_t idr1 = smmu.rd(0x24u);
+         const uint32_t idr2 = smmu.rd(0x28u);
++        /* Without Gunyah there are 154 groups, and all of them count: a second entry for one stream is a conflict. A new one goes below 128. */
+         const uint32_t groups = idr0 & 0xFFu;
+         const uint32_t banks = idr1 & 0xFFu;
+         const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+         const uint32_t pgSz = (idr1 & (1u << 31)) ? 65536u : 4096u;
+-        if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || !groups || groups > 128u ||
++        if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || !groups ||
+             banks < 2u || banks > 128u || uint64_t(pages + banks) * pgSz > kAppsSmmuSize) {
+             IOLog("[x1e-usb4-r1] SMMU unsupported geometry idr0=%#x idr1=%#x idr2=%#x\n", idr0, idr1, idr2);
+             return false;
+@@ -655,7 +656,7 @@ struct R1KernelBus {
+             const uint32_t smr = smmu.rd(0x800u + 4u * i);
+             const uint32_t s2cr = smmu.rd(0xC00u + 4u * i);
+             if (!(smr & 0x80000000u)) {
+-                if (freeSlot == ~0u) freeSlot = i;
++                if (freeSlot == ~0u && i < 128u) freeSlot = i;
+                 continue;
+             }
+             const uint16_t id = uint16_t(smr & 0x7FFFu);
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Engine.h b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+index 220b019..c148ab0 100644
+--- a/tools/stage1-kc/native-video/X1EVpu33Engine.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+@@ -402,6 +402,9 @@ struct ScmResult {
+     uint64_t x1;
+ };
+ 
++#if defined(X1E_EL2_NO_PAS)
++static ScmResult scmCall4(uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t) { return ScmResult{ -1, 0 }; }
++#else
+ static ScmResult scmCall4(uint32_t svc, uint32_t cmd, uint32_t arginfo,
+                           uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+ {
+@@ -442,6 +445,7 @@ static ScmResult scmCall4(uint32_t svc, uint32_t cmd, uint32_t arginfo,
+           (long long)r.x0, (unsigned long long)r.x1);
+     return r;
+ }
++#endif
+ 
+ static inline bool scmOk(const ScmResult &r) { return r.x0 == 0 && r.x1 == 0; }
+ 

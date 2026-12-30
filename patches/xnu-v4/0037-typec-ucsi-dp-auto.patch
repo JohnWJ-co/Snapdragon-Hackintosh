@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:36:22 -0800
+Subject: [PATCH 37/45] typec: start UCSI with the full DSP firmware, light
+ external displays by default
+
+Only the full firmware opens the FastRPC channel. UCSI has to run before the firmware reports Thunderbolt: an enclosure
+stayed plain USB for more than 46 s without it and changed about 1 s after the plug with it (measured).
+The default of x1e-dp-auto was only stored when the argument was present.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ tools/stage1-kc/native-display/X1EGopDisplay.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index d849eb8..d3558ff 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -3711,6 +3711,14 @@ static void x1eBattPollStepLocked()
+                         }
+                     }
+                 }
++#if defined(X1E_EL2_NO_PAS)
++                /* Under EL2 the DSP is never restarted, so the firmware that runs now is the one that stays. Only the full one offers
++                 * FastRPC, and it enters Thunderbolt and USB4 only after UCSI was set up. */
++                if (gX1EUcsiDeferred && strnstr(gX1EGlink.unknown_names, "fastrpcglink-apps-dsp", sizeof(gX1EGlink.unknown_names))) {
++                    gX1EUcsiDeferred = false;
++                    IOLog("X1EUcsi: the full DSP firmware is running, starting UCSI\n");
++                }
++#endif
+                 if (panMode >= 2 && !gX1EUcsiDeferred && tp->enableSent)
+                     x1eUcsiPollLocked(tp->ucsi, panMode == 3, now);
+             }
+@@ -5336,7 +5344,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+ #else
+     int dpAuto = 0;
+ #endif
+-    if (PE_parse_boot_argn("x1e-dp-auto", &dpAuto, sizeof(dpAuto)) && dpAuto >= 1 && dpAuto <= 3)
++    PE_parse_boot_argn("x1e-dp-auto", &dpAuto, sizeof(dpAuto)); /* absent: keep the default above */
++    if (dpAuto >= 1 && dpAuto <= 3)
+         __atomic_store_n(&gX1EDp0Auto, dpAuto, __ATOMIC_RELEASE);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_port);
+     sysctl_register_oid(&sysctl__debug_x1e_dp0_changes);
