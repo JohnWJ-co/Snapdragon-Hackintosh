@@ -3,16 +3,19 @@ Report memoryless render targets and make unused ones free.
 CoreAnimation picks its backdrop-aware vibrancy path from supportsMemorylessRenderTargets. With NO it goes
 through an intermediate texture and leaves out the layer opacity, so the text of an inactive sidebar turns black
 (AMD Macs do the same). With YES it adds a memoryless RGBA16F color(1) to every pass and reads it back with
-framebuffer fetch, as on Apple GPUs. X1-85 has to back that texture with DDR, so three parts keep it free:
+framebuffer fetch, as on Apple GPUs. X1-85 has to back that texture with DDR, so four parts keep it free:
 - the emitter drops trailing transient attachments that no pipeline of the pass reads back,
 - trailing outputs with a zero write mask are not exported,
-- a memoryless texture taken from the pool keeps its UBWC flags, because its contents are undefined anyway.
-Regression tests: probes/transient_attachments.mm, probes/backdrop_vibrancy.mm
+- a memoryless texture taken from the pool keeps its UBWC flags, because its contents are undefined anyway,
+- in WindowServer all of them share one block of memory. The pool only helps when the size repeats, and while windows
+  or menus scale it is new on every frame; a real allocation then took 2 ms at 1440x900 and 7.6 ms at full screen.
+Regression tests: probes/transient_attachments.mm, probes/transient_sizes.mm, probes/backdrop_vibrancy.mm
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index f1a1107..f654296 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -994,6 +994,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -869,6 +869,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
          }
          return mask;
      };
@@ -50,7 +53,7 @@ diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
      uint32_t active_sysmem_resolve_mask = 0u;
      NmRenderPassAttachmentDesc active_sysmem_src[8]{};
      NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
-@@ -2039,8 +2070,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1910,8 +1941,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                      if (cmd.payload_bytes < sizeof(NmRenderPassBeginPayload)) {
                          return NM_EMIT_ERR_INVALID_ARGUMENT;
                      }
@@ -60,7 +63,7 @@ diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
                      g_pm4_last_rp = rp;
                      g_pm4_has_rp = true;
                      g_pm4_last_tag = "begin_pass";
-@@ -3112,10 +3142,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -2983,10 +3013,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                      const uint32_t next_pid = static_cast<uint32_t>(next_cmd.inline_args[0]);
                                      const bool next_unspl = (next_cmd.inline_args[1] != 0) ||
                                          ((next_cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
@@ -72,7 +75,7 @@ diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
                                      if (rp2.render_mode != NM_RENDER_MODE_GMEM || rp2.color_count > 8u) {
                                          break;
                                      }
-@@ -4559,8 +4586,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4423,8 +4450,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              if (nb.inline_args[3] == 0ULL &&
                                  nb.payload_bytes >= sizeof(NmRenderPassBeginPayload) &&
                                  hdr.payload_offset + nb.payload_offset + sizeof(NmRenderPassBeginPayload) <= batch_len) {
@@ -83,6 +86,7 @@ diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
                                  const auto &na = nrp.colors[0];
                                  if (!nrp.has_depth_stencil && nrp.color_count == 1u && nrp.sample_count <= 1u &&
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index f684043..d618775 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
 @@ -1912,6 +1912,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
@@ -101,9 +105,209 @@ diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
      bool mrt_srgb[8]{};
      bool mrt_active[8]{};
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 76def40..167709a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -31170,12 +31170,13 @@ - (BOOL)supportsImageBlocks { return NO; }
+@@ -2308,9 +2308,14 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+ 
+ @class NMV2Buffer;
+ 
++@class NMV2Heap;
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
++    // One block of memory behind every memoryless color target of WindowServer (see _scratchTextureForState:).
++    NMV2Lock _scratchLock;
++    NMV2Heap *_scratchHeap;
++    uint64_t _scratchLastUseNs;
+     // NM_GPU_TIMESTAMPS=1: one shared timestamp slot ring per device (allocated on first use).
+     NMV2Buffer *_gpuTsBuffer;
+     std::atomic<uint32_t> _gpuTsNext;
+@@ -2557,6 +2562,7 @@ - (BOOL)_popOwnedBoForKind:(uint16_t)kind
+ - (uint64_t)_currentOwnedBoPoolEpoch;
+ - (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry;
+ - (uint64_t)_trimExpiredOwnedTexBosAtNs:(uint64_t)nowNs;
++- (uint64_t)_trimScratchHeapAtNs:(uint64_t)nowNs;
+ - (void)_purgeOwnedBoPoolForFault:(BOOL)faulted;
+ - (void)_reclaimGpuMemoryForAllocFailure;
+ - (void)_trackVolatileResource:(id)res;
+@@ -3546,6 +3552,7 @@ - (void)_sweepExpiredIoSurfaceRoots {
+     }
+ 
+     uint64_t nextDeadline = [self _trimExpiredOwnedTexBosAtNs:nowNs];
++    nextDeadline = std::min(nextDeadline, [self _trimScratchHeapAtNs:nowNs]);
+     const uint64_t transientDeadline = [self _trimExpiredTransientBosAtNs:nowNs];
+     if (transientDeadline < nextDeadline) nextDeadline = transientDeadline;
+     const uint64_t volDeadline = [self _purgeVolatileResourcesForce:NO atNs:nowNs];
+@@ -5044,7 +5051,27 @@ - (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry {
+     return accepted;
+ }
+ 
++// Drops the scratch block when no memoryless texture was made for a while. Live textures keep it until they go.
++- (uint64_t)_trimScratchHeapAtNs:(uint64_t)nowNs {
++    NMV2Heap *drop = nil;
++    uint64_t next = UINT64_MAX;
++    NMV2_LOCK_RAW(_scratchLock) {
++        if (_scratchHeap) {
++            const uint64_t due = _scratchLastUseNs + kNMV2OwnedTexPoolIdleTtlNs;
++            if (nowNs >= due) {
++                drop = _scratchHeap;
++                _scratchHeap = nil;
++            } else {
++                next = due;
++            }
++        }
++    }
++    drop = nil;
++    return next;
++}
++
+ - (void)_purgeOwnedBoPoolForFault:(BOOL)faulted {
++    [self _trimScratchHeapAtNs:UINT64_MAX];
+     std::deque<NMV2PooledOwnedBo> idleDrop;
+     std::deque<NMV2PooledOwnedBo> idleTexDrop;
+     std::vector<NMV2PooledOwnedBo> pendingDrop;
+@@ -8531,6 +8558,8 @@ @interface NMV2Texture : NMV2Object <MTLTexture> {
+     NmV2ResourceInfo _rootRes; // Non-zero only when _res is a sub-view of an owned root IOSurface BO
+     uint64_t _ownedPoolEpoch;    // nm04a Pillar 3: non-zero when eligible for 64K..2M owned BO pool
+     uint64_t _ownedPoolAllocBytes;
++    BOOL _scratchBacked; // memoryless: shares its memory with other memoryless textures
++    NMV2Texture *_scratchBefore; // keeps the shared token that passes encoded before _detachFromScratch name
+     NMV2IoSurfaceRoot *_iosurfaceRoot; // Live refcounted direct IOSurface root BO holder
+     NMV2ScanoutUbwcRoot *_scanoutUbwcRoot; // G4e: Sidecar GPU-owned UBWC 4.0 root BO
+     NMV2IoSurfaceShadowRoot *_iosurfaceShadowRoot; // #510: non-nil when plane 0 is 64B-pitched shadow BO
+@@ -8626,6 +8655,13 @@ - (BOOL)_allocateOffset:(uint64_t *)outOffset
+                   align:(uint64_t)align
+          explicitOffset:(NSUInteger)explicitOff
+       hasExplicitOffset:(BOOL)hasExplicit;
++- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
++                                 explicitOffset:(NSUInteger)explicitOff
++                              hasExplicitOffset:(BOOL)hasExplicit;
+++ (id<MTLTexture>)_scratchTextureForState:(NMV2DeviceState *)st
++                                      device:(id<MTLDevice>)device
++                                  descriptor:(MTLTextureDescriptor *)desc
++                                      format:(uint16_t)fmt;
+ - (void)_reclaimAliasableRangeOffset:(uint64_t)offset size:(uint64_t)size;
+ @end
+ 
+@@ -12205,7 +12241,7 @@ - (MTLResourceOptions)resourceOptions {
+ }
+ - (MTLResourceOptions)unfilteredResourceOptions { return [self resourceOptions]; }
+ - (NSUInteger)protectionOptions { return 0; }
+-- (id<MTLHeap>)heap { return _heap; }
++- (id<MTLHeap>)heap { return _scratchBacked ? nil : _heap; }
+ - (NSUInteger)heapOffset { return _heapOffset; }
+ - (uint64_t)_currentPurgeGen {
+     return _purgeGen.load(std::memory_order_acquire);
+@@ -13510,6 +13546,30 @@ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords {
+     memcpy(outDwords, localDesc, sizeof(localDesc));
+     return YES;
+ }
++// Moves a scratch-backed texture to memory of its own. Its contents are undefined until a pass writes them.
++// Earlier passes of an uncommitted command buffer may still name the shared token, so it lives as long as the texture.
++- (BOOL)_detachFromScratch {
++    if (!_scratchBacked) return YES;
++    MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
++    hd.type = MTLHeapTypePlacement;
++    hd.storageMode = MTLStorageModePrivate;
++    hd.size = (NSUInteger)_heapAllocSize;
++    NMV2Heap *heap = (NMV2Heap *)[_device newHeapWithDescriptor:hd];
++    NMV2Texture *own = heap ? (NMV2Texture *)[heap _newHeapTextureWithDescriptor:_desc explicitOffset:0 hasExplicitOffset:YES] : nil;
++    if (!own) return NO;
++    NMV2_LOCK_RAW(_purgeLock) {
++        std::swap(_res, own->_res);
++        NMV2Heap *shared = _heap;
++        _heap = own->_heap;
++        own->_heap = shared;
++        _scratchBacked = NO;
++        own->_scratchBacked = YES;
++        _scratchBefore = own;
++        _cachedA740DescGpuVa = 0ULL;
++        _cachedA740DescState.store(0u, std::memory_order_release);
++    }
++    return YES;
++}
+ - (void)dealloc {
+     if (_tier2TexSlot != 0u) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+@@ -14074,6 +14134,57 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+     return tex;
+ }
++// CoreAnimation gives every surface that it renders a memoryless RGBA16F color(1) of the same size, and the PM4
++// emitter drops that attachment from the passes that do not read it, which are nearly all of them. A real allocation
++// for it costs 2 ms of CPU at 1440x900 and 7.6 ms at full screen, and while windows scale (Mission Control, menus)
++// the size is new on every frame. The contents only live inside one pass and the GPU runs the passes one after
++// another, so all of these textures can sit at offset 0 of one block. A pass with several of them gives each one its
++// own memory (see _detachFromScratch).
+++ (id<MTLTexture>)_scratchTextureForState:(NMV2DeviceState *)st
++                                      device:(id<MTLDevice>)device
++                                  descriptor:(MTLTextureDescriptor *)desc
++                                      format:(uint16_t)fmt {
++    NmA740Tiled63Layout tiled{};
++    if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1u, 1u, &tiled) != NM_EMIT_OK ||
++        tiled.total_bo_bytes > 128ULL * 1024ULL * 1024ULL) {
++        return nil;
++    }
++    NMV2Heap *heap = nil;
++    NMV2_LOCK_RAW(st->_scratchLock) {
++        heap = st->_scratchHeap;
++        st->_scratchLastUseNs = nm_v2_uptime_ns();
++    }
++    if (!heap || heap->_res.size_bytes < tiled.total_bo_bytes) {
++        // Outside the lock: a failing allocation purges the pools, which takes _scratchLock.
++        const uint64_t have = heap ? heap->_res.size_bytes : 0ULL;
++        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
++        hd.type = MTLHeapTypePlacement;
++        hd.storageMode = MTLStorageModePrivate;
++        hd.size = (NSUInteger)std::max<uint64_t>((tiled.total_bo_bytes + 0xFFFFFULL) & ~0xFFFFFULL,
++                                                 std::min<uint64_t>(have * 2ULL, 48ULL * 1024ULL * 1024ULL));
++        heap = (NMV2Heap *)[device newHeapWithDescriptor:hd];
++        if (!heap) return nil;
++        NMV2Heap *old = nil;
++        NMV2_LOCK_RAW(st->_scratchLock) {
++            if (!st->_scratchHeap || st->_scratchHeap->_res.size_bytes < heap->_res.size_bytes) {
++                old = st->_scratchHeap;
++                st->_scratchHeap = heap;
++            }
++        }
++        old = nil;
++        [st _scheduleIoSurfaceSweepForDeadlineNs:nm_v2_uptime_ns() + kNMV2OwnedTexPoolIdleTtlNs];
++    }
++    NMV2Texture *tex = (NMV2Texture *)[heap _newHeapTextureWithDescriptor:desc explicitOffset:0 hasExplicitOffset:YES];
++    if (!tex) {
++        // The block does not survive a GPU reset. Use a real allocation now and make a new block next time.
++        NMV2_LOCK_RAW(st->_scratchLock) {
++            if (st->_scratchHeap == heap) st->_scratchHeap = nil;
++        }
++        return nil;
++    }
++    tex->_scratchBacked = YES;
++    return tex;
++}
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+     return [self _newHeapTextureWithDescriptor:desc explicitOffset:0 hasExplicitOffset:NO];
+ }
+@@ -22576,6 +22687,18 @@ - (void)waitUntilCompleted {
+             }
+             return nil;
+         }
++        if (tex->_scratchBacked) {
++            for (NSUInteger k = 0; k < i; ++k) {
++                if (!colorTextures[k] || !colorTextures[k]->_scratchBacked || colorTextures[k] == tex) continue;
++                if (![tex _detachFromScratch]) {
++                    NMV2_LOCK(self) {
++                        _error = nm_make_error(NM_V2_ERR_BACKEND, @"no memory for a second memoryless color attachment");
++                    }
++                    return nil;
++                }
++                break;
++            }
++        }
+         if (tex->_gpuReadOnly || tex->_isImmutableGpuRo) {
+             NMV2_LOCK(self) {
+                 _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"color attachment texture is GPU read-only");
+@@ -31103,12 +31226,13 @@ - (BOOL)supportsImageBlocks { return NO; }
  // returning YES for continuous-corner masks and generic fallback blending.
  - (BOOL)supportsProgrammableBlending { return YES; }
  - (BOOL)isFramebufferReadSupported { return YES; }
@@ -123,7 +327,28 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
  - (BOOL)supportsPlacementHeaps { return YES; }
  - (BOOL)isPlacementHeapSupported { return YES; }
  - (BOOL)supportsResourceHeaps { return YES; }
-@@ -32018,7 +32019,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -31208,6 +31332,7 @@ - (void)unloadShaderCaches {
+     dropStitched = nil;
+     [st _releaseIdleShaderAndSdsSlabs];
+     [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
++    [st _trimScratchHeapAtNs:UINT64_MAX];
+     [st _trimExpiredTransientBosAtNs:UINT64_MAX];
+     if (st->_dev) {
+         nm_v2_device_purge_pools(st->_dev);
+@@ -31921,6 +32046,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     //   eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
+     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
+     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
++    if (desc.storageMode == MTLStorageModeMemoryless && desc.textureType == MTLTextureType2D && !isDepthStencil &&
++        sampleCount == 1 && mips == 1 && layers == 1 && desc.width >= 16 && desc.height >= 16 &&
++        nm_v2_is_window_server_proc()) {
++        id<MTLTexture> scratch = [NMV2Heap _scratchTextureForState:st device:(id<MTLDevice>)self descriptor:desc format:fmt];
++        if (scratch) return scratch;
++    }
+     NmA740Ubwc4Layout ubwc{};
+     const BOOL ubwcEligible =
+         !sDisableUbwc &&
+@@ -31951,7 +32082,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                             outInfo:&info
                            outEpoch:&poolEpoch]) {
              // #910 invariant: Re-init UBWC 4.0 flag plane to 0xFF before reusing a pooled UBWC BO!

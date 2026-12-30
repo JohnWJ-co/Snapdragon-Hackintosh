@@ -179,6 +179,6 @@ The `sysinfo.txt`, `microbench-*.txt` and drag JSON files in the output folder a
 
 If your change touches the GPU or display, also run `tools/stage4-native-metal/probes/pixel_regression.m`; it must pass 21/21. A PR that raises scores but breaks rendering will not be accepted.
 
-If it touches translucency, blur or `[[color(n)]]` reads, also run `framebuffer_fetch_order.mm`, `transient_attachments.mm` and `backdrop_vibrancy.mm` from the same directory. The build command is at the top of each file; exit status 0 means passed. Run the first two once more with `WS=1` to reach the code paths that are only enabled for WindowServer. The reference values in `backdrop_vibrancy` come from an Apple M4 Pro.
+If it touches translucency, blur or `[[color(n)]]` reads, also run `framebuffer_fetch_order.mm`, `transient_attachments.mm`, `transient_sizes.mm` and `backdrop_vibrancy.mm` from the same directory. The build command is at the top of each file; exit status 0 means passed. Run the first three once more with `WS=1` to reach the code paths that are only enabled for WindowServer. The reference values in `backdrop_vibrancy` come from an Apple M4 Pro.
 
 To check compute stores at different mip levels, build and run `tools/stage4-native-metal/probes/mip_writes.mm` using the command in its header. The probe rotates bindings and switches pipelines for 2, 4 and 8 textures. All 12 rows should report `bad=0`. A value from a higher mip at level 0 can indicate that stores still target the base level.
