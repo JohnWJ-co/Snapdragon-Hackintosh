@@ -1,0 +1,209 @@
+From ccc086cd58beff9051af48d0ad3250c59aec1b08 Mon Sep 17 00:00:00 2001
+From: JohnWJ-co <57254767+JohnWJ-co@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:28:44 -0800
+Subject: [PATCH] gpu: free large buffer batches on a thread call
+
+Unwiring and freeing one TLB batch (up to 32 buffers, 64 MiB) takes up to 8 ms. It runs on
+whichever thread fills the batch or maps over it, often the main thread of WindowServer.
+Hand batches of 1 MiB and more to a thread call. At most 128 MiB may wait; above that the
+caller frees the memory itself. Sleep and client teardown still free everything at once.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff -ru a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp	2026-12-30 08:28:44.927417303 -0800
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp	2026-12-30 08:28:44.930287329 -0800
+@@ -704,6 +704,92 @@
+     }
+ }
+ 
++// Unwiring and freeing the pages of one batch (up to 32 buffers, 64 MiB) takes up to 8 ms. The batch is released by whoever
++// happens to fill it or to map over it, often the main thread of WindowServer, and that is most of a 90 Hz frame. Hand large
++// batches to a thread call. The TLB is already clean at this point, so nothing but the memory itself is waiting.
++struct ReleaseNode {
++    ReleaseNode   *next;
++    uint64_t       bytes;
++    uint32_t       count;
++    TlbBatchEntry  entries[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
++};
++static constexpr uint64_t kReleaseLaterMinBytes = 1ULL << 20;   // below this it is cheaper to do it here
++static constexpr uint64_t kReleaseLaterMaxBytes = 128ULL << 20; // memory that may wait; above it the caller releases
++static IOLock       *gReleaseLock = nullptr;
++static thread_call_t gReleaseCall = nullptr;
++static ReleaseNode  *gReleaseHead = nullptr;
++static uint64_t      gReleaseBytes = 0ULL;
++static uint32_t      gReleaseBusy = 0u;
++
++// wait: also give the releases that another thread is running right now time to finish.
++static void runReleaseQueue(bool wait)
++{
++    if (!gReleaseLock) return;
++    IOLockLock(gReleaseLock);
++    while (ReleaseNode *node = gReleaseHead) {
++        gReleaseHead = node->next;
++        ++gReleaseBusy;
++        IOLockUnlock(gReleaseLock);
++        const uint64_t bytes = node->bytes;
++        releaseDrainedTlbEntries(node->entries, node->count);
++        IOFree(node, sizeof(*node));
++        IOLockLock(gReleaseLock);
++        gReleaseBytes -= bytes;
++        if (--gReleaseBusy == 0u) IOLockWakeup(gReleaseLock, &gReleaseBusy, false);
++    }
++    if (wait && gReleaseBusy) {
++        AbsoluteTime deadline;
++        clock_interval_to_deadline(100u, kMillisecondScale, &deadline);
++        while (gReleaseBusy &&
++               IOLockSleepDeadline(gReleaseLock, &gReleaseBusy, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
++        }
++    }
++    IOLockUnlock(gReleaseLock);
++}
++
++static void releaseCallThunk(thread_call_param_t, thread_call_param_t)
++{
++    runReleaseQueue(false);
++}
++
++static void initReleaseQueue()
++{
++    if (gReleaseCall) return;
++    if (!gReleaseLock) gReleaseLock = IOLockAlloc();
++    if (gReleaseLock)
++        gReleaseCall = thread_call_allocate_with_options(releaseCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL,
++                                                         THREAD_CALL_OPTIONS_ONCE);
++}
++
++static void releaseDrainedLater(const TlbBatchEntry *entries, uint32_t count)
++{
++    uint64_t bytes = 0ULL;
++    for (uint32_t i = 0u; i < count; ++i)
++        if (entries[i].md) bytes += entries[i].bytes;
++    ReleaseNode *node = nullptr;
++    if (gReleaseCall && bytes >= kReleaseLaterMinBytes)
++        node = static_cast<ReleaseNode *>(IOMallocZero(sizeof(ReleaseNode)));
++    if (node) {
++        node->bytes = bytes;
++        node->count = count;
++        for (uint32_t i = 0u; i < count; ++i) node->entries[i] = entries[i];
++        IOLockLock(gReleaseLock);
++        const bool fits = gReleaseBytes + bytes <= kReleaseLaterMaxBytes;
++        if (fits) {
++            node->next = gReleaseHead;
++            gReleaseHead = node;
++            gReleaseBytes += bytes;
++        }
++        IOLockUnlock(gReleaseLock);
++        if (fits) {
++            thread_call_enter(gReleaseCall);
++            return;
++        }
++        IOFree(node, sizeof(*node));
++    }
++    releaseDrainedTlbEntries(entries, count);
++}
++
+ static uint32_t flushTlbBatchLocked(TlbBatchEntry *outDrained, uint32_t cap)
+ {
+     if (gCp.tlbBatch.count == 0u)
+@@ -2087,6 +2173,7 @@
+     gCp.gmuCore = gmuCoreVa;
+     gCp.lock    = IOLockAlloc();
+     gCp.ptLock  = IOLockAlloc();
++    initReleaseQueue();
+     gCp.ready   = (gCp.lock != nullptr && gCp.ptLock != nullptr);
+     if (gCp.ready) {
+         uint32_t wantRecover = 1u;
+@@ -2201,7 +2288,7 @@
+     }
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedTlbEntries(drained, drainedN);
++        releaseDrainedLater(drained, drainedN);
+     return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+ }
+ 
+@@ -2233,7 +2320,7 @@
+         syncCb0TlbRangeLocked(iova, bytes);
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedTlbEntries(drained, drainedN);
++        releaseDrainedLater(drained, drainedN);
+     return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+ }
+ 
+@@ -2256,17 +2343,18 @@
+     syncCb0TlbRangeLocked(iova, bytes);
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedTlbEntries(drained, drainedN);
++        releaseDrainedLater(drained, drainedN);
+ }
+ 
+ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
+                                     IOMemoryDescriptor *md, bool readOnly)
+ {
+     auto releaseDirect = [&]() {
+-        if (md) {
+-            md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
+-            md->release();
+-        }
++        TlbBatchEntry one;
++        one.bytes = bytes;
++        one.md = md;
++        one.readOnly = readOnly;
++        releaseDrainedLater(&one, 1u);
+     };
+     if (!gCp.ready || !bytes || (iova & 4095ULL) || (bytes & 4095ULL) ||
+         iova >= (1ULL << 39) || bytes > (1ULL << 39) - iova) {
+@@ -2311,12 +2399,12 @@
+     IOLockUnlock(gCp.ptLock);
+ 
+     if (drainedN)
+-        releaseDrainedTlbEntries(drained, drainedN);
++        releaseDrainedLater(drained, drainedN);
+     if (!mdQueued)
+         releaseDirect();
+ }
+ 
+-void x1eGpuFlushPendingTlb()
++void x1eGpuFlushPendingTlb(bool now)
+ {
+     if (!gCp.ready || !gCp.ptLock)
+         return;
+@@ -2325,7 +2413,9 @@
+     const uint32_t drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
+     IOLockUnlock(gCp.ptLock);
+     if (drainedN)
+-        releaseDrainedTlbEntries(drained, drainedN);
++        releaseDrainedLater(drained, drainedN);
++    if (now)
++        runReleaseQueue(true);
+ }
+ 
+ // Temporary pacing must stop even if the diagnostic shell never returns.
+diff -ru a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.h	2026-12-30 08:28:44.927489596 -0800
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.h	2026-12-30 08:28:44.930460247 -0800
+@@ -24,7 +24,8 @@
+ void     x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes);
+ void     x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
+                                         IOMemoryDescriptor *md, bool readOnly);
+-void     x1eGpuFlushPendingTlb();
++// now: return only when the memory is free (sleep, client teardown); otherwise a thread call may do that.
++void     x1eGpuFlushPendingTlb(bool now = true);
+ namespace x1e_raw { struct Batch; }
+ bool x1eGpuTracksRingDeps();
+ void x1eGpuCountIncompleteManifest();
+diff -ru a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp	2026-12-30 08:28:44.927528221 -0800
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp	2026-12-30 08:28:44.930564748 -0800
+@@ -247,7 +247,7 @@
+     X1EGpuTlbStats tlbs{};
+     x1eGpuGetTlbStats(&tlbs);
+     if (tlbs.pendingCount > 0u)
+-        x1eGpuFlushPendingTlb();
++        x1eGpuFlushPendingTlb(false);
+     char sb[256];
+     ScanWatch s{};
+     scanWatchFormat(sb, sizeof(sb), &s);

@@ -52,6 +52,7 @@
   - `0017` / `0018` / `0022` / `0023` / `0024` 只是 `build/xnu-v4/patches/xnu-x1e/0048..0052` 的归档补丁文件，**切勿再次应用到 `xnu/` 源码树**。
 - **`0020` / `0021` 目标目录**：这两份补丁对应 `tools/stage1-kc/native-gpu/X1ESurfaceFence.h` 与 `tools/stage1-kc/native-gpu/test_scanout_fences.cpp`（不在 `native-display/` 下）。
 - **`0049`**：在上述补丁之外另加，改 `X1EAdrenoService.cpp`，要在 `0019` 之后应用，脚本会自动处理。中间的编号留给其它 PR。
+- **`0050`**：显存在后台归还，改 `X1EAdrenoCp.cpp` 和 `X1EAdrenoService.cpp`，要在 `0049` 之后应用，脚本会自动处理。
 
 ---
 
