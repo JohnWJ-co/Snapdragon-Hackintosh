@@ -74,7 +74,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 | App Store iOS / iPadOS apps | ⏳ | Community reports download/install succeed, but launch fails with FairPlay `-42004` (not yet working, tracked in [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)) |
 
-✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. The table covers the Yoga Slim 7x (83ED, X1E-78-100, 32 GB). The optional `X1E_SOC=x1p-64-100-16g` profile targets the 10-core X1P-64-100. A contributor tested it with additional local fixes. [Install guide](docs/en/install.md) · [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
+✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. The table covers the Yoga Slim 7x (83ED, X1E-78-100, 32 GB). Optional `X1E_SOC` profiles cover the 12-core X1E-78-100 with 16 GB (`X1E_SOC=x1e-78-100-16g`) and the 10-core X1P-64-100 with 16 GB (`X1E_SOC=x1p-64-100-16g`); the X1P variant was tested with additional local fixes. [Install guide](docs/en/install.md) · [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
 ## Quick start
 

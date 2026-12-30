@@ -1138,7 +1138,7 @@ ls -lh "$KC_OUT"
 # The .gpuaddon must be deployed next to the KC whenever the ADT has the placeholder (WIFI_ADDON=0 builds neither).
 ADT_ADDON=()
 ADT_SOC=()
-# Opt-in SoC/board profile for the ADT (default x1e80100-83ed = 12-core 32 GiB); e.g. X1E_SOC=x1p-64-100-16g.
+# Opt-in SoC/board profile for the ADT (default x1e80100-83ed = 12-core 32 GiB); e.g. X1E_SOC=x1e-78-100-16g or x1p-64-100-16g.
 if [[ -n "${X1E_SOC:-}" ]]; then
   ADT_SOC=(--soc "$X1E_SOC")
 fi
