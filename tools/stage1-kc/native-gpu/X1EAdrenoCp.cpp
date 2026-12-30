@@ -702,6 +702,92 @@ static void releaseDrainedTlbEntries(const TlbBatchEntry *entries, uint32_t coun
     }
 }
 
+// Unwiring and freeing the pages of one batch (up to 32 buffers, 64 MiB) takes up to 8 ms. The batch is released by whoever
+// happens to fill it or to map over it, often the main thread of WindowServer, and that is most of a 90 Hz frame. Hand large
+// batches to a thread call. The TLB is already clean at this point, so nothing but the memory itself is waiting.
+struct ReleaseNode {
+    ReleaseNode   *next;
+    uint64_t       bytes;
+    uint32_t       count;
+    TlbBatchEntry  entries[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
+};
+static constexpr uint64_t kReleaseLaterMinBytes = 1ULL << 20;   // below this it is cheaper to do it here
+static constexpr uint64_t kReleaseLaterMaxBytes = 128ULL << 20; // memory that may wait; above it the caller releases
+static IOLock       *gReleaseLock = nullptr;
+static thread_call_t gReleaseCall = nullptr;
+static ReleaseNode  *gReleaseHead = nullptr;
+static uint64_t      gReleaseBytes = 0ULL;
+static uint32_t      gReleaseBusy = 0u;
+
+// wait: also give the releases that another thread is running right now time to finish.
+static void runReleaseQueue(bool wait)
+{
+    if (!gReleaseLock) return;
+    IOLockLock(gReleaseLock);
+    while (ReleaseNode *node = gReleaseHead) {
+        gReleaseHead = node->next;
+        ++gReleaseBusy;
+        IOLockUnlock(gReleaseLock);
+        const uint64_t bytes = node->bytes;
+        releaseDrainedTlbEntries(node->entries, node->count);
+        IOFree(node, sizeof(*node));
+        IOLockLock(gReleaseLock);
+        gReleaseBytes -= bytes;
+        if (--gReleaseBusy == 0u) IOLockWakeup(gReleaseLock, &gReleaseBusy, false);
+    }
+    if (wait && gReleaseBusy) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(100u, kMillisecondScale, &deadline);
+        while (gReleaseBusy &&
+               IOLockSleepDeadline(gReleaseLock, &gReleaseBusy, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+        }
+    }
+    IOLockUnlock(gReleaseLock);
+}
+
+static void releaseCallThunk(thread_call_param_t, thread_call_param_t)
+{
+    runReleaseQueue(false);
+}
+
+static void initReleaseQueue()
+{
+    if (gReleaseCall) return;
+    if (!gReleaseLock) gReleaseLock = IOLockAlloc();
+    if (gReleaseLock)
+        gReleaseCall = thread_call_allocate_with_options(releaseCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                         THREAD_CALL_OPTIONS_ONCE);
+}
+
+static void releaseDrainedLater(const TlbBatchEntry *entries, uint32_t count)
+{
+    uint64_t bytes = 0ULL;
+    for (uint32_t i = 0u; i < count; ++i)
+        if (entries[i].md) bytes += entries[i].bytes;
+    ReleaseNode *node = nullptr;
+    if (gReleaseCall && bytes >= kReleaseLaterMinBytes)
+        node = static_cast<ReleaseNode *>(IOMallocZero(sizeof(ReleaseNode)));
+    if (node) {
+        node->bytes = bytes;
+        node->count = count;
+        for (uint32_t i = 0u; i < count; ++i) node->entries[i] = entries[i];
+        IOLockLock(gReleaseLock);
+        const bool fits = gReleaseBytes + bytes <= kReleaseLaterMaxBytes;
+        if (fits) {
+            node->next = gReleaseHead;
+            gReleaseHead = node;
+            gReleaseBytes += bytes;
+        }
+        IOLockUnlock(gReleaseLock);
+        if (fits) {
+            thread_call_enter(gReleaseCall);
+            return;
+        }
+        IOFree(node, sizeof(*node));
+    }
+    releaseDrainedTlbEntries(entries, count);
+}
+
 static uint32_t flushTlbBatchLocked(TlbBatchEntry *outDrained, uint32_t cap)
 {
     if (gCp.tlbBatch.count == 0u)
@@ -2032,6 +2118,7 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
     gCp.gmuCore = gmuCoreVa;
     gCp.lock    = IOLockAlloc();
     gCp.ptLock  = IOLockAlloc();
+    initReleaseQueue();
     gCp.ready   = (gCp.lock != nullptr && gCp.ptLock != nullptr);
     if (gCp.ready) {
         uint32_t wantRecover = 1u;
@@ -2146,7 +2233,7 @@ IOReturn x1eGpuMapClientPages(uint64_t iova, IOMemoryDescriptor *md, uint64_t by
     }
     IOLockUnlock(gCp.ptLock);
     if (drainedN)
-        releaseDrainedTlbEntries(drained, drainedN);
+        releaseDrainedLater(drained, drainedN);
     return ok ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
@@ -2178,7 +2265,7 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
         syncCb0TlbRangeLocked(iova, bytes);
     IOLockUnlock(gCp.ptLock);
     if (drainedN)
-        releaseDrainedTlbEntries(drained, drainedN);
+        releaseDrainedLater(drained, drainedN);
     return ok ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
@@ -2201,17 +2288,18 @@ void x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes)
     syncCb0TlbRangeLocked(iova, bytes);
     IOLockUnlock(gCp.ptLock);
     if (drainedN)
-        releaseDrainedTlbEntries(drained, drainedN);
+        releaseDrainedLater(drained, drainedN);
 }
 
 void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
                                     IOMemoryDescriptor *md, bool readOnly)
 {
     auto releaseDirect = [&]() {
-        if (md) {
-            md->complete(readOnly ? kIODirectionOut : kIODirectionInOut);
-            md->release();
-        }
+        TlbBatchEntry one;
+        one.bytes = bytes;
+        one.md = md;
+        one.readOnly = readOnly;
+        releaseDrainedLater(&one, 1u);
     };
     if (!gCp.ready || !bytes || (iova & 4095ULL) || (bytes & 4095ULL) ||
         iova >= (1ULL << 39) || bytes > (1ULL << 39) - iova) {
@@ -2256,12 +2344,12 @@ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
     IOLockUnlock(gCp.ptLock);
 
     if (drainedN)
-        releaseDrainedTlbEntries(drained, drainedN);
+        releaseDrainedLater(drained, drainedN);
     if (!mdQueued)
         releaseDirect();
 }
 
-void x1eGpuFlushPendingTlb()
+void x1eGpuFlushPendingTlb(bool now)
 {
     if (!gCp.ready || !gCp.ptLock)
         return;
@@ -2270,7 +2358,9 @@ void x1eGpuFlushPendingTlb()
     const uint32_t drainedN = flushTlbBatchLocked(drained, x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries);
     IOLockUnlock(gCp.ptLock);
     if (drainedN)
-        releaseDrainedTlbEntries(drained, drainedN);
+        releaseDrainedLater(drained, drainedN);
+    if (now)
+        runReleaseQueue(true);
 }
 
 // Temporary pacing must stop even if the diagnostic shell never returns.

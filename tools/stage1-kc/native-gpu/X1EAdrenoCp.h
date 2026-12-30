@@ -24,7 +24,8 @@ IOReturn x1eGpuRemapClientPagesNonCoherent(uint64_t iova, IOMemoryDescriptor *md
 void     x1eGpuUnmapClientPages(uint64_t iova, uint64_t bytes);
 void     x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
                                         IOMemoryDescriptor *md, bool readOnly);
-void     x1eGpuFlushPendingTlb();
+// now: return only when the memory is free (sleep, client teardown); otherwise a thread call may do that.
+void     x1eGpuFlushPendingTlb(bool now = true);
 namespace x1e_raw { struct Batch; }
 bool x1eGpuTracksRingDeps();
 void x1eGpuCountIncompleteManifest();
