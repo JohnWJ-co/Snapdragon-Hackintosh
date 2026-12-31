@@ -975,15 +975,15 @@ static int x1eCursorKnobSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return 0;
 }
 
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_model, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorModel, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_model, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorModel, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor position model (0 legacy sum .. 4 learned delta)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorTest, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorTest, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor test square (0 off, 1 fixed place, 2 at the cursor)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_regs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorRegs, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_regs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorRegs, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor diag: 1 reads DMA_0/DMA_1 registers once");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_pipe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorPipe, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_pipe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorPipe, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor test pipe with fix bit 3 (0 DMA_0, 1 VIG_2)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_fix, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorFix, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_fix, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorFix, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor DMA pipe setup bits (1 PE, 2 QoS/CDP, 4 CLK_CTRL, 8 split, 16 VBIF)");
 static int x1ePresentLatchSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
 {
@@ -996,18 +996,18 @@ static int x1ePresentLatchSysctl(struct sysctl_oid *oidp, void *arg1, int, struc
     *static_cast<int *>(arg1) = value;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_present_latch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1EPresentLatch, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_present_latch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1EPresentLatch, 0,
             x1ePresentLatchSysctl, "I", "X1E R2: complete main swaps once the DPU flip latched (1) or at once (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_swapwait_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_swapwait_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1ESwapWaitRelease, 0, x1ePresentLatchSysctl, "I",
             "X1E F0-1b: answer non-blocking swap_wait as done while a swap waits for its latch (1) or busy (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_relbuf_info, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_relbuf_info, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1ERelbufInfo, 0, x1ePresentLatchSysctl, "I",
             "X1E P-4: send RelbufInfo notifications on swap completion (1) or disable (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_fence, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_fence, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1ESurfaceFence, 0, x1ePresentLatchSysctl, "I",
             "X1E 4.51: per-surface GPU fence wait in copyLoop (1) or global fallback (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vbl_log, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vbl_log, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EVblLog, 0, x1ePresentLatchSysctl, "I",
             "X1E 4.51: enable periodic 2s/10s VBL IOLog summaries (0=off, 1=on)");
 static int x1eFtracePeriodSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
@@ -1021,7 +1021,7 @@ static int x1eFtracePeriodSysctl(struct sysctl_oid *oidp, void *arg1, int, struc
     *static_cast<int *>(arg1) = value;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_period, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_period, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EFtracePeriod, 0, x1eFtracePeriodSysctl, "I",
             "X1E P-5: X1EFrameTrace auto-publish period in seconds (0 = on-demand only, 1..60)");
 static int x1eFtracePublishSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -1039,7 +1039,7 @@ static int x1eFtracePublishSysctl(struct sysctl_oid *oidp, void *, int, struct s
     IOReturn rc = display->triggerTracePublish(value);
     return rc == kIOReturnSuccess ? 0 : EIO;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_publish, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_publish, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eFtracePublishSysctl, "I",
             "X1E P-5: write 1=publish trace+diag, 2=trace+summary+diag, 3=diag only; read=last published seq");
 static int x1eFtraceEnableSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -1055,7 +1055,7 @@ static int x1eFtraceEnableSysctl(struct sysctl_oid *oidp, void *, int, struct sy
         return EINVAL;
     return (display->setTraceEnabled(value == 1) == kIOReturnSuccess) ? 0 : ENOMEM;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eFtraceEnableSysctl, "I",
             "X1E 4.90: runtime toggle for X1EFrameTrace v2 (0=off, 1=lazy alloc & enable)");
 static int x1eArm64MmRegsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1095,7 +1095,7 @@ static int x1eDpu90HzSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         return EBUSY;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_90hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_90hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpu90HzSysctl, "I",
             "X1E G5-3: read state (0=60Hz,1=switching,2=90Hz,-1=reverted); write 90 or 60 to switch");
 static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -1114,7 +1114,7 @@ static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         __atomic_store_n(&gX1EDpuUbwc, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_ubwc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_ubwc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpuUbwcSysctl, "I",
             "X1E 4.53 G4e: DPU UBWC 4.0 scanout (0=off, 1=kernel-pattern, 2=sidecar-ubwc)");
 static volatile int gX1EDpu10BitTest = 0;
@@ -1136,7 +1136,7 @@ static int x1eDpu10BitTestSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     __atomic_store_n(&gX1EDpu10BitTest, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_10bit_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_10bit_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpu10BitTestSysctl, "I",
             "X1E 4.72: DPU 10-bit/XR10/RGBA16F scanout self-test (1=AR30, 2=XR30+PCC, 3=RGhA->AR30)");
 static int x1eBootWdogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -1269,7 +1269,7 @@ static int x1eHbWdogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     thread_call_enter_delayed(call, dl);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hb_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hb_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eHbWdogSysctl, "I",
             "X1E renewable heartbeat watchdog (seconds; write 0 to disarm, 15..3600 to arm/renew)");
 
@@ -1497,7 +1497,7 @@ static int x1eBrightnessSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
         return EINVAL;
     return x1eEdpSetPercent(value);
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eBrightnessSysctl, "I",
             "X1E G6-2 OLED brightness percent (0..100; -1 step down, -2 step up)");
 
@@ -1554,7 +1554,7 @@ static int x1eEdpAuxSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     }
     return EINVAL;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_aux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_aux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEdpAuxSysctl, "I",
             "X1E G6-2 eDP AUX DPCD probe (1=probe, 0/2..100=set brightness)");
 
@@ -1847,7 +1847,7 @@ static int x1eCpuFreqProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     IOLog("X1ECpuFreq: probe rc=%d %s\n", rc, buf);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eCpuFreqProbeSysctl, "I",
             "X1E SCMI CPUCP cpufreq probe (write 1 to probe domains & OPPs)");
 
@@ -1864,7 +1864,7 @@ static int x1eCpuFreqKhzSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     if (want < 500000u || want > 5000000u) return EINVAL;
     return x1eCpuFreqSetAllClustersKhz(want);
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eCpuFreqKhzSysctl, "I",
             "X1E SCMI CPU frequency in kHz (read=cur, write=target kHz; 1=max, 2=min, 3=balanced)");
 
@@ -2044,7 +2044,7 @@ static int x1eInputBoostSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     }
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eInputBoostSysctl, "I",
             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
 
@@ -2267,7 +2267,7 @@ static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     }
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eCpuFreqGovSysctl, "I",
             "X1E SCMI CPU governor (0=manual, 1=legacy UI/idle, 2=max, 3=cluster DVFS+TSENS)");
 
@@ -2375,7 +2375,7 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
     IOLog("X1EMemlat: ctl=%d rc=%d %s\n", val, rc, buf);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eMemlatControlSysctl, "I",
                   "X1E CPUCP SCMI 0x80 MEMLAT control (0=stop, 1=start, 2=probe-only)");
 
@@ -2423,7 +2423,7 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eMemlatDdrMinSysctl, "I",
                   "X1E CPUCP MEMLAT DDR min frequency floor in kHz (200000..4224000)");
 
@@ -2477,7 +2477,7 @@ static int x1eThermalLimitCSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
     (void)x1eTsensSampleAndUpdate();
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eThermalLimitCSysctl, "I",
                   "X1E TSENS soft thermal throttle threshold in degC (70..105, default 95)");
 
@@ -2648,7 +2648,7 @@ static int x1eSmemProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     gX1ESmemState = part.found ? 1 : -1;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_smem_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_smem_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eSmemProbeSysctl, "I",
             "X1E read-only Qualcomm SMEM TOC / ADSP partition probe");
 
@@ -3663,7 +3663,7 @@ static int x1eBattSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct s
     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_batt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_batt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eBattSysctl, "I",
             "X1E ADSP PMIC-GLINK Battery (write 1 to start/poll, read=percent)");
 
@@ -3875,7 +3875,7 @@ static int x1eQrtrProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eQrtrProbeSysctl, "I",
             "X1E read-only ADSP IPCRTR/QRTR probe (read=stage 0..3; write 1=start, 2=resend HELLO)");
 
@@ -3969,7 +3969,7 @@ static int x1eQrtrServlocSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_servloc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_servloc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eQrtrServlocSysctl, "I",
             "X1E 5.12: enable local QRTR SERVLOC (0x40) PD responder for Yoga Slim 7x (0=off, 1=on)");
 
@@ -3989,7 +3989,7 @@ static int x1eAdspPasSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     }
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAdspPasSysctl, "I",
             "X1E 5.12: ADSP PAS/SCM loader (read=stage; write 1=read-only survey+PAS probe, 2=load full qcadsp8380.mbn)");
 
@@ -4031,7 +4031,7 @@ static int x1eSnsProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     IOLog("[x1e-sns] probe rc=%d %s\n", rc, sbuf);
     return rc == 0 ? 0 : ENODEV;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eSnsProbeSysctl, "I",
             "X1E 5.15: QMI_SNS_CLIENT_SVC (0x190) SUID lookup & ALS/RGB subscriber (write 1 to probe)");
 
@@ -4201,7 +4201,7 @@ static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
     return rc == 0 ? 0 : EIO;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_fastrpc_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_fastrpc_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eFastRpcStartSysctl, "I",
             "X1E 5.21: Start/stop ADSP FastRPC SMQ v2 apps_std reverse file service for sensor_pd (1=start, 0=stop)");
 

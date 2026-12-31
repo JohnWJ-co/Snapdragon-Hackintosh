@@ -1227,7 +1227,7 @@ static bool cleanMdCacheRange(IOMemoryDescriptor *md, uint64_t offset, uint64_t 
 } // namespace
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cdspPasSysctl, "I",
                   "X1E CDSP PAS bringup trigger (1=survey, 2=bringup)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas_status,
@@ -1235,7 +1235,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas_status,
                   nullptr, 0, cdspPasStatusSysctl, "A",
                   "X1E CDSP PAS status string");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_fw,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cdspFwSysctl, "I",
                   "X1E CDSP firmware mode (0=generic 00094, 1=83ED 00075)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_stats,
@@ -1243,11 +1243,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_stats,
                   nullptr, 0, cdspStatsSysctl, "A",
                   "X1E CDSP GLINK mux, listener & SMMU stats");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_coherent,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cdspCoherentSysctl, "I",
                   "X1E CDSP hardware IO coherency fastpath (0=cleanDcache, 1=dsb ish)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_irq,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cdspIrqSysctl, "I",
                   "X1E CDSP IPCC GICv3 SPI 261 wakeup (0=poll, 1=irq)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ane_trace,

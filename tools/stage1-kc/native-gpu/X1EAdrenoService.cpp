@@ -1919,27 +1919,27 @@ static int x1eGpuOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_opp_lock,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuOppLock), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E P-2: lock GPU OPP (0=auto DCVS, 1..effMaxOpp=fixed OPP)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_dcvs_target,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuDcvsTarget), (10 << 16) | 90,
                   x1eGpuDcvsSysctl, "I",
                   "X1E P-2: GPU DCVS target utilization percent (10..90)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_dcvs_swap_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuDcvsSwapOpp), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E P-2: minimum GPU OPP during active swaps (0=off, 1..effMaxOpp)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_anim_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuAnimOpp), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E 5.36: minimum GPU OPP during sustained >=25fps animations (0=off, 1..effMaxOpp)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_compute_boost,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuComputeBoost), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E B4: compute DCVS floor OPP on compute submits (0=off, 1..effMaxOpp)");
@@ -2005,17 +2005,17 @@ static int x1eGpuPreemptAgingSysctl(struct sysctl_oid *oidp, void *arg1, int arg
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPreemptModeSysctl, "I",
                   "X1E 4.52: dual-ring GPU preemption mode (0=off, 1=low-bg, 2=ws-ring0)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_aging_us,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPreemptAgingSysctl, "I",
                   "X1E 4.52: Ring 1 anti-starvation aging threshold in us (1000..500000)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ddr_bw_floor,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EDdrBwFloor), (0 << 16) | 1,
                   x1eGpuDcvsSysctl, "I",
                   "X1E M3/S1: independent MC0/SH0 DDR bandwidth floor voting (0=off, 1=on)");
@@ -2034,7 +2034,7 @@ static int x1eGpu2mPagesSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_2m_pages,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpu2mPagesSysctl, "I",
                   "X1E M1: GPU SMMU CB0 2 MiB L2 block pages (0=off, 1=on)");
@@ -2054,7 +2054,7 @@ static int x1eGpuTlbVaSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_tlb_va,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuTlbVaSysctl, "I",
                   "X1E 5.12: GPU SMMU CB0 per-VA TLBIVAL for <=1 MiB unmaps (0=TLBIALL, 1=TLBIVAL)");
@@ -2074,7 +2074,7 @@ static int x1eGpuLlccSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_llcc,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuLlccSysctl, "I",
                   "X1E Wave2: GPU GBIF_SCACHE_CNTL0/1 LLCC SCID=9 tagging (0=off, 1=on)");
@@ -2119,7 +2119,7 @@ static int x1eGpuSlumberSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuSlumberSysctl, "I",
                   "X1E G-2a: GMU Slumber power collapse (0=off/wake, 1=auto, 2=force-enter now)");
@@ -2173,13 +2173,13 @@ static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_tlb_batch,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuTlbBatchSysctl, "I",
                   "X1E Route 2: bounded deferred CB0 TLB invalidation batching (0=off, 1=on)");
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_contig2m_alloc,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuContig2mAlloc), (0 << 16) | 1,
                   x1eGpuDcvsSysctl, "I",
                   "X1E Route 2: synchronous 2 MiB contiguous BO alloc attempt (0=off, 1=on)");
@@ -2200,7 +2200,7 @@ static int x1eGpuOcMaxOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_oc_max_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuOcMaxOppSysctl, "I",
                   "X1E Route 2: optional GPU OC ceiling OPP (0=fuse-safe, 11..cmdDbMaxOpp)");
