@@ -38,9 +38,16 @@ int x1e_adsp_fw_open(const char *path, void **handle, uint64_t *size)
     if (!error) {
         struct vnode_attr va;
         VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_type);
         VATTR_WANTED(&va, va_data_size);
         error = vnode_getattr(fw->vnode, &va, ctx);
-        if (error || !VATTR_IS_SUPPORTED(&va, va_data_size) || !va.va_data_size) {
+        if (!error && VATTR_IS_SUPPORTED(&va, va_type) && va.va_type == VDIR) {
+            // Host persist lookup probes paths that may be directories; never
+            // expose directory contents as a regular read-only file.
+            vnode_close(fw->vnode, FREAD, ctx);
+            fw->vnode = NULLVP;
+            error = EISDIR;
+        } else if (error || !VATTR_IS_SUPPORTED(&va, va_data_size) || !va.va_data_size) {
             vnode_close(fw->vnode, FREAD, ctx);
             fw->vnode = NULLVP;
             if (!error)

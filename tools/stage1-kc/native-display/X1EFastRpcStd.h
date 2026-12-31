@@ -11,9 +11,12 @@
  *   - Serves /vendor/etc/sensors/sns_reg_config and config JSONs
  *     read-only from /private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors/ via X1EAdspFw.c.
  *   - Serves /sys/devices/soc0 entries virtually (CRD, soc_id=555, X1E80100).
- *   - Serves /persist/sensors/registry and /mnt/vendor/persist/sensors/registry via
- *     a volatile in-RAM writable overlay (supports fopen wb/rb, fwrite, frename, fremove,
- *     opendir/readdir, stat) so sns_registry builds cleanly without touching disk.
+ *   - Serves /persist/sensors/registry and /mnt/vendor/persist/sensors/registry from
+ *     a read-only pre-parsed Windows FastRPC persist tree at kPersistRoRoot, layered
+ *     under a volatile in-RAM writable overlay (supports fopen rb/wb/ab/r+, fwrite,
+ *     frename, fremove, opendir/readdir, stat). Writes never touch disk.
+ *   - Directory listings for host persist directories come from per-directory
+ *     .dirlist manifests under kPersistListRoot, merged with RAM-overlay entries.
  */
 #pragma once
 
@@ -34,8 +37,6 @@ extern int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t leng
 extern void x1e_adsp_fw_close(void *handle);
 }
 
-#include "X1ESensorSnapshot.h"
-
 namespace x1e_frpc {
 
 static constexpr uint64_t kAppsSmmuPhys   = 0x15000000ULL;
@@ -52,7 +53,9 @@ static constexpr uint32_t kMaxRamFiles    = 1024u;
 static constexpr uint32_t kMaxRamFileSize = 32768u;
 static constexpr uint32_t kMaxDirEntries  = 512u;
 
-static constexpr const char *kSensorFwRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors";
+static constexpr const char *kSensorFwRoot   = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/sensors";
+static constexpr const char *kPersistRoRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/persist";
+static constexpr const char *kPersistListRoot = "/private/var/firmware/qcom/x1e80100/LENOVO/83ED/persist-list";
 
 struct RamFile {
     bool     used;
@@ -64,8 +67,8 @@ struct RamFile {
 
 struct OpenFd {
     bool     used;
-    uint8_t  kind;     // 1=sensor_snapshot, 2=const_mem, 3=ram_rw
-    uint8_t *snapshot;
+    uint8_t  kind;     // 1=vfs_ro, 2=const_mem, 3=ram_rw
+    void    *vfsHandle;
     uint64_t size;
     uint64_t pos;
     const uint8_t *constPtr;
@@ -92,6 +95,7 @@ struct State {
     volatile bool chOpen = false;
     volatile bool running = false;
     volatile bool threadStarted = false;
+    volatile bool autoStartEnabled = false;
 
     // SMMU + DMA
     bool smmuReady = false;
@@ -127,10 +131,9 @@ struct State {
     int32_t lastErr = 0;
     uint32_t calls = 0;
     uint32_t opensOk = 0;
-    uint32_t roOpened = 0;
-    uint32_t roFreed = 0;
-    uint32_t roFailed = 0;
     uint32_t opensMiss = 0;
+    uint32_t hostOpens = 0;
+    uint32_t hostDirs = 0;
     uint32_t writesOk = 0;
     uint32_t txCount = 0;
     uint32_t rxCount = 0;
@@ -378,14 +381,61 @@ static bool containsSub(const char *hay, const char *ndl)
 
 static bool isPersistPath(const char *path, char *normOut, size_t normCap)
 {
+    if (!path || !normOut || normCap == 0u) return false;
     const char *rel = nullptr;
-    if (startsWith(path, "/mnt/vendor/persist/")) rel = path + 20;
-    else if (startsWith(path, "/persist/"))       rel = path + 9;
-    else if (startsWith(path, "persist/"))        rel = path + 8;
+    if (strcmp(path, "/mnt/vendor/persist") == 0 || strcmp(path, "/mnt/vendor/persist/") == 0)
+        rel = "";
+    else if (startsWith(path, "/mnt/vendor/persist/")) rel = path + 20;
+    else if (strcmp(path, "/persist") == 0 || strcmp(path, "/persist/") == 0)
+        rel = "";
+    else if (startsWith(path, "/persist/")) rel = path + 9;
+    else if (strcmp(path, "persist") == 0 || strcmp(path, "persist/") == 0)
+        rel = "";
+    else if (startsWith(path, "persist/")) rel = path + 8;
     else return false;
     while (*rel == '/') ++rel;
-    snprintf(normOut, normCap, "/persist/%s", rel);
+    if (!*rel) snprintf(normOut, normCap, "/persist");
+    else snprintf(normOut, normCap, "/persist/%s", rel);
+    size_t n = strlen(normOut);
+    while (n > 1u && normOut[n - 1u] == '/') normOut[--n] = '\0';
     return true;
+}
+
+static bool mapPersistRoPath(const char *normPath, char *hostOut, size_t cap)
+{
+    if (!normPath || !hostOut || cap == 0u) return false;
+    if (strcmp(normPath, "/persist") == 0) {
+        snprintf(hostOut, cap, "%s", kPersistRoRoot);
+        return true;
+    }
+    if (!startsWith(normPath, "/persist/")) return false;
+    const char *rel = normPath + 9;
+    if (!*rel || containsSub(rel, "..")) return false;
+    snprintf(hostOut, cap, "%s/%s", kPersistRoRoot, rel);
+    return true;
+}
+
+static bool mapPersistListPath(const char *normPath, char *listOut, size_t cap)
+{
+    if (!normPath || !listOut || cap == 0u) return false;
+    if (strcmp(normPath, "/persist") == 0) {
+        snprintf(listOut, cap, "%s/.dirlist", kPersistListRoot);
+        return true;
+    }
+    if (!startsWith(normPath, "/persist/")) return false;
+    const char *rel = normPath + 9;
+    if (!*rel || containsSub(rel, "..")) return false;
+    snprintf(listOut, cap, "%s/%s/.dirlist", kPersistListRoot, rel);
+    return true;
+}
+
+static bool isKnownPersistDir(const char *normPath)
+{
+    return normPath &&
+           (strcmp(normPath, "/persist") == 0 ||
+            strcmp(normPath, "/persist/sensors") == 0 ||
+            strcmp(normPath, "/persist/sensors/registry") == 0 ||
+            strcmp(normPath, "/persist/sensors/registry/registry") == 0);
 }
 
 static const char *lookupSoc0Virtual(const char *path)
@@ -457,6 +507,53 @@ static int createOrResetRamFile(const char *normPath, bool truncate)
     return -1;
 }
 
+static void discardRamFile(int ridx)
+{
+    if (!gFrpc.ramFiles || ridx < 0 || ridx >= static_cast<int>(kMaxRamFiles)) return;
+    RamFile &rf = gFrpc.ramFiles[ridx];
+    if (rf.data) IOFree(rf.data, rf.cap);
+    bzero(&rf, sizeof(rf));
+    if (gFrpc.ramFileCount) gFrpc.ramFileCount--;
+}
+
+static bool loadHostFileIntoRam(const char *hostPath, int ridx)
+{
+    if (!hostPath || !gFrpc.ramFiles || ridx < 0 || ridx >= static_cast<int>(kMaxRamFiles))
+        return false;
+    void *vh = nullptr;
+    uint64_t sz = 0;
+    if (x1e_adsp_fw_open(hostPath, &vh, &sz) != 0 || !vh)
+        return false;
+    RamFile &rf = gFrpc.ramFiles[ridx];
+    if (sz > kMaxRamFileSize) {
+        x1e_adsp_fw_close(vh);
+        return false;
+    }
+    if (sz > rf.cap) {
+        uint32_t newCap = rf.cap ? rf.cap : 4096u;
+        while (newCap < sz) newCap *= 2u;
+        if (newCap > kMaxRamFileSize) newCap = kMaxRamFileSize;
+        uint8_t *nb = static_cast<uint8_t *>(IOMallocZero(newCap));
+        if (!nb) {
+            x1e_adsp_fw_close(vh);
+            return false;
+        }
+        if (rf.data) IOFree(rf.data, rf.cap);
+        rf.data = nb;
+        rf.cap = newCap;
+    }
+    if (sz > 0u) {
+        if (!rf.data || x1e_adsp_fw_read(vh, 0, rf.data, static_cast<size_t>(sz)) != 0) {
+            x1e_adsp_fw_close(vh);
+            rf.size = 0u;
+            return false;
+        }
+    }
+    rf.size = static_cast<uint32_t>(sz);
+    x1e_adsp_fw_close(vh);
+    return true;
+}
+
 static int allocFdSlot()
 {
     for (uint32_t i = 1; i < kMaxFds; ++i) {
@@ -486,23 +583,76 @@ static int opsOpenFile(void *, const char *path, const char *mode)
         return fd;
     }
 
-    // 2. Writable volatile RAM overlay for /persist/* and /mnt/vendor/persist/*
+    // 2. Host read-only persist tree layered under a volatile RAM overlay:
+    //    reads prefer RAM, then kPersistRoRoot; any write mode uses RAM (copy-on-open
+    //    for r+/a on an existing host file).
     char norm[160];
     if (isPersistPath(path, norm, sizeof(norm))) {
-        int ridx = wantWrite ? createOrResetRamFile(norm, strchr(mode, 'w') != nullptr) : findRamFile(norm);
-        if (ridx < 0) {
-            gFrpc.opensMiss++;
-            if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
-            return -1;
+        int ridx = -1;
+        if (wantWrite) {
+            const bool trunc = (strchr(mode, 'w') != nullptr);
+            ridx = findRamFile(norm);
+            if (ridx < 0) {
+                ridx = createOrResetRamFile(norm, trunc);
+                if (ridx >= 0 && !trunc) {
+                    char hostPath[256];
+                    if (mapPersistRoPath(norm, hostPath, sizeof(hostPath)) &&
+                        !loadHostFileIntoRam(hostPath, ridx)) {
+                        discardRamFile(ridx);
+                        gFrpc.opensMiss++;
+                        if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
+                        return -1;
+                    }
+                }
+            } else if (trunc) {
+                gFrpc.ramFiles[ridx].size = 0u;
+            }
+            if (ridx < 0) {
+                gFrpc.opensMiss++;
+                if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
+                return -1;
+            }
+            int fd = allocFdSlot();
+            if (fd < 0) return -1;
+            gFrpc.fds[fd].kind = 3u;
+            gFrpc.fds[fd].ramIdx = ridx;
+            gFrpc.fds[fd].writable = true;
+            gFrpc.fds[fd].pos = (strchr(mode, 'a') != nullptr) ? gFrpc.ramFiles[ridx].size : 0u;
+            gFrpc.opensOk++;
+            return fd;
         }
-        int fd = allocFdSlot();
-        if (fd < 0) return -1;
-        gFrpc.fds[fd].kind = 3u;
-        gFrpc.fds[fd].ramIdx = ridx;
-        gFrpc.fds[fd].writable = wantWrite;
-        gFrpc.fds[fd].pos = (strchr(mode, 'a') != nullptr) ? gFrpc.ramFiles[ridx].size : 0u;
-        gFrpc.opensOk++;
-        return fd;
+
+        ridx = findRamFile(norm);
+        if (ridx >= 0) {
+            int fd = allocFdSlot();
+            if (fd < 0) return -1;
+            gFrpc.fds[fd].kind = 3u;
+            gFrpc.fds[fd].ramIdx = ridx;
+            gFrpc.fds[fd].writable = false;
+            gFrpc.fds[fd].pos = 0u;
+            gFrpc.opensOk++;
+            return fd;
+        }
+
+        char hostPath[256];
+        if (mapPersistRoPath(norm, hostPath, sizeof(hostPath))) {
+            void *vh = nullptr;
+            uint64_t sz = 0;
+            if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+                int fd = allocFdSlot();
+                if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
+                gFrpc.fds[fd].kind = 1u;
+                gFrpc.fds[fd].vfsHandle = vh;
+                gFrpc.fds[fd].size = sz;
+                gFrpc.fds[fd].writable = false;
+                gFrpc.hostOpens++;
+                gFrpc.opensOk++;
+                return fd;
+            }
+        }
+        gFrpc.opensMiss++;
+        if (!gFrpc.firstMiss[0]) strlcpy(gFrpc.firstMiss, path, sizeof(gFrpc.firstMiss));
+        return -1;
     }
 
     // 3. Read-only VFS mapped to /private/var/firmware/.../sensors/
@@ -511,18 +661,13 @@ static int opsOpenFile(void *, const char *path, const char *mode)
         void *vh = nullptr;
         uint64_t sz = 0;
         if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
-            // The DSP may never send fclose. Release the vnode before returning.
-            uint8_t *bytes = snapshotSensorFile(vh, sz);
-            const int fd = bytes ? allocFdSlot() : -1;
-            if (fd < 0) {
-                if (bytes) IOFree(bytes, static_cast<size_t>(sz));
-                __atomic_add_fetch(&gFrpc.roFailed, 1u, __ATOMIC_RELAXED);
-                return -1;
-            }
+            int fd = allocFdSlot();
+            if (fd < 0) { x1e_adsp_fw_close(vh); return -1; }
             gFrpc.fds[fd].kind = 1u;
-            gFrpc.fds[fd].snapshot = bytes;
+            gFrpc.fds[fd].vfsHandle = vh;
             gFrpc.fds[fd].size = sz;
-            __atomic_add_fetch(&gFrpc.roOpened, 1u, __ATOMIC_RELAXED);
+            gFrpc.fds[fd].writable = false;
+            gFrpc.hostOpens++;
             gFrpc.opensOk++;
             return fd;
         }
@@ -536,9 +681,8 @@ static int opsOpenFile(void *, const char *path, const char *mode)
 static int opsCloseFile(void *, int fd)
 {
     if (fd <= 0 || fd >= static_cast<int>(kMaxFds) || !gFrpc.fds[fd].used) return -1;
-    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].snapshot) {
-        IOFree(gFrpc.fds[fd].snapshot, static_cast<size_t>(gFrpc.fds[fd].size));
-        __atomic_add_fetch(&gFrpc.roFreed, 1u, __ATOMIC_RELAXED);
+    if (gFrpc.fds[fd].kind == 1u && gFrpc.fds[fd].vfsHandle) {
+        x1e_adsp_fw_close(gFrpc.fds[fd].vfsHandle);
     }
     bzero(&gFrpc.fds[fd], sizeof(gFrpc.fds[fd]));
     return 0;
@@ -558,8 +702,7 @@ static int opsReadFile(void *, int fd, uint8_t *dst, uint32_t cap, uint32_t *out
     uint32_t want = (avail < cap) ? static_cast<uint32_t>(avail) : cap;
     if (want > 0u) {
         if (f.kind == 1u) {
-            if (!f.snapshot) return -1;
-            memcpy(dst, f.snapshot + f.pos, want);
+            if (x1e_adsp_fw_read(f.vfsHandle, f.pos, dst, want) != 0) return -1;
         } else if (f.kind == 2u) {
             memcpy(dst, f.constPtr + f.pos, want);
         } else if (f.kind == 3u) {
@@ -639,6 +782,14 @@ static int opsEofFile(void *, int fd, int *outEof)
     return 0;
 }
 
+static bool dirHasName(const OpenDir &d, const char *name)
+{
+    for (uint32_t i = 0; i < d.count; ++i) {
+        if (strcmp(d.names[i], name) == 0) return true;
+    }
+    return false;
+}
+
 static int opsOpenDir(void *, const char *path)
 {
     if (!path) return -1;
@@ -679,23 +830,67 @@ static int opsOpenDir(void *, const char *path)
                 }
                 IOFree(buf, static_cast<size_t>(sz) + 1u);
             }
+            x1e_adsp_fw_close(vh);
         }
-        // Also release a successfully opened but oversized registry index.
-        if (vh) x1e_adsp_fw_close(vh);
         gFrpc.opensOk++;
         return dd;
     }
 
-    // Case 2: /persist/sensors/registry... -> list matching RAM overlay files
+    // Case 2: /persist/sensors/registry... -> host .dirlist manifest + RAM overlay entries
     char norm[160];
     if (isPersistPath(path, norm, sizeof(norm))) {
+        bool hostDir = false;
+        char listPath[256];
+        if (mapPersistListPath(norm, listPath, sizeof(listPath))) {
+            void *vh = nullptr;
+            uint64_t sz = 0;
+            if (x1e_adsp_fw_open(listPath, &vh, &sz) == 0 && vh) {
+                hostDir = true;
+                gFrpc.hostDirs++;
+                if (sz > 0u && sz < 65536u) {
+                    char *buf = static_cast<char *>(IOMallocZero(static_cast<size_t>(sz) + 1u));
+                    if (buf) {
+                        if (x1e_adsp_fw_read(vh, 0, buf, static_cast<size_t>(sz)) == 0) {
+                            char *p = buf;
+                            while (*p && d.count < kMaxDirEntries) {
+                                while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') ++p;
+                                if (!*p) break;
+                                if (*p == '#') {
+                                    while (*p && *p != '\n') ++p;
+                                    continue;
+                                }
+                                char *e = p;
+                                while (*e && *e != '\r' && *e != '\n') ++e;
+                                size_t len = static_cast<size_t>(e - p);
+                                if (len > 0 && len < sizeof(d.names[0])) {
+                                    char name[sizeof(d.names[0])];
+                                    memcpy(name, p, len);
+                                    name[len] = '\0';
+                                    if (!dirHasName(d, name)) {
+                                        strlcpy(d.names[d.count], name, sizeof(d.names[0]));
+                                        d.count++;
+                                    }
+                                }
+                                p = e;
+                            }
+                        }
+                        IOFree(buf, static_cast<size_t>(sz) + 1u);
+                    }
+                }
+                x1e_adsp_fw_close(vh);
+            }
+        }
+        if (!hostDir && !isKnownPersistDir(norm)) {
+            d.used = false;
+            gFrpc.opensMiss++;
+            return -1;
+        }
         size_t plen = strlen(norm);
-        if (plen > 0 && norm[plen - 1] == '/') norm[--plen] = '\0';
         for (uint32_t i = 0; i < kMaxRamFiles && d.count < kMaxDirEntries; ++i) {
             if (!gFrpc.ramFiles[i].used) continue;
             if (startsWith(gFrpc.ramFiles[i].path, norm) && gFrpc.ramFiles[i].path[plen] == '/') {
                 const char *sub = gFrpc.ramFiles[i].path + plen + 1;
-                if (*sub && strchr(sub, '/') == nullptr) {
+                if (*sub && strchr(sub, '/') == nullptr && !dirHasName(d, sub)) {
                     strlcpy(d.names[d.count], sub, sizeof(d.names[0]));
                     d.count++;
                 }
@@ -762,13 +957,28 @@ static int opsStatPath(void *, const char *path, X1EFrpcStat *outSt)
             outSt->ino = 1000u + static_cast<uint64_t>(ridx);
             return 0;
         }
-        // Treat exact known persist directories as existing directories
-        if (strcmp(norm, "/persist") == 0 ||
-            strcmp(norm, "/persist/sensors") == 0 ||
-            strcmp(norm, "/persist/sensors/registry") == 0 ||
-            strcmp(norm, "/persist/sensors/registry/") == 0 ||
-            strcmp(norm, "/persist/sensors/registry/registry") == 0 ||
-            strcmp(norm, "/persist/sensors/registry/registry/") == 0) {
+        char hostPath[256];
+        if (mapPersistRoPath(norm, hostPath, sizeof(hostPath))) {
+            void *vh = nullptr;
+            uint64_t sz = 0;
+            if (x1e_adsp_fw_open(hostPath, &vh, &sz) == 0 && vh) {
+                x1e_adsp_fw_close(vh);
+                outSt->size = sz;
+                outSt->mode = 0100444u;
+                outSt->ino = 2000u;
+                return 0;
+            }
+            char listPath[256];
+            if (mapPersistListPath(norm, listPath, sizeof(listPath)) &&
+                x1e_adsp_fw_open(listPath, &vh, &sz) == 0 && vh) {
+                x1e_adsp_fw_close(vh);
+                outSt->size = 4096u;
+                outSt->mode = 0040755u;
+                outSt->ino = 30u;
+                return 0;
+            }
+        }
+        if (isKnownPersistDir(norm)) {
             outSt->size = 4096u;
             outSt->mode = 0040755u;
             outSt->ino = 30u;
@@ -902,14 +1112,20 @@ static int invokeSync(int32_t clientId, uint32_t handle, uint32_t sc,
     return -4;
 }
 
-// The listener is the sole owner of the virtual descriptors. Invoke only
-// on that thread after leaving the reverse RPC loop, never from stopListener.
 static void closeSessionFiles()
 {
-    for (uint32_t i = 1; i < kMaxFds; ++i) {
-        if (gFrpc.fds[i].used) (void)opsCloseFile(nullptr, static_cast<int>(i));
+    if (gFrpc.fds) {
+        for (uint32_t i = 1; i < kMaxFds; ++i) {
+            OpenFd &fd = gFrpc.fds[i];
+            if (fd.used && fd.kind == 1u && fd.vfsHandle)
+                x1e_adsp_fw_close(fd.vfsHandle);
+            bzero(&fd, sizeof(fd));
+        }
     }
-    for (uint32_t i = 1; i < kMaxDirs; ++i) gFrpc.dirs[i].used = false;
+    if (gFrpc.dirs) {
+        for (uint32_t i = 1; i < kMaxDirs; ++i)
+            gFrpc.dirs[i].used = false;
+    }
 }
 
 static void listenerThreadEntry(void *, wait_result_t)
@@ -923,9 +1139,9 @@ static void listenerThreadEntry(void *, wait_result_t)
         return;
     }
 
-    // Wait up to 4 s for fastrpcglink-apps-dsp UP
+    // Wait up to 30 s for fastrpcglink-apps-dsp UP (covers ADSP boot + GLINK reinit)
     const uint32_t t0 = nowMs();
-    while (gFrpc.running && !gFrpc.chOpen && (nowMs() - t0) < 4000u) {
+    while (gFrpc.running && !gFrpc.chOpen && (nowMs() - t0) < 30000u) {
         if (gFrpc.glinkLock) {
             IOLockLock(gFrpc.glinkLock);
             if (gFrpc.pumpGlinkLocked) gFrpc.pumpGlinkLocked(gFrpc.pumpCtx);
@@ -935,7 +1151,8 @@ static void listenerThreadEntry(void *, wait_result_t)
     }
     if (!gFrpc.chOpen) {
         gFrpc.lastErr = -110;
-        IOLog("[x1e-fastrpc] fastrpcglink-apps-dsp not open after 4s\n");
+        IOLog("[x1e-fastrpc] fastrpcglink-apps-dsp not open after 30s\n");
+        closeSessionFiles();
         gFrpc.running = false;
         gFrpc.threadStarted = false;
         return;
@@ -1107,6 +1324,16 @@ static inline int attachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
     return 0;
 }
 
+// Called with glinkLock held after ADSP PAS rebuilds gX1EGlink so an already
+// running listener thread re-binds its fastrpcglink-apps-dsp channel.
+static inline int reattachGlinkLocked(QcomGlink *glink, IOLock *glinkLock,
+                                      void (*pumpFn)(void *), void *pumpCtx)
+{
+    if (!gFrpc.running) return 0;
+    if (gFrpc.ch) return 0;
+    return attachGlinkLocked(glink, glinkLock, pumpFn, pumpCtx);
+}
+
 static inline int startListener(QcomGlink *glink, IOLock *glinkLock,
                                 void (*pumpFn)(void *), void *pumpCtx)
 {
@@ -1148,16 +1375,13 @@ static inline size_t formatStatus(char *buf, size_t cap)
 {
     if (!buf || cap == 0u) return 0u;
     int n = snprintf(buf, cap,
-                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u wr=%u ram=%u err=%d roCopy=%u roFree=%u roErr=%u last=\"%s\" miss0=\"%s\"",
+                     "st=%d run=%d open=%d smmu=%d cb=%u tx=%u rx=%u calls=%u ok=%u miss=%u host=%u hdir=%u wr=%u ram=%u err=%d last=\"%s\" miss0=\"%s\"",
                      (int)gFrpc.stage, gFrpc.running ? 1 : 0, gFrpc.chOpen ? 1 : 0,
                      gFrpc.smmuReady ? 1 : 0, gFrpc.smmuBank,
                      gFrpc.txCount, gFrpc.rxCount, gFrpc.calls,
-                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.writesOk, gFrpc.ramFileCount,
-                     (int)gFrpc.lastErr,
-                     __atomic_load_n(&gFrpc.roOpened, __ATOMIC_RELAXED),
-                     __atomic_load_n(&gFrpc.roFreed, __ATOMIC_RELAXED),
-                     __atomic_load_n(&gFrpc.roFailed, __ATOMIC_RELAXED),
-                     gFrpc.lastPath, gFrpc.firstMiss);
+                     gFrpc.opensOk, gFrpc.opensMiss, gFrpc.hostOpens, gFrpc.hostDirs,
+                     gFrpc.writesOk, gFrpc.ramFileCount,
+                     (int)gFrpc.lastErr, gFrpc.lastPath, gFrpc.firstMiss);
     if (n < 0) { buf[0] = '\0'; return 0u; }
     return static_cast<size_t>(n) >= cap ? cap - 1u : static_cast<size_t>(n);
 }
