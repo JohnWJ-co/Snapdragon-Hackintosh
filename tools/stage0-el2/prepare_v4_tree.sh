@@ -147,6 +147,7 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0055-s2idle.patch                       "$V4/build/xnu-x1e/xnu"
   apply_patch 0058-s2idle-retention.patch             "$V4/build/xnu-x1e/xnu"
   apply_patch 0056-sleep-drivers.patch                "$V4"
+  apply_patch 0059-sleep-part-power.patch             "$V4"
   apply_patch 0057-usb-power-tree.patch               "$V4/build/xnu-x1e/platform"
 fi
 

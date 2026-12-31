@@ -1,0 +1,184 @@
+diff --git a/include/nw_abi.h b/include/nw_abi.h
+index 0614979..05bd2b3 100644
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -228,6 +228,25 @@ struct nw_awdl_dp_stats {
+ void nw_awdl_set_dp_mode(uint32_t mode);
+ uint32_t nw_awdl_get_dp_mode(void);
+ void nw_awdl_get_dp_stats(struct nw_awdl_dp_stats *out);
++/* M1: 平台休眠排队式 MHI M3 进出接口（免重载固件，由 wireless worker 串行执行） */
++enum {
++  NW_WIFI_M3_AWAKE     = 0,
++  NW_WIFI_M3_ENTERING  = 1,
++  NW_WIFI_M3_SUSPENDED = 2,
++  NW_WIFI_M3_EXITING   = 3,
++  NW_WIFI_M3_ERROR     = 4,
++};
++struct nw_wifi_m3_info {
++  uint32_t state;
++  uint32_t entries;
++  uint32_t exits;
++  uint32_t fails;
++  int32_t  last_err;
++  uint32_t dev_state;
++  uint32_t pm_state;
++};
++int nw_wifi_m3_request(int enter);
++int nw_wifi_m3_state(struct nw_wifi_m3_info *out);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+index ed53793..47b8c9f 100644
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -13,6 +13,8 @@
+ #include "nw_events.h"
+ #include "nw_control_endpoint.h"
+ #include "pci.h"
++#include "hif.h"
++#include "mhi.h"
+ #include "dp_cmn.h"
+ #include <linux/mhi.h>
+ 
+@@ -299,9 +301,140 @@
+   log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
+   if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }
+ }
++
++/* ==== M1: 排队式 MHI M3 平台休眠（由 worker 在 nw_wifi_step 串行执行，避免多线程竞争与 BAR0 误触） ==== */
++enum {
++  NW_M3_REQ_NONE  = 0,
++  NW_M3_REQ_ENTER = 1,
++  NW_M3_REQ_EXIT  = 2,
++};
++
++static volatile uint32_t g_m3_req = NW_M3_REQ_NONE;
++static volatile uint32_t g_m3_state = NW_WIFI_M3_AWAKE;
++static volatile uint32_t g_m3_entries = 0;
++static volatile uint32_t g_m3_exits = 0;
++static volatile uint32_t g_m3_fails = 0;
++static volatile int32_t  g_m3_last_err = 0;
++static volatile uint32_t g_m3_dev_state = 0;
++static volatile uint32_t g_m3_pm_state = 0;
++
++int nw_wifi_m3_request(int enter) {
++  __atomic_store_n(&g_m3_req, enter ? NW_M3_REQ_ENTER : NW_M3_REQ_EXIT, __ATOMIC_RELEASE);
++  return 0;
++}
++
++int nw_wifi_m3_state(struct nw_wifi_m3_info *out) {
++  uint32_t st = __atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE);
++  if (out) {
++    out->state     = st;
++    out->entries   = __atomic_load_n(&g_m3_entries, __ATOMIC_RELAXED);
++    out->exits     = __atomic_load_n(&g_m3_exits, __ATOMIC_RELAXED);
++    out->fails     = __atomic_load_n(&g_m3_fails, __ATOMIC_RELAXED);
++    out->last_err  = __atomic_load_n(&g_m3_last_err, __ATOMIC_RELAXED);
++    out->dev_state = __atomic_load_n(&g_m3_dev_state, __ATOMIC_RELAXED);
++    out->pm_state  = __atomic_load_n(&g_m3_pm_state, __ATOMIC_RELAXED);
++  }
++  return (int)st;
++}
++
++static void nw_wifi_m3_process(void) {
++  uint32_t req = __atomic_exchange_n(&g_m3_req, NW_M3_REQ_NONE, __ATOMIC_ACQ_REL);
++  if (req == NW_M3_REQ_NONE)
++    return;
++  if (!g_hw) {
++    __atomic_store_n(&g_m3_last_err, -ENODEV, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_state, req == NW_M3_REQ_ENTER ? NW_WIFI_M3_ERROR : NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++    return;
++  }
++  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
++  struct ath12k_base *ab = ar ? ar->ab : NULL;
++  struct ath12k_pci *ab_pci = ab ? ath12k_pci_priv(ab) : NULL;
++  struct mhi_controller *mhi = ab_pci ? ab_pci->mhi_ctrl : NULL;
++  if (!ab || !mhi) {
++    __atomic_store_n(&g_m3_last_err, -ENODEV, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_state, req == NW_M3_REQ_ENTER ? NW_WIFI_M3_ERROR : NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++    return;
++  }
++
++  if (req == NW_M3_REQ_ENTER) {
++    if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) == NW_WIFI_M3_SUSPENDED)
++      return;
++    __atomic_store_n(&g_m3_state, NW_WIFI_M3_ENTERING, __ATOMIC_RELEASE);
++    /* 先排空无线电关闭与待处理的 MHI 包/dev_wake，减少瞬态 -EBUSY */
++    for (int i = 0; i < 60; i++) {
++      nw_wifi_control_poll();
++      nw_mainline_run();
++      lx_pump();
++      if (!atomic_read(&mhi->dev_wake) && !atomic_read(&mhi->pending_pkts))
++        break;
++      lx_idle(2);
++    }
++    ath12k_hif_irq_disable(ab);
++    ath12k_hif_ce_irq_disable(ab);
++    /* 经由 ath12k_hif_suspend -> ath12k_mhi_suspend -> mhi_pm_suspend 进入 M3，绝不拉低 PERST# */
++    (void)ath12k_hif_suspend(ab);
++    __atomic_store_n(&g_m3_dev_state, (uint32_t)mhi->dev_state, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_pm_state, (uint32_t)mhi->pm_state, __ATOMIC_RELAXED);
++    if (mhi->dev_state == MHI_STATE_M3) {
++      __atomic_add_fetch(&g_m3_entries, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, 0, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_SUSPENDED, __ATOMIC_RELEASE);
++      lx_log(6, "wifi: MHI M3 entered (dev_state=%u pm_state=%#x)", (unsigned)mhi->dev_state, (unsigned)mhi->pm_state);
++    } else {
++      /* 进入失败立即回滚 IRQ，避免芯片处于半死态 */
++      ath12k_hif_ce_irq_enable(ab);
++      ath12k_hif_irq_enable(ab);
++      __atomic_add_fetch(&g_m3_fails, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, -EIO, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_ERROR, __ATOMIC_RELEASE);
++      lx_log(3, "wifi: MHI M3 enter failed (dev_state=%u pm_state=%#x wake=%d pend=%d)",
++             (unsigned)mhi->dev_state, (unsigned)mhi->pm_state,
++             atomic_read(&mhi->dev_wake), atomic_read(&mhi->pending_pkts));
++    }
++    return;
++  }
++
++  if (req == NW_M3_REQ_EXIT) {
++    if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) != NW_WIFI_M3_SUSPENDED) {
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++      return;
++    }
++    __atomic_store_n(&g_m3_state, NW_WIFI_M3_EXITING, __ATOMIC_RELEASE);
++    (void)ath12k_hif_resume(ab);
++    if (mhi->dev_state != MHI_STATE_M0) {
++      int fr = mhi_pm_resume_force(mhi);
++      if (mhi->dev_state == MHI_STATE_M0) {
++        /* 兜底强制恢复后必须同步清理 ATH12K_MHI_SUSPEND 位，防止下次 M3 进入被状态机拒绝 */
++        clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
++      }
++      lx_log(4, "wifi: MHI M3 normal resume left dev_state=%u, force resume -> %d (dev_state=%u)",
++             (unsigned)mhi->dev_state, fr, (unsigned)mhi->dev_state);
++    }
++    ath12k_hif_ce_irq_enable(ab);
++    ath12k_hif_irq_enable(ab);
++    __atomic_store_n(&g_m3_dev_state, (uint32_t)mhi->dev_state, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_m3_pm_state, (uint32_t)mhi->pm_state, __ATOMIC_RELAXED);
++    if (mhi->dev_state == MHI_STATE_M0) {
++      __atomic_add_fetch(&g_m3_exits, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, 0, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++      lx_log(6, "wifi: MHI M3 exited to M0 (pm_state=%#x)", (unsigned)mhi->pm_state);
++    } else {
++      __atomic_add_fetch(&g_m3_fails, 1u, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_last_err, -EIO, __ATOMIC_RELAXED);
++      __atomic_store_n(&g_m3_state, NW_WIFI_M3_AWAKE, __ATOMIC_RELEASE);
++      lx_log(3, "wifi: MHI M3 exit incomplete (dev_state=%u pm_state=%#x)",
++             (unsigned)mhi->dev_state, (unsigned)mhi->pm_state);
++    }
++  }
++}
++
+ /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
+  * lx_pump's own result is no guide, every handler is offered a look on each call. */
+ int nw_wifi_step(void) {
++  nw_wifi_m3_process();
++  if (__atomic_load_n(&g_m3_state, __ATOMIC_ACQUIRE) == NW_WIFI_M3_SUSPENDED)
++    return 0;
+   static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
+   static u64 next_signal;
+   if (g_hw && lx_now_ms() >= next_signal) {
