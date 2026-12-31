@@ -135,8 +135,34 @@ static AudioStreamBasicDescription makeFormat(UInt32 channels) {
     return f;
 }
 
-static UInt32 latencyFrames(void) {
+/*
+ * Timing. The kernel plays (captures) ring frame n when its own clock, out_anchor_host + n, says n, and takes it from the
+ * ring kInFlight periods (40 ms) earlier; the DSP keeps that schedule to a few ms (measured from the sent/done counters).
+ * The clock given to CoreAudio runs leadFrames() ahead of the kernel's, so CoreAudio writes that much earlier. That lead
+ * is the ring's margin and also the real time from CoreAudio's timestamp to the speaker, so it is the output latency.
+ * Do not repeat it in the safety offset: players add both, and sound then comes out before the picture.
+ * Input ring frames are renumbered by the same lead, so an input timestamp is still the time of capture.
+ */
+static const UInt32 kDevicePathFrames = X1E_AUDIO_PERIOD_FRAMES; /* one DSP period on the way to or from the hardware */
+
+static UInt32 leadFrames(void) {
     return (gControl && gControl->lead_frames) ? gControl->lead_frames : (2u * X1E_AUDIO_PERIOD_FRAMES);
+}
+
+static UInt32 latencyFrames(AudioObjectPropertyScope scope) {
+    return (scope == kAudioObjectPropertyScopeInput) ? kDevicePathFrames : leadFrames() + kDevicePathFrames;
+}
+
+static UInt32 safetyFrames(AudioObjectPropertyScope scope) {
+    return (scope == kAudioObjectPropertyScopeInput) ? leadFrames() + 2u * X1E_AUDIO_PERIOD_FRAMES
+                                                     : X1E_AUDIO_PERIOD_FRAMES;
+}
+
+/* Host time of sample 0 on the clock CoreAudio sees. */
+static uint64_t clockAnchor(void) {
+    const uint64_t anchor = gControl->out_anchor_host;
+    const uint64_t lead   = (uint64_t)((Float64)leadFrames() * gHostTicksPerFrame);
+    return (anchor > lead) ? anchor - lead : 0ULL;
 }
 
 static Float32 toDb(Float32 scalar) {
@@ -406,8 +432,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         case kAudioDevicePropertyDeviceIsRunning:            REPLY(UInt32, gIoUsers > 0 ? 1u : 0u);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:   REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
-        case kAudioDevicePropertyLatency:                    REPLY(UInt32, latencyFrames());
-        case kAudioDevicePropertySafetyOffset:               REPLY(UInt32, latencyFrames() + 2u * X1E_AUDIO_PERIOD_FRAMES);
+        case kAudioDevicePropertyLatency:                    REPLY(UInt32, latencyFrames(a->mScope));
+        case kAudioDevicePropertySafetyOffset:               REPLY(UInt32, safetyFrames(a->mScope));
         case kAudioDevicePropertyNominalSampleRate:          REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
             AudioValueRange r = {kRate, kRate};
@@ -554,7 +580,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             if (st & X1EAudioOutputReady) (void)callSel(X1EAudioStartOutput);
             if (st & X1EAudioInputReady)  (void)callSel(X1EAudioStartInput);
             const uint64_t host   = mach_absolute_time();
-            const uint64_t anchor = gControl->out_anchor_host;
+            const uint64_t anchor = clockAnchor();
             gZeroOrigin = (host > anchor && gHostTicksPerFrame > 0.0)
                               ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame)
                               : 0ULL;
@@ -582,7 +608,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
                                  Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)o; (void)client;
     if (!gControl || gHostTicksPerFrame <= 0.0) return kAudioHardwareNotRunningError;
-    const uint64_t anchor = gControl->out_anchor_host;
+    const uint64_t anchor = clockAnchor();
     const uint64_t now    = mach_absolute_time();
     const Float64  period = gHostTicksPerFrame * (Float64)kZeroPeriod;
     const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
@@ -648,10 +674,11 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
         const uint64_t written = gControl->in_written;
         const Float32 ig = inputGain();
-        if (t + frames > written) diag->in_misses += 1;
+        const uint64_t lead = leadFrames();
+        if (t + frames > written + lead) diag->in_misses += 1;
         for (UInt32 i = 0; i < frames; ++i, ++t) {
-            if (t < written) {
-                const int16_t *src = gIn + 2u * (t % X1E_AUDIO_RING_FRAMES);
+            if (t >= lead && t - lead < written) {
+                const int16_t *src = gIn + 2u * ((t - lead) % X1E_AUDIO_RING_FRAMES);
                 dst[2u * i]      = ((Float32)src[0] / 32768.0f) * ig;
                 dst[2u * i + 1u] = ((Float32)src[1] / 32768.0f) * ig;
             } else {
