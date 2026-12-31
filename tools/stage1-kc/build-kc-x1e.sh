@@ -1003,7 +1003,7 @@ if os.environ.get("X1E_USB4_U1") == "1":
     if os.environ.get("X1E_USB4_FW_CHECK") == "1":
         usb4_flags.append("-DX1E_USB4_FW_CHECK=1")
     # Bind both preflight and R1 SMEM reads to the same 83ED profile as the ADT.
-    if os.environ.get("X1E_SOC") == "x1p-64-100-16g":
+    if os.environ.get("X1E_SOC") in ("x1p-64-100-16g", "x1p-64-100-32g"):
         usb4_flags.append("-DX1E_USB4_83ED_X1P64_16G=1")
     if os.environ.get("X1E_USB4_ID_CHECK") == "1":
         usb4_flags.append("-DX1E_USB4_ID_CHECK=1")
@@ -1123,7 +1123,7 @@ ls -lh "$KC_OUT"
 # The .gpuaddon must be deployed next to the KC whenever the ADT has the placeholder (WIFI_ADDON=0 builds neither).
 ADT_ADDON=()
 ADT_SOC=()
-# Opt-in SoC/board profile for the ADT (default x1e80100-83ed = 12-core 32 GiB); e.g. X1E_SOC=x1e-78-100-16g or x1p-64-100-16g.
+# Opt-in SoC/board profile for the ADT (default x1e80100-83ed = 12-core 32 GiB); e.g. X1E_SOC=x1e-78-100-16g, x1p-64-100-16g or x1p-64-100-32g.
 if [[ -n "${X1E_SOC:-}" ]]; then
   ADT_SOC=(--soc "$X1E_SOC")
 fi

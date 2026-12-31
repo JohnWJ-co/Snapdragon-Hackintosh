@@ -209,7 +209,7 @@ tools/stage1-kc/build-kc-x1e.sh
 - `build-kc-x1e.sh` 会自动把 Apple 开源的 [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) 头文件克隆到 `build/`（APSL；已有副本可用 `IONETWORKING_DIR` 指定）。
 - **X1E-78-100 / 16 GB 机型（可选配置）**：默认 ADT 按 12 核 X1E-78-100（4+4+4）和 32 GiB DRAM 生成。若是同款 12 核 X1E-78-100 搭配 16 GB（Yoga Slim 7x 83ED），在构建命令前设置 `X1E_SOC=x1e-78-100-16g`（等价于 `build_x1e_adt.py --soc x1e-78-100-16g`：12 个 MPIDR、14 GiB 高 DRAM、8P+4E）。对应启动项保持 `cpus=12`；补丁 0035 会把 `hw.memsize` 报告为精确 16 GiB。不设置 `X1E_SOC` 时默认行为不变。
 - **X1P-64-100 / 16 GB 机型（可选配置）**：默认 ADT 按 12 核 X1E-78-100（4+4+4）和 32 GiB DRAM 生成。若是 10 核 4+3+3 的 X1P-64-100 + 16 GB（如 Yoga Slim 7 14Q8X9 83ED），在构建命令前设置 `X1E_SOC=x1p-64-100-16g`（等价于 `build_x1e_adt.py --soc x1p-64-100-16g`：10 个 MPIDR、14 GiB 高 DRAM、7P+3E）。CPU 调频的利用率分簇取样（`x1e-cpufreq`）和内存调频（`x1e-memlat`）的 SCMI 掩码会在运行时通过 `ml_get_cpu_number()` 探测 CPU 拓扑，探测失败时回退 12 核默认。对应启动项还需把 `cpus=12` 改为 `cpus=10`，并把 `x1e-gpu-va-gib=7` 改为 `x1e-gpu-va-gib=4`（16 GB 内存）；不设置 `X1E_SOC` 时行为不变。 贡献者在 26C62 上测试的 10 核构建还包含本地显示、NVRAM 和 ADSP 修复。仅合入机型适配时曾出现 WindowServer 循环崩溃。纯主线构建在 X1P 上的启动仍待验证。[社区实测 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
-- USB4 身份校验按构建配置匹配 SMEM 中的 SoC ID。仅 83ED 的 `X1E_SOC=x1p-64-100-16g` 构建接受 615，默认构建只接受 555。更换配置时一同重建 KC 和 ADT。此检查不读取 DMI，`local-roundtrip` 仅确认本地身份数据往返校验成功。
+- USB4 身份校验按构建配置匹配 SMEM 中的 SoC ID。仅 83ED 的 `X1E_SOC=x1p-64-100-16g` 和 `X1E_SOC=x1p-64-100-32g` 构建接受 615，默认构建只接受 555。更换配置时一同重建 KC 和 ADT。此检查不读取 DMI，`local-roundtrip` 仅确认本地身份数据往返校验成功。
 - `X1E_MACOS_BUILD=custom` 跳过只对维护者那份 26C60 信任缓存的哈希校验。信任缓存要和系统盘是同一个 macOS 版本，用 4.2 里那个 IPSW 生成（只在本机 `build/` 里用，不要提交或分享）：
 
 ```bash
