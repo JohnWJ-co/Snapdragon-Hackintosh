@@ -439,3 +439,48 @@ sysctl -b debug.x1e_wifi_awdl_stats   # 投送窗口打开时，resident: 一行
 ```
 
 **代价和没有测过的**：投送期间 Wi-Fi 列表可能最多晚 2 分钟更新。`en0` 就在 AWDL 用的 5 GHz 信道上时，搜索期间网络延迟会间歇升高。没有测过：睡眠后投送、`en0` 在其他 5 GHz 信道、与 iPhone 互传、长时间运行、其他机型。
+
+### 10. NPU 怎样启动？（`0065`）
+
+NPU 是另一颗 DSP（CDSP）。UEFI 不启动它，切到 EL2 之后 TrustZone 也不再启动它，所以和声音 DSP 一样，由 `el2boot.efi` 在切换前启动，内核只接管已经在运行的固件，不发安全调用。
+
+**编译**：在第 7 条的命令后面加 `--npu <目录>`，目录里放 `cdsp_dtbs.elf` 和 `qccdsp8380.mbn`。用你自己 Windows 里的版本，EL1 装过 NPU 的话，它们在 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/`。这是联想和高通的文件，不要提交。不加 `--npu`，内核里没有 NPU 驱动，菜单也不变。
+
+`--npu` 做三件事：编入 `X1ECdspNpu` 驱动；把两个固件放进 `adsp` 文件夹；菜单里的 `adsp=` 换成 `dsp=`，表示两颗 DSP 都启动。
+
+| 部分 | 做什么 |
+| --- | --- |
+| `switch/cdsp_start.h` | UEFI 阶段验证并载入固件；切换前供电、启动，等它报告就绪。任何一步失败都关掉 NPU，照常进系统 |
+| `X1ECdspStream.h` | 固件自己的内存流 `0x0c00` 改成直通，清掉 Gunyah 留给 `0x0c01`–`0x0c3f` 的登记，否则后来的用户进程会撞上重复登记。有登记同时覆盖别的设备时不动任何东西 |
+| `X1ECdspPas.h` | 找到就绪标志后打开消息通道，交还 CX、XO 供电。MXC 不交还：屏幕和视频处理器也靠它 |
+| 流登记锁 | 视频、声音、摄像头、NPU 找空闲登记时互斥，避免同时占用同一项 |
+
+启动时第 8 个位置的色块（第 6、7 块下面，前面有一排小白条）表示 NPU：绿色是在运行，红色是没有启动。
+
+**检查**：驱动不会自动接管，进桌面后手动执行：
+
+```bash
+sudo sysctl debug.x1e_cdsp_pas=2        # 接管，成功后读出来是 11
+sysctl -n debug.x1e_cdsp_pas_status     # class=OK glinkUp=1，stream=1 表示 0x0c00 已直通
+```
+
+通道打开超时后不能再试，要重启（`LINK_USED`）。
+
+接管后用 EL1 的 `x1e-npud` 和 `x1e_npu_bench` 就能计算，两者不用改。再打开下面两个开关，速度才和 EL1 相同，重启后恢复为关：
+
+```bash
+sudo sysctl debug.x1e_cdsp_irq=1 debug.x1e_cdsp_coherent=1
+```
+
+**实测**（83ED，插电，每种设置各一次开机中的一轮测试）：
+
+| `x1e_npu_bench` | EL1（开关打开） | EL2，开关关闭 | EL2，开关打开 |
+| --- | --- | --- | --- |
+| `GEMM_FP16` 1024³（f=0） | 1.05 ms | 2.68 ms | 1.15 ms |
+| `HMX_GEMM_FP16_PREPACK` 1024³ | 1.25 ms | 2.68 ms | 1.09 ms |
+| `EXEC_GRAPH_8LAYER_VTCM` 512³ | 1.14 ms | 1.80 ms | 0.98 ms |
+| `HMX_GEMM_W8A8` 1024³ | 111.65 ms | 114.82 ms | 111.78 ms |
+
+各项误差与 EL1 相同，1024³ 连续 50 次全对，共 13138 次调用 0 次出错。NPU 计算的同时硬解三段视频（H.264、HEVC 10 位、4K AV1 10 位，共 900 帧），画面校验值不变。
+
+**没有测过的**：合盖睡眠、功耗和长时间运行。代替苹果神经网络引擎的 `ANEDriver`、`H11ANEIn` 已编译，但还没有登记，系统暂时不会用到 NPU。

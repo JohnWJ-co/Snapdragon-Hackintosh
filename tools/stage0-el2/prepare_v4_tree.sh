@@ -154,6 +154,7 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0056-sleep-drivers.patch                "$V4"
   apply_patch 0059-sleep-part-power.patch             "$V4"
   apply_patch 0057-usb-power-tree.patch               "$V4/build/xnu-x1e/platform"
+  apply_patch 0065-npu-from-before-el2.patch          "$V4"   # only built with --npu
 fi
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"

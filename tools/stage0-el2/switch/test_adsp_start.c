@@ -219,6 +219,7 @@ static uint8_t *load(const char *name, uint64_t *size)
 	return b;
 }
 
+#ifndef ADSP_TEST_PARTS	/* test_cdsp_start.c uses what is above */
 int main(int argc, char **argv)
 {
 	struct adsp a;
@@ -323,3 +324,4 @@ int main(int argc, char **argv)
 	free(m);
 	return 0;
 }
+#endif
