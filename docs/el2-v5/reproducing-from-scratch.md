@@ -440,7 +440,7 @@ sysctl -b debug.x1e_wifi_awdl_stats   # 投送窗口打开时，resident: 一行
 
 **代价和没有测过的**：投送期间 Wi-Fi 列表可能最多晚 2 分钟更新。`en0` 就在 AWDL 用的 5 GHz 信道上时，搜索期间网络延迟会间歇升高。没有测过：睡眠后投送、`en0` 在其他 5 GHz 信道、与 iPhone 互传、长时间运行、其他机型。
 
-### 10. NPU 怎样启动？（`0065`）
+### 10. NPU 怎样启动？（`0065`、`0066`）
 
 NPU 是另一颗 DSP（CDSP）。UEFI 不启动它，切到 EL2 之后 TrustZone 也不再启动它，所以和声音 DSP 一样，由 `el2boot.efi` 在切换前启动，内核只接管已经在运行的固件，不发安全调用。
 
@@ -466,11 +466,9 @@ sysctl -n debug.x1e_cdsp_pas_status     # class=OK glinkUp=1，stream=1 表示 0
 
 通道打开超时后不能再试，要重启（`LINK_USED`）。
 
-接管后用 EL1 的 `x1e-npud` 和 `x1e_npu_bench` 就能计算，两者不用改。再打开下面两个开关，速度才和 EL1 相同，重启后恢复为关：
+接管后用 EL1 的 `x1e-npud` 和 `x1e_npu_bench` 就能计算，两者不用改。接管成功后驱动会打开 `debug.x1e_cdsp_irq` 和 `debug.x1e_cdsp_coherent`，速度才和 EL1 相同。启动参数 `x1e-cdsp-irq=0`、`x1e-cdsp-coherent=0` 可以让它们保持关闭。
 
-```bash
-sudo sysctl debug.x1e_cdsp_irq=1 debug.x1e_cdsp_coherent=1
-```
+`x1e-npud` 建好第一个计算进程后，驱动才登记 `ANEDriver`、`H11ANEIn`，并把 `debug.x1e_ane_chipid` 设为 1（`0066` 允许驱动写它）。系统从这时起能看到神经网络引擎。没有启动 NPU 时系统看不到它，不会反复尝试。
 
 **实测**（83ED，插电，每种设置各一次开机中的一轮测试）：
 
@@ -483,4 +481,4 @@ sudo sysctl debug.x1e_cdsp_irq=1 debug.x1e_cdsp_coherent=1
 
 各项误差与 EL1 相同，1024³ 连续 50 次全对，共 13138 次调用 0 次出错。NPU 计算的同时硬解三段视频（H.264、HEVC 10 位、4K AV1 10 位，共 900 帧），画面校验值不变。
 
-**没有测过的**：合盖睡眠、功耗和长时间运行。代替苹果神经网络引擎的 `ANEDriver`、`H11ANEIn` 已编译，但还没有登记，系统暂时不会用到 NPU。
+**没有测过的**：系统经 `ANEDriver` 使用 NPU（只在模拟器里确认过没有 NPU 时不受影响）、合盖睡眠、功耗和长时间运行。

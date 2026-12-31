@@ -1046,7 +1046,10 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
 -            break;
 -        }
 -        thread_block(THREAD_CONTINUE_NULL);
--    }
++    if (listenerRpc) {
++        *listenerRpc = slotIdx;
++        *listenerLayout = layout;
+     }
 -
 -    int rc = 0;
 -    if (!timedOut) {
@@ -1057,10 +1060,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
 -    } else {
 -        rc = -ETIMEDOUT;
 -        __atomic_fetch_add(&gMux.invokeTimeout, 1ULL, __ATOMIC_RELAXED);
-+    if (listenerRpc) {
-+        *listenerRpc = slotIdx;
-+        *listenerLayout = layout;
-     }
+-    }
 -
 -    __atomic_store_n(&slot.used, 0u, __ATOMIC_RELEASE);
 +    if (passive) passive->release();
@@ -1124,7 +1124,46 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
          if (rc != 0 || dspRet != 0) {
              gListener.lastErr = rc ? rc : dspRet;
              break;
-@@ -999,10 +1312,23 @@ static int performBringup()
+@@ -994,15 +1307,65 @@ static void startRootPdListener()
+     }
+ }
+ 
++#if defined(X1E_EL2_NO_PAS)
++extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t); // kpi.libkern has it, the headers only for programs
++
++// ANEDriver and H11ANEIn, until the first user process runs on the DSP. The system tries a Neural Engine that it can see again and again,
++// also when nothing answers.
++static IOService *gAneWaiting[2]{};
++static bool gAneLive = false;
++
++static void showAneServices()
++{
++    for (auto &slot : gAneWaiting)
++        if (IOService *svc = __atomic_exchange_n(&slot, nullptr, __ATOMIC_SEQ_CST)) svc->registerService();
++}
++
++static void neuralEngineIsUp()
++{
++    if (__atomic_exchange_n(&gAneLive, true, __ATOMIC_SEQ_CST)) return;
++    uint32_t on = 1u; // what programs ask before they look for the services (0040-x1e-ane-user-chip-id.patch)
++    const int rc = sysctlbyname("debug.x1e_ane_chipid", nullptr, nullptr, &on, sizeof(on));
++    showAneServices();
++    IOLog("[x1e-ane] shown to the system, chip-id rc=%d\n", rc);
++}
++
++// Both are off at boot, as the interrupt needs the registers that the takeover maps. x1e-cdsp-irq=0 and x1e-cdsp-coherent=0 keep them off.
++static void speedUp()
++{
++    uint32_t irq = 1u, coherent = 1u;
++    PE_parse_boot_argn("x1e-cdsp-irq", &irq, sizeof(irq));
++    PE_parse_boot_argn("x1e-cdsp-coherent", &coherent, sizeof(coherent));
++    if (irq) (void)setCdspIrqEnabled(true);
++    __atomic_store_n(&gCdspCoherent, coherent ? 1 : 0, __ATOMIC_RELEASE);
++}
++#endif
++
+ static int performBringup()
+ {
      if (__atomic_exchange_n(&x1e_cdsp_pas::gPas.running, 1, __ATOMIC_ACQ_REL) != 0)
          return EBUSY;
      ensurePollerStarted();
@@ -1145,11 +1184,14 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
 +    if (rc == 0) {
 +        kickPoller();
          startRootPdListener();
++#if defined(X1E_EL2_NO_PAS)
++        speedUp();
++#endif
 +    }
      return rc;
  }
  
-@@ -1014,10 +1340,19 @@ static int cdspPasSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
+@@ -1014,10 +1377,19 @@ static int cdspPasSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
      int err = sysctl_handle_int(nullptr, &value, 0, req);
      if (err || !req->newptr) return err;
  
@@ -1170,7 +1212,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
          return performBringup();
      }
      return EINVAL;
-@@ -1026,8 +1361,19 @@ static int cdspPasSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
+@@ -1026,8 +1398,19 @@ static int cdspPasSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
  static int cdspPasStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
  {
      if (req->newptr) return EPERM;
@@ -1191,7 +1233,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      return SYSCTL_OUT(req, buf, n + 1u);
  }
  
-@@ -1062,6 +1408,8 @@ static int cdspIrqSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
+@@ -1062,6 +1445,8 @@ static int cdspIrqSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
      int err = sysctl_handle_int(nullptr, &value, 0, req);
      if (err || !req->newptr) return err;
      if (value != 0 && value != 1) return EINVAL;
@@ -1200,7 +1242,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      return setCdspIrqEnabled(value != 0);
  }
  
-@@ -1073,14 +1421,17 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
+@@ -1073,14 +1458,17 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
      uint32_t activeCnt = shared ? __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) : 0u;
      int n = snprintf(
          buf, sizeof(buf),
@@ -1221,7 +1263,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
          static_cast<unsigned long long>(__atomic_load_n(&gMux.txCount, __ATOMIC_RELAXED)),
          static_cast<unsigned long long>(__atomic_load_n(&gMux.rxCount, __ATOMIC_RELAXED)),
          static_cast<unsigned long long>(__atomic_load_n(&gMux.invokeOk, __ATOMIC_RELAXED)),
-@@ -1105,7 +1456,9 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
+@@ -1105,7 +1493,9 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
          static_cast<int>(__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE)),
          static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOk, __ATOMIC_RELAXED)),
          static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOther, __ATOMIC_RELAXED)),
@@ -1232,7 +1274,39 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      if (n < 0) n = 0;
      if (static_cast<size_t>(n) >= sizeof(buf)) n = static_cast<int>(sizeof(buf)) - 1;
      return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1u);
-@@ -1265,6 +1618,15 @@ bool X1ECdspNpu::start(IOService *provider)
+@@ -1226,7 +1616,7 @@ static bool cleanMdCacheRange(IOMemoryDescriptor *md, uint64_t offset, uint64_t
+ } // namespace
+ 
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspPasSysctl, "I",
+                   "X1E CDSP PAS bringup trigger (1=survey, 2=bringup)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas_status,
+@@ -1234,7 +1624,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas_status,
+                   nullptr, 0, cdspPasStatusSysctl, "A",
+                   "X1E CDSP PAS status string");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_fw,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspFwSysctl, "I",
+                   "X1E CDSP firmware mode (0=generic 00094, 1=83ED 00075)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_stats,
+@@ -1242,11 +1632,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_stats,
+                   nullptr, 0, cdspStatsSysctl, "A",
+                   "X1E CDSP GLINK mux, listener & SMMU stats");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_coherent,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspCoherentSysctl, "I",
+                   "X1E CDSP hardware IO coherency fastpath (0=cleanDcache, 1=dsb ish)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_irq,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspIrqSysctl, "I",
+                   "X1E CDSP IPCC GICv3 SPI 261 wakeup (0=poll, 1=irq)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ane_trace,
+@@ -1265,6 +1655,15 @@ bool X1ECdspNpu::start(IOService *provider)
  
      if (!gMux.lock) gMux.lock = IOLockAlloc();
      x1e_cdsp_smmu::initGlobal();
@@ -1248,7 +1322,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
  
      PE_parse_boot_argn("x1e-cdsp", &gBootMode, sizeof(gBootMode));
      uint32_t fwArg = 0u;
-@@ -1299,8 +1661,16 @@ bool X1ECdspNpu::start(IOService *provider)
+@@ -1299,8 +1698,16 @@ bool X1ECdspNpu::start(IOService *provider)
      return true;
  }
  
@@ -1265,7 +1339,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      if (gPublishedSvc == this) gPublishedSvc = nullptr;
      IOService::stop(provider);
  }
-@@ -1310,6 +1680,9 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
+@@ -1310,6 +1717,9 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
  {
      if (!handler) return kIOReturnBadArgument;
      *handler = nullptr;
@@ -1275,7 +1349,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      auto *uc = new X1ECdspUserClient;
      if (!uc) return kIOReturnNoMemory;
      if (!uc->initWithTask(owningTask, securityID, type, properties)) {
-@@ -1321,6 +1694,7 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
+@@ -1321,6 +1731,7 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
          return kIOReturnError;
      }
      if (!uc->start(this)) {
@@ -1283,7 +1357,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
          uc->detach(this);
          uc->release();
          return kIOReturnError;
-@@ -1372,8 +1746,12 @@ bool X1ECdspUserClient::start(IOService *provider)
+@@ -1372,8 +1783,12 @@ bool X1ECdspUserClient::start(IOService *provider)
          kernel_task,
          static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryKernelUserShared,
          kCtrlDmaBytes, 4096ULL);
@@ -1297,7 +1371,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      fCtrlVa = static_cast<uint8_t *>(fCtrlMd->getBytesNoCopy());
      if (!fCtrlVa)
          return false;
-@@ -1457,13 +1835,95 @@ void X1ECdspUserClient::releaseCtrlSlot(int slotIdx)
+@@ -1457,13 +1872,95 @@ void X1ECdspUserClient::releaseCtrlSlot(int slotIdx)
  {
      if (!fLock || slotIdx < 0 || static_cast<uint32_t>(slotIdx) >= kCtrlSlotCount) return;
      IOLockLock(fLock);
@@ -1393,7 +1467,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      if (fPerfVoted) {
          if (X1EPlatformShared *shared = x1ePlatformShared()) {
              uint32_t prev = __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_ACQUIRE);
-@@ -1479,7 +1939,8 @@ void X1ECdspUserClient::cleanupClient()
+@@ -1479,7 +1976,8 @@ void X1ECdspUserClient::cleanupClient()
          fPerfVoted = false;
      }
  
@@ -1403,7 +1477,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
          const int32_t relCid = fClientId;
          uint8_t *slotVa = nullptr;
          uint64_t slotIova = 0ULL;
-@@ -1496,63 +1957,21 @@ void X1ECdspUserClient::cleanupClient()
+@@ -1496,63 +1994,21 @@ void X1ECdspUserClient::cleanupClient()
              IOLog("[x1e-cdsp] INIT_RELEASE cid=%d pd=%u rc=%d dsp=%d (0x%x)\n",
                    relCid, fPdMode, rc, dspRet, static_cast<uint32_t>(dspRet));
              releaseCtrlSlot(cslot);
@@ -1474,7 +1548,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      if (fLock && fBufs) {
          IOLockLock(fLock);
          for (uint32_t i = 0; i < kMaxClientBufs; ++i) {
-@@ -1576,13 +1995,14 @@ void X1ECdspUserClient::cleanupClient()
+@@ -1576,13 +2032,14 @@ void X1ECdspUserClient::cleanupClient()
      fCtrlVa = nullptr;
  
      fSmmu.teardown();
@@ -1491,7 +1565,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      IOUserClient::stop(provider);
  }
  
-@@ -1596,6 +2016,11 @@ IOReturn X1ECdspUserClient::clientClose()
+@@ -1596,6 +2053,11 @@ IOReturn X1ECdspUserClient::clientClose()
  IOReturn X1ECdspUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
                                                   IOMemoryDescriptor **memory)
  {
@@ -1503,7 +1577,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      if (!options || !memory) return kIOReturnBadArgument;
      *memory = nullptr;
      if (!fLock || !fBufs) return kIOReturnNotReady;
-@@ -1621,7 +2046,7 @@ IOReturn X1ECdspUserClient::handleGetInfo(IOExternalMethodArguments *args)
+@@ -1621,7 +2083,7 @@ IOReturn X1ECdspUserClient::handleGetInfo(IOExternalMethodArguments *args)
      bzero(out, sizeof(*out));
      out->abiVersion  = X1E_CDSP_ABI_VERSION;
      out->cdspReady   = (x1e_cdsp_pas::gPas.stage == x1e_cdsp_pas::StGlinkUp) ? 1u : 0u;
@@ -1512,7 +1586,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      out->cbReg       = fSmmu.cbReg;
      out->smmuBank    = fSmmu.bank;
      out->sid         = fSmmu.sid;
-@@ -1639,8 +2064,8 @@ IOReturn X1ECdspUserClient::handleInitAttach(IOExternalMethodArguments *args)
+@@ -1639,8 +2101,8 @@ IOReturn X1ECdspUserClient::handleInitAttach(IOExternalMethodArguments *args)
          args->structureOutputSize < sizeof(X1ECdspAttachArgs) ||
          !args->structureInput || !args->structureOutput)
          return kIOReturnBadArgument;
@@ -1523,7 +1597,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
  
      const auto *in = static_cast<const X1ECdspAttachArgs *>(args->structureInput);
      auto *out = static_cast<X1ECdspAttachArgs *>(args->structureOutput);
-@@ -1666,8 +2091,8 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
+@@ -1666,8 +2128,8 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
          args->structureOutputSize < sizeof(X1ECdspCreateArgs) ||
          !args->structureInput || !args->structureOutput)
          return kIOReturnBadArgument;
@@ -1534,7 +1608,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
  
      const auto *in = static_cast<const X1ECdspCreateArgs *>(args->structureInput);
      auto *out = static_cast<X1ECdspCreateArgs *>(args->structureOutput);
-@@ -1784,7 +2209,7 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
+@@ -1784,7 +2246,7 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
          releaseCtrlSlot(cslot);
      }
  
@@ -1543,7 +1617,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
          IOLog("[x1e-cdsp] INIT_CREATE_ATTR failed cid=%d comm=%s rc=%d dsp=0x%x fsr=0x%x\n",
                cid, commBuf, rc, static_cast<uint32_t>(dspRet), fSmmu.readFsr());
          fSmmu.unmapIova(iIova, iAl);
-@@ -1806,9 +2231,11 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
+@@ -1806,15 +2268,20 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
      fInitMd       = imd;
      fInitIova     = iIova;
      fInitAligned  = iAl;
@@ -1556,7 +1630,16 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
  
      out->dspRet   = 0;
      out->clientId = cid;
-@@ -2059,6 +2486,18 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
+     args->structureOutputSize = sizeof(*out);
+     IOLog("[x1e-cdsp] User PD created cid=%d comm=%s cb=%u sid=0x%x\n",
+           cid, commBuf, fSmmu.cbReg, fSmmu.sid);
++#if defined(X1E_EL2_NO_PAS)
++    neuralEngineIsUp();
++#endif
+     return kIOReturnSuccess;
+ }
+ 
+@@ -2059,6 +2526,18 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
          IOLockUnlock(fLock);
          return kIOReturnNotFound;
      }
@@ -1575,7 +1658,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      releaseBufLocked(buf);
      IOLockUnlock(fLock);
      return kIOReturnSuccess;
-@@ -2066,11 +2505,15 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
+@@ -2066,11 +2545,15 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
  
  IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
  {
@@ -1592,7 +1675,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
          return kIOReturnNotReady;
  
      const auto *in = static_cast<const X1ECdspInvokeIn *>(args->structureInput);
-@@ -2085,6 +2528,28 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
+@@ -2085,6 +2568,28 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
      if (total > X1E_CDSP_MAX_INVOKE_ARGS)
          return kIOReturnBadArgument;
  
@@ -1621,7 +1704,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      // Stage inline payloads in temporary bounce storage
      uint32_t inlineNeed = 0u;
      for (uint32_t i = 0; i < total; ++i) {
-@@ -2173,7 +2638,7 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
+@@ -2173,7 +2678,7 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
          __asm__ volatile("dsb ish" ::: "memory");
      } else {
          for (uint32_t i = 0; i < nbufs; ++i) {
@@ -1630,7 +1713,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
              const bool measure = mid == 10u && inBufs >= 3u && i < 3u;
              const uint64_t start = mach_absolute_time();
              if (!cleanMdCacheRange(zcMds[i], zcOffs[i], zcArgLens[i])) {
-@@ -2208,21 +2673,49 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
+@@ -2208,21 +2713,49 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
  
      uint8_t *slotVa = nullptr;
      uint64_t slotIova = 0ULL;
@@ -1690,7 +1773,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
  
      IOReturn ret = kIOReturnSuccess;
      if (rc != 0) {
-@@ -2488,7 +2981,21 @@ IOReturn X1ECdspUserClient::handleSurfaceRW(IOExternalMethodArguments *args)
+@@ -2488,7 +3021,21 @@ IOReturn X1ECdspUserClient::handleSurfaceRW(IOExternalMethodArguments *args)
  IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                             IOExternalMethodDispatch *, OSObject *, void *)
  {
@@ -1712,7 +1795,7 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      switch (selector) {
      case X1ECdspMethodGetInfo:     return handleGetInfo(args);
      case X1ECdspMethodInitAttach:  return handleInitAttach(args);
-@@ -2496,11 +3003,7 @@ IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
+@@ -2496,11 +3043,7 @@ IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
      case X1ECdspMethodBufAlloc:    return handleBufAlloc(args);
      case X1ECdspMethodBufImport:   return handleBufImport(args);
      case X1ECdspMethodBufFree:     return handleBufFree(args);
@@ -1724,7 +1807,21 @@ diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/na
      default:                       return kIOReturnUnsupported;
      }
  }
-@@ -2743,6 +3246,7 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
+@@ -2562,8 +3105,13 @@ static void initAneServiceCommon(IOService *svc, const char *name)
+         dp->release();
+     }
+ 
++#if defined(X1E_EL2_NO_PAS)
++    __atomic_store_n(&gAneWaiting[strcmp(name, "ANEDriver") ? 1 : 0], svc, __ATOMIC_SEQ_CST);
++    if (__atomic_load_n(&gAneLive, __ATOMIC_SEQ_CST)) showAneServices();
++#else
+     svc->registerService();
+     IOLog("[x1e-ane] %s nub registered on IOResources\n", name);
++#endif
+ }
+ 
+ OSDefineMetaClassAndStructors(ANEDriver, IOService)
+@@ -2743,6 +3291,7 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
          memcpy(&addr, slot.req.structIn + 0xc30u, sizeof(addr));
          if (addr && current_task() != fTask) return discard(kIOReturnNotPrivileged);
          IOReturn status = events.prepare(addr, fTask, endAbs);

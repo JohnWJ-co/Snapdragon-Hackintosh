@@ -524,7 +524,7 @@ def compile_camera(compile_obj, nroot: pathlib.Path, tree: pathlib.Path, linux: 
 
 def compile_npu(compile_obj, nroot: pathlib.Path, tree: pathlib.Path) -> pathlib.Path:
     """The compute DSP that el2boot starts before the switch: message channel, user processes and their memory.
-    The services that stand in for Apple's Neural Engine (ANEDriver, H11ANEIn) are compiled but not registered."""
+    ANEDriver and H11ANEIn stand in for Apple's Neural Engine. The system sees them once a process runs on the DSP."""
     cdsp_dir = tree / "tools/stage1-kc/native-cdsp"
     disp_inc = tree / "tools/stage1-kc/native-display"
     d = nroot / "X1ECdspNpu"
@@ -560,7 +560,15 @@ def compile_npu(compile_obj, nroot: pathlib.Path, tree: pathlib.Path) -> pathlib
                 "IOResourceMatch": "IOKit",
                 "IOMatchCategory": "X1ECdspNpu",
                 "IOUserClientClass": "X1ECdspUserClient",
-            }
+            },
+            **{name: {
+                "CFBundleIdentifier": "com.x1e.driver.CdspNpu",
+                "IOClass": name,
+                "IOProviderClass": "IOResources",
+                "IOResourceMatch": "IOKit",
+                "IOMatchCategory": name,
+                "IOUserClientClass": "H11ANEInUserClient",
+            } for name in ("H11ANEIn", "ANEDriver")},
         },
     }, indent=2) + "\n")
     return manifest
