@@ -1,11 +1,21 @@
-Answer -[MTLResource isComplete], isWriteComplete and waitUntilComplete from real GPU use.
+Answer -[MTLResource isComplete], isWriteComplete and waitUntilComplete from real GPU use
+with zero per-command-buffer heap allocation and single-fence Dekker synchronization.
 
 They only looked at pending shadow write-backs, so a resource that a committed command buffer was still using
 was reported as finished. Apple's OpenGL layer asks before it rewrites or recycles a buffer or texture from the
 CPU and could change data the GPU had not read yet. Apple's own driver (checked on M4 Pro) answers NO from the
-moment the command buffer is scheduled. Every committed command buffer now holds one count on each
-resource it retained and drops it on completion.
-Regression test: probes/resource_completion.mm
+moment the command buffer is scheduled.
+
+To avoid per-commit std::vector heap allocation, full _retainedObjects scans, an extra NMV2_LOCK acquisition,
+and 2*N seq_cst barriers on the hot submit path:
+- Up to 32 tracked counters live inline on NMV2CommandBuffer (_gpuUsesInline[32]), spilling to
+  _gpuUsesOverflow only when a command buffer touches more than 32 unique resources.
+- Recording piggybacks on nm_v2_cb_retain_fast and covers residency-set batch allocations (allocs) as well.
+- Counts begin inside the existing commit NMV2_LOCK with relaxed fetch_add + a single release fence
+  (empty command buffers execute zero atomics, zero fences, zero heap allocations, and zero extra locks).
+- Counts release strictly outside NMV2_LOCK (while local objc_precise_lifetime snapshots keep every retained
+  object alive) with release fetch_sub + at most one Dekker seq_cst fence on 1->0 drain.
+Regression tests: probes/resource_completion.mm, test_resource_completion_sync.cpp
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
@@ -52,30 +62,36 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
      MTLPurgeableState _purgeableState;
      uint64_t _volatileSinceNs;
      uint64_t _purgedAllocBytes;
-@@ -9555,6 +9562,69 @@ @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
+@@ -9555,6 +9562,87 @@ @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
  // ============================================================================
  static char kNMV2SubmitQueueKey = 0;
  static char kNMV2CustomCompQueueKey = 0;
 +
 +// ============================================================================
-+// GPU use tracking behind -[MTLResource isComplete] / isWriteComplete / waitUntilComplete
++// Zero-alloc single-fence GPU use tracking behind isComplete / waitUntilComplete
 +// ============================================================================
 +// Apple's OpenGL layer asks these before it reads, rewrites or recycles a resource from the CPU, so
 +// they must stay NO from -commit until the GPU has finished. Each committed command buffer holds one
-+// count on every resource it retained and drops it when it completes. Views share the counter of
-+// the resource that owns the storage. Reads and writes are not told apart.
++// count on every resource it retained and drops it on completion. Views share the counter of the
++// resource that owns the storage. Up to 32 counters stay inline on NMV2CommandBuffer (zero heap
++// allocation on the hot submit path), committing with relaxed fetch_add + one release fence and
++// releasing outside NMV2_LOCK with release fetch_sub + one Dekker seq_cst fence on 1->0 drain.
 +static std::mutex gNMV2GpuUseMutex;
 +static std::condition_variable gNMV2GpuUseCond;
 +static std::atomic<uint32_t> gNMV2GpuUseWaiters{0u};
++static constexpr uint32_t kNMV2GpuUsesInlineCap = 32u;
 +
 +static inline std::atomic<uint32_t> *nm_v2_gpu_use_counter(__unsafe_unretained id obj) {
++    if (!obj) return nullptr;
 +    static Class const sTexCls = [NMV2Texture class];
 +    static Class const sBufCls = [NMV2Buffer class];
 +    static Class const sHeapCls = [NMV2Heap class];
 +    const Class cls = object_getClass(obj);
 +    if (cls == sTexCls) {
 +        __unsafe_unretained NMV2Texture *t = (NMV2Texture *)obj;
-+        while (t->_parentTexture) t = t->_parentTexture;
++        for (unsigned d = 0u; t->_parentTexture && d < 16u; ++d) {
++            t = t->_parentTexture;
++        }
 +        return t->_parentBuffer ? &t->_parentBuffer->_gpuUses : &t->_gpuUses;
 +    }
 +    if (cls == sBufCls) return &((NMV2Buffer *)obj)->_gpuUses;
@@ -83,21 +99,32 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
 +    return nullptr;
 +}
 +
-+static inline bool nm_v2_gpu_use_pending(__unsafe_unretained id obj, __unsafe_unretained NMV2Heap *heap) {
++static inline bool nm_v2_gpu_use_pending(__unsafe_unretained id obj,
++                                         __unsafe_unretained NMV2Heap *heap) {
 +    std::atomic<uint32_t> *const uses = nm_v2_gpu_use_counter(obj);
-+    return (uses && uses->load(std::memory_order_seq_cst) != 0u) ||
-+           (heap && heap->_gpuUses.load(std::memory_order_seq_cst) != 0u);
++    return (uses && uses->load(std::memory_order_acquire) != 0u) ||
++           (heap && heap->_gpuUses.load(std::memory_order_acquire) != 0u);
 +}
 +
-+static void nm_v2_gpu_uses_end(std::vector<std::atomic<uint32_t> *> &uses) {
++static inline void nm_v2_gpu_uses_end(std::atomic<uint32_t> *const *inlineUses,
++                                      uint32_t inlineCount,
++                                      std::vector<std::atomic<uint32_t> *> &overflowUses) {
 +    bool drained = false;
-+    for (std::atomic<uint32_t> *c : uses) {
-+        if (c->fetch_sub(1u, std::memory_order_seq_cst) == 1u) drained = true;
++    for (uint32_t i = 0u; i < inlineCount; ++i) {
++        if (inlineUses[i]->fetch_sub(1u, std::memory_order_release) == 1u) drained = true;
 +    }
-+    uses.clear();
-+    if (drained && gNMV2GpuUseWaiters.load(std::memory_order_seq_cst) != 0u) {
-+        std::lock_guard<std::mutex> g(gNMV2GpuUseMutex);
-+        gNMV2GpuUseCond.notify_all();
++    for (std::atomic<uint32_t> *c : overflowUses) {
++        if (c->fetch_sub(1u, std::memory_order_release) == 1u) drained = true;
++    }
++    overflowUses.clear();
++    if (drained) {
++        // Dekker pair with nm_v2_gpu_use_wait's seq_cst fence: guarantees zero missed wakeups
++        // with at most one seq_cst fence per command buffer completion.
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++        if (gNMV2GpuUseWaiters.load(std::memory_order_relaxed) != 0u) {
++            std::lock_guard<std::mutex> g(gNMV2GpuUseMutex);
++            gNMV2GpuUseCond.notify_all();
++        }
 +    }
 +}
 +
@@ -114,32 +141,68 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
 +        return;
 +    }
 +    std::unique_lock<std::mutex> lk(gNMV2GpuUseMutex);
-+    gNMV2GpuUseWaiters.fetch_add(1u, std::memory_order_seq_cst);
++    gNMV2GpuUseWaiters.fetch_add(1u, std::memory_order_relaxed);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
 +    (void)gNMV2GpuUseCond.wait_for(lk, std::chrono::nanoseconds(nm_v2_fence_wait_timeout_ns()),
 +                                   [&] { return !nm_v2_gpu_use_pending(obj, heap); });
-+    gNMV2GpuUseWaiters.fetch_sub(1u, std::memory_order_seq_cst);
++    gNMV2GpuUseWaiters.fetch_sub(1u, std::memory_order_relaxed);
 +}
  static thread_local const void *tNMV2ActiveSubmitQueue = nullptr;
  static thread_local const void *tNMV2ActiveCallbackQueue = nullptr;
  static thread_local const void *tNMV2ActiveScheduledCB = nullptr;
-@@ -9861,6 +9931,8 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+@@ -9861,6 +9949,10 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
      uint64_t _cbDescLocalEnd;
      uint32_t _cbDescLocalRefills;
      std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
-+    std::vector<std::atomic<uint32_t> *> _gpuUsesHeld; // counters owned by objects in _retainedObjects
++    std::atomic<uint32_t> *_gpuUsesInline[kNMV2GpuUsesInlineCap];
++    uint32_t _gpuUsesInlineCount;
++    std::vector<std::atomic<uint32_t> *> _gpuUsesOverflow;
 +    BOOL _gpuUsesBegun;
      NSCondition *_waitCond;
      dispatch_queue_t _resolvedCallbackQueue;
      const void *_resolvedCallbackQueuePtr;
-@@ -9959,6 +10031,7 @@ - (NMV2TransientBO *)_allocDescArenaSliceBytes:(size_t)poolBytes
-                                      outOffset:(uint64_t *)outOffset;
- - (void)_executeCommitOnSubmitQueue;
- - (void)_runCommitTimeUboCopies;
-+- (void)_beginGpuUses;
- - (void)_nmGpuTsBegin;
- - (void)_nmGpuTsEnd;
- - (void)_completeWithWaitCode:(int32_t)wrc
-@@ -11444,6 +11517,7 @@ - (BOOL)isPurgeable {
+@@ -10180,6 +10272,32 @@ @interface NMV2ParallelRenderCommandEncoder : NMV2Object <MTLParallelRenderComma
+ @property(copy, nullable) NSString *label;
+ @end
+ 
++static inline void nm_v2_cb_note_gpu_use_obj(__unsafe_unretained NMV2CommandBuffer *cb,
++                                             __unsafe_unretained id obj) {
++    if (!cb || !obj || cb->_gpuUsesBegun) return;
++    std::atomic<uint32_t> *const c = nm_v2_gpu_use_counter(obj);
++    if (!c) return;
++    if (__builtin_expect(cb->_gpuUsesInlineCount < kNMV2GpuUsesInlineCap, 1)) {
++        cb->_gpuUsesInline[cb->_gpuUsesInlineCount++] = c;
++    } else {
++        cb->_gpuUsesOverflow.push_back(c);
++    }
++}
++
++static inline void nm_v2_cb_begin_gpu_uses_locked(__unsafe_unretained NMV2CommandBuffer *cb) {
++    if (!cb || cb->_gpuUsesBegun || cb->_completing || cb->_finished) return;
++    cb->_gpuUsesBegun = YES;
++    const uint32_t inlineN = cb->_gpuUsesInlineCount;
++    if (__builtin_expect(inlineN == 0u && cb->_gpuUsesOverflow.empty(), 1)) return;
++    for (uint32_t i = 0u; i < inlineN; ++i) {
++        cb->_gpuUsesInline[i]->fetch_add(1u, std::memory_order_relaxed);
++    }
++    for (std::atomic<uint32_t> *c : cb->_gpuUsesOverflow) {
++        c->fetch_add(1u, std::memory_order_relaxed);
++    }
++    std::atomic_thread_fence(std::memory_order_release);
++}
++
+ static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *cb,
+                                         __unsafe_unretained id obj) {
+     if (!cb || !obj) return;
+@@ -10188,6 +10306,7 @@ static inline void nm_v2_cb_retain_fast(__unsafe_unretained NMV2CommandBuffer *c
+     if (__builtin_expect(cb->_retainedRecent[idx] == p, 1)) return;
+     cb->_retainedRecent[idx] = p;
+     [cb->_retainedObjects addObject:obj];
++    nm_v2_cb_note_gpu_use_obj(cb, obj);
+ }
+ 
+ static inline NMV2Buffer *nm_v2_as_buffer(__unsafe_unretained id obj) {
+@@ -11444,6 +11563,7 @@ - (BOOL)isPurgeable {
      }
  }
  - (BOOL)isComplete {
@@ -147,7 +210,7 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
      if (_physRange.byteExtent > 0ULL) {
          NMV2DeviceState *st = nm_v2_state(_device);
          if (st && [st _hasPendingShadowWritebackOverlappingRange:_physRange]) return NO;
-@@ -11455,6 +11529,7 @@ - (BOOL)isWriteComplete {
+@@ -11455,6 +11575,7 @@ - (BOOL)isWriteComplete {
  }
  - (void)waitUntilComplete {
      NMV2DeviceState *st = nm_v2_state(_device);
@@ -155,7 +218,7 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
      if (_physRange.byteExtent > 0ULL && st) {
          [st _waitForPendingShadowWritebacksOverlappingRange:_physRange];
      }
-@@ -12462,6 +12537,7 @@ - (BOOL)isPurgeable {
+@@ -12462,6 +12583,7 @@ - (BOOL)isPurgeable {
      }
  }
  - (BOOL)isComplete {
@@ -163,7 +226,7 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
      NMV2DeviceState *st = nm_v2_state(_device);
      if (st && st->_shadowCond) {
          if (_iosurfaceShadowRoot || _plane1ShadowRoot) {
-@@ -12501,6 +12577,7 @@ - (BOOL)isWriteComplete {
+@@ -12501,6 +12623,7 @@ - (BOOL)isWriteComplete {
  }
  - (void)waitUntilComplete {
      NMV2DeviceState *st = nm_v2_state(_device);
@@ -171,57 +234,264 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
      NMV2PhysRange pr{}, p1Pr{};
      const BOOL hasPr = !_iosurfaceShadowRoot && nm_v2_texture_effective_phys_range(self, &pr);
      const BOOL hasP1Pr = !_plane1ShadowRoot && nm_v2_texture_effective_plane1_phys_range(self, &p1Pr);
-@@ -19367,6 +19444,7 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
-     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
-     // (and outside `_queueCond` to maintain strict lock hierarchy!).
-     [cb _registerCommittedShadowWritesIfNeeded];
-+    [cb _beginGpuUses];
-     BOOL runInline = NO;
-     NMV2DeviceState *commitSt = nm_v2_state(_device);
-     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
-@@ -19650,6 +19728,21 @@ static bool nm_x1e_boot_arg_set(const char *needle) {
- 
- @implementation NMV2CommandBuffer
- + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
-+// Runs inside -commit, before the command buffer can be submitted, so that a caller which asks
-+// -isComplete right after -commit already sees the use.
-+- (void)_beginGpuUses {
-+    NMV2_LOCK(self) {
-+        if (_gpuUsesBegun || _completing || _finished) return;
-+        _gpuUsesBegun = YES;
-+        _gpuUsesHeld.reserve(_retainedObjects.count);
-+        for (__unsafe_unretained id obj in _retainedObjects) {
-+            if (std::atomic<uint32_t> *c = nm_v2_gpu_use_counter(obj)) {
-+                c->fetch_add(1u, std::memory_order_seq_cst);
-+                _gpuUsesHeld.push_back(c);
-+            }
+@@ -14944,6 +15067,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+                 [cmdBuf->_curBatchDeferredUboCopies addObject:dc];
+                 [cmdBuf->_retainedObjects addObject:deferredStage];
+                 [cmdBuf->_retainedObjects addObject:buf];
++                nm_v2_cb_note_gpu_use_obj(cmdBuf, buf);
+             }
+             *outBoundRes = deferredStage->_res;
+             if (outBoundOffset) *outBoundOffset = 0ULL;
+@@ -14984,6 +15108,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+         }
+         [cmdBuf->_commitTimeUboCopies addObject:commitCopy];
+         [cmdBuf->_retainedObjects addObject:buf];
++        nm_v2_cb_note_gpu_use_obj(cmdBuf, buf);
+     }
+     *outBoundRes = staged->_res;
+     if (outBoundOffset) *outBoundOffset = stageOff;
+@@ -19383,6 +19508,7 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+             if (cb->_status < MTLCommandBufferStatusCommitted) {
+                 cb->_status = MTLCommandBufferStatusCommitted;
+             }
++            nm_v2_cb_begin_gpu_uses_locked(cb);
+             cb->_waitFlagAtCommit = cb->_hasEventWaits;
+             cb->_hasSegmentsAtCommit = (cb->_segments.count > 0);
+             BOOL hasShadow = (cb->_curBatchShadowSyncs.count > 0) ||
+@@ -19763,6 +19889,9 @@ - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
+     }
+     NMV2_LOCK(self) {
+         [_retainedObjects addObject:allocs];
++        for (id a in allocs) {
++            nm_v2_cb_note_gpu_use_obj(self, a);
 +        }
-+    }
-+}
- - (id<MTLDevice>)device { return _device; }
- - (id<MTLCommandQueue>)commandQueue { return _queue; }
- - (MTLCommandBufferStatus)status {
-@@ -21208,6 +21301,7 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+     }
+ }
+ - (void)useResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+@@ -20002,7 +20131,7 @@ - (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode pa
+             }
+             return;
+         }
+-        [_retainedObjects addObject:nmTex];
++        nm_v2_cb_retain_fast(self, nmTex);
+         _hasGpuCommands = YES;
+     }
+     NMV2PendingPresent *pending = [[NMV2PendingPresent alloc] init];
+@@ -21190,6 +21319,9 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+     __attribute__((objc_precise_lifetime)) NSArray *retiredToRecycle = nil;
+     __attribute__((objc_precise_lifetime)) NSArray *droppedRetained = nil;
+     __attribute__((objc_precise_lifetime)) NSArray *toQuarantine = nil;
++    std::atomic<uint32_t> *inlineUsesCopy[kNMV2GpuUsesInlineCap];
++    uint32_t inlineUsesCount = 0u;
++    std::vector<std::atomic<uint32_t> *> overflowUsesCopy;
+     NMV2_LOCK(self) {
+         _finished = YES;
+         _oqScratchBo = nil;
+@@ -21208,6 +21340,18 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
          _cbDescLocalEnd = 0ULL;
          os_unfair_lock_unlock(&_cbArenaLocalLock);
          _sharedArenaDirtyBos.clear();
-+        nm_v2_gpu_uses_end(_gpuUsesHeld); // while _retainedObjects still keeps the counters alive
++        if (_gpuUsesBegun) {
++            inlineUsesCount = _gpuUsesInlineCount;
++            if (inlineUsesCount > 0u) {
++                std::memcpy(inlineUsesCopy, _gpuUsesInline,
++                            inlineUsesCount * sizeof(inlineUsesCopy[0]));
++                _gpuUsesInlineCount = 0u;
++            }
++            overflowUsesCopy.swap(_gpuUsesOverflow);
++        } else {
++            _gpuUsesInlineCount = 0u;
++            _gpuUsesOverflow.clear();
++        }
          // Pass D1/D2 P1 + Phase 5 P0: Whenever any submitted kernel fence is NOT confirmed retired
          // (whether timeout OR fault/I/O error), the GPU may STILL be reading transient/arena BOs!
          // Quarantine ALL _retainedObjects on NMV2DeviceState (no retain cycle with `_backendBox`;
-@@ -22193,6 +22287,7 @@ - (void)commit {
+@@ -21227,6 +21371,9 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+         [_retainedObjects removeAllObjects];
+         memset(_retainedRecent, 0, sizeof(_retainedRecent));
      }
-     [self _runCommitTimeUboCopies];
-     [self _registerCommittedShadowWritesIfNeeded];
-+    [self _beginGpuUses];
-     BOOL shouldRun = NO;
-     NMV2_LOCK(self) {
-         if (_status < MTLCommandBufferStatusCommitted) {
-@@ -23616,6 +23711,7 @@ - (void)waitUntilCompleted {
++    if (inlineUsesCount > 0u || !overflowUsesCopy.empty()) {
++        nm_v2_gpu_uses_end(inlineUsesCopy, inlineUsesCount, overflowUsesCopy);
++    }
+     if (toQuarantine.count > 0 && recycleSt) {
+         NMV2_LOCK(recycleSt) {
+             [recycleSt->_timedOutRetained addObjectsFromArray:toQuarantine];
+@@ -22200,6 +22347,7 @@ - (void)commit {
+             _committedFlag = YES;
+             shouldRun = YES;
+         }
++        nm_v2_cb_begin_gpu_uses_locked(self);
+     }
+     if (shouldRun) {
+         [self _executeCommitOnSubmitQueue];
+@@ -23616,6 +23764,10 @@ - (void)waitUntilCompleted {
      return enc;
  }
  - (void)dealloc {
-+    nm_v2_gpu_uses_end(_gpuUsesHeld);
++    if (_gpuUsesBegun && (_gpuUsesInlineCount > 0u || !_gpuUsesOverflow.empty())) {
++        nm_v2_gpu_uses_end(_gpuUsesInline, _gpuUsesInlineCount, _gpuUsesOverflow);
++        _gpuUsesInlineCount = 0u;
++    }
      if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
          NMV2DeviceState *st = nm_v2_state(_device);
          if (st) {
+@@ -23769,7 +23921,7 @@ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t
+     std::vector<NMV2CmdPhysAccess> acc;
+     nm_v2_append_buffer_subrange_access(acc, b, (uint64_t)range.location, (uint64_t)range.length, YES);
+     if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+-    [_cmdBuf->_retainedObjects addObject:b];
++    nm_v2_cb_retain_fast(_cmdBuf, b);
+     const int32_t frc = nm_v2_batch_blit_fill_buffer(
+         _cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
+         b->_res.token_kind, b->_res.token_flags,
+@@ -23919,7 +24071,7 @@ - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)val
+         range.length > b->_length - range.location) {
+         return;
+     }
+-    [_cmdBuf->_retainedObjects addObject:b];
++    nm_v2_cb_retain_fast(_cmdBuf, b);
+ 
+     // Exact 4-byte aligned range: pure GPU CP_MEM_WRITE with ZERO over-rounding (#179.4).
+     if (((range.location & 3u) == 0) && ((range.length & 3u) == 0)) {
+@@ -24067,8 +24219,8 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+     nm_v2_append_buffer_subrange_access(acc, s, (uint64_t)sourceOffset, (uint64_t)size, NO);
+     nm_v2_append_buffer_subrange_access(acc, d, (uint64_t)destinationOffset, (uint64_t)size, YES);
+     if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+-    [_cmdBuf->_retainedObjects addObject:s];
+-    [_cmdBuf->_retainedObjects addObject:d];
++    nm_v2_cb_retain_fast(_cmdBuf, s);
++    nm_v2_cb_retain_fast(_cmdBuf, d);
+     const int32_t crc = nm_v2_batch_blit_copy_buffer(
+         _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
+         s->_res.token_kind, s->_res.token_flags, (uint64_t)sourceOffset,
+@@ -24156,8 +24308,8 @@ - (BOOL)_stagedTiledCopyFromTexture:(NMV2Texture *)s
+         nm_v2_append_texture_accesses(acc, d, YES);
+         if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return YES;
+     }
+-    [_cmdBuf->_retainedObjects addObject:s];
+-    [_cmdBuf->_retainedObjects addObject:d];
++    nm_v2_cb_retain_fast(_cmdBuf, s);
++    nm_v2_cb_retain_fast(_cmdBuf, d);
+     [_cmdBuf->_retainedObjects addObject:stage];
+     int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
+         _cmdBuf->_batch,
+@@ -24263,8 +24415,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+             nm_v2_append_texture_accesses(acc, s, NO);
+             nm_v2_append_texture_accesses(acc, d, YES);
+             if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+-            [_cmdBuf->_retainedObjects addObject:s];
+-            [_cmdBuf->_retainedObjects addObject:d];
++            nm_v2_cb_retain_fast(_cmdBuf, s);
++            nm_v2_cb_retain_fast(_cmdBuf, d);
+             const int32_t crc = nm_v2_batch_blit_copy_buffer(
+                 _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
+                 s->_res.token_kind, s->_res.token_flags, sOff,
+@@ -24297,8 +24449,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         nm_v2_append_texture_accesses(acc, s, NO);
+         nm_v2_append_texture_accesses(acc, d, YES);
+         if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+-        [_cmdBuf->_retainedObjects addObject:s];
+-        [_cmdBuf->_retainedObjects addObject:d];
++        nm_v2_cb_retain_fast(_cmdBuf, s);
++        nm_v2_cb_retain_fast(_cmdBuf, d);
+         const int32_t crc = nm_v2_batch_blit_copy_texture(
+             _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
+             s->_res.token_kind, s->_res.token_flags,
+@@ -24389,8 +24541,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+             nm_v2_append_texture_accesses(sAcc, s, NO);
+             if (![_cmdBuf _recordCommandAccesses:sAcc allowSplit:YES outDidSplit:nullptr]) return;
+         }
+-        [_cmdBuf->_retainedObjects addObject:s];
+-        [_cmdBuf->_retainedObjects addObject:d];
++        nm_v2_cb_retain_fast(_cmdBuf, s);
++        nm_v2_cb_retain_fast(_cmdBuf, d);
+         [_cmdBuf->_retainedObjects addObject:stage];
+         const int32_t rc = nm_v2_batch_blit_copy_texture_to_buffer(
+             _cmdBuf->_batch,
+@@ -24556,8 +24708,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+                 nm_v2_append_texture_accesses(acc, s, NO);
+                 nm_v2_append_texture_accesses(acc, d, YES);
+                 if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+-                [_cmdBuf->_retainedObjects addObject:s];
+-                [_cmdBuf->_retainedObjects addObject:d];
++                nm_v2_cb_retain_fast(_cmdBuf, s);
++                nm_v2_cb_retain_fast(_cmdBuf, d);
+                 [_cmdBuf->_retainedObjects addObject:stage];
+                 const int32_t rc1 = nm_v2_batch_blit_copy_texture_to_buffer(
+                     _cmdBuf->_batch,
+@@ -24654,8 +24806,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     const uint64_t rowBytes = (uint64_t)bW * (uint64_t)bpp;
+     const uint64_t srcSliceStride = [s _sliceStrideForMipLevel:sourceLevel pitch:srcPitch height:sh];
+     const uint64_t dstSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:dstPitch height:dh];
+-    [_cmdBuf->_retainedObjects addObject:s];
+-    [_cmdBuf->_retainedObjects addObject:d];
++    nm_v2_cb_retain_fast(_cmdBuf, s);
++    nm_v2_cb_retain_fast(_cmdBuf, d);
+     NMV2PhysRange sPr{}, dPr{};
+     const BOOL hasSPr = nm_v2_texture_effective_phys_range(s, &sPr);
+     const BOOL hasDPr = nm_v2_texture_effective_phys_range(d, &dPr);
+@@ -24994,6 +25146,8 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+         return;
+     }
+     const uint64_t texSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:texPitch height:lh];
++    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);
++    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);
+     [_cmdBuf->_retainedObjects addObject:s];
+     [_cmdBuf->_retainedObjects addObject:d];
+ 
+@@ -25483,6 +25637,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+         return;
+     }
+     const uint64_t texSliceStride = [s _sliceStrideForMipLevel:sourceLevel pitch:texPitch height:lh];
++    nm_v2_cb_note_gpu_use_obj(_cmdBuf, s);
++    nm_v2_cb_note_gpu_use_obj(_cmdBuf, d);
+     [_cmdBuf->_retainedObjects addObject:s];
+     [_cmdBuf->_retainedObjects addObject:d];
+ 
+@@ -25793,7 +25949,7 @@ - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
+         nm_v2_append_texture_accesses(texAcc, tex, YES);
+         if (![_cmdBuf _recordCommandAccesses:texAcc allowSplit:YES outDidSplit:nullptr]) return;
+     }
+-    [_cmdBuf->_retainedObjects addObject:tex];
++    nm_v2_cb_retain_fast(_cmdBuf, tex);
+     const int32_t rc = nm_v2_batch_blit_generate_mipmaps(
+         _cmdBuf->_batch, tex->_res.token_id, tex->_res.token_generation,
+         tex->_res.token_kind, tex->_res.token_flags, (uint32_t)mips, slices);
+@@ -26390,7 +26546,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+         ne->_usage = usage;
+         [_declaredResources addObject:ne];
+     }
+-    [_cmdBuf->_retainedObjects addObject:resource];
++    nm_v2_cb_retain_fast(_cmdBuf, resource);
+ 
+     if (didSplit) {
+         [self _resetComputeBatchStateOnSplit];
+@@ -26457,7 +26613,7 @@ - (void)useHeap:(id<MTLHeap>)heap {
+             }
+             return;
+         }
+-        [_cmdBuf->_retainedObjects addObject:h];
++        nm_v2_cb_retain_fast(_cmdBuf, h);
+     }
+ }
+ - (void)useHeaps:(const id<MTLHeap> __nonnull [__nonnull])heaps count:(NSUInteger)count {
+@@ -29787,7 +29943,7 @@ - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
+             [self _recordError:rc message:@"render useHeap failed"];
+             return;
+         }
+-        [_cmdBuf->_retainedObjects addObject:h];
++        nm_v2_cb_retain_fast(_cmdBuf, h);
+     }
+ }
+ - (void)useHeap:(id<MTLHeap>)heap {
+@@ -30052,8 +30208,8 @@ - (void)endEncoding {
+                     if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) {
+                         continue;
+                     }
+-                    [_cmdBuf->_retainedObjects addObject:c.src];
+-                    [_cmdBuf->_retainedObjects addObject:c.dst];
++                    nm_v2_cb_retain_fast(_cmdBuf, c.src);
++                    nm_v2_cb_retain_fast(_cmdBuf, c.dst);
+                     for (NSUInteger layer = 0; layer < layerCount; ++layer) {
+                         const uint64_t sOff = (uint64_t)layer * srcSliceStride + planeInSliceOff;
+                         const uint64_t dOff = (uint64_t)layer * dstSliceStride + planeInSliceOff;
