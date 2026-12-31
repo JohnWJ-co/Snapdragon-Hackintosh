@@ -942,6 +942,8 @@ def main() -> None:
 
     adt_path = pathlib.Path(f"{kc_out}.adt")
     adt_env = os.environ | {"X1E_MACHINE_ENV": str(args.machine_env.resolve())}
+    if args.npu:
+        adt_env["X1E_KC_PROFILE"] = "26C60"     # adds the "ane" node: Apple's compiler takes the engine's type from it
     sp.run([
         sys.executable, str(ROOT / "tools/stage1-kernel/build_x1e_adt.py"),
         "--for-kc", "--no-ramdisk", "--addon", "--window-gib", "8",

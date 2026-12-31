@@ -446,7 +446,7 @@ NPU 是另一颗 DSP（CDSP）。UEFI 不启动它，切到 EL2 之后 TrustZone
 
 **编译**：在第 7 条的命令后面加 `--npu <目录>`，目录里放 `cdsp_dtbs.elf` 和 `qccdsp8380.mbn`。用你自己 Windows 里的版本，EL1 装过 NPU 的话，它们在 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/`。这是联想和高通的文件，不要提交。不加 `--npu`，内核里没有 NPU 驱动，菜单也不变。
 
-`--npu` 做三件事：编入 `X1ECdspNpu` 驱动；把两个固件放进 `adsp` 文件夹；菜单里的 `adsp=` 换成 `dsp=`，表示两颗 DSP 都启动。
+`--npu` 做四件事：编入 `X1ECdspNpu` 驱动；把两个固件放进 `adsp` 文件夹；菜单里的 `adsp=` 换成 `dsp=`，表示两颗 DSP 都启动；在 `.adt` 里加 `ane` 节点。没有这个节点，苹果的编译器不认识引擎型号，日志里是 “ANECompiler does not support the … architecture”，模型一个也用不了。
 
 | 部分 | 做什么 |
 | --- | --- |
@@ -481,4 +481,6 @@ sysctl -n debug.x1e_cdsp_pas_status     # class=OK glinkUp=1，stream=1 表示 0
 
 各项误差与 EL1 相同，1024³ 连续 50 次全对，共 13138 次调用 0 次出错。NPU 计算的同时硬解三段视频（H.264、HEVC 10 位、4K AV1 10 位，共 900 帧），画面校验值不变。
 
-**没有测过的**：系统经 `ANEDriver` 使用 NPU（只在模拟器里确认过没有 NPU 时不受影响）、合盖睡眠、功耗和长时间运行。
+**系统使用 NPU**：启动 `x1e-npud`，再用 `x1e-aned` 代替苹果的 `aned`、`aneuserd`，做法和 EL1 相同。实测（83ED，实况文本，两张测试图）：没有 NPU 时识别不出文字，现在与 EL1 的结果逐字节一致，中位 490–500 ms（EL1 约 516 ms），0 次出错；同时硬解三段视频，画面校验值不变。
+
+**没有测过的**：合盖睡眠、功耗、长时间运行和开机自动启动。
