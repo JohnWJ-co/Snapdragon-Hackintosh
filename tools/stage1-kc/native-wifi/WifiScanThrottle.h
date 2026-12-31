@@ -9,7 +9,10 @@
 #define X1E_WIFI_SCAN_THROTTLE_H
 #include <stdint.h>
 
+// - While a network is joined the system still scans every channel now and then, for 7 to 9 s, in which AWDL finds nobody and nobody
+//   finds it. During a search or a transfer such a scan is answered from the held networks, for X1E_WIFI_SCAN_YIELD_MS at most.
 #define X1E_WIFI_PROBE_CHANNELS 4u
+#define X1E_WIFI_SCAN_YIELD_MS 120000u
 struct X1EWifiScanTimes {
     uint64_t probeMs, fullMs; // last scan on the air of its kind, 0 = none
 };
@@ -28,6 +31,15 @@ static inline bool x1eWifiScanThrottled(const X1EWifiScanTimes &last, uint32_t c
     const bool probe = x1eWifiScanIsProbe(channels);
     const uint64_t at = probe ? last.probeMs : last.fullMs;
     return at != 0 && nowMs >= at && nowMs - at < x1eWifiScanPauseMs(probe, peer, data);
+}
+// lastMs: when a scan was last on the air while joined; 0 = none yet, the time then runs from the first one that yields.
+static inline bool x1eWifiScanYields(uint64_t &lastMs, bool named, bool busy, uint64_t nowMs)
+{
+    if (named || !busy)
+        return false;
+    if (lastMs == 0 || lastMs > nowMs)
+        lastMs = nowMs;
+    return nowMs - lastMs < X1E_WIFI_SCAN_YIELD_MS;
 }
 static inline void x1eWifiScanMark(X1EWifiScanTimes &last, uint32_t channels, uint64_t nowMs)
 {

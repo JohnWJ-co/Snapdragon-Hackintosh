@@ -147,6 +147,7 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0061-airdrop-wifi-bt.patch              "$V4"   # PR 120; 0056 and 0059 change the same files
   apply_patch 0062-airdrop-resident-channel.patch     "$V4"
   apply_patch 0063-airdrop-link-and-ble-duplicates.patch "$V4"
+  apply_patch 0064-airdrop-search-before-scans.patch  "$V4"
   apply_patch 0048-sandbox-grant-video-decoder.patch  "$V4/build/xnu-x1e/xnu"
   apply_patch 0055-s2idle.patch                       "$V4/build/xnu-x1e/xnu"
   apply_patch 0058-s2idle-retention.patch             "$V4/build/xnu-x1e/xnu"

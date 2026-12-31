@@ -1,0 +1,114 @@
+diff --git a/tools/stage1-kc/native-wifi/WifiScanThrottle.h b/tools/stage1-kc/native-wifi/WifiScanThrottle.h
+index 3e9d58f..049fe0a 100644
+--- a/tools/stage1-kc/native-wifi/WifiScanThrottle.h
++++ b/tools/stage1-kc/native-wifi/WifiScanThrottle.h
+@@ -9,7 +9,10 @@
+ #define X1E_WIFI_SCAN_THROTTLE_H
+ #include <stdint.h>
+ 
++// - While a network is joined the system still scans every channel now and then, for 7 to 9 s, in which AWDL finds nobody and nobody
++//   finds it. During a search or a transfer such a scan is answered from the held networks, for X1E_WIFI_SCAN_YIELD_MS at most.
+ #define X1E_WIFI_PROBE_CHANNELS 4u
++#define X1E_WIFI_SCAN_YIELD_MS 120000u
+ struct X1EWifiScanTimes {
+     uint64_t probeMs, fullMs; // last scan on the air of its kind, 0 = none
+ };
+@@ -29,6 +32,15 @@ static inline bool x1eWifiScanThrottled(const X1EWifiScanTimes &last, uint32_t c
+     const uint64_t at = probe ? last.probeMs : last.fullMs;
+     return at != 0 && nowMs >= at && nowMs - at < x1eWifiScanPauseMs(probe, peer, data);
+ }
++// lastMs: when a scan was last on the air while joined; 0 = none yet, the time then runs from the first one that yields.
++static inline bool x1eWifiScanYields(uint64_t &lastMs, bool named, bool busy, uint64_t nowMs)
++{
++    if (named || !busy)
++        return false;
++    if (lastMs == 0 || lastMs > nowMs)
++        lastMs = nowMs;
++    return nowMs - lastMs < X1E_WIFI_SCAN_YIELD_MS;
++}
+ static inline void x1eWifiScanMark(X1EWifiScanTimes &last, uint32_t channels, uint64_t nowMs)
+ {
+     (x1eWifiScanIsProbe(channels) ? last.probeMs : last.fullMs) = nowMs;
+diff --git a/tools/stage1-kc/native-wifi/X1EApple80211.cpp b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+index db60f08..dc80dee 100644
+--- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
++++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+@@ -759,6 +759,7 @@ int map_state(unsigned s)
+ }
+ 
+ X1EWifiScanTimes gUnassocAirScans; // while no network is joined
++uint64_t gJoinedAirScanMs;          // while one is
+ 
+ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wifi_status &st)
+ {
+@@ -816,11 +817,14 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
+     if (st.state != NW_STA_UP) gLinkUpMs = 0;
+     else if (!gLinkUpMs) gLinkUpMs = now;
+     const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
+-    const uint32_t awdlCoex = (link == ShengWifiLinkNone) ? x1e_wifi_awdl_coex_flags() : 0u;
++    const uint32_t awdlCoex = (link != ShengWifiLinkJoining) ? x1e_wifi_awdl_coex_flags() : 0u;
+     const bool unassocBgScan = (link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && ssidLength == 0 && awdlCoex != 0u);
+-    const bool throttledByAwdl = unassocBgScan &&
+-        x1eWifiScanThrottled(gUnassocAirScans, frequencies, (awdlCoex & kX1EAwdlCoexActivePeer) != 0u,
+-                             (awdlCoex & kX1EAwdlCoexDataActive) != 0u, now);
++    const bool throttledByAwdl =
++        (unassocBgScan &&
++         x1eWifiScanThrottled(gUnassocAirScans, frequencies, (awdlCoex & kX1EAwdlCoexActivePeer) != 0u,
++                              (awdlCoex & kX1EAwdlCoexDataActive) != 0u, now)) ||
++        (link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 &&
++         x1eWifiScanYields(gJoinedAirScanMs, ssidLength != 0, (awdlCoex & kX1EAwdlCoexBusy) != 0u, now));
+     if (throttledByAwdl || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
+         if (!gCachedScan)
+             gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+@@ -869,6 +873,8 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
+         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+         if (link == ShengWifiLinkNone)
+             x1eWifiScanMark(gUnassocAirScans, asked, now);
++        else if (link == ShengWifiLinkUp)
++            gJoinedAirScanMs = now;
+     }
+     x1e_wifi_wake();
+     return 0;
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp b/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp
+index 51e10c0..961e6ae 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp
+@@ -1222,7 +1222,7 @@ extern "C" uint32_t x1e_wifi_awdl_coex_flags(void)
+     if (!drv.enabled)
+         return 0u;
+ 
+-    uint32_t flags = kX1EAwdlCoexEnabled;
++    uint32_t flags = kX1EAwdlCoexEnabled | (drv.busy ? kX1EAwdlCoexBusy : 0u);
+     uint32_t peerTr = 0, explTr = 0;
+     IOLockLock(gAwdlLock);
+     peerTr = gAwdlState->peer_traffic_active;
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiAwdl.h b/tools/stage1-kc/native-wifi/X1EWifiAwdl.h
+index c859198..9a17ab9 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifiAwdl.h
++++ b/tools/stage1-kc/native-wifi/X1EWifiAwdl.h
+@@ -14,6 +14,7 @@ enum {
+     kX1EAwdlCoexEnabled    = 1u << 0, // awdl0 sync enabled by wifip2pd
+     kX1EAwdlCoexActivePeer = 1u << 1, // live AWDL peer(s) or explicit traffic session
+     kX1EAwdlCoexDataActive = 1u << 2, // AWDL data TX/RX moved within last 15 s
++    kX1EAwdlCoexBusy       = 1u << 3, // a search began, or a device appeared or talks to us
+ };
+ 
+ void x1e_wifi_awdl_register_sysctl(void);
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_scan_throttle.cpp b/tools/stage1-kc/native-wifi/test_wifi_scan_throttle.cpp
+index 46df5e3..a510dc2 100644
+--- a/tools/stage1-kc/native-wifi/test_wifi_scan_throttle.cpp
++++ b/tools/stage1-kc/native-wifi/test_wifi_scan_throttle.cpp
+@@ -43,5 +43,12 @@ int main()
+     x1eWifiScanMark(last, 1, 2000);
+     assert(x1eWifiScanThrottled(last, 1, false, true, 16999) && !x1eWifiScanThrottled(last, 1, false, true, 17000));
+     assert(!x1eWifiScanThrottled(last, 1, true, false, 2001) && !x1eWifiScanThrottled(last, 1, true, true, 1999));
+-    puts("PASS scan throttle: probes, complete scans, held-network age");
++    uint64_t joined = 0;
++    assert(!x1eWifiScanYields(joined, false, false, 1000) && !x1eWifiScanYields(joined, true, true, 1000) && joined == 0);
++    assert(x1eWifiScanYields(joined, false, true, 1000) && joined == 1000);
++    assert(x1eWifiScanYields(joined, false, true, 120999) && !x1eWifiScanYields(joined, false, true, 121000));
++    joined = 121000; // it went on the air
++    assert(x1eWifiScanYields(joined, false, true, 121001) && !x1eWifiScanYields(joined, true, true, 121001));
++    assert(!x1eWifiScanYields(joined, false, false, 121001));
++    puts("PASS scan throttle: probes, complete scans, held-network age, a search while joined");
+ }

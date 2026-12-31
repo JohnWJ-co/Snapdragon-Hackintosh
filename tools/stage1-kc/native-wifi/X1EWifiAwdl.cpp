@@ -1222,7 +1222,7 @@ extern "C" uint32_t x1e_wifi_awdl_coex_flags(void)
     if (!drv.enabled)
         return 0u;
 
-    uint32_t flags = kX1EAwdlCoexEnabled;
+    uint32_t flags = kX1EAwdlCoexEnabled | (drv.busy ? kX1EAwdlCoexBusy : 0u);
     uint32_t peerTr = 0, explTr = 0;
     IOLockLock(gAwdlLock);
     peerTr = gAwdlState->peer_traffic_active;

@@ -759,6 +759,7 @@ int map_state(unsigned s)
 }
 
 X1EWifiScanTimes gUnassocAirScans; // while no network is joined
+uint64_t gJoinedAirScanMs;          // while one is
 
 int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wifi_status &st)
 {
@@ -816,11 +817,14 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     if (st.state != NW_STA_UP) gLinkUpMs = 0;
     else if (!gLinkUpMs) gLinkUpMs = now;
     const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-    const uint32_t awdlCoex = (link == ShengWifiLinkNone) ? x1e_wifi_awdl_coex_flags() : 0u;
+    const uint32_t awdlCoex = (link != ShengWifiLinkJoining) ? x1e_wifi_awdl_coex_flags() : 0u;
     const bool unassocBgScan = (link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && ssidLength == 0 && awdlCoex != 0u);
-    const bool throttledByAwdl = unassocBgScan &&
-        x1eWifiScanThrottled(gUnassocAirScans, frequencies, (awdlCoex & kX1EAwdlCoexActivePeer) != 0u,
-                             (awdlCoex & kX1EAwdlCoexDataActive) != 0u, now);
+    const bool throttledByAwdl =
+        (unassocBgScan &&
+         x1eWifiScanThrottled(gUnassocAirScans, frequencies, (awdlCoex & kX1EAwdlCoexActivePeer) != 0u,
+                              (awdlCoex & kX1EAwdlCoexDataActive) != 0u, now)) ||
+        (link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 &&
+         x1eWifiScanYields(gJoinedAirScanMs, ssidLength != 0, (awdlCoex & kX1EAwdlCoexBusy) != 0u, now));
     if (throttledByAwdl || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan)
             gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
@@ -869,6 +873,8 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         if (link == ShengWifiLinkNone)
             x1eWifiScanMark(gUnassocAirScans, asked, now);
+        else if (link == ShengWifiLinkUp)
+            gJoinedAirScanMs = now;
     }
     x1e_wifi_wake();
     return 0;

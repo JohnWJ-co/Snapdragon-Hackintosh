@@ -43,5 +43,12 @@ int main()
     x1eWifiScanMark(last, 1, 2000);
     assert(x1eWifiScanThrottled(last, 1, false, true, 16999) && !x1eWifiScanThrottled(last, 1, false, true, 17000));
     assert(!x1eWifiScanThrottled(last, 1, true, false, 2001) && !x1eWifiScanThrottled(last, 1, true, true, 1999));
-    puts("PASS scan throttle: probes, complete scans, held-network age");
+    uint64_t joined = 0;
+    assert(!x1eWifiScanYields(joined, false, false, 1000) && !x1eWifiScanYields(joined, true, true, 1000) && joined == 0);
+    assert(x1eWifiScanYields(joined, false, true, 1000) && joined == 1000);
+    assert(x1eWifiScanYields(joined, false, true, 120999) && !x1eWifiScanYields(joined, false, true, 121000));
+    joined = 121000; // it went on the air
+    assert(x1eWifiScanYields(joined, false, true, 121001) && !x1eWifiScanYields(joined, true, true, 121001));
+    assert(!x1eWifiScanYields(joined, false, false, 121001));
+    puts("PASS scan throttle: probes, complete scans, held-network age, a search while joined");
 }
