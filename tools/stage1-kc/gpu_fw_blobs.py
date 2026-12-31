@@ -27,7 +27,8 @@ def load(path: Path) -> bytes:
         data = path.read_bytes()
     elif zst.is_file():
         try:
-            data = subprocess.run(["zstd", "-dc", str(zst)], check=True, capture_output=True).stdout
+            # zstd skips a symbolic link and exits with 1, and distributions link identical firmware files.
+            data = subprocess.run(["zstd", "-dc", str(zst.resolve())], check=True, capture_output=True).stdout
         except FileNotFoundError:
             raise FirmwareError(f"{zst} needs the zstd command to decompress it") from None
         except subprocess.CalledProcessError as error:

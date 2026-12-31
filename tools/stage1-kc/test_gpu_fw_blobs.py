@@ -38,6 +38,16 @@ class GpuFirmware(unittest.TestCase):
         self.assertFalse(any(path.exists() for path in self.paths))
         self.assertEqual(fw.render(self.root), plain)
 
+    def test_zst_symlink_gives_the_same_output(self):
+        plain = fw.render(self.root)
+        for path in self.paths:
+            self.compress(path)
+            zst = path.with_name(path.name + ".zst")
+            real = zst.with_name("real-" + zst.name)
+            zst.rename(real)
+            zst.symlink_to(real.name)
+        self.assertEqual(fw.render(self.root), plain)
+
     def test_each_missing_file_stops(self):
         for path in self.paths:
             data = path.read_bytes()
