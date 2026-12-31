@@ -42,7 +42,7 @@
 - Yoga 上保留 **Windows 11**，另安裝一套 **aarch64 Linux**（Arch / Omarchy、Ubuntu、Fedora 皆可），以 Limine、systemd-boot 或 GRUB 開機。之後所有指令都在這套 Linux 中執行。若不想在 Yoga 本機切出第三個 Linux 分割區，也可僅保留 Windows 11 + macOS，在另一台 Linux / WSL2 主機完成編譯，再透過 Ubuntu Live USB 隨身碟部署到 ESP。
 - Linux 套件：`git`、`clang`、`lld`、`llvm`、`python3`、`make`、`patch`、`gptfdisk`（提供 `sgdisk`）、`efibootmgr`、`rsync`，以及 `uuid` 開發標頭檔。
 - `/lib/firmware` 中需有本機韌體（專案只在本機讀取，不會散布）：
-  - `qcom/gen70500_gmu.bin`、`qcom/gen70500_sqe.fw`（GPU，來自 linux-firmware）
+  - `qcom/gen70500_gmu.bin`、`qcom/gen70500_sqe.fw`（GPU，來自 linux-firmware。只有 `.zst` 壓縮版也可以，建置時用 `zstd` 解壓；缺少任何一個 GPU 韌體，建置會報錯停下）
   - `qcom/x1e80100/LENOVO/83ED/`（GPU ZAP、ADSP、CDSP 等，來自發行版的 X1E 支援套件，或從 Windows 驅動程式擷取）
   - `ath12k/WCN7850/hw2.0/` 與 `qca/`（Wi-Fi / 藍牙，來自 linux-firmware）
 - macOS **27.3（26C60）** UniversalMac IPSW。本專案實測基線為 **26C60**（[Issue #11](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/11) 已回報 `ipsw.me` 目前 `27.3` 預設回傳 `26C62`）。若使用 `26C62` 等其他小版本：務必使用同版本 IPSW 配套產生 `trustcache`（設定 `X1E_MACOS_BUILD=custom`）並核對 `vma2` 核心快取與符號，切勿與 `26C60` 產物混用。可用 [blacktop/ipsw](https://github.com/blacktop/ipsw) 查詢最新下載網址：

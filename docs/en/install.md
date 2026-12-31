@@ -42,7 +42,7 @@ This guide takes you from nothing to a working macOS 27 boot on a Lenovo Yoga Sl
 - Keep **Windows 11** on the Yoga and install an **aarch64 Linux** alongside it (Arch / Omarchy, Ubuntu and Fedora all work), booted by Limine, systemd-boot or GRUB. Every command below runs in that Linux. Alternatively, to avoid a third partition on the Yoga, keep only Windows 11 + macOS on the laptop, build on a separate Linux / WSL2 machine, and deploy to the ESP from an Ubuntu Live USB.
 - Linux packages: `git`, `clang`, `lld`, `llvm`, `python3`, `make`, `patch`, `gptfdisk` (for `sgdisk`), `efibootmgr`, `rsync`, plus the `uuid` development headers.
 - Your machine's firmware in `/lib/firmware` (read locally, never redistributed):
-  - `qcom/gen70500_gmu.bin`, `qcom/gen70500_sqe.fw` (GPU, from linux-firmware)
+  - `qcom/gen70500_gmu.bin`, `qcom/gen70500_sqe.fw` (GPU, from linux-firmware; `.zst` files also work, the build decompresses them with `zstd`. The build stops if any GPU firmware is missing)
   - `qcom/x1e80100/LENOVO/83ED/` (GPU ZAP, ADSP, CDSP, …, from your distro's X1E support package or extracted from the Windows drivers)
   - `ath12k/WCN7850/hw2.0/` and `qca/` (Wi-Fi / Bluetooth, from linux-firmware)
 - The macOS **27.3 (26C60)** UniversalMac IPSW. **26C60** is the tested baseline ([Issue #11](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/11) notes that `ipsw.me` now defaults `27.3` queries to `26C62`). If you use `26C62` or another point build, generate the matching `trustcache` (`X1E_MACOS_BUILD=custom`) and verify `vma2` kernelcache symbols from the same IPSW—do not mix builds with `26C60`. [blacktop/ipsw](https://github.com/blacktop/ipsw) lists the latest download URL:
