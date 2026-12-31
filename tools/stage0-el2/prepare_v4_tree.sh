@@ -105,6 +105,8 @@ apply_patch 0018-xnu-patch-0049-commpage-pauth.patch "$V4/patches/xnu-x1e"
 apply_patch 0019-gpu-service-manifest-wait.patch     "$V4/tools/stage1-kc/native-gpu"
 apply_patch 0020-gpu-surface-fence-wait.patch        "$V4/tools/stage1-kc/native-gpu"
 apply_patch 0021-gpu-scanout-fences-test.patch       "$V4/tools/stage1-kc/native-gpu"
+apply_patch 0049-gpu-client-lock.patch               "$V4"   # after 0019, same file
+apply_patch 0050-gpu-release-later.patch             "$V4"   # after 0049
 apply_patch 0022-xnu-patch-0050-fast-timebase.patch  "$V4/patches/xnu-x1e"
 apply_patch 0023-xnu-patch-0051-batched-refmod.patch "$V4/patches/xnu-x1e"
 apply_patch 0024-xnu-patch-0052-mmap-align.patch     "$V4/patches/xnu-x1e"
