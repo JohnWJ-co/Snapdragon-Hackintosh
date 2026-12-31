@@ -854,9 +854,9 @@ diff --git a/tools/stage1-kc/native-wifi/X1EApple80211.cpp b/tools/stage1-kc/nat
 index a09e094..f0f1e33 100644
 --- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
 +++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
-@@ -41,6 +41,7 @@ extern "C" {
- #include "WifiScanResult.h"
+@@ -42,6 +42,7 @@ extern "C" {
  #include "WifiScanPolicy.h"
+ #include "WifiScanThrottle.h"
  #include "WifiScanCacheNotify.h"
 +#include "X1EApple80211Power.h"
  #include "X1EWifiEthernet.h"
