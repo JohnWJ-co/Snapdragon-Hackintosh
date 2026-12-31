@@ -89,7 +89,8 @@ if [ "$KCONF" = "DEVELOPMENT" ] && [ -d "$OBJDIR" ]; then
     abi_drift+=" ioassert(want=${want_ioassert})"
   fi
   if [ -e "$OBJDIR/iokit/${KCONF}/IOPlatformExpert.cpo.json" ]; then
-    if [ "$want_ioassert" = "0" ] && ! grep -q -- "-DIOASSERT=0" "$OBJDIR/iokit/${KCONF}/IOPlatformExpert.cpo.json" 2>/dev/null; then
+    # Check both IOPlatformExpert and the actual IOASSERT flag in the iokit build config/command
+    if [ "$want_ioassert" = "0" ] && ! grep -q -- "-DIOASSERT=0" "$OBJDIR/iokit/${KCONF}/IOPlatformExpert.cpo.json" 2>/dev/null && ! grep -q -- "-DIOASSERT=0" "$WORK/build-${KCONF_LC}.log" 2>/dev/null; then
       abi_drift+=" iokit_recipe(want_ioassert=0)"
     elif [ "$want_ioassert" = "1" ] && grep -q -- "-DIOASSERT=0" "$OBJDIR/iokit/${KCONF}/IOPlatformExpert.cpo.json" 2>/dev/null; then
       abi_drift+=" iokit_recipe(want_ioassert=1)"
