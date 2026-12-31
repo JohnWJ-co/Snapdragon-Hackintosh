@@ -2332,9 +2332,9 @@ static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
     )
     text = replace_once(
         text,
-        "    if (nm_a740_pack_texture_descriptor_ex(&p, _swizzle, _minLodClamp, localDesc) != NM_EMIT_OK) {",
+        "    if (nm_a740_pack_texture_descriptor_ex(&p, swiz, _minLodClamp, localDesc) != NM_EMIT_OK) {",
         """    uint8_t hwSwiz[4]{};
-    nm_v2_effective_hw_swizzle(_desc.pixelFormat, _swizzle, hwSwiz);
+    nm_v2_effective_hw_swizzle(_desc.pixelFormat, swiz, hwSwiz);
     if (nm_a740_pack_texture_descriptor_ex(&p, hwSwiz, _minLodClamp, localDesc) != NM_EMIT_OK) {""",
     )
 
