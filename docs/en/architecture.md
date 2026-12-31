@@ -42,7 +42,7 @@ All of them are clean-room: Linux and Windows drivers and ACPI tables are used o
 | `native-gpu/` | X1EAdreno* | Adreno X1-85: GMU, CP ring, page tables, preemption, DCVS, slumber, UBWC scanout |
 | `native-input/` | X1EI2CHID | GENI I²C + HID: keyboard, precision trackpad, Goodix touchscreen (based on Snapintosh SnapI2CHID, MIT) |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
-| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi (GPL Ath12k built as a separate component), Apple80211 interface, AWDL (AirDrop) |
+| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi (GPL Ath12k built as a separate component), Apple80211 interface, AWDL (AirDrop) When a saved access point changes channels, the first short multi-network scan while disconnected also checks permitted non-DFS channels 36–48 and 149–165. This skips AWDL coexistence and preserves the requested frequencies and macOS network preference. |
 | `native-bt/` | X1EBluetooth | GENI UART + QCA Bluetooth, `/dev/cu.BLTH`, H4 |
 | `native-audio/` | X1EAudio | ADSP AudioReach, SoundWire, and the matching CoreAudio HAL plugin |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 hardware encode/decode + VideoToolbox daemon |

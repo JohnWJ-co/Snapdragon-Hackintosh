@@ -39,6 +39,7 @@ extern "C" {
 }
 #include "WifiScan.h"
 #include "WifiScanResult.h"
+#include "WifiJoinCoverage.h"
 #include "WifiScanPolicy.h"
 #include "WifiScanCacheNotify.h"
 #include "X1EWifiEthernet.h"
@@ -149,6 +150,9 @@ bool gAssocModern;
 bool gJoinPending;
 bool gDriverAvailablePosted;
 unsigned gScanCursor, gScanning, gResultsShown;
+// An unrelated background scan can populate the cache without the known
+// network. Track the initial multi-network attempt, not the BSS count.
+static unsigned gJoinCoverageDone;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 thread_call_t gCachedScan;
@@ -247,6 +251,8 @@ int post_event(uint32_t code, const void *payload, size_t length)
 }
 void post_link(bool up)
 {
+    if (up)
+        __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
     gLinkUpMs = up ? continuous_ms() : 0;
     x1e_wifi_en0_link(up);   // X1EEthernet: the family posts the BSD link events and sets the interface flags
 }
@@ -861,6 +867,17 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
             }
         }
     }
+    const bool cover = hw_chans && joinCoverageEligible(type == kScanReqMultiple, scanType,
+            link == ShengWifiLinkNone, awdlCoex,
+            __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0, frequencies,
+            __atomic_load_n(&gJoinCoverageDone, __ATOMIC_ACQUIRE) != 0);
+    bool checkedChannels = false;
+    if (cover) {
+        const int n = nw_wifi_channels_get(hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
+        checkedChannels = n > 0;
+        frequencies = joinCoverage(mhz, frequencies, hw_chans, n,
+                                   NW_CHAN_DISABLED | NW_CHAN_NO_20MHZ | NW_CHAN_RADAR);
+    }
     const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
     gScanning = 1;
     gScanCursor = 0;
@@ -873,6 +890,8 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
         return ENETDOWN;
     }
     if (!merged) {
+        if (checkedChannels)
+            __atomic_store_n(&gJoinCoverageDone, 1u, __ATOMIC_RELEASE);
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         if (link == ShengWifiLinkNone)
             __atomic_store_n(&gLastUnassocAirScanMs, now, __ATOMIC_RELAXED);
@@ -992,6 +1011,8 @@ int apple80211(bool set, apple80211req &rq)
             } else {
                 gLinkSuppressed = false;
             }
+            if (!on)
+                __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
             gPower = on;
             nw_wifi_power(on);
             x1e_wifi_awdl_radio_power(on ? 1 : 0);
