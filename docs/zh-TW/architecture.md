@@ -44,7 +44,7 @@
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
 | `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） 為找回更換頻道的已儲存網路，未連線時首次短多網路掃描會補查目前允許的非 DFS 頻道 36–48 和 149–165。AWDL 共存期間略過補查。保留原請求頻率和 macOS 選網偏好。 |
 | `native-bt/` | X1EBluetooth | GENI UART + QCA 藍牙、`/dev/cu.BLTH`、H4 |
-| `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire，以及配套的 CoreAudio HAL 外掛 |
+| `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire v2.0 四揚聲器（4× WSA8845，依 `unique_id` 綁定低/高音通道與 `debug.x1e_audio_chmask`/`debug.x1e_audio_regs` 診斷），以及配套的 CoreAudio HAL 外掛 |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬體編解碼 + VideoToolbox 常駐程式 |
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
@@ -62,6 +62,15 @@ GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU
 - **網路**　XDomain 探索對端及其網路服務。ThunderboltIP 協商端對端流量控制，傳送分段的預設有效負載為 2032 位元組。
 
 **實測範圍**　Yoga Slim 7x 可以在不同連接埠同時使用直連 BOE 螢幕和 USB4 外接盒。USB4 顯示通道、USB3 通道、USB3 與雙通道 DP 共用的擴充底座、DSC 壓縮均尚未支援。3840×2400 120 Hz 走 HBR3 四通道，不壓縮，每通道 6 位元色彩。[安裝](install.md#usb4) · [實測](benchmarks.md#dec23)
+
+### 揚聲器
+
+四顆 WSA8845 功率放大器分布在兩條 SoundWire 匯流排上。放大器遇到時脈異常或電壓過低時會鎖存故障，此後音訊串流照常傳輸，但沒有聲音，要重設才能恢復。
+
+- **啟動**　DSP 確認收到首批音訊緩衝區後，驅動程式才開啟放大器，確保此時時脈已在運作。
+- **恢復**　播放期間，驅動程式每 2 秒檢查一次四顆放大器。連續兩次讀到故障，或者啟動失敗，就重設放大器並重新開始播放，最多三次。連續 30 秒沒有故障，或者開始下一次播放時，重新計數。`debug.x1e_audio_status` 中的 `paReset`、`paCheck`、`paLost` 分別是重設、檢查與中斷次數。
+- **供電**　欠壓、限流與升壓門檻取決於放大器自報的電池串聯數。驅動程式在初始化時讀取，再寫入對應的數值。音量與過電流保護不變。
+- **欠壓門檻**　83ED 的放大器自報三串電池，實際是兩串。常用門檻換算後約為 6.9 V，CPU 負載高時電池電壓會低於這個值，聲音隨即中斷。驅動程式改用較低的一檔，約 5.4 V。兩個電壓都由實測的每檔差值推算。[實測](benchmarks.md#dec26-speakers)
 
 ## 安全設計
 

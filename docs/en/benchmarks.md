@@ -26,6 +26,19 @@ The [branch retest](npu.md#retest) used three alternating pairs on one bundle. M
 
 In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
 
+<a id="dec26-speakers"></a>
+
+### December 26: speakers on battery
+
+Yoga Slim 7x 83ED, macOS 27.3 (26C60). All values are measured. The two undervoltage settings were compared on one kernel with a silent audio file, while all 12 CPU cores were kept busy.
+
+| Undervoltage setting | Successful starts under full load | Shut-offs during playback with load pulses, two runs |
+| --- | ---: | ---: |
+| `0x77`, previous | 0 of 4 | 4 and 4 |
+| `0x33`, current | 4 of 4 | 0 and 0 |
+
+The lowest voltage read from the amplifiers was about 6.2 V. On AC power neither setting failed. The final driver then ran on battery from 40% to 37% with two lid-close sleeps of 158 s and 655 s (the test kernel also had the deep sleep of #29). It had no failed start in 3 playbacks and no shut-off in 179 checks. A build without the supply settings had 6 shut-offs in about 5 minutes of playback. Full load below 20% charge has not been tested.
+
 <a id="release-26c60"></a>
 
 ### December 23: external display at 3840×2400 120 Hz

@@ -185,6 +185,12 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
 
 static void channel_map(W *w, uint16_t channels)
 {
+    if (channels == 4u) {
+        /* Mainline Linux x1e80100.c (cf03e271fd): WSA_CODEC_DMA_RX_0 4-speaker order */
+        static const uint8_t kMap4[4] = { 1u, 8u, 2u, 9u }; /* FL, LB, FR, RB */
+        for (uint16_t i = 0; i < 4u; ++i) put8(w, kMap4[i]);
+        return;
+    }
     for (uint16_t i = 0; i < channels; ++i) put8(w, (uint32_t)(i + 1u));
 }
 
@@ -289,8 +295,8 @@ uint32_t x1e_ar_config_playback_shmem(uint8_t *out, uint32_t cap, uint32_t port,
     begin(&w, out, cap, port, X1E_AR_IID_PLAY_SHMEM, token, X1E_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     const uint32_t at = param_begin(&w, X1E_AR_IID_PLAY_SHMEM, PARAM_MEDIA_FORMAT);
-    const uint32_t body = align8(12u + 16u + f->channels);
-    put32(&w, 1); put32(&w, MEDIA_PCM); put32(&w, body + PARAM_HEADER - 12u);
+    /* Mainline Linux audioreach.c (394e1d6c5e): payload_size = struct_size(payload_media_fmt_pcm, channel_mapping, ch) */
+    put32(&w, 1u); put32(&w, MEDIA_PCM); put32(&w, 16u + (uint32_t)f->channels);
     put32(&w, f->rate);
     put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
     put16(&w, f->channels);
