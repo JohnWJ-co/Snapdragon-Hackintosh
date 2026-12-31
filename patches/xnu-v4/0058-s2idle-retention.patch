@@ -1,0 +1,1156 @@
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 64af1dc63853dfceac29404df119efb683e99821..64a1e4059cefac4a133047b83da96ea625cd3960 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -475,6 +475,7 @@ extern int  x1e_sleep_set_enabled(int enable);
+ extern uint32_t x1e_sleep_get_max_secs(void);
+ extern void x1e_sleep_set_max_secs(uint32_t secs);
+ extern size_t x1e_sleep_format(char *buf, size_t len);
++extern size_t x1e_sleep_deep_format(char *buf, size_t len);
+ 
+ static int
+ sysctl_machdep_x1e_sleep SYSCTL_HANDLER_ARGS
+@@ -490,6 +491,20 @@ SYSCTL_PROC(_machdep, OID_AUTO, x1e_sleep,
+     0, 0, sysctl_machdep_x1e_sleep, "A",
+     "X1E80100 S2Idle sleep state and wake reason telemetry");
+ 
++static int
++sysctl_machdep_x1e_sleep_deep SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[1024];
++	size_t n = x1e_sleep_deep_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, n + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, x1e_sleep_deep,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_machdep_x1e_sleep_deep, "A",
++    "X1E80100 retention states in S2Idle, and what slept in the last suspend");
++
+ static int
+ sysctl_debug_x1e_sleep_enable SYSCTL_HANDLER_ARGS
+ {
+diff --git a/osfmk/arm64/x1e_aop_stats.h b/osfmk/arm64/x1e_aop_stats.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c809251a29b00b9ad7a80db216013dd34e4073e8
+--- /dev/null
++++ b/osfmk/arm64/x1e_aop_stats.h
+@@ -0,0 +1,106 @@
++/*
++ * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * Read-only decoder of the sleep statistics that the always-on processor keeps
++ * for the SoC (aosd, cxsd, ddr) and for the memory's low power modes.
++ * Taken from x1e_rpmh_sleep.h of the deep sleep work for EL1 (iicto).
++ */
++#ifndef _ARM64_X1E_AOP_STATS_H_
++#define _ARM64_X1E_AOP_STATS_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#define X1E_RPMH_STATS_PHYS         0x0C3F0000ULL
++#define X1E_RPMH_STATS_SIZE         0x1000u
++#define X1E_AOP_SOC_OFF             0x48u
++#define X1E_AOP_SOC_RECORDS         3u
++#define X1E_AOP_SOC_STRIDE          32u
++#define X1E_AOP_DDR_OFF             0xB8u
++#define X1E_AOP_DDR_MAGIC           0xA1157A75u
++#define X1E_AOP_DDR_MAX_MODES       20u
++
++struct x1e_aop_soc_rec {
++	char     name[5];
++	uint32_t raw_type;
++	uint32_t count;
++	uint64_t last_entered;
++	uint64_t last_exited;
++	uint64_t accumulated;
++};
++
++struct x1e_aop_ddr_rec {
++	uint32_t name;
++	uint32_t count;
++	uint64_t duration;
++};
++
++struct x1e_aop_stats_snap {
++	bool                   mapped;
++	struct x1e_aop_soc_rec soc[X1E_AOP_SOC_RECORDS];
++	bool                   ddr_valid;
++	uint32_t               ddr_magic;
++	uint32_t               ddr_count;
++	struct x1e_aop_ddr_rec ddr[X1E_AOP_DDR_MAX_MODES];
++};
++
++static inline uint64_t
++x1e_aop_rd64(const volatile uint32_t *base, uint32_t word_off)
++{
++	uint32_t lo = base[word_off];
++	uint32_t hi = base[word_off + 1u];
++	return ((uint64_t)hi << 32) | (uint64_t)lo;
++}
++
++static inline void
++x1e_aop_decode_tag(uint32_t raw, char out[5])
++{
++	/* the tag is four ASCII bytes, little endian: "aosd", "cxsd", "ddr " */
++	uint8_t b[4] = {
++		(uint8_t)(raw & 0xFFu),
++		(uint8_t)((raw >> 8) & 0xFFu),
++		(uint8_t)((raw >> 16) & 0xFFu),
++		(uint8_t)((raw >> 24) & 0xFFu),
++	};
++	for (int i = 0; i < 4; i++) {
++		out[i] = (b[i] >= 0x20u && b[i] <= 0x7Eu) ? (char)b[i] : '.';
++	}
++	out[4] = '\0';
++}
++
++static inline void
++x1e_aop_stats_capture(const volatile uint32_t *stats_base, struct x1e_aop_stats_snap *out)
++{
++	memset(out, 0, sizeof(*out));
++	if (stats_base == NULL) {
++		return;
++	}
++	out->mapped = true;
++	for (uint32_t i = 0; i < X1E_AOP_SOC_RECORDS; i++) {
++		const uint32_t w = (X1E_AOP_SOC_OFF + i * X1E_AOP_SOC_STRIDE) >> 2;
++		struct x1e_aop_soc_rec *r = &out->soc[i];
++		r->raw_type = stats_base[w + 0u];
++		x1e_aop_decode_tag(r->raw_type, r->name);
++		r->count = stats_base[w + 1u];
++		r->last_entered = x1e_aop_rd64(stats_base, w + 2u);
++		r->last_exited = x1e_aop_rd64(stats_base, w + 4u);
++		r->accumulated = x1e_aop_rd64(stats_base, w + 6u);
++	}
++	const uint32_t dw = X1E_AOP_DDR_OFF >> 2;
++	out->ddr_magic = stats_base[dw + 0u];
++	out->ddr_count = stats_base[dw + 1u];
++	if (out->ddr_magic == X1E_AOP_DDR_MAGIC && out->ddr_count <= X1E_AOP_DDR_MAX_MODES) {
++		out->ddr_valid = true;
++		for (uint32_t i = 0; i < out->ddr_count; i++) {
++			const uint32_t off = dw + 2u + i * 4u;
++			out->ddr[i].name = stats_base[off + 0u];
++			out->ddr[i].count = stats_base[off + 1u];
++			out->ddr[i].duration = x1e_aop_rd64(stats_base, off + 2u);
++		}
++	}
++}
++
++#endif /* _ARM64_X1E_AOP_STATS_H_ */
+diff --git a/osfmk/arm64/x1e_s2idle.c b/osfmk/arm64/x1e_s2idle.c
+index adc00b8f4481f1cf51501969b02689b00625fd96..7f0dbec7d11e952411386c2d2e69397045f89dde 100644
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -36,9 +36,15 @@
+  *   - Trackpad IRQ: TLMM GPIO 3   @ 0x0F103000 (active-low)
+  *   - Power key:    PMK8350 PON   @ SPMI v7 observer (0x0C400000 / 0x0C440000, PPID 0x013, reg 0x10 bit 7)
+  *   - Watchdog:     APSS watchdog @ 0x17410000. The SBSA one at 0x1C840000 is emulated by Gunyah and is gone under EL2.
++ *
++ * With x1e-sleep-deep (the default) the cores do not wait in WFI but in the PSCI retention states, which keep every
++ * register: a core in 0x4, the last core of a cluster in 0x01000054, and the boot core, last of all, in 0x0200C354.
++ * The deep sleep work for EL1 by iicto showed those states, the timer parking and the PDC wake to work on this board.
+  */
+ 
+ #include <arm64/x1e_s2idle.h>
++#include <arm64/x1e_aop_stats.h>
++#include <arm64/x1e_smem_stats.h>
+ #include <arm64/proc_reg.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_internal.h>
+@@ -84,6 +90,57 @@
+ #define X1E_WDT_BITE          (0x14u / 4u)
+ #define X1E_WDT_BITE_TICKS    (32768u * 30u) /* the times have 20 bits: 32 s at most */
+ 
++#define X1E_PSCI_CPU_SUSPEND       0xC4000001ULL
++#define X1E_PSCI_FEATURES          0x8400000AULL
++#define X1E_PSCI_SET_SUSPEND_MODE  0x8400000FULL
++#define X1E_PSCI_DENIED            (-3)
++/* Retention states: bits 16 and 30 are 0, so the firmware gives the registers back. */
++#define X1E_RET_CORE               0x00000004u
++#define X1E_RET_CLUSTER            0x01000054u
++#define X1E_RET_CLUSTER_LIGHT      0x01000044u
++#define X1E_RET_SYSTEM             0x0200C354u
++#define X1E_CLUSTERS               4u
++#define X1E_TIMER_FAR              (1ULL << 44) /* 10 days */
++#define X1E_DEEP_POLL_OPEN_MS      200u
++#define X1E_DEEP_POLL_SHUT_MS      1000u
++#define X1E_DEEP_POLL_ARMED_MS     10000u /* the lid interrupts; must stay well below the watchdog */
++
++#define X1E_GICD_PHYS              0x17000000ULL
++#define X1E_GICD_ISENABLER         (0x100u / 4u)
++#define X1E_GICD_ICENABLER         (0x180u / 4u)
++#define X1E_GICD_ICPENDR           (0x280u / 4u)
++
++/* Timer that stays on when the cores do not. */
++#define X1E_QTMR_PHYS              0x17801000ULL
++#define X1E_QTMR_INTID             38u
++#define X1E_QTMR_TVAL              (0x38u / 4u)
++#define X1E_QTMR_CTL               (0x3Cu / 4u)
++
++/*
++ * The lid line reaches the PDC as pin 138 and leaves it as INTID 756. This PDC (v3.0) reads the enable bank of a pin at
++ * 0x10 + 4 * (pin / 32) but takes the write for banks 2 to 4 two words earlier.
++ */
++#define X1E_PDC_PHYS               0x0B220000ULL
++#define X1E_PDC_LID_PIN            138u
++#define X1E_PDC_LID_INTID          756u
++#define X1E_PDC_LID_CFG            ((0x110u + 4u * X1E_PDC_LID_PIN) / 4u)
++#define X1E_PDC_LID_BANK_RD        ((0x10u + 4u * (X1E_PDC_LID_PIN / 32u)) / 4u)
++#define X1E_PDC_LID_BANK_WR        (X1E_PDC_LID_BANK_RD - 2u)
++#define X1E_PDC_LID_BIT            (1u << (X1E_PDC_LID_PIN % 32u))
++#define X1E_PDC_VERSION            (0x1000u / 4u)
++#define X1E_PDC_TYPE_MASK          0x7u
++#define X1E_PDC_TYPE_HIGH          0x4u
++#define X1E_PDC_GPIO_MASK          (1u << 3)
++#define X1E_PDC_GPIO_STATUS        (1u << 4)
++#define X1E_TLMM_INTR_CFG          2u          /* word index: enable 0, high 1, type 3:2, raw status 4, target 7:5 */
++#define X1E_TLMM_INTR_STATUS       3u
++#define X1E_TLMM_INTR_LID_CLEAR    0xEFu       /* everything but the raw status */
++#define X1E_TLMM_INTR_LID_SET      0x72u       /* high level, raw status, to the cores; not through the summary line */
++
++extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
++    uint32_t *readback, uint64_t *router);
++extern int armcpu_spi_set_enabled(uint32_t intid, bool enabled);
++
+ static volatile int x1e_sleep_on = 0;
+ static uint32_t x1e_sleep_poll_ms = 50u;
+ static volatile uint32_t x1e_sleep_max_s = 0u;
+@@ -101,6 +158,40 @@ static uint32_t x1e_spmi_count = 0u;
+ static int x1e_pon_apid = -1;
+ static volatile uint32_t *x1e_wdt = NULL;
+ 
++static uint32_t x1e_deep_en = 1u;
++static bool     x1e_deep_psci = false;        /* the firmware takes OS initiated states */
++static bool     x1e_deep_hw = false;          /* the wake sources are mapped and attached */
++static volatile uint32_t x1e_deep_now = 0u;   /* this suspend uses the retention states */
++static uint32_t x1e_boot_cluster = 0u;
++static _Atomic uint32_t x1e_cl_total[X1E_CLUSTERS];
++static _Atomic uint32_t x1e_cl_down[X1E_CLUSTERS];
++static _Atomic uint32_t x1e_ret_core_ok = 0u;
++static _Atomic uint32_t x1e_ret_cluster_ok = 0u;
++static _Atomic uint32_t x1e_ret_denied = 0u;
++static _Atomic uint32_t x1e_ret_err = 0u;
++static volatile int32_t x1e_ret_last_err = 0;
++static uint32_t x1e_sys_ok = 0u;
++static uint32_t x1e_sys_denied = 0u;
++static uint32_t x1e_sys_wait = 0u;            /* cores that had not settled, last time */
++static uint64_t x1e_sys_ticks = 0ULL;
++static uint32_t x1e_lid_irqs = 0u;
++static uint32_t x1e_qtmr_irqs = 0u;
++static uint32_t x1e_lid_armed = 0u;
++static uint32_t x1e_pdc_ver = 0u;
++static uint32_t x1e_lid_cfg_armed = 0u;
++static uint32_t x1e_lid_cfg_saved = 0u;
++static uint32_t x1e_lid_bank_saved = 0u;
++static uint32_t x1e_lid_tlmm_saved = 0u;
++static uint32_t x1e_gicd_saved[32];
++static volatile uint32_t *x1e_gicd = NULL;
++static uint32_t x1e_gicd_words = 0u;
++static volatile uint32_t *x1e_qtmr = NULL;
++static volatile uint32_t *x1e_pdc = NULL;
++static volatile uint32_t *x1e_aop = NULL;
++static const volatile uint32_t *x1e_smem = NULL;
++static struct x1e_aop_stats_snap x1e_aop_before, x1e_aop_after;
++static struct x1e_smem_snap x1e_smem_before, x1e_smem_after;
++
+ static thread_t x1e_park_threads[MAX_CPUS];
+ static uint32_t x1e_park_want = 0u;
+ static _Atomic uint32_t x1e_parked = 0u;
+@@ -263,6 +354,298 @@ x1e_read_pwrkey(void)
+ 	return (sts & X1E_PON_KPDPWR_BIT) ? 1 : 0;
+ }
+ 
++/* ---- PSCI retention states ---- */
++
++static int32_t
++x1e_psci(uint64_t fid, uint64_t arg)
++{
++	register uint64_t x0 __asm__("x0") = fid;
++	register uint64_t x1 __asm__("x1") = arg;
++	register uint64_t x2 __asm__("x2") = 0ULL;
++	register uint64_t x3 __asm__("x3") = 0ULL;
++	__asm__ volatile ("smc #0"
++	    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
++	    :
++	    : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	      "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
++	return (int32_t)(uint32_t)x0;
++}
++
++/* The mode may only change while one core runs, so this is done once, before the others start. */
++__attribute__((noinline))
++static bool
++x1e_deep_psci_setup(void)
++{
++	const int32_t feat = x1e_psci(X1E_PSCI_FEATURES, X1E_PSCI_CPU_SUSPEND);
++	int32_t rc = -1;
++	if (feat >= 0 && (feat & 1) != 0) {
++		rc = x1e_psci(X1E_PSCI_SET_SUSPEND_MODE, 1ULL);
++	}
++	printf("[x1e-sleep] retention states: features=%d mode rc=%d\n", feat, rc);
++	return rc == 0;
++}
++
++static void
++x1e_spin_us(uint32_t us)
++{
++	const uint64_t until = x1e_cntvct() + (__builtin_arm_rsr64("CNTFRQ_EL0") / 1000000u) * us;
++	while (x1e_cntvct() < until) {
++	}
++}
++
++static inline void
++x1e_wfi(void)
++{
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_wfi();
++}
++
++static int32_t
++x1e_retention(uint32_t state)
++{
++	__builtin_arm_dsb(DSB_SY);
++	const int32_t rc = x1e_psci(X1E_PSCI_CPU_SUSPEND, state);
++	if (rc == 0) {
++		os_atomic_inc(state == X1E_RET_CORE ? &x1e_ret_core_ok : &x1e_ret_cluster_ok, relaxed);
++	} else if (rc == X1E_PSCI_DENIED) {
++		os_atomic_inc(&x1e_ret_denied, relaxed);
++	} else {
++		os_atomic_inc(&x1e_ret_err, relaxed);
++		x1e_ret_last_err = rc;
++	}
++	return rc;
++}
++
++/* The firmware refuses a cluster state while another core of the cluster is still on its way down. */
++static int32_t
++x1e_retention_cluster(void)
++{
++	int32_t rc = -1;
++	for (int i = 0; i < 20; i++) {
++		x1e_spin_us(20);
++		if (__builtin_arm_rsr64("ISR_EL1") != 0u) {
++			return 0;
++		}
++		rc = x1e_retention(X1E_RET_CLUSTER);
++		if (rc != X1E_PSCI_DENIED) {
++			break;
++		}
++	}
++	return rc == 0 ? rc : x1e_retention(X1E_RET_CLUSTER_LIGHT);
++}
++
++/*
++ * The firmware works out when to bring the cores back from the timers of EL1, also from one that is off: a compare value
++ * in the past keeps it from going down. So every timer that is not in use is set far ahead.
++ */
++static void
++x1e_timers_far(void)
++{
++	__builtin_arm_wsr64("CNTV_CTL_EL0", 0ULL);
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", __builtin_arm_rsr64("CNTVCT_EL0") + X1E_TIMER_FAR);
++	__builtin_arm_wsr64("CNTP_CTL_EL0", 0ULL);
++	__builtin_arm_wsr64("CNTP_CVAL_EL0", __builtin_arm_rsr64("CNTPCT_EL0") + X1E_TIMER_FAR);
++	__builtin_arm_isb(ISB_SY);
++}
++
++/* Wait on a frozen secondary core. */
++static void
++x1e_park_wait(uint32_t cl)
++{
++	if (x1e_deep_now == 0u || cl >= X1E_CLUSTERS || __builtin_arm_rsr64("ISR_EL1") != 0u) {
++		x1e_wfi();
++		return;
++	}
++	x1e_timers_far(); /* an interrupt taken before the freeze may have set one */
++	const uint32_t down = os_atomic_inc(&x1e_cl_down[cl], acq_rel);
++	int32_t rc = -1;
++	if (cl != x1e_boot_cluster && down == os_atomic_load(&x1e_cl_total[cl], acquire)) {
++		rc = x1e_retention_cluster();
++	}
++	if (rc != 0) {
++		rc = x1e_retention(X1E_RET_CORE);
++	}
++	if (rc != 0) {
++		x1e_wfi();
++	}
++	os_atomic_dec(&x1e_cl_down[cl], acq_rel);
++}
++
++/* Wait on the boot core: the last one down, so it asks for the system state. */
++static void
++x1e_boot_wait(void)
++{
++	if (x1e_deep_now == 0u || __builtin_arm_rsr64("ISR_EL1") != 0u) {
++		x1e_wfi();
++		return;
++	}
++	uint32_t left = 0u;
++	for (int i = 0; i < 100; i++) {
++		left = 0u;
++		for (uint32_t cl = 0; cl < X1E_CLUSTERS; cl++) {
++			left += os_atomic_load(&x1e_cl_total[cl], acquire) - os_atomic_load(&x1e_cl_down[cl], acquire);
++		}
++		if (left == 0u) {
++			break;
++		}
++		x1e_spin_us(20);
++	}
++	x1e_sys_wait = left;
++	int32_t rc = X1E_PSCI_DENIED;
++	for (int i = 0; i < 10 && rc == X1E_PSCI_DENIED; i++) {
++		if (i != 0) {
++			x1e_spin_us(100);
++		}
++		if (__builtin_arm_rsr64("ISR_EL1") != 0u) {
++			return;
++		}
++		const uint64_t t0 = x1e_cntvct();
++		rc = x1e_retention(X1E_RET_SYSTEM);
++		if (rc == 0) {
++			x1e_sys_ok++;
++			x1e_sys_ticks += x1e_cntvct() - t0;
++			return;
++		}
++		if (rc == X1E_PSCI_DENIED) {
++			x1e_sys_denied++;
++		}
++	}
++	if (x1e_retention_cluster() != 0 && x1e_retention(X1E_RET_CORE) != 0) {
++		x1e_wfi();
++	}
++}
++
++/* ---- Wake sources for the system state ---- */
++
++static void
++x1e_lid_irq(void *ctx __unused)
++{
++	(void)armcpu_spi_set_enabled(X1E_PDC_LID_INTID, false);
++}
++
++static void
++x1e_qtmr_off(void)
++{
++	x1e_qtmr[X1E_QTMR_CTL] = CNTV_CTL_EL0_IMASKED;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++x1e_qtmr_irq(void *ctx __unused)
++{
++	x1e_qtmr_off();
++	(void)armcpu_spi_set_enabled(X1E_QTMR_INTID, false);
++}
++
++static void
++x1e_deep_hw_setup(void)
++{
++	x1e_aop  = (volatile uint32_t *)ml_io_map(X1E_RPMH_STATS_PHYS, X1E_RPMH_STATS_SIZE);
++	x1e_smem = (const volatile uint32_t *)ml_io_map(X1E_SMEM_PHYS, X1E_SMEM_SIZE);
++	x1e_gicd = (volatile uint32_t *)ml_io_map(X1E_GICD_PHYS, 0x10000u);
++	x1e_qtmr = (volatile uint32_t *)ml_io_map(X1E_QTMR_PHYS, 0x1000u);
++	x1e_pdc  = (volatile uint32_t *)ml_io_map(X1E_PDC_PHYS, 0x10000u);
++	if (x1e_gicd == NULL || x1e_qtmr == NULL || x1e_pdc == NULL) {
++		return;
++	}
++	x1e_gicd_words = (x1e_gicd[1] & 0x1Fu) + 1u;
++	x1e_pdc_ver = x1e_pdc[X1E_PDC_VERSION];
++	x1e_qtmr_off();
++	uint32_t rb = 0u;
++	uint64_t rt = 0ULL;
++	const int q = armcpu_spi_attach(X1E_QTMR_INTID, false, x1e_qtmr_irq, NULL, &rb, &rt);
++	const int l = armcpu_spi_attach(X1E_PDC_LID_INTID, false, x1e_lid_irq, NULL, &rb, &rt);
++	if (q == 0) {
++		(void)armcpu_spi_set_enabled(X1E_QTMR_INTID, false);
++	}
++	if (l == 0) {
++		(void)armcpu_spi_set_enabled(X1E_PDC_LID_INTID, false);
++	}
++	x1e_deep_hw = (q == 0 && l == 0);
++	printf("[x1e-sleep] deep: ready=%d psci=%d gic words=%u pdc=%#x lid cfg=%#x\n", x1e_deep_hw ? 1 : 0,
++	    x1e_deep_psci ? 1 : 0, x1e_gicd_words, x1e_pdc_ver, x1e_pdc[X1E_PDC_LID_CFG]);
++}
++
++static void
++x1e_gicd_wait(void)
++{
++	__builtin_arm_dsb(DSB_SY);
++	for (int i = 0; i < 100000 && (x1e_gicd[0] & (1u << 31)) != 0u; i++) {
++	}
++}
++
++/* Only the enables change: an interrupt that comes in the meantime stays pending and is taken after the wake. */
++static void
++x1e_spis_mask(void)
++{
++	for (uint32_t i = 1u; i < x1e_gicd_words && i < 32u; i++) {
++		x1e_gicd_saved[i] = x1e_gicd[X1E_GICD_ISENABLER + i];
++		/* 1008 and up are the software IPIs of ArmCpu. */
++		x1e_gicd[X1E_GICD_ICENABLER + i] = x1e_gicd_saved[i] & (i == 31u ? 0x0000FFFFu : ~0u);
++	}
++	x1e_gicd_wait();
++}
++
++static void
++x1e_spis_restore(void)
++{
++	for (uint32_t i = 1u; i < x1e_gicd_words && i < 32u; i++) {
++		x1e_gicd[X1E_GICD_ISENABLER + i] = x1e_gicd_saved[i];
++	}
++	x1e_gicd_wait();
++}
++
++static void
++x1e_wake_spi(uint32_t intid, bool on)
++{
++	if (!on) {
++		(void)armcpu_spi_set_enabled(intid, false);
++		x1e_gicd_wait();
++	}
++	x1e_gicd[X1E_GICD_ICPENDR + intid / 32u] = 1u << (intid % 32u);
++	__builtin_arm_dsb(DSB_SY);
++	if (on) {
++		(void)armcpu_spi_set_enabled(intid, true);
++		__builtin_arm_dsb(DSB_SY);
++	}
++}
++
++static void
++x1e_lid_arm(void)
++{
++	x1e_lid_cfg_saved = x1e_pdc[X1E_PDC_LID_CFG];
++	x1e_lid_bank_saved = x1e_pdc[X1E_PDC_LID_BANK_RD];
++	x1e_lid_tlmm_saved = x1e_gpio92[X1E_TLMM_INTR_CFG];
++	x1e_gpio92[X1E_TLMM_INTR_CFG] = (x1e_lid_tlmm_saved & ~X1E_TLMM_INTR_LID_CLEAR) | X1E_TLMM_INTR_LID_SET;
++	__builtin_arm_dsb(DSB_SY);
++	const uint32_t cfg = (x1e_lid_cfg_saved & ~(X1E_PDC_TYPE_MASK | X1E_PDC_GPIO_MASK | X1E_PDC_GPIO_STATUS)) |
++	    X1E_PDC_TYPE_HIGH;
++	x1e_pdc[X1E_PDC_LID_CFG] = cfg;
++	x1e_pdc[X1E_PDC_LID_BANK_WR] = x1e_lid_bank_saved | X1E_PDC_LID_BIT;
++	__builtin_arm_dsb(DSB_SY);
++	/* The change of type can leave a status behind. */
++	x1e_pdc[X1E_PDC_LID_CFG] = cfg;
++	__builtin_arm_dsb(DSB_SY);
++	x1e_lid_cfg_armed = x1e_pdc[X1E_PDC_LID_CFG];
++	x1e_wake_spi(X1E_PDC_LID_INTID, true);
++	x1e_lid_armed = 1u;
++}
++
++static void
++x1e_lid_disarm(void)
++{
++	if (x1e_lid_armed == 0u) {
++		return;
++	}
++	x1e_lid_armed = 0u;
++	x1e_wake_spi(X1E_PDC_LID_INTID, false);
++	x1e_pdc[X1E_PDC_LID_BANK_WR] = x1e_lid_bank_saved;
++	x1e_pdc[X1E_PDC_LID_CFG] = (x1e_lid_cfg_saved | X1E_PDC_GPIO_MASK) & ~X1E_PDC_GPIO_STATUS;
++	x1e_gpio92[X1E_TLMM_INTR_CFG] = x1e_lid_tlmm_saved;
++	x1e_gpio92[X1E_TLMM_INTR_STATUS] = 0u;
++	__builtin_arm_dsb(DSB_SY);
++}
++
+ static void
+ x1e_s2idle_hw_setup(void)
+ {
+@@ -288,6 +671,9 @@ x1e_s2idle_hw_setup(void)
+ 	}
+ 
+ 	x1e_wdt = (volatile uint32_t *)ml_io_map(X1E_WDT_PHYS, 0x1000u);
++	if (x1e_deep_psci) {
++		x1e_deep_hw_setup();
++	}
+ 
+ 	printf("[x1e-sleep] hw ready: lid(gpio92)=%d kbd(gpio67)=%d tpad(gpio3)=%d pon_apid=%d wdt=%d\n",
+ 	    x1e_read_tlmm_io(x1e_gpio92), x1e_read_tlmm_io(x1e_gpio67),
+@@ -427,9 +813,13 @@ x1e_park_here(int cpu)
+ 
+ 	disable_preemption();
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+-	uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+-	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl | CNTV_CTL_EL0_IMASKED);
+-	__builtin_arm_isb(ISB_SY);
++	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	const uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
++	const uint32_t cl = (uint32_t)((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xFFu);
++	x1e_timers_far();
++	if (cl < X1E_CLUSTERS) {
++		os_atomic_inc(&x1e_cl_total[cl], relaxed);
++	}
+ 
+ 	os_atomic_or(&x1e_parked, 1u << cpu, release);
+ 	while (!x1e_park_release) {
+@@ -437,8 +827,11 @@ x1e_park_here(int cpu)
+ 		if (frozen) {
+ 			os_atomic_or(&x1e_frozen_ack, 1u << cpu, release);
+ 		}
+-		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
++		if (frozen) {
++			x1e_park_wait(cl);
++		} else {
++			x1e_wfi();
++		}
+ 		if (x1e_park_release) {
+ 			break;
+ 		}
+@@ -453,6 +846,7 @@ x1e_park_here(int cpu)
+ 		}
+ 	}
+ 
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", cval);
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+ 	timer_resync_deadlines();
+@@ -533,6 +927,24 @@ x1e_timer_in(uint64_t ticks)
+ 	__builtin_arm_isb(ISB_SY);
+ }
+ 
++/* The same deadline in the timer that stays on, a little later: it only counts if the timer of the core does not wake us. */
++static void
++x1e_deadline_in(uint64_t ticks, uint64_t frq)
++{
++	x1e_timer_in(ticks);
++	if (x1e_deep_now == 0u) {
++		return;
++	}
++	/* The firmware reads the physical timer; it must not interrupt. */
++	__builtin_arm_wsr64("CNTP_CVAL_EL0", __builtin_arm_rsr64("CNTPCT_EL0") + ticks);
++	__builtin_arm_wsr64("CNTP_CTL_EL0", CNTV_CTL_EL0_ENABLE | CNTV_CTL_EL0_IMASKED);
++	__builtin_arm_isb(ISB_SY);
++	x1e_qtmr_off();
++	x1e_qtmr[X1E_QTMR_TVAL] = (uint32_t)(ticks + frq / 2u);
++	x1e_qtmr[X1E_QTMR_CTL] = CNTV_CTL_EL0_ENABLE;
++	x1e_wake_spi(X1E_QTMR_INTID, true);
++}
++
+ static inline bool
+ x1e_intid_is_ipi(uint32_t id)
+ {
+@@ -584,7 +996,6 @@ static int
+ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad_at_entry, bool *ipi)
+ {
+ 	const uint64_t frq = __builtin_arm_rsr64("CNTFRQ_EL0");
+-	const uint64_t poll_ticks = (frq / 1000u) * (uint64_t)x1e_sleep_poll_ms;
+ 	const uint32_t max_s = os_atomic_load(&x1e_sleep_max_s, acquire);
+ 	const uint64_t limit_ticks = (uint64_t)max_s * frq;
+ 	uint64_t last_ping = start_cnt;
+@@ -629,13 +1040,29 @@ x1e_s2idle_loop(uint64_t start_cnt, int lid_at_entry, int kbd_at_entry, int tpad
+ 			last_ping = now;
+ 		}
+ 
+-		x1e_timer_in(poll_ticks);
+-		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
++		uint32_t poll_ms = x1e_sleep_poll_ms;
++		if (x1e_deep_now != 0u && lid_open_debounce == 0) {
++			poll_ms = (cur_lid != 0) ? X1E_DEEP_POLL_OPEN_MS :
++			    (x1e_lid_armed != 0u) ? X1E_DEEP_POLL_ARMED_MS : X1E_DEEP_POLL_SHUT_MS;
++		}
++		uint64_t ticks = (frq / 1000u) * (uint64_t)poll_ms;
++		if (limit_ticks != 0ULL) {
++			ticks = MIN(ticks, limit_ticks - (now - start_cnt));
++		}
++		x1e_deadline_in(ticks, frq);
++		x1e_boot_wait();
+ 
+ 		uint32_t id = x1e_take_pending_int(ipi);
+ 		if (id == X1E_INTID_VTIMER) {
+ 			x1e_sleep_last_polls++;
++		} else if (x1e_deep_now != 0u && id == X1E_QTMR_INTID) {
++			x1e_qtmr_irqs++;
++			x1e_qtmr_off();
++			x1e_wake_spi(X1E_QTMR_INTID, false);
++		} else if (x1e_deep_now != 0u && id == X1E_PDC_LID_INTID) {
++			/* The top of the loop reads the lid. A line that is up with the lid shut would never let us sleep. */
++			x1e_lid_irqs++;
++			x1e_lid_disarm();
+ 		} else if (id < 1020u && !x1e_intid_is_ipi(id)) {
+ 			x1e_sleep_last_irq = id;
+ 			return X1E_WAKE_IRQ;
+@@ -677,6 +1104,12 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	x1e_park_release = 0u;
+ 	x1e_park_frozen = 0u;
+ 	x1e_park_want = want;
++	x1e_deep_now = 0u;
++	for (uint32_t cl = 0; cl < X1E_CLUSTERS; cl++) {
++		os_atomic_store(&x1e_cl_total[cl], 0u, relaxed);
++		os_atomic_store(&x1e_cl_down[cl], 0u, relaxed);
++	}
++	x1e_boot_cluster = (uint32_t)((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xFFu);
+ 	os_atomic_store(&x1e_parked, 0u, relaxed);
+ 	os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
+ 	os_atomic_inc(&x1e_park_gen, release);
+@@ -737,7 +1170,21 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		quiesce();
+ 	}
+ 
++	/* From here on the cores may lose their clock, and only the wake sources may interrupt. */
++	if (x1e_deep_psci && x1e_deep_hw) {
++		x1e_aop_stats_capture(x1e_aop, &x1e_aop_before);
++		x1e_smem_capture_snap(x1e_smem, X1E_SMEM_SIZE, x1e_cntvct(), &x1e_smem_before);
++		x1e_spis_mask();
++		/* From v3.2 on the PDC has other bits. The poll sees the lid as well, a second later. */
++		if (lid_base == 0 && (x1e_pdc_ver & 0xFFFF00u) < 0x030200u) {
++			x1e_lid_arm();
++		}
++		x1e_deep_now = 1u;
++		x1e_park_signal(want);
++	}
++
+ 	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	const uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
+ 	const uint64_t abs0 = mach_absolute_time();
+ 	const uint64_t cnt0 = x1e_cntvct();
+ 
+@@ -746,7 +1193,20 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	const uint64_t cnt1 = x1e_cntvct();
+ 
++	const bool deep = (x1e_deep_now != 0u);
++	if (deep) {
++		x1e_deep_now = 0u;
++		x1e_qtmr_off();
++		x1e_wake_spi(X1E_QTMR_INTID, false);
++		x1e_lid_disarm();
++		x1e_spis_restore();
++		x1e_aop_stats_capture(x1e_aop, &x1e_aop_after);
++		x1e_smem_capture_snap(x1e_smem, X1E_SMEM_SIZE, x1e_cntvct(), &x1e_smem_after);
++	}
++
+ 	/* 4. Rewind mach_absolute_time() so sleep is not billed as active uptime */
++	x1e_timers_far();
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", cval);
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+ 	x1e_slept_abs = mach_absolute_time() - abs0;
+@@ -806,6 +1266,14 @@ x1e_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 		    n, ms / 1000ULL, ms % 1000ULL, x1e_s2idle_reason_name(reason), x1e_sleep_last_polls);
+ 	}
+ 
++	if (deep) {
++		printf("[x1e-sleep] suspend %u deep: system=%u/%u refused, %llu ms in it, aosd +%u cxsd +%u ddr +%u\n",
++		    n, x1e_sys_ok, x1e_sys_denied, x1e_sys_ticks * 1000ULL / frq,
++		    x1e_aop_after.soc[0].count - x1e_aop_before.soc[0].count,
++		    x1e_aop_after.soc[1].count - x1e_aop_before.soc[1].count,
++		    x1e_aop_after.soc[2].count - x1e_aop_before.soc[2].count);
++	}
++
+ 	if (stuck != 0u) {
+ 		panic("[x1e-sleep] secondary CPUs %#x failed to unpark after suspend %u", stuck, n);
+ 	}
+@@ -863,6 +1331,49 @@ x1e_sleep_format(char *buf, size_t len)
+ 	return ((size_t)n < len) ? (size_t)n : (len - 1u);
+ }
+ 
++/* What the retention states did, and which part of the SoC slept in the last suspend: count and milliseconds. */
++size_t
++x1e_sleep_deep_format(char *buf, size_t len)
++{
++	size_t p = 0u;
++#define X1E_ADD(...) do { \
++	int n = (p < len) ? snprintf(buf + p, len - p, __VA_ARGS__) : -1; \
++	if (n > 0) { p = MIN(p + (size_t)n, len - 1u); } \
++} while (0)
++	if (buf == NULL || len == 0u) {
++		return 0u;
++	}
++	buf[0] = '\0';
++	X1E_ADD("deep=%u psci=%d hw=%d system=%u refused=%u ms=%llu waited=%u cluster=%u core=%u denied=%u err=%u(%d) "
++	    "lid_irq=%u qtmr_irq=%u pdc=%#x lid_cfg=%#x/%#x\n",
++	    x1e_deep_en, x1e_deep_psci ? 1 : 0, x1e_deep_hw ? 1 : 0, x1e_sys_ok, x1e_sys_denied,
++	    x1e_sys_ticks * 1000ULL / __builtin_arm_rsr64("CNTFRQ_EL0"), x1e_sys_wait,
++	    os_atomic_load(&x1e_ret_cluster_ok, relaxed), os_atomic_load(&x1e_ret_core_ok, relaxed),
++	    os_atomic_load(&x1e_ret_denied, relaxed), os_atomic_load(&x1e_ret_err, relaxed), x1e_ret_last_err,
++	    x1e_lid_irqs, x1e_qtmr_irqs, x1e_pdc_ver, x1e_lid_cfg_saved, x1e_lid_cfg_armed);
++	const struct x1e_aop_stats_snap *a = &x1e_aop_before, *b = &x1e_aop_after;
++	for (uint32_t i = 0; b->mapped && i < X1E_AOP_SOC_RECORDS; i++) {
++		X1E_ADD("%s=+%u/%llu ", b->soc[i].name, b->soc[i].count - a->soc[i].count,
++		    (b->soc[i].accumulated - a->soc[i].accumulated) / 19200ULL);
++	}
++	for (uint32_t i = 0; a->ddr_valid && b->ddr_valid && i < b->ddr_count; i++) {
++		if (b->ddr[i].duration != a->ddr[i].duration) {
++			X1E_ADD("ddr[%#x]=+%u/%llu ", b->ddr[i].name, b->ddr[i].count - a->ddr[i].count,
++			    (b->ddr[i].duration - a->ddr[i].duration) / 19200ULL);
++		}
++	}
++	X1E_ADD("\n");
++	for (uint32_t i = 0; i < X1E_SMEM_SUBSYS_MAX; i++) {
++		const struct x1e_smem_subsys_rec *s = &x1e_smem_before.subsys[i], *e = &x1e_smem_after.subsys[i];
++		if (e->present) {
++			X1E_ADD("%s=+%u/%llu%s ", x1e_smem_subsystems[i].name, e->count - s->count,
++			    (e->accumulated - s->accumulated) / 19200ULL, e->in_sleep ? "*" : "");
++		}
++	}
++#undef X1E_ADD
++	return p;
++}
++
+ static void
+ x1e_sleep_init(void)
+ {
+@@ -883,6 +1394,11 @@ x1e_sleep_init(void)
+ 	PE_parse_boot_argn("x1e-sleep-kbd", &x1e_sleep_kbd_wake, sizeof(x1e_sleep_kbd_wake));
+ 	PE_parse_boot_argn("x1e-sleep-wdt", &x1e_sleep_wdt_en, sizeof(x1e_sleep_wdt_en));
+ 
++	PE_parse_boot_argn("x1e-sleep-deep", &x1e_deep_en, sizeof(x1e_deep_en));
++	if (x1e_sleep_enabled() && x1e_deep_en != 0u) {
++		x1e_deep_psci = x1e_deep_psci_setup();
++	}
++
+ 	x1e_wdt_call = thread_call_allocate_with_options(
+ 	    x1e_wdt_post_wake_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
+ 
+@@ -904,5 +1420,6 @@ const char *x1e_s2idle_reason_name(int reason __unused) { return "none"; }
+ bool x1e_s2idle_take_wake_utc(unsigned long *secs __unused, unsigned int *usecs __unused) { return false; }
+ void x1e_sleep_system_up(void) {}
+ size_t x1e_sleep_format(char *buf, size_t len) { return buf && len ? (size_t)snprintf(buf, len, "unsupported") : 0u; }
++size_t x1e_sleep_deep_format(char *buf, size_t len) { return x1e_sleep_format(buf, len); }
+ 
+ #endif /* defined(__arm64__) && defined(BCM2837) */
+diff --git a/osfmk/arm64/x1e_s2idle.h b/osfmk/arm64/x1e_s2idle.h
+index ca2a1e02cc6983f1977d72302ae822b67046a9a8..d8bb08610058e72ad3ba61317b8a6d8ed73afc7e 100644
+--- a/osfmk/arm64/x1e_s2idle.h
++++ b/osfmk/arm64/x1e_s2idle.h
+@@ -61,6 +61,7 @@ const char *x1e_s2idle_reason_name(int reason);
+ bool x1e_s2idle_take_wake_utc(unsigned long *secs, unsigned int *usecs);
+ void x1e_sleep_system_up(void);
+ size_t x1e_sleep_format(char *buf, size_t len);
++size_t x1e_sleep_deep_format(char *buf, size_t len);
+ 
+ __END_DECLS
+ 
+diff --git a/osfmk/arm64/x1e_smem_stats.h b/osfmk/arm64/x1e_smem_stats.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..87722770d51b7d87800cfbeffd25bcdf375cdb84
+--- /dev/null
++++ b/osfmk/arm64/x1e_smem_stats.h
+@@ -0,0 +1,319 @@
++/*
++ * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * x1e_smem_stats.h — Qualcomm X1E80100 (Hamoa / Yoga Slim 7x) 只读 SMEM 子系统
++ * 睡眠统计解码器 (qcom_stats)。
++ *
++ * 实机设备树验证物理地址 (/reserved-memory/smem@ffe00000):
++ *   - SMEM PA:   0xFFE00000
++ *   - SMEM Size: 0x00200000 (2 MiB)
++ *   - 遵循 Linux drivers/soc/qcom/smem.c 与 drivers/soc/qcom/qcom_stats.c 只读结构。
++ *   - 绝不触碰 LLCC MMIO（X1E Gunyah EL2 stage-2 fault 红线）。
++ *
++ * 纯内联 C（不依赖 XNU 头文件），可在主机端使用 clang ASan/UBSan 白盒全测。
++ */
++#ifndef _ARM64_X1E_SMEM_STATS_H_
++#define _ARM64_X1E_SMEM_STATS_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define X1E_SMEM_PHYS              0xFFE00000ULL
++#define X1E_SMEM_SIZE              0x00200000u  /* 2 MiB */
++
++#define X1E_SMEM_TOC_MAGIC         0x434F5424u  /* "$TOC" */
++#define X1E_SMEM_PART_MAGIC        0x54525024u  /* "$PRT" */
++#define X1E_SMEM_CANARY            0xA5A5u
++#define X1E_SMEM_TOC_HDR_SIZE      32u
++#define X1E_SMEM_TOC_ENT_SIZE      48u
++#define X1E_SMEM_PART_HDR_SIZE     32u
++#define X1E_SMEM_ENT_HDR_SIZE      16u
++#define X1E_SMEM_HOST_APPS         0u
++#define X1E_SMEM_HOST_GLOBAL       0xFFFEu
++#define X1E_SMEM_HOST_ANY          0xFFFFu
++
++struct x1e_smem_part {
++	uint32_t offset;
++	uint32_t size;
++	uint32_t cacheline;
++};
++
++struct x1e_smem_subsys_desc {
++	const char *name;
++	uint16_t    item;
++	uint16_t    pid;
++};
++
++/* Linux drivers/soc/qcom/qcom_stats.c 子系统清单（按 X1E80100 关键度排序） */
++static const struct x1e_smem_subsys_desc x1e_smem_subsystems[] = {
++	{ "apss",        631u, X1E_SMEM_HOST_ANY },
++	{ "adsp",        606u, 2u  },
++	{ "adsp_isl",    613u, 2u  },
++	{ "cdsp",        607u, 5u  },
++	{ "gpu",         609u, 0u  },
++	{ "disp",        610u, 0u  },
++	{ "wpss",        605u, 13u },
++	{ "modem",       605u, 1u  },
++	{ "slpi",        608u, 3u  },
++	{ "soccp",       607u, 19u },
++};
++
++#define X1E_SMEM_SUBSYS_MAX \
++	((uint32_t)(sizeof(x1e_smem_subsystems) / sizeof(x1e_smem_subsystems[0])))
++
++struct x1e_smem_subsys_rec {
++	bool     present;
++	bool     in_sleep;
++	uint32_t stat_type;
++	uint32_t count;
++	uint64_t last_entered;
++	uint64_t last_exited;
++	uint64_t accumulated;
++};
++
++struct x1e_smem_snap {
++	bool                       mapped;
++	bool                       toc_valid;
++	uint32_t                   toc_count;
++	uint32_t                   found_count;
++	struct x1e_smem_subsys_rec subsys[X1E_SMEM_SUBSYS_MAX];
++};
++
++static inline uint32_t
++x1e_smem_rd32(const volatile uint32_t *smem, uint32_t byte_off)
++{
++	return smem[byte_off >> 2];
++}
++
++static inline bool
++x1e_smem_fits(uint64_t at, uint64_t len, uint64_t limit)
++{
++	return at <= limit && len <= limit - at;
++}
++
++static inline uint32_t
++x1e_smem_align_up(uint32_t val, uint32_t align)
++{
++	return (val + align - 1u) & ~(align - 1u);
++}
++
++static inline bool
++x1e_smem_find_partition(const volatile uint32_t *smem, uint32_t smem_size,
++    uint16_t host, uint16_t remote, struct x1e_smem_part *out, uint32_t *out_toc_cnt)
++{
++	if (smem == NULL || smem_size < 0x2000u || (smem_size & 0xFFFu) != 0u) {
++		return false;
++	}
++	const uint32_t toc = smem_size - 0x1000u;
++	if (x1e_smem_rd32(smem, toc) != X1E_SMEM_TOC_MAGIC ||
++	    x1e_smem_rd32(smem, toc + 4u) != 1u) {
++		return false;
++	}
++	const uint32_t count = x1e_smem_rd32(smem, toc + 8u);
++	if (out_toc_cnt != NULL) {
++		*out_toc_cnt = count;
++	}
++	if (count > (0x1000u - X1E_SMEM_TOC_HDR_SIZE) / X1E_SMEM_TOC_ENT_SIZE) {
++		return false;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		const uint32_t e = toc + X1E_SMEM_TOC_HDR_SIZE + i * X1E_SMEM_TOC_ENT_SIZE;
++		const uint32_t off = x1e_smem_rd32(smem, e);
++		const uint32_t sz = x1e_smem_rd32(smem, e + 4u);
++		const uint32_t hosts = x1e_smem_rd32(smem, e + 12u);
++		const uint32_t cl = x1e_smem_rd32(smem, e + 16u);
++		const uint16_t h0 = (uint16_t)(hosts & 0xFFFFu);
++		const uint16_t h1 = (uint16_t)(hosts >> 16);
++		if (off == 0u || sz == 0u) {
++			continue;
++		}
++		if (!((h0 == host && h1 == remote) || (h0 == remote && h1 == host))) {
++			continue;
++		}
++		if (!x1e_smem_fits(off, sz, toc) ||
++		    sz < X1E_SMEM_PART_HDR_SIZE + 2u * X1E_SMEM_ENT_HDR_SIZE ||
++		    (off & 7u) != 0u || (sz & 3u) != 0u) {
++			return false;
++		}
++		if (cl != 0u && (cl & (cl - 1u)) != 0u) {
++			return false;
++		}
++		if (x1e_smem_rd32(smem, off) != X1E_SMEM_PART_MAGIC ||
++		    x1e_smem_rd32(smem, off + 4u) != hosts ||
++		    x1e_smem_rd32(smem, off + 8u) != sz) {
++			return false;
++		}
++		const uint32_t free_u = x1e_smem_rd32(smem, off + 12u);
++		const uint32_t free_c = x1e_smem_rd32(smem, off + 16u);
++		if (free_u < X1E_SMEM_PART_HDR_SIZE || free_u > free_c || free_c > sz) {
++			return false;
++		}
++		out->offset = off;
++		out->size = sz;
++		out->cacheline = (cl != 0u) ? cl : 8u;
++		return true;
++	}
++	return false;
++}
++
++static inline bool
++x1e_smem_find_in_part(const volatile uint32_t *smem, const struct x1e_smem_part *p,
++    uint16_t item, uint32_t *item_off, uint32_t *item_size)
++{
++	/* Uncached 正向链表 */
++	const uint32_t end_u = x1e_smem_rd32(smem, p->offset + 12u);
++	if (end_u >= X1E_SMEM_PART_HDR_SIZE && end_u <= p->size) {
++		uint32_t at = X1E_SMEM_PART_HDR_SIZE;
++		uint32_t guard = 0u;
++		while (at < end_u && (at & 3u) == 0u && guard++ < 4096u) {
++			if (!x1e_smem_fits(at, X1E_SMEM_ENT_HDR_SIZE, end_u)) {
++				break;
++			}
++			const uint32_t w0 = x1e_smem_rd32(smem, p->offset + at);
++			const uint32_t bytes = x1e_smem_rd32(smem, p->offset + at + 4u);
++			const uint32_t pads = x1e_smem_rd32(smem, p->offset + at + 8u);
++			if ((w0 & 0xFFFFu) != X1E_SMEM_CANARY) {
++				break;
++			}
++			const uint32_t pad_data = pads & 0xFFFFu;
++			const uint32_t pad_hdr = pads >> 16;
++			const uint64_t step = (uint64_t)X1E_SMEM_ENT_HDR_SIZE + pad_hdr + bytes;
++			if (step == 0ULL || step > (uint64_t)(end_u - at) || pad_data > bytes) {
++				break;
++			}
++			if ((w0 >> 16) == item) {
++				const uint32_t off = p->offset + at + X1E_SMEM_ENT_HDR_SIZE + pad_hdr;
++				if ((off & 3u) != 0u) {
++					return false;
++				}
++				*item_off = off;
++				*item_size = bytes - pad_data;
++				return true;
++			}
++			at += (uint32_t)step;
++		}
++	}
++	/* Cached 逆向链表 */
++	const uint32_t end_c = x1e_smem_rd32(smem, p->offset + 16u);
++	const uint32_t hdr = x1e_smem_align_up(X1E_SMEM_ENT_HDR_SIZE, p->cacheline);
++	if (hdr >= X1E_SMEM_ENT_HDR_SIZE && hdr <= p->size && end_c <= p->size) {
++		uint32_t e = p->size - hdr;
++		uint32_t guard = 0u;
++		while (e > end_c && (e & 3u) == 0u && guard++ < 4096u) {
++			const uint32_t w0 = x1e_smem_rd32(smem, p->offset + e);
++			const uint32_t bytes = x1e_smem_rd32(smem, p->offset + e + 4u);
++			const uint32_t pads = x1e_smem_rd32(smem, p->offset + e + 8u);
++			const uint32_t pad_data = pads & 0xFFFFu;
++			if ((w0 & 0xFFFFu) != X1E_SMEM_CANARY || bytes > e ||
++			    e - bytes < X1E_SMEM_PART_HDR_SIZE || pad_data > bytes) {
++				break;
++			}
++			if ((w0 >> 16) == item) {
++				const uint32_t off = p->offset + e - bytes;
++				if ((off & 3u) != 0u) {
++					return false;
++				}
++				*item_off = off;
++				*item_size = bytes - pad_data;
++				return true;
++			}
++			if ((uint64_t)bytes + hdr > e) {
++				break;
++			}
++			e -= bytes + hdr;
++		}
++	}
++	return false;
++}
++
++static inline bool
++x1e_smem_lookup_item(const volatile uint32_t *smem, uint32_t smem_size,
++    uint16_t pid, uint16_t item, uint32_t *item_off, uint32_t *item_size)
++{
++	struct x1e_smem_part part;
++	if (pid != X1E_SMEM_HOST_ANY &&
++	    x1e_smem_find_partition(smem, smem_size, X1E_SMEM_HOST_APPS, pid, &part, NULL)) {
++		if (x1e_smem_find_in_part(smem, &part, item, item_off, item_size)) {
++			return true;
++		}
++	}
++	if (x1e_smem_find_partition(smem, smem_size, X1E_SMEM_HOST_GLOBAL, X1E_SMEM_HOST_GLOBAL, &part, NULL)) {
++		return x1e_smem_find_in_part(smem, &part, item, item_off, item_size);
++	}
++	return false;
++}
++
++static inline bool
++x1e_smem_read_subsys(const volatile uint32_t *smem, uint32_t smem_size,
++    uint16_t pid, uint16_t item, uint64_t now_ticks, struct x1e_smem_subsys_rec *out)
++{
++	memset(out, 0, sizeof(*out));
++	uint32_t off = 0u, sz = 0u;
++	if (!x1e_smem_lookup_item(smem, smem_size, pid, item, &off, &sz)) {
++		return false;
++	}
++	if (sz < 32u || (off & 3u) != 0u || !x1e_smem_fits(off, 32u, smem_size)) {
++		return false;
++	}
++	uint32_t w[8] = { 0 };
++	for (int attempt = 0; attempt < 4; attempt++) {
++		for (uint32_t i = 0; i < 8u; i++) {
++			w[i] = x1e_smem_rd32(smem, off + i * 4u);
++		}
++		if (x1e_smem_rd32(smem, off + 4u) == w[1] &&
++		    x1e_smem_rd32(smem, off + 12u) == w[3] &&
++		    x1e_smem_rd32(smem, off + 20u) == w[5] &&
++		    x1e_smem_rd32(smem, off + 28u) == w[7]) {
++			break;
++		}
++	}
++	out->present = true;
++	out->stat_type = w[0];
++	out->count = w[1];
++	out->last_entered = ((uint64_t)w[3] << 32) | (uint64_t)w[2];
++	out->last_exited = ((uint64_t)w[5] << 32) | (uint64_t)w[4];
++	out->accumulated = ((uint64_t)w[7] << 32) | (uint64_t)w[6];
++	out->in_sleep = (out->last_entered > out->last_exited);
++	if (out->in_sleep && now_ticks >= out->last_entered) {
++		out->accumulated += (now_ticks - out->last_entered);
++	}
++	return true;
++}
++
++static inline void
++x1e_smem_capture_snap(const volatile uint32_t *smem, uint32_t smem_size,
++    uint64_t now_ticks, struct x1e_smem_snap *snap)
++{
++	memset(snap, 0, sizeof(*snap));
++	if (smem == NULL || smem_size < 0x2000u || (smem_size & 0xFFFu) != 0u) {
++		return;
++	}
++	snap->mapped = true;
++	const uint32_t toc = smem_size - 0x1000u;
++	if (x1e_smem_rd32(smem, toc) != X1E_SMEM_TOC_MAGIC ||
++	    x1e_smem_rd32(smem, toc + 4u) != 1u) {
++		return;
++	}
++	snap->toc_valid = true;
++	snap->toc_count = x1e_smem_rd32(smem, toc + 8u);
++	for (uint32_t i = 0; i < X1E_SMEM_SUBSYS_MAX; i++) {
++		if (x1e_smem_read_subsys(smem, smem_size,
++		    x1e_smem_subsystems[i].pid, x1e_smem_subsystems[i].item,
++		    now_ticks, &snap->subsys[i])) {
++			snap->found_count++;
++		}
++	}
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _ARM64_X1E_SMEM_STATS_H_ */
+\ No newline at end of file

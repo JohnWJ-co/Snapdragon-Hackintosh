@@ -144,6 +144,8 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0053-streams-all-groups.patch           "$V4"
   apply_patch 0054-camera-heap-buffers.patch          "$V4"
   apply_patch 0048-sandbox-grant-video-decoder.patch  "$V4/build/xnu-x1e/xnu"
+  apply_patch 0055-s2idle.patch                       "$V4/build/xnu-x1e/xnu"
+  apply_patch 0058-s2idle-retention.patch             "$V4/build/xnu-x1e/xnu"
 fi
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"
