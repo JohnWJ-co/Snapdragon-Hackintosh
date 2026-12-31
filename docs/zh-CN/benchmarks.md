@@ -201,6 +201,8 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 
 要检查计算着色器向不同 mip 层写入的结果，请按 `tools/stage4-native-metal/probes/mip_writes.mm` 文件开头的命令编译并运行。测试轮换绑定并切换管线，分别覆盖 2、4、8 张纹理。12 行结果应全部为 `bad=0`。若第 0 层读到更高层的值，请检查写入是否仍指向纹理基准层。
 
+改动着色器编译器时，再编译并运行 `tools/stage4-native-metal/probes/short_loops.mm`（命令写在文件开头）。它把同一批循环分别放在显卡和 CPU 上跑并逐个比对，应显示 `0 kernels wrong`；前三项的耗时应当接近，差几倍说明短循环没有被展开。
+
 下面五个程序针对浏览器花屏和缓存错误，编译命令写在各文件开头。它们自带标准答案，不需要参考图，返回 0 即通过：
 
 | 程序（`tools/stage4-native-metal/probes/`） | 检查内容 | 通过时的输出 |

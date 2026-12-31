@@ -201,6 +201,8 @@ If it touches translucency, blur or `[[color(n)]]` reads, also run `framebuffer_
 
 To check compute stores at different mip levels, build and run `tools/stage4-native-metal/probes/mip_writes.mm` using the command in its header. The probe rotates bindings and switches pipelines for 2, 4 and 8 textures. All 12 rows should report `bad=0`. A value from a higher mip at level 0 can indicate that stores still target the base level.
 
+If your change touches the shader compiler, also build and run `tools/stage4-native-metal/probes/short_loops.mm` (the command is in its header). It runs the same loops on the GPU and on the CPU and compares the results; it should report `0 kernels wrong`. The first three rows should take about the same time; a difference of several times means that short loops are not unrolled.
+
 The five programs below cover broken browser drawing and cache errors. The build command is at the top of each file. They compute the right answer themselves, so no reference image is needed; exit status 0 means passed.
 
 | Program (`tools/stage4-native-metal/probes/`) | What it checks | Output when it passes |

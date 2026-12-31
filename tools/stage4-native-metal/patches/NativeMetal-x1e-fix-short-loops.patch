@@ -1,0 +1,163 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 26c4e32..86a2df4 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -546,6 +546,8 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     put_u32(buf, NM_AIR_CABI_VERSION);
+     put_u32(buf, chip_id);
+     put_lstr(buf, nm_air_compiler_revision());
++    // Short loops over local arrays are unrolled now; older entries hold much slower code for them.
++    put_u32(buf, 1u);
+     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
+     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index e423904..2d5b03a 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -2851,6 +2851,136 @@ bool opt_sink_loop_sfu_into_if(nir_shader *nir) {
+     return any_progress;
+ }
+ 
++// LLVM turns `for (i = 0; i < 2; i++)` into a loop driven by a boolean phi that is one constant on the first
++// iteration and the other one afterwards. nir_loop_analyze only understands comparisons with a counter, so such a loop
++// has no known trip count and is never unrolled. Give it a counter.
++bool canonicalize_first_iteration_loops(nir_shader *nir) {
++    bool progress = false;
++    nir_foreach_function_impl(impl, nir) {
++        bool impl_progress = false;
++        nir_foreach_block(header, impl) {
++            nir_cf_node *parent = header->cf_node.parent;
++            if (parent->type != nir_cf_node_loop) continue;
++            nir_loop *loop = nir_cf_node_as_loop(parent);
++            if (nir_loop_first_block(loop) != header || nir_loop_has_continue_construct(loop)) continue;
++            nir_block *preheader = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
++
++            nir_foreach_phi_safe(phi, header) {
++                if (phi->def.bit_size != 1 || phi->def.num_components != 1) continue;
++                bool ok = true, have_first = false, have_rest = false, first = false, rest = false;
++                nir_foreach_phi_src(src, phi) {
++                    if (!nir_src_is_const(src->src)) { ok = false; break; }
++                    const bool v = nir_src_as_bool(src->src);
++                    if (src->pred == preheader) {
++                        have_first = true;
++                        first = v;
++                    } else {
++                        if (have_rest && rest != v) { ok = false; break; }
++                        have_rest = true;
++                        rest = v;
++                    }
++                }
++                if (!ok || !have_first || !have_rest || first == rest) continue;
++
++                // Only when it decides, directly or negated, whether the loop is left.
++                auto leaves_loop = [&](nir_def *cond) {
++                    nir_foreach_if_use(use, cond) {
++                        nir_if *nif = nir_src_use_if(use);
++                        if (nif->cf_node.parent == &loop->cf_node &&
++                            (nir_block_ends_in_break(nir_if_last_then_block(nif)) ||
++                             nir_block_ends_in_break(nir_if_last_else_block(nif))))
++                            return true;
++                    }
++                    return false;
++                };
++                bool leaves = leaves_loop(&phi->def);
++                nir_foreach_use(use, &phi->def) {
++                    if (leaves) break;
++                    nir_instr *user = nir_src_use_instr(use);
++                    if (user->type == nir_instr_type_alu && nir_instr_as_alu(user)->op == nir_op_inot)
++                        leaves = leaves_loop(&nir_instr_as_alu(user)->def);
++                }
++                if (!leaves) continue;
++
++                nir_builder b = nir_builder_at(nir_after_block_before_jump(preheader));
++                nir_def *zero = nir_imm_int(&b, 0);
++                nir_phi_instr *counter = nir_phi_instr_create(nir);
++                nir_def_init(&counter->instr, &counter->def, 1, 32);
++                b.cursor = nir_after_phis(header);
++                nir_def *next = nir_iadd_imm(&b, &counter->def, 1);
++                nir_def *is_first = nir_ult_imm(&b, &counter->def, 1);
++                nir_def *value = first ? is_first : nir_inot(&b, is_first);
++                nir_foreach_phi_src(src, phi)
++                    nir_phi_instr_add_src(counter, src->pred, src->pred == preheader ? zero : next);
++                nir_instr_insert_before(&phi->instr, &counter->instr);
++                nir_def_rewrite_uses(&phi->def, value);
++                nir_instr_remove(&phi->instr);
++                impl_progress = true;
++                break;
++            }
++        }
++        progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
++    }
++    return progress;
++}
++
++// A local array that is indexed by a loop counter turns into a tree of selects per access unless the loop is unrolled.
++// nir_opt_loop_unroll weighs the size of the body without knowing that, so a large body with few iterations stays a
++// loop and gets much larger than its unrolled form. Ask for unrolling when every such index becomes a constant.
++void unroll_short_loops_over_local_arrays(nir_shader *nir) {
++    constexpr unsigned kMaxTrips = 4u;
++    constexpr unsigned kMaxCost = 8192u;
++    nir_foreach_function_impl(impl, nir) {
++        nir_metadata_require(impl, nir_metadata_loop_analysis, nir->options->force_indirect_unrolling,
++                             nir->options->force_indirect_unrolling_sampler);
++        nir_foreach_block(header, impl) {
++            nir_cf_node *parent = header->cf_node.parent;
++            if (parent->type != nir_cf_node_loop) continue;
++            nir_loop *loop = nir_cf_node_as_loop(parent);
++            const nir_loop_info *info = loop->info;
++            if (nir_loop_first_block(loop) != header || loop->control != nir_loop_control_none || !info ||
++                !info->exact_trip_count_known || info->max_trip_count > kMaxTrips ||
++                info->instr_cost * (info->max_trip_count + 1u) > kMaxCost)
++                continue;
++
++            // Made of constants and of header phis that start at a constant and are updated with constants.
++            std::function<bool(nir_def *, unsigned)> folds = [&](nir_def *def, unsigned depth) -> bool {
++                if (nir_def_is_const(def)) return true;
++                if (depth == 0u) return false;
++                nir_instr *instr = nir_def_instr(def);
++                if (instr->type == nir_instr_type_phi) {
++                    if (instr->block != header) return false;
++                    nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
++                        if (nir_src_is_const(src->src)) continue;
++                        nir_instr *update = nir_def_instr(src->src.ssa);
++                        if (update->type != nir_instr_type_alu) return false;
++                        nir_alu_instr *alu = nir_instr_as_alu(update);
++                        for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++                            if (alu->src[i].src.ssa != def && !nir_src_is_const(alu->src[i].src)) return false;
++                    }
++                    return true;
++                }
++                if (instr->type != nir_instr_type_alu) return false;
++                nir_alu_instr *alu = nir_instr_as_alu(instr);
++                for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
++                    if (!folds(alu->src[i].src.ssa, depth - 1u)) return false;
++                return true;
++            };
++            bool helps = false;
++            nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++                nir_foreach_instr(instr, block) {
++                    if (instr->type != nir_instr_type_deref) continue;
++                    nir_deref_instr *deref = nir_instr_as_deref(instr);
++                    helps |= deref->deref_type == nir_deref_type_array &&
++                             nir_deref_mode_is(deref, nir_var_function_temp) &&
++                             !nir_src_is_const(deref->arr.index) && folds(deref->arr.index.ssa, 8u);
++                }
++            }
++            if (helps) loop->control = nir_loop_control_unroll;
++        }
++    }
++}
++
+ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+     promote_readonly_ssbo_can_reorder(nir, false);
+     mark_readonly_global_loads(nir);
+@@ -2917,6 +3047,8 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+             nir_opt_copy_prop(nir);
+             nir_opt_dce(nir);
+         }
++        progress |= canonicalize_first_iteration_loops(nir);
++        unroll_short_loops_over_local_arrays(nir);
+         if (nir_opt_loop_unroll(nir)) {
+             progress = true;
+             nir_opt_constant_folding(nir);
