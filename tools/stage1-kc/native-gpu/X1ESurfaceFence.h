@@ -38,6 +38,43 @@ bool waitForScanout(const X1ESurfaceFenceReply &reply, uint64_t submitted, uint6
     return elapsed() < budgetNs;
 }
 
+// A swap whose frame the GPU is still drawing. Completing it without a flip tells WindowServer that the previous buffer
+// left the screen; it then draws the next frame into the buffer being scanned out and the half-drawn tiles are visible.
+// So the previous frame stays up for as long as the GPU takes. Each slice re-checks `current` (display off, copy thread
+// stopping), and limitNs only bounds a hung GPU.
+static constexpr uint64_t kSwapWaitSliceNs = 60000000ULL;    // longer than the fence wait's 50 ms missed-IRQ check
+static constexpr uint64_t kSwapWaitLimitNs = 1000000000ULL;
+
+enum class SwapWait : uint8_t { Ready, Cancelled, GaveUp };
+
+template <typename Elapsed, typename Wait, typename Current>
+SwapWait waitForSwap(const X1ESurfaceFenceReply &reply, uint64_t submitted, Elapsed elapsed, Wait wait, Current current)
+{
+    for (;;) {
+        if (!current())
+            return SwapWait::Cancelled;
+        const uint64_t used = elapsed();
+        if (used >= kSwapWaitLimitNs)
+            return SwapWait::GaveUp;
+        const uint64_t left = kSwapWaitLimitNs - used;
+        const uint64_t slice = left < kSwapWaitSliceNs ? left : kSwapWaitSliceNs;
+        if (waitForScanout(reply, submitted, used + slice, elapsed, wait))
+            return current() ? SwapWait::Ready : SwapWait::Cancelled;
+        if (elapsed() - used < slice / 2u)   // refused rather than timed out (GPU not ready): do not spin
+            return SwapWait::GaveUp;
+    }
+}
+
+// Whether to complete a held swap although its flip was not seen to latch. `handledTicks` counts VBLs since the copy
+// thread staged the flip, 0 while it is still waiting for the GPU.
+static constexpr uint32_t kLatchFlushTicks = 8u;
+static constexpr uint64_t kLatchLimitNs = kSwapWaitLimitNs + 200000000ULL;
+
+inline bool presentLatchExpired(uint32_t handledTicks, uint64_t heldNs)
+{
+    return handledTicks ? handledTicks >= kLatchFlushTicks : heldNs >= kLatchLimitNs;
+}
+
 class SurfaceFenceTable {
 public:
     static constexpr uint32_t kWays = 4u;
