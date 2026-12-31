@@ -98,6 +98,31 @@ static inline HVX_Vector x1e_hvx_exp_sf(HVX_Vector x) {
     return Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwR(k_i32, 23));
 }
 
+/* Four-way interleaved HVX expf so independent lanes overlap latency (adapted from Surface-X2). */
+static inline void x1e_hvx_exp4_sf(HVX_Vector *x) {
+    const HVX_Vector hi = Q6_V_vsplat_R(x1e_f32_to_u32(80.0f)), lo = Q6_V_vsplat_R(x1e_f32_to_u32(-80.0f)), log2e = Q6_V_vsplat_R(x1e_f32_to_u32(1.44269504089f));
+    const HVX_Vector magic = Q6_V_vsplat_R(x1e_f32_to_u32(12582912.0f)), ln2hi = Q6_V_vsplat_R(x1e_f32_to_u32(0.693359375f)), ln2lo = Q6_V_vsplat_R(x1e_f32_to_u32(-2.12194440e-4f));
+    const HVX_Vector c[5] = { Q6_V_vsplat_R(x1e_f32_to_u32(0.04166667f)), Q6_V_vsplat_R(x1e_f32_to_u32(0.16666667f)), Q6_V_vsplat_R(x1e_f32_to_u32(0.5f)),
+                              Q6_V_vsplat_R(x1e_f32_to_u32(1.0f)), Q6_V_vsplat_R(x1e_f32_to_u32(1.0f)) }, c5 = Q6_V_vsplat_R(x1e_f32_to_u32(0.00833333f));
+    HVX_Vector km[4], kf[4], r[4], p[4];
+#define X1E_FOUR(what) for (uint32_t k = 0u; k < 4u; ++k) { what; }
+    X1E_FOUR(x[k] = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(x[k], hi), lo))
+    X1E_FOUR(km[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x[k], log2e)))
+    X1E_FOUR(km[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(km[k], magic)))
+    X1E_FOUR(kf[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(km[k], magic)))
+    X1E_FOUR(r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(kf[k], ln2hi)))
+    X1E_FOUR(r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(x[k], r[k])))
+    X1E_FOUR(kf[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(kf[k], ln2lo)))
+    X1E_FOUR(r[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(r[k], kf[k])))
+    X1E_FOUR(p[k] = c5)
+    for (uint32_t q = 0u; q < 5u; ++q) {
+        X1E_FOUR(p[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(r[k], p[k])))
+        X1E_FOUR(p[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(c[q], p[k])))
+    }
+    X1E_FOUR(x[k] = Q6_Vw_vadd_VwVw(p[k], Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(km[k], magic), 23)))
+#undef X1E_FOUR
+}
+
 /* Vectorized Newton-Raphson 1/x on positive 32-lane IEEE sf */
 static inline HVX_Vector x1e_hvx_rcp_sf(HVX_Vector x) {
     const HVX_Vector v_magic = Q6_V_vsplat_R(0x7EEEEBB3u);
@@ -158,6 +183,8 @@ static inline HVX_Vector x1e_hvx_act_sf(HVX_Vector x, uint32_t act) {
         HVX_Vector u = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vc1, inner));
         return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x1e_hvx_sigmoid_sf(u)));
     }
+    case X1E_NPU_ACT_GELU_SIGMOID:
+        return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, x1e_hvx_sigmoid_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x, Q6_V_vsplat_R(x1e_f32_to_u32(1.702f)))))));
     case X1E_NPU_ACT_HARDSWISH: {
         const HVX_Vector v0 = Q6_V_vzero();
         const HVX_Vector v3 = Q6_V_vsplat_R(x1e_f32_to_u32(3.0f));
@@ -236,6 +263,7 @@ static __attribute__((noinline, minsize)) float x1e_apply_act(float v, uint32_t 
     case X1E_NPU_ACT_RELU6:     return (v < 0.0f) ? 0.0f : ((v > 6.0f) ? 6.0f : v);
     case X1E_NPU_ACT_SIGMOID:   return 1.0f / (1.0f + x1e_fast_expf(-v));
     case X1E_NPU_ACT_SILU:      return v / (1.0f + x1e_fast_expf(-v));
+    case X1E_NPU_ACT_GELU_SIGMOID: return v / (1.0f + x1e_fast_expf(-1.702f * v));
     case X1E_NPU_ACT_GELU: {
         float t = 0.7978845608f * (v + 0.044715f * v * v * v);
         float e = x1e_fast_expf(t < -9.0f ? -18.0f : (t > 9.0f ? 18.0f : 2.0f * t));
@@ -284,11 +312,11 @@ static inline HVX_Vector hvx_loadu_masked_f16(const __fp16 *ptr, uint32_t valid_
         }
     }
     if (valid_elms == 0u) return Q6_V_vzero();
-    __fp16 tmp[64] __attribute__((aligned(128)));
-    uint32_t lim = (valid_elms >= 64u) ? 64u : valid_elms;
-    for (uint32_t i = 0u; i < lim; ++i) tmp[i] = ptr[i];
-    for (uint32_t i = lim; i < 64u; ++i) tmp[i] = (__fp16)0.0f;
-    return *(const HVX_Vector *)tmp;
+    /* Vectorized masked load touching only 128B blocks containing live elements (adapted from Surface-X2). */
+    const uint32_t lim = (valid_elms >= 64u) ? 64u : valid_elms;
+    const uintptr_t at = (uintptr_t)ptr, first = at & ~(uintptr_t)127u, last = (at + 2u * lim - 1u) & ~(uintptr_t)127u;
+    const HVX_Vector v = Q6_V_valign_VVR(*(const HVX_Vector *)last, *(const HVX_Vector *)first, (size_t)at);
+    return lim == 64u ? v : Q6_V_vmux_QVV(Q6_Q_vsetq_R(2u * lim), v, Q6_V_vzero());
 }
 
 /* Store the first nb (1..128) bytes of v at any address with byte-masked aligned stores. */
@@ -473,7 +501,7 @@ typedef struct {
 static __attribute__((noinline)) HVX_Vector hmx_vec_act_slow_f16(HVX_Vector v, uint32_t act, uint32_t n_act) {
     if (act == X1E_NPU_ACT_NEG) return Q6_V_vxor_VV(v, Q6_V_vsplat_R(0x80008000u));
     if (act == X1E_NPU_ACT_ABS) return Q6_V_vand_VV(v, Q6_V_vsplat_R(0x7FFF7FFFu));
-    if (act <= X1E_NPU_ACT_EXP) {
+    if (act <= X1E_NPU_ACT_GELU_SIGMOID) {
         const HVX_Vector vzero = Q6_V_vzero();
         const HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(v, Q6_V_vsplat_R(0x3C003C00u));
         const HVX_Vector re = x1e_hvx_act_sf(Q6_Vsf_equals_Vqf32(Q6_V_lo_W(w)), act);

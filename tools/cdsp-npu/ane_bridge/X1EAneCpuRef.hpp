@@ -1711,6 +1711,48 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                               out.f32.data() + (size_t)m * N, 1, (vDSP_Length)N);
                 }
             }
+        } else if (op == "einsum") {
+            /* Product of two tensors over named axes (adapted from Surface-X2). */
+            std::string vs = arg("values");
+            if (vs.size() >= 2 && vs.front() == '(' && vs.back() == ')') vs = vs.substr(1, vs.size() - 2);
+            const auto parts = split_top_level(vs, ',');
+            const CpuTensor *a = parts.size() == 2 ? get_t(parts[0]) : nullptr, *b = parts.size() == 2 ? get_t(parts[1]) : nullptr, *eq_t = get_t(arg("equation"));
+            std::string eq = eq_t ? eq_t->str_val : "";
+            eq.erase(std::remove_if(eq.begin(), eq.end(), ::isspace), eq.end());
+            const size_t comma = eq.find(','), arrow = eq.find("->");
+            if (!a || !b || comma == std::string::npos || arrow == std::string::npos || comma > arrow) { if (err_out) *err_out = "cpu ref: einsum args"; return false; }
+            const std::string la = eq.substr(0, comma), lb = eq.substr(comma + 1, arrow - comma - 1), lo = eq.substr(arrow + 2);
+            if (la.size() != a->shape.size() || lb.size() != b->shape.size()) { if (err_out) *err_out = "cpu ref: einsum rank"; return false; }
+            std::unordered_map<char, size_t> dim;
+            for (size_t k = 0; k < la.size(); ++k) dim[la[k]] = a->shape[k];
+            for (size_t k = 0; k < lb.size(); ++k) dim[lb[k]] = b->shape[k];
+            std::string bc, mc, nc, kc;
+            for (char ch : lo) {
+                const bool ia = la.find(ch) != std::string::npos, ib = lb.find(ch) != std::string::npos;
+                if (!ia && !ib) { if (err_out) *err_out = "cpu ref: einsum axis"; return false; }
+                (ia && ib ? bc : ia ? mc : nc).push_back(ch);
+            }
+            for (char ch : la) if (lo.find(ch) == std::string::npos) kc.push_back(ch);
+            for (char ch : lb) if (lo.find(ch) == std::string::npos && kc.find(ch) == std::string::npos) { if (err_out) *err_out = "cpu ref: einsum sum"; return false; }
+            auto size_of = [&](const std::string &l) { size_t n = 1; for (char ch : l) n *= dim[ch]; return n; };
+            auto turned = [&](const std::function<float(size_t)> &x, const std::string &from, const std::string &to) {
+                std::vector<size_t> step(to.size()), at(to.size(), 0);
+                for (size_t k = 0; k < to.size(); ++k) { step[k] = 1; for (size_t j = from.find(to[k]) + 1; j < from.size(); ++j) step[k] *= dim[from[j]]; }
+                std::vector<float> y(size_of(to));
+                size_t si = 0;
+                for (size_t i = 0; i < y.size(); ++i) {
+                    y[i] = x(si);
+                    for (size_t k = to.size(); k-- > 0;) { si += step[k]; if (++at[k] < dim[to[k]]) break; si -= step[k] * at[k]; at[k] = 0; }
+                }
+                return y;
+            };
+            const size_t Bn = size_of(bc), Mn = size_of(mc), Nn = size_of(nc), Kn = size_of(kc);
+            const auto A = turned([&](size_t i) { return a->at_f(i); }, la, bc + mc + kc), Q = turned([&](size_t i) { return b->at_f(i); }, lb, bc + kc + nc);
+            std::vector<float> C(Bn * Mn * Nn);
+            for (size_t i = 0; i < Bn; ++i) cpu_detail::par_sgemm(false, false, (int)Mn, (int)Nn, (int)Kn, A.data() + i * Mn * Kn, (int)Kn, Q.data() + i * Kn * Nn, (int)Nn, C.data() + i * Mn * Nn, (int)Nn);
+            out.shape.clear();
+            for (char ch : lo) out.shape.push_back((uint32_t)dim[ch]);
+            out.f32 = turned([&](size_t i) { return C[i]; }, bc + mc + nc, lo);
         } else if (op == "matmul" || op == "batch_matmul") {
             const CpuTensor *a = get_t(arg("x"));
             const CpuTensor *b = get_t(arg("y"));
@@ -1848,7 +1890,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             }
         } else if (op == "relu" || op == "relu6" || op == "clamped_relu" || op == "sigmoid" ||
                    op == "tanh" || op == "gelu" || op == "silu" || op == "swish" ||
-                   op == "exp" || op == "sqrt" || op == "rsqrt" || op == "clip") {
+                   op == "exp" || op == "sqrt" || op == "rsqrt" || op == "clip" || op == "square") {
             const CpuTensor *x = get_t(arg("x"));
             if (!x) { if (err_out) *err_out = "cpu ref: unary missing x"; return false; }
             out.shape = x->shape;
@@ -1865,7 +1907,7 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             bool gelu_tanh = (mode_t && mode_t->str_val == "TANH_APPROXIMATION");
             /* Resolve the op once (it used to be string-compared per element) and run the
              * element loop in parallel panels; results are bit-identical to the scalar loop. */
-            enum { U_RELU, U_RELU6, U_CLIP, U_SIGMOID, U_TANH, U_EXP, U_SQRT, U_RSQRT, U_SILU, U_GELU_TANH, U_GELU } uk;
+            enum { U_RELU, U_RELU6, U_CLIP, U_SIGMOID, U_TANH, U_EXP, U_SQRT, U_RSQRT, U_SILU, U_GELU_TANH, U_GELU, U_GELU_SIGMOID, U_SQUARE } uk;
             if (op == "relu") uk = U_RELU;
             else if (op == "relu6" || op == "clamped_relu") uk = U_RELU6;
             else if (op == "clip") uk = U_CLIP;
@@ -1875,6 +1917,8 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
             else if (op == "sqrt") uk = U_SQRT;
             else if (op == "rsqrt") uk = U_RSQRT;
             else if (op == "silu" || op == "swish") uk = U_SILU;
+            else if (op == "square") uk = U_SQUARE;
+            else if (mode_t && mode_t->str_val == "SIGMOID_APPROXIMATION") uk = U_GELU_SIGMOID;
             else uk = gelu_tanh ? U_GELU_TANH : U_GELU;
             std::vector<float> xconv;
             const float *xs = x->f32.data();
@@ -1897,6 +1941,8 @@ static inline bool run_cpu_mil_proc(const CpuProcAst &proc,
                 case U_SQRT:  for (size_t i = b; i < e; ++i) ys[i] = sqrtf(std::max(0.0f, xs[i])); break;
                 case U_RSQRT: for (size_t i = b; i < e; ++i) ys[i] = 1.0f / sqrtf(std::max(1e-12f, xs[i])); break;
                 case U_SILU:  for (size_t i = b; i < e; ++i) ys[i] = xs[i] / (1.0f + expf(-xs[i])); break;
+                case U_SQUARE: for (size_t i = b; i < e; ++i) ys[i] = xs[i] * xs[i]; break;
+                case U_GELU_SIGMOID: for (size_t i = b; i < e; ++i) ys[i] = xs[i] / (1.0f + expf(-1.702f * xs[i])); break;
                 case U_GELU_TANH:
                     for (size_t i = b; i < e; ++i) {
                         const float v = xs[i];

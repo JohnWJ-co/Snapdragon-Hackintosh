@@ -149,6 +149,7 @@ enum {
     X1E_NPU_ACT_SQRT      = 10u,
     X1E_NPU_ACT_RSQRT     = 11u,
     X1E_NPU_ACT_EXP       = 12u,
+    X1E_NPU_ACT_GELU_SIGMOID = 13u,   /* x * sigmoid(1.702 x), MIL SIGMOID_APPROXIMATION (adapted from Surface-X2) */
 };
 
 /* Graph execution ABI (Method 10: EXEC_GRAPH) */

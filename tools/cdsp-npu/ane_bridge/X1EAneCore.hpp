@@ -573,6 +573,20 @@ static bool load_blobfile_weights(const std::string &base_path, uint64_t offset,
             out_f32[i] = (float)val;
             if (out_i64) (*out_i64)[i] = val;
         }
+    } else if (dtype == "uint1" || dtype == "uint2" || dtype == "uint3" || dtype == "uint6") {
+        /* Packed LUT indices, LSB-first like uint4 (adapted from Surface-X2). */
+        const uint32_t bits = (uint32_t)(dtype[4] - '0');
+        std::vector<uint8_t> tmp(((size_t)n_elms * bits + 7u) / 8u);
+        if (fread(tmp.data(), 1, tmp.size(), fp) != tmp.size()) { fclose(fp); return false; }
+        tmp.push_back(0u);
+        if (out_i64) out_i64->resize(n_elms);
+        for (uint32_t i = 0; i < n_elms; ++i) {
+            const size_t at = (size_t)i * bits;
+            const uint32_t two = tmp[at >> 3] | (uint32_t)tmp[(at >> 3) + 1u] << 8;
+            const uint32_t val = (two >> (at & 7u)) & ((1u << bits) - 1u);
+            out_f32[i] = (float)val;
+            if (out_i64) (*out_i64)[i] = val;
+        }
     } else if (dtype == "int16") {
         std::vector<int16_t> tmp(n_elms);
         if (fread(tmp.data(), 2, n_elms, fp) != n_elms) { fclose(fp); return false; }
@@ -1404,7 +1418,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
     std::unordered_map<std::string, int> total_uses;
     for (size_t i = 0; i < calls.size(); ++i) {
         for (const auto &kv : calls[i].args) {
-            if (calls[i].op_name == "concat" && kv.first == "values") {
+            if ((calls[i].op_name == "concat" || calls[i].op_name == "einsum") && kv.first == "values") {
                 std::string vs = kv.second;
                 if (vs.size() >= 2 && vs.front() == '(' && vs.back() == ')') vs = vs.substr(1, vs.size() - 2);
                 for (const auto &pt : split_top_level(vs, ',')) {
@@ -1757,6 +1771,23 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
         if (opn == "hard_swish" || opn == "hardswish") return X1E_NPU_ACT_HARDSWISH;
         if (opn == "exp") return X1E_NPU_ACT_EXP;
         return X1E_NPU_ACT_NONE;
+    };
+
+    /* Canonicalize a 2-axis transpose (ignoring length-1 axes) into the vectorized [B, M, 1, N] form. */
+    auto plain_turn = [](uint32_t (&d)[4], uint32_t (&p)[4]) {
+        uint32_t from[4], n = 0u, to[4], m = 0u;
+        for (uint32_t k = 0; k < 4u; ++k) if (d[k] != 1u) from[n++] = k;
+        for (uint32_t k = 0; k < 4u; ++k) if (d[p[k]] != 1u) to[m++] = p[k];
+        const uint32_t s = n == 3u && from[0] == to[0] ? 1u : 0u;
+        if (n != 2u + s || from[s] != to[s + 1u] || from[s + 1u] != to[s]) return;
+        const uint32_t nd[4] = { s ? d[from[0]] : 1u, d[from[s]], 1u, d[from[s + 1u]] }, np[4] = { 0u, 2u, 3u, 1u };
+        for (int k = 0; k < 4; ++k) { d[k] = nd[k]; p[k] = np[k]; }
+    };
+
+    auto act_of_call = [&](const MilCall &k) -> uint8_t {
+        const uint8_t code = map_act_code(k.op_name);
+        const auto mode = code == X1E_NPU_ACT_GELU ? symtab.find(get_arg(k, "mode")) : symtab.end();
+        return mode != symtab.end() && mode->second.str_val == "SIGMOID_APPROXIMATION" ? (uint8_t)X1E_NPU_ACT_GELU_SIGMOID : code;
     };
 
     auto has_unknown_dim = [](const std::vector<uint32_t> &sh) -> bool {
@@ -2288,7 +2319,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
                         continue;
                     }
                 }
-                uint8_t a = map_act_code(nx.op_name);
+                uint8_t a = act_of_call(nx);
                 if (a != X1E_NPU_ACT_NONE && get_arg(nx, "x") == cur_out && fused_act == X1E_NPU_ACT_NONE) {
                     fused_act = a;
                     nx.eliminated = true;
@@ -2305,6 +2336,55 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             auto cur_od4 = (is_1d && cur_sh.size() == 3)
                          ? std::array<uint32_t, 4>{ cur_sh[0], cur_sh[1], 1u, cur_sh[2] }
                          : normalize_dims4(cur_sh);
+            /* Split 1x1 conv with Ci > 2048 into <=2048-channel chunks summed together (adapted from Surface-X2). */
+            if (Ci > 2048u && Co <= 2048u && KH == 1u && KW == 1u && sh == 1u && sw == 1u && ph == 0u && pw == 0u && groups == 1u && Nb == 1u &&
+                fused_act == X1E_NPU_ACT_NONE && !has_unknown_dim(cur_sh)) {
+                const uint32_t parts = (Ci + 2047u) / 2048u, wide = ((Ci + parts - 1u) / parts + 31u) & ~31u, places = Hi * Wi;
+                const uint16_t root = alloc_root.count(x_tid) ? alloc_root[x_tid] : x_tid;
+                uint16_t sum = 0;
+                for (uint32_t part = 0; part < parts; ++part) {
+                    const uint32_t from = part * wide, n = std::min(wide, Ci - from);
+                    const bool last = part + 1u == parts, biased = has_bias && part == 0u;
+                    x1e_npu_graph_tensor_t view = g_tensors[x_tid];
+                    view.byte_offset += from * places * 2u; view.byte_size = n * places * 2u;
+                    view.dims[0] = 1u; view.dims[1] = n; view.dims[2] = Hi; view.dims[3] = Wi;
+                    const uint16_t vid = (uint16_t)g_tensors.size();
+                    g_tensors.push_back(view);
+                    alloc_root[vid] = root;
+                    std::vector<float> w((size_t)Co * n);
+                    for (uint32_t oc = 0; oc < Co; ++oc) std::copy_n(wvals.begin() + (size_t)oc * Ci + from, n, w.begin() + (size_t)oc * n);
+                    std::vector<uint16_t> packed;
+                    const bool pack = try_a_prepack_nchw_conv(1u, n, Hi, Wi, Co, 1u, 1u, 1u, 1u, 0u, 0u, Hi, Wi, 1u, false, w, packed);
+                    uint32_t wd[4] = { Co, n, 1u, 1u };
+                    uint16_t wid;
+                    if (pack) {
+                        x1e_npu_graph_tensor_t wt = {};
+                        const uint32_t bytes = (uint32_t)(packed.size() * 2u);
+                        wt.loc = X1E_NPU_TLOC_EXT_BUF; wt.dtype = X1E_NPU_DTYPE_FP16; wt.ext_idx = 1u; wt.byte_offset = wt_dedup.intern_raw(packed.data(), bytes); wt.byte_size = bytes;
+                        for (int k = 0; k < 4; ++k) wt.dims[k] = wd[k];
+                        wid = (uint16_t)g_tensors.size();
+                        g_tensors.push_back(wt);
+                    } else wid = append_wt_f16(w, wd, X1E_NPU_DTYPE_FP16);
+                    uint32_t bd[4] = { 1u, 1u, 1u, Co };
+                    const uint16_t bid = biased ? append_wt_f16(bvals, bd, X1E_NPU_DTYPE_FP16) : 0u;
+                    const uint16_t some = alloc_interm(cur_out + "_wide_" + std::to_string(part), cur_sh, (int)ci);
+                    x1e_npu_graph_op_t op = {};
+                    op.opcode = X1E_NPU_GOP_CONV2D_F16;
+                    op.flags = pack ? (uint16_t)X1E_NPU_CONV_FLAG_A_PREPACKED : 0u;
+                    op.n_inputs = biased ? 3u : 2u; op.in[0] = vid; op.in[1] = wid; if (biased) op.in[2] = bid; op.out = some;
+                    op.p[0] = 1u; op.p[1] = n; op.p[2] = Hi; op.p[3] = Wi; op.p[4] = Co; op.p[5] = op.p[6] = op.p[7] = op.p[8] = op.p[11] = 1u;
+                    g_ops.push_back(op);
+                    if (part == 0u) { sum = some; continue; }
+                    const uint16_t to = last ? alloc_interm(cur_out, cur_sh) : alloc_interm(cur_out + "_sum_" + std::to_string(part), cur_sh, (int)ci);
+                    x1e_npu_graph_op_t add = {};
+                    add.opcode = X1E_NPU_GOP_BINARY_EW; add.n_inputs = 2u; add.in[0] = sum; add.in[1] = some; add.out = to;
+                    add.p[0] = X1E_NPU_BIN_ADD; add.p[2] = add.p[3] = 1u;
+                    g_ops.push_back(add);
+                    sum = to;
+                }
+                reclaim_interms_at((int)ci);
+                continue;
+            }
             bool is_dw3 = (groups == Ci && Ci == Co && KH == 3u && KW == 3u && sh == sw && ph == pw);
             uint32_t K_col = Ci_g * KH * KW;
             const uint32_t out_hw = cur_od4[2] * cur_od4[3];
@@ -2530,7 +2610,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
                 uint8_t fused_act = X1E_NPU_ACT_NONE;
                 if (ci + 1 < calls.size() && c.use_count == 1) {
                     MilCall &nx = calls[ci + 1];
-                    uint8_t a = map_act_code(nx.op_name);
+                    uint8_t a = act_of_call(nx);
                     if (a != X1E_NPU_ACT_NONE && get_arg(nx, "x") == cur_out) {
                         fused_act = a;
                         nx.eliminated = true;
@@ -2625,7 +2705,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             c.op_name == "sqrt" || c.op_name == "rsqrt" || c.op_name == "abs" || c.op_name == "neg") {
             std::string xn = get_arg(c, "x");
             if (tid_map.find(xn) == tid_map.end()) { fail_reason = "unary missing x"; return false; }
-            uint8_t uact = map_act_code(c.op_name);
+            uint8_t uact = act_of_call(c);
             if (c.op_name == "sqrt") uact = X1E_NPU_ACT_SQRT;
             else if (c.op_name == "rsqrt") uact = X1E_NPU_ACT_RSQRT;
             else if (c.op_name == "abs") uact = X1E_NPU_ACT_ABS;
@@ -2982,6 +3062,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             uint16_t oid = alloc_interm(c.out_name, c.out_shape);
             x1e_npu_graph_op_t op = {};
             op.opcode = X1E_NPU_GOP_TRANSPOSE; op.n_inputs = 1u; op.in[0] = tid_map[xn]; op.out = oid;
+            plain_turn(d4, p4);
             for (int i = 0; i < 4; ++i) { op.p[i] = d4[i]; op.p[4 + i] = p4[i]; }
             g_ops.push_back(op);
             reclaim_interms_at((int)ci);
@@ -3202,12 +3283,18 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             for (char ch : l0) if (has_c(l1, ch) && !has_c(rhs_s, ch)) kc.push_back(ch);
             if (kc.empty()) { fail_reason = "einsum outer product unsupported"; return false; }
 
+            auto lies_as = [&](const std::string &a, const std::string &b) {
+                std::string x, y;
+                for (char ch : a) if (ch_dim[ch] != 1u) x.push_back(ch);
+                for (char ch : b) if (ch_dim[ch] != 1u) y.push_back(ch);
+                return x == y;
+            };
             auto emit_perm = [&](uint16_t src_tid, const std::vector<uint32_t> &ish,
                                  const std::string &src_lbl, const std::string &dst_lbl,
                                  const std::string &tag, std::vector<uint32_t> &out_sh_vec) -> uint16_t {
                 out_sh_vec.resize(dst_lbl.size());
                 for (size_t i = 0; i < dst_lbl.size(); ++i) out_sh_vec[i] = ch_dim[dst_lbl[i]];
-                if (src_lbl == dst_lbl) return src_tid;
+                if (lies_as(src_lbl, dst_lbl)) return src_tid;
                 uint32_t off = 4u - (uint32_t)ish.size();
                 uint32_t d4[4] = {1u,1u,1u,1u}, p4[4] = {0u,1u,2u,3u};
                 for (size_t i = 0; i < ish.size(); ++i) {
@@ -3219,6 +3306,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
                                               tag.empty() ? -1 : (int)ci);
                 x1e_npu_graph_op_t tp = {};
                 tp.opcode = X1E_NPU_GOP_TRANSPOSE; tp.n_inputs = 1u; tp.in[0] = src_tid; tp.out = tid_p;
+                plain_turn(d4, p4);
                 for (int i = 0; i < 4; ++i) { tp.p[i] = d4[i]; tp.p[4 + i] = p4[i]; }
                 g_ops.push_back(tp);
                 return tid_p;
@@ -3233,7 +3321,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             for (char ch : mc) Mp *= ch_dim[ch];
             for (char ch : nc) Np *= ch_dim[ch];
             for (char ch : kc) Kp *= ch_dim[ch];
-            bool direct_out = (want_c == rhs_s);
+            bool direct_out = lies_as(want_c, rhs_s);
             uint16_t mm_out = direct_out ? alloc_interm(c.out_name, c.out_shape)
                                          : alloc_interm(c.out_name + "_emm", csh_p, (int)ci);
             x1e_npu_graph_op_t mop = {};
@@ -3645,7 +3733,7 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
             }
             auto is_zero_preserving_act = [](uint32_t act) {
                 return act == X1E_NPU_ACT_NONE || act == X1E_NPU_ACT_RELU || act == X1E_NPU_ACT_RELU6 ||
-                       act == X1E_NPU_ACT_SILU || act == X1E_NPU_ACT_GELU || act == X1E_NPU_ACT_HARDSWISH ||
+                       act == X1E_NPU_ACT_SILU || act == X1E_NPU_ACT_GELU || act == X1E_NPU_ACT_GELU_SIGMOID || act == X1E_NPU_ACT_HARDSWISH ||
                        act == X1E_NPU_ACT_TANH || act == X1E_NPU_ACT_NEG || act == X1E_NPU_ACT_ABS ||
                        act == X1E_NPU_ACT_SQRT;
             };
@@ -3837,8 +3925,8 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
         }
     }
 
-    if (g_tensors.size() > 1024u || g_ops.size() > 1024u) {
-        fail_reason = "graph exceeds 1024 tensor/op limit";
+    if (g_tensors.size() > 4096u || g_ops.size() > 4096u) {
+        fail_reason = "graph exceeds 4096 tensor/op limit: " + std::to_string(g_tensors.size()) + " and " + std::to_string(g_ops.size());
         return false;
     }
 
@@ -5083,7 +5171,7 @@ static constexpr uint32_t kX1ePlanCacheMagic = 0x58314543u; /* 'X1EC' */
  * v9: multi-procedure (EnumeratedShapes) proc_name + procs[] serialization.
  * v29: 3x3 stride-1 convs use the implicit-GEMM weight layout + X1E_NPU_CONV_FLAG_IG3 (needs skel ABI 0x00010012).
  * v30: Espresso static convolution IG3 plans. */
-static constexpr uint32_t kX1ePlanCacheVer   = 34u;
+static constexpr uint32_t kX1ePlanCacheVer   = 35u;
 
 [[maybe_unused]] static bool save_plan_cache(const char *path, const CompiledModelPlan &plan) {
     if (!path || !plan.supported) return false;
