@@ -134,6 +134,34 @@ uint32_t gAuthUpper;             // upper auth selector of the active/pending jo
 bool gUsedPassphrase;            // true when the active/pending join used cipher 10 (passphrase)
 int gAssocResult = kAssocPending;
 
+// The current link's SSID/BSSID as seen by airportd. The Ath12kWifi status is the primary source; these
+// values are kept from the join request and refreshed on link-up so kSsid, kBssid and kCurrentNetwork
+// still answer while the module snapshot or the scan cache has not caught up.
+uint8_t gLinkSsid[32];
+uint8_t gLinkSsidLen;
+uint8_t gLinkBssid[6];
+bool bssid_valid(const uint8_t bssid[6])
+{
+    return (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0;
+}
+void forget_link_identity()
+{
+    gLinkSsidLen = 0;
+    memset(gLinkSsid, 0, sizeof gLinkSsid);
+    memset(gLinkBssid, 0, sizeof gLinkBssid);
+}
+void remember_link_identity(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *bssid)
+{
+    if (ssid && ssid_len && ssid_len <= sizeof gLinkSsid) {
+        gLinkSsidLen = ssid_len;
+        memset(gLinkSsid, 0, sizeof gLinkSsid);
+        memcpy(gLinkSsid, ssid, ssid_len);
+    }
+    if (bssid && bssid_valid(bssid)) {
+        memcpy(gLinkBssid, bssid, 6);
+    }
+}
+
 constexpr uint32_t kCardCapsBytes = 23;
 constexpr uint32_t kAuthUpperWpa2Psk = 0x10;
 constexpr uint32_t kAuthUpperWpa3Sae = 0x1000;
@@ -258,6 +286,7 @@ void post_link(bool up)
 void post_link_down(bool involuntary, int reason)
 {
     post_link(false);
+    forget_link_identity();
     link_event ev{};
     ev.down = 1;
     ev.involuntary = involuntary;
@@ -327,6 +356,9 @@ int drain_leave()
     log("a80211: leave did not drain within 2000 ms\n");
     return ETIMEDOUT;
 }
+bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out);
+bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out);
+
 void visible_status(nw_wifi_status &st)
 {
     nw_wifi_status_get(&st);
@@ -337,6 +369,33 @@ void visible_status(nw_wifi_status &st)
         memset(st.bssid, 0, sizeof st.bssid);
         st.freq_mhz = 0;
         st.signal_dbm = 0;
+        return;
+    }
+    if (st.state >= NW_STA_ASSOC) {
+        if (!st.ssid_len && gLinkSsidLen) {
+            st.ssid_len = gLinkSsidLen;
+            memcpy(st.ssid, gLinkSsid, gLinkSsidLen);
+        }
+        if (!bssid_valid(st.bssid)) {
+            if (bssid_valid(gLinkBssid)) {
+                memcpy(st.bssid, gLinkBssid, 6);
+            } else if (st.ssid_len) {
+                nw_bss_info b;
+                if (find_bss_by_ssid(st.ssid, st.ssid_len, b))
+                    memcpy(st.bssid, b.bssid, 6);
+            }
+        }
+        nw_bss_info b;
+        if (bssid_valid(st.bssid) && find_bss_by_bssid(st.bssid, b)) {
+            if (!st.ssid_len && b.ssid_len) {
+                st.ssid_len = b.ssid_len;
+                memcpy(st.ssid, b.ssid, b.ssid_len);
+            }
+            if (!st.freq_mhz)
+                st.freq_mhz = b.freq_mhz;
+            if (!st.signal_dbm)
+                st.signal_dbm = b.signal_dbm;
+        }
     }
 }
 
@@ -451,6 +510,25 @@ bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out)
             return true;
     }
     return false;
+}
+
+bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out)
+{
+    bool found = false;
+    int best = -200;
+    if (!ssid || !len || len > 32)
+        return false;
+    for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+        nw_bss_info b;
+        if (nw_wifi_bss_get(i, &b) || b.ssid_len != len || memcmp(b.ssid, ssid, len))
+            continue;
+        if (!found || b.signal_dbm > best) {
+            out = b;
+            best = b.signal_dbm;
+            found = true;
+        }
+    }
+    return found;
 }
 
 void fill_channel(channel &c, uint32_t mhz, uint32_t width_flag = kChanWidth20, uint32_t extra_flags = 0)
@@ -898,6 +976,12 @@ int associate(apple80211req &rq)
     gAssocModern = rq.req_len == sizeof(assoc_request27);
     gLinkSuppressed = false;
     gBoardJoin = false;
+    remember_link_identity(a.ssid, static_cast<uint8_t>(a.ssid_length), hasBssid ? a.bssid : nullptr);
+    if (!hasBssid) {
+        nw_bss_info b;
+        if (find_bss_by_ssid(a.ssid, static_cast<uint8_t>(a.ssid_length), b))
+            remember_link_identity(nullptr, 0, b.bssid);
+    }
     __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
     log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, key length %u cipher %u\n", rq.req_len,
         a.ssid_length, hasBssid, a.key_length, a.key_cipher);
@@ -1140,16 +1224,35 @@ int apple80211(bool set, apple80211req &rq)
     }
     case kCurrentNetwork: {
         if (st.state < NW_STA_ASSOC) return ENOENT;
-        nw_bss_info b;
-        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++)
+        nw_bss_info b{};
+        bool found = false;
+        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++) {
             if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
-                const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
-                fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
-                out.res.rssi = st.signal_dbm;
-                out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
-                return copy_out(rq, &out.res, sizeof out.res);
+                found = true;
+                break;
             }
-        return ENOENT;
+        }
+        if (!found && st.ssid_len)
+            found = find_bss_by_ssid(st.ssid, st.ssid_len, b);
+        if (!found) {
+            memset(&b, 0, sizeof b);
+            if (bssid_valid(st.bssid))
+                memcpy(b.bssid, st.bssid, 6);
+            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
+            memcpy(b.ssid, st.ssid, b.ssid_len);
+            b.freq_mhz = st.freq_mhz;
+            b.signal_dbm = st.signal_dbm;
+            log("a80211: current network not in scan cache; built from link state (ssid len %u, freq %u)\n",
+                b.ssid_len, b.freq_mhz);
+        } else if (st.ssid_len) {
+            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
+            memcpy(b.ssid, st.ssid, b.ssid_len);
+        }
+        const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
+        fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
+        out.res.rssi = st.signal_dbm;
+        out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
+        return copy_out(rq, &out.res, sizeof out.res);
     }
     default: return EOPNOTSUPP;
     }
@@ -1278,6 +1381,24 @@ extern "C" void x1e_a80211_connect_done(int result)
     }
     gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    if (result == NW_RES_OK) {
+        if (snapshot.ssid_len && snapshot.ssid_len <= sizeof gLinkSsid)
+            remember_link_identity(snapshot.ssid, snapshot.ssid_len, nullptr);
+        if (bssid_valid(snapshot.bssid))
+            memcpy(gLinkBssid, snapshot.bssid, 6);
+        nw_bss_info b;
+        if (bssid_valid(gLinkBssid) && find_bss_by_bssid(gLinkBssid, b)) {
+            if (!gLinkSsidLen && b.ssid_len)
+                remember_link_identity(b.ssid, b.ssid_len, nullptr);
+        } else if (!bssid_valid(gLinkBssid) && gLinkSsidLen && find_bss_by_ssid(gLinkSsid, gLinkSsidLen, b)) {
+            memcpy(gLinkBssid, b.bssid, 6);
+        }
+        log("a80211: link up ssid \"%.*s\" length %u, bssid %02x:%02x:%02x:%02x:%02x:%02x, freq %u\n",
+            static_cast<int>(gLinkSsidLen), reinterpret_cast<const char *>(gLinkSsid), gLinkSsidLen,
+            gLinkBssid[0], gLinkBssid[1], gLinkBssid[2], gLinkBssid[3], gLinkBssid[4], gLinkBssid[5], snapshot.freq_mhz);
+    } else {
+        forget_link_identity();
+    }
     post_link(result == NW_RES_OK);
     if (pending)
         post_association_result();
