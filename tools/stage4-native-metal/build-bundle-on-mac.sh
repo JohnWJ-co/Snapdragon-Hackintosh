@@ -9,7 +9,7 @@ OUT_LOCAL="$ROOT/build/stage4-native-metal"
 MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Intel x86_64; Xcode, Rust nightly, Homebrew llvm@22 + bison)
 mkdir -p "$OUT_LOCAL"
 
-scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,NativeMetal-depth-frontend.patch,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
+scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-rust-sources.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,NativeMetal-depth-frontend.patch,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -41,9 +41,11 @@ else
   OBJCOPY="$BREW_PREFIX/opt/llvm/bin/llvm-objcopy"
 fi
 
+RUST_STAGE="$WORK/build-rust-src"
 if [ "${SKIP_RUST:-0}" != "1" ]; then
-  echo "==> [0/5] Compiling Rust arm64e libnative_metal_v2_ffi.a (opt-level=${RUST_OPT_LEVEL:-3})..."
-  (cd "$SRC/rust" && RUSTFLAGS="-C opt-level=${RUST_OPT_LEVEL:-3}" cargo +nightly build -p native-metal-v2-ffi --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind)
+  echo "==> [0/5] Staging & compiling Rust arm64e libnative_metal_v2_ffi.a (opt-level=${RUST_OPT_LEVEL:-3})..."
+  python3 "$WORK/prepare-rust-sources.py" "$SRC" "$RUST_STAGE"
+  (cd "$RUST_STAGE/rust" && RUSTFLAGS="-C opt-level=${RUST_OPT_LEVEL:-3}" cargo +nightly build -p native-metal-v2-ffi --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind)
 fi
 
 rm -rf "$WORK/build-bundle"
@@ -139,6 +141,10 @@ done
 if [ "$failed" != 0 ]; then exit 1; fi
 
 echo "==> [4/5] Applying PAC symbol renames to arm64e libnative_metal_v2_ffi.a..."
+RUST_FFI_LIB="$RUST_STAGE/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a"
+if [ ! -f "$RUST_FFI_LIB" ]; then
+  RUST_FFI_LIB="$SRC/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a"
+fi
 "$OBJCOPY" \
   --redefine-sym=_pthread_create=_nmb_pac_pthread_create \
   --redefine-sym=__tlv_atexit=_nmb_pac_tlv_atexit \
@@ -147,7 +153,7 @@ echo "==> [4/5] Applying PAC symbol renames to arm64e libnative_metal_v2_ffi.a..
   --redefine-sym=__dyld_register_func_for_add_image=_nmb_pac_dyld_register_func_for_add_image \
   --redefine-sym=__Unwind_Backtrace=_nmb_pac_Unwind_Backtrace \
   --redefine-sym=_dlsym=_nmb_pac_dlsym \
-  "$SRC/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a" \
+  "$RUST_FFI_LIB" \
   "$OBJ/libnative_metal_v2_ffi_pac.a"
 
 echo "==> [5/5] Linking arm64e NativeAdrenoMetalV2.bundle..."
