@@ -14,7 +14,7 @@
 | 1. 切换代码 `el2boot.c`、`el2switch.c` | `tools/stage0-el2/switch/` | 保留 `BSD-3-Clause` 与 `Copyright (c) 2024 Nikita Travkin`；含 `build_el2boot.sh` 与 `build_sltest.sh` |
 | 2. `e0a.dtb` 源码与生成方式 | `tools/stage0-el2/dtb/` | `slim7x-el2.dts` + `make_dtb.py` + `build_e0a_dtb.sh` |
 | 3. `tcblaunch.exe` 26100.1 来源 | 见本文第二节 | 不分发微软二进制，仅说明提取途径与校验哈希 |
-| 4. 正式版 `el2.toml` 完整参数 | `tools/stage0-el2/el2-menu-template.toml` | 含逐字实测参数（956 B `< 1023 B`）与 `sltest` 菜单项 |
+| 4. 正式版 `el2.toml` 完整参数 | `tools/stage0-el2/el2-menu-template.toml` | 启动参数（内核收到 861 B，上限 1023 B）与 `sltest` 菜单项 |
 | 5. `patches/xnu-v4` 的 `k8k9` 基线 | `tools/stage0-el2/prepare_v4_tree.sh` | 基线为 `origin/fix/panic-wait-and-user-pac` (`6861d821f5576a82b84aaffbd7c259a099627397`) 去掉 `0038` |
 | 6. 不依赖历史产物的从零构建脚本 | `tools/stage0-el2/build_v5_clean.py` | 零依赖 `el2-ios-mirror-r2/stage`、`el2-bt3b-p7a`、`el2-e0a-stage`、`k8k9-stage` |
 | 7. `build-efi-m1.sh` 与 `6896c94` | `tools/stage0-el2/build-efi-m1-p7b.sh` | 旧脚本 `build-efi-m1.sh` / `build-efi-m1-p7a.sh` 仅作历史归档，**公开复现不必运行** |
@@ -151,7 +151,8 @@ python3 tools/stage0-el2/build_v5_clean.py \
 ### 第 7 步：解释正式版 `el2.toml` 与哈希 `331447f5…`
 
 - `331447f5ad17b95aab95cffb85aadcd0dbc50f758c761aa71fb180c84277627e` 是作者实验机 161 项 `live.toml` 插入 `bt3b-el2` 后的整文件 SHA-256（`实测`），你在另一台机器上复现时**不需要也无法核对这个整文件哈希**。
-- 关键启动参数已完整固化在 `tools/stage0-el2/el2-menu-template.toml`（共 956 B，严格 `< 1023 B` 限制）。
+- 关键启动参数已完整固化在 `tools/stage0-el2/el2-menu-template.toml`（内核收到 861 B，上限 1023 B）。上限只算 ` - ` 后面交给内核的部分，前面几个文件路径由 `el2boot.efi` 和 DarwinBoot 取走，不计入（`代码`）。
+- `x1e-touch-native=2` 让触摸屏成为原生多指设备并绑定内屏；没有它，手指只能当鼠标用（`实测`）。自己写菜单时别漏。
 
 ---
 
@@ -286,7 +287,7 @@ X1E_KC_GROUPS=USB,DMG,NET,SER python3 tools/stage0-el2/build_v5_clean.py --usbc 
 
 1. `\EFI\UniXNU\EL2B\adsp\` 里放 `adsp_dtbs.elf` 和 `qcadsp8380.mbn`，来自 Linux 的 `/lib/firmware/qcom/x1e80100/LENOVO/83ED/`（与真机所用的逐字节相同，`实测`）。这是联想和高通的文件，不要提交。
 2. 菜单项的 `args` 里，在 `el2boot.efi` 后面加 `adsp=\\EFI\\UniXNU\\EL2B\\adsp`。不加就和以前一样，雷电和声音不可用。
-3. 启动参数末尾加 `x1e-backlight=1 x1e-ext=2 x1e-usb4=7 x1e-dp-auto=3`。缺了 `x1e-backlight=1`，内屏会被当成外接屏，菜单栏高度不对，灵动岛也不在中间（`实测`）。参数总长仍要小于 1023 字节，所以去掉了 `x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-coex=1`，它们都是默认值（`代码`）。
+3. 启动参数末尾加 `x1e-backlight=1 x1e-ext=2 x1e-usb4=7 x1e-dp-auto=3`。缺了 `x1e-backlight=1`，内屏会被当成外接屏，菜单栏高度不对，灵动岛也不在中间（`实测`）。内核收到的参数不能超过 1023 字节，所以去掉了 `x1e-bt-irq=1 x1e-bt-vsc-shim=1 x1e-bt-coex=1`，它们都是默认值（`代码`）。
 
 启动时屏幕右边缘会逐个显示色块，第 7 块表示结果：绿色是完整版，黄色是仍在用精简版，红色是两个都没有运行。准备阶段失败时会保留精简版并继续启动。
 
@@ -375,7 +376,7 @@ ioreg -l -w0 | grep X1EAdspLink
 
 ### 8. 怎样启用合盖睡眠？（`0055`–`0059`）
 
-编译方法与第 7 条相同，不用另加选项。睡眠默认关闭，在菜单项的 `args` 末尾加 `x1e-sleep=1` 才启用。`args` 总长仍要小于 1023 字节。**同时去掉 `x1e-boot-wdog=300`**：它与睡眠一起用没有测过。
+编译方法与第 7 条相同，不用另加选项。睡眠默认关闭，在菜单项的 `args` 末尾加 `x1e-sleep=1` 才启用。内核收到的参数不能超过 1023 字节。**同时去掉 `x1e-boot-wdog=300`**：它与睡眠一起用没有测过。
 
 第一次请先保存文件，在机器旁边试；万一醒不来，长按电源键关机，再选原来的启动项。
 

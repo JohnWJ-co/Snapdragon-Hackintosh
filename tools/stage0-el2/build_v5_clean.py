@@ -39,7 +39,7 @@ EL2_V5_ARGS = (
     r"\EFI\UniXNU\EL2B\xnu-el2.macho - x1e-monitor=1 -v vc-text=1 cpus=12 sheng-smp=1 "
     "x1e-setway=2 rootauth=0 amfi_get_out_of_my_way=1 lp-sip0=2050 droidvm-display-hz=90 "
     "droidvm-timebase-hz=24000000 ca-free-wakeup=1 ca-triple-buffer=1 x1e-panic-wait=60 "
-    "x1e-boot-wdog=300 x1e-hid-irq=2 x1e-report-secs=60 "
+    "x1e-boot-wdog=300 x1e-hid-irq=2 x1e-touch-native=2 x1e-report-secs=60 "
     "k27-deny-exec=/usr/libexec/ospredictiond memory-outside=1 outside-bs=0 "
     "outside-splash-tail=0 x1e-wifi-probe=0 x1e-wifi-bufpool-mib=8 x1e-wifi-aj=2 "
     "x1e-wifi-irq=1 x1e-gpu-preempt=0 x1e-gpu-dcvs=1 x1e-gpu-dcvs-min=2 "
@@ -303,6 +303,11 @@ def toml_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def kernel_args_size(line: str) -> int:
+    """Bytes the kernel gets: el2boot.efi and DarwinBoot take the paths before " - " away and set no limit of their own."""
+    return len(line.partition(" - ")[2].encode("utf-8"))
+
+
 def menu_args(usbc: bool, camera: bool = False) -> str:
     """The el2-v5 line of the menu. --usbc: start the full DSP firmware, and turn on USB-C, displays, USB4 and the
     built-in panel's own identity. Three Bluetooth arguments that only repeat the defaults make room for them."""
@@ -315,9 +320,9 @@ def menu_args(usbc: bool, camera: bool = False) -> str:
         line = "el2boot.efi adsp=\\EFI\\UniXNU\\EL2B\\adsp" + line[len("el2boot.efi"):] + " x1e-backlight=1 x1e-ext=2 x1e-usb4=7 x1e-dp-auto=3"
     if camera:
         line += " x1e-camera=3"
-    size = len(line.encode("utf-8"))
-    if size >= 1023:
-        sys.exit(f"ERROR: el2-v5 boot args too long ({size} B >= 1023 B)")
+    size = kernel_args_size(line)
+    if not 0 < size <= 1023:
+        sys.exit(f"ERROR: el2-v5 kernel boot args must be 1..1023 B, not {size} B")
     return line
 
 
@@ -636,7 +641,7 @@ def main() -> None:
         sys.exit("ERROR: --usbc needs a tree made with USBC=1 bash tools/stage0-el2/prepare_v4_tree.sh, and a build without it needs one made without")
 
     print(f"Machine env OK: {args.machine_env} (X1E_MAC_PREFIX={env_vals['X1E_MAC_PREFIX']} -> {laa_prefix}, readonly_nvme={args.readonly_nvme})")
-    print(f"Boot args OK: {len(boot_args.encode('utf-8'))} B (< 1023 B)")
+    print(f"Boot args OK: {kernel_args_size(boot_args)} B for the kernel (<= 1023 B)")
 
     # Prerequisite audit
     net_hdrs = ROOT / "build/IONetworkingFamily-188/IOEthernetController.h"
