@@ -318,6 +318,22 @@ sudo sysctl debug.x1e_cdsp_coherent=0
 sudo bash tools/cdsp-npu/runtime.sh restore
 ```
 
+<a id="autostart"></a>
+
+## 开机自动启动
+
+先按第 3 节用 `runtime.sh install` 装好运行库，不要做第 4 节的持久切换。做过的先运行 `rollback-aned.sh`。然后执行：
+
+```bash
+sudo bash tools/cdsp-npu/autostart/autostart.sh install
+sudo bash tools/cdsp-npu/autostart/autostart.sh start    # 立即启动，也可等下次登录
+bash tools/cdsp-npu/autostart/autostart.sh status        # 需要 admin 用户，或加 sudo
+```
+
+[启动脚本](../../tools/cdsp-npu/autostart/session.sh)等用户登录后，调用 `boot.sh` 完成等待和唯一一次 PAS 初始化，再依次启动 `x1e-npud`、确认 HMX 在线、切换两个 Apple 服务。切换只对本次开机有效，不写 launchd 的持久停用记录，也不留锁文件。任何一步失败都会恢复 Apple 服务。内核没有 CDSP 驱动、系统不是 26C* 时，脚本直接退出，不做任何改动。
+
+同一台机器有多个启动项，只想在 EL2 下启动 NPU 时，用 `install --el2-only`。日志在 `/var/log/x1e-npu.log`。`stop` 结束本次开机的 NPU 服务并恢复 Apple 服务，`restore` 先停止再删除安装的文件。更新运行库前先运行 `restore`，装好后再 `install`。实测机型为 83ED，26C60，EL2 内核，登录后约 1 分半钟可用。EL1 尚未实测。
+
 <a id="boot-guard"></a>
 
 ## 已有自动启动任务的升级与回退

@@ -318,6 +318,22 @@ sudo sysctl debug.x1e_cdsp_coherent=0
 sudo bash tools/cdsp-npu/runtime.sh restore
 ```
 
+<a id="autostart"></a>
+
+## Start the NPU at boot
+
+Install the runtime with `runtime.sh install` from section 3 and skip the persistent switch in section 4. If you already made that switch, run `rollback-aned.sh` first. Then:
+
+```bash
+sudo bash tools/cdsp-npu/autostart/autostart.sh install
+sudo bash tools/cdsp-npu/autostart/autostart.sh start    # now, or wait for the next login
+bash tools/cdsp-npu/autostart/autostart.sh status        # as an admin user, or with sudo
+```
+
+The [session script](../../tools/cdsp-npu/autostart/session.sh) waits for a login, then runs `boot.sh` for the settling time and the single PAS attempt. It starts `x1e-npud`, checks that HMX is online and only then switches the two Apple services. The switch lasts for the current boot. Nothing is written to launchd's persistent disabled state and no lock file is left behind. If any step fails, the Apple services are restored. On a kernel without the CDSP driver, or on a system other than 26C*, the script exits without changing anything.
+
+If the machine has several boot entries and only EL2 should start the NPU, use `install --el2-only`. The log is `/var/log/x1e-npu.log`. `stop` ends the NPU services for this boot and restores the Apple ones. `restore` stops them and removes the installed files. To update the runtime, run `restore` first and `install` again afterwards. Measured on the 83ED with 26C60 and an EL2 kernel, where the NPU is ready about a minute and a half after login. Not tested on EL1 yet.
+
 <a id="boot-guard"></a>
 
 ## Updating existing startup jobs and rolling back

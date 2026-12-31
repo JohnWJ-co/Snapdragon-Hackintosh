@@ -15,3 +15,4 @@ clang++ -std=c++17 "${flags[@]}" test_compare.cpp -o "$tmp/compare"
 "$tmp/compare"
 python3 test_measure.py
 python3 test_boot.py
+python3 test_autostart.py
