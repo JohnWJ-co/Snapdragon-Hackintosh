@@ -934,6 +934,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = dynamic_threadgroup_source(text)
     text = compute_mip_writes(text)
     text = approximate_bicubic_with_linear(text)
+    text = accept_library_paths_without_scheme(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -2055,6 +2056,29 @@ def approximate_bicubic_with_linear(text):
             ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
         sp.mag_filter = (descriptor.magFilter != MTLSamplerMinMagFilterNearest)
             ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
+    )
+
+
+def accept_library_paths_without_scheme(text):
+    """Load a metallib whose URL is only a path, as Metal does.
+
+    Espresso builds these URLs with +[NSURL URLWithString:] from a plain path, so they have no
+    "file" scheme and NSData refuses them. Without its library every GPU fallback layer fails
+    with "Failed creating a default shader library", which stops Photos video analysis.
+    """
+    return replace_once(
+        text,
+        """        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+        return nil;
+    }
+""",
+        """        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+        return nil;
+    }
+    if (url.scheme.length == 0 && url.path.length > 0) {
+        return [self newLibraryWithFile:url.path error:error];
+    }
+""",
     )
 
 
