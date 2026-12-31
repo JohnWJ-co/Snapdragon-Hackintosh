@@ -11,6 +11,7 @@ Strictly simulates:
 4. XNU mockfs_mountroot() N4KROOT container checks & load_machfile()/load_code_signature() 4K page
    SHA-256 verification for both /sbin/launchd and /probe.bin.
 """
+import argparse
 import hashlib
 import struct
 import sys
@@ -31,6 +32,83 @@ PAGE_4K = 4096
 def fail(msg: str):
     print(f"[FAIL] {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def find_member_segment_overlaps(data: bytes) -> tuple[list[tuple], int]:
+    """Return (overlaps, segment_count) across all MH_FILESET members, excluding shared __LINKEDIT."""
+    if len(data) < 32:
+        raise ValueError("KC file too small")
+    magic, _, _, filetype, ncmds, _, _, _ = struct.unpack_from("<8I", data, 0)
+    if magic != 0xFEEDFACF or filetype != 12:
+        raise ValueError(f"Expected arm64 MH_FILESET (magic={magic:#x}, filetype={filetype})")
+
+    entries = []
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            raise ValueError(f"Truncated load command at {off:#x}")
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > len(data):
+            raise ValueError(f"Invalid load command size {cmdsize} at {off:#x}")
+        if cmd == 0x80000035:  # LC_FILESET_ENTRY
+            _, fileoff, str_off, _ = struct.unpack_from("<QQII", data, off + 8)
+            entry_id = data[off + str_off : off + cmdsize].split(b"\0", 1)[0].decode("ascii", errors="replace")
+            entries.append((entry_id, fileoff))
+        off += cmdsize
+
+    spans = []
+    for entry_id, foff in entries:
+        if foff + 32 > len(data):
+            raise ValueError(f"Member {entry_id} header at {foff:#x} exceeds file length")
+        mmagic, _, _, _, mncmds, _, _, _ = struct.unpack_from("<8I", data, foff)
+        if mmagic != 0xFEEDFACF:
+            raise ValueError(f"Member {entry_id} bad Mach-O magic {mmagic:#x}")
+        moff = foff + 32
+        for _ in range(mncmds):
+            if moff + 8 > len(data):
+                raise ValueError(f"Member {entry_id} truncated load command at {moff:#x}")
+            c, csz = struct.unpack_from("<II", data, moff)
+            if csz < 8 or moff + csz > len(data):
+                raise ValueError(f"Member {entry_id} invalid load command size {csz} at {moff:#x}")
+            if c == 0x19:  # LC_SEGMENT_64
+                segname = data[moff + 8 : moff + 24].split(b"\0", 1)[0].decode("ascii", errors="replace")
+                vmaddr, vmsize, _, _ = struct.unpack_from("<4Q", data, moff + 24)
+                if vmsize > 0 and segname != "__LINKEDIT":
+                    va_end = vmaddr + vmsize
+                    if va_end <= vmaddr:
+                        raise ValueError(f"Member {entry_id} {segname} VA wraparound: {vmaddr:#x}+{vmsize:#x}")
+                    spans.append((vmaddr, va_end, entry_id, segname))
+            moff += csz
+
+    spans.sort()
+    overlaps = []
+    active = None
+    for span in spans:
+        if active is not None and active[1] > span[0]:
+            overlaps.append((active, span))
+        if active is None or span[1] > active[1]:
+            active = span
+    return overlaps, len(spans)
+
+
+def format_member_overlaps(overlaps: list[tuple], limit: int = 8) -> str:
+    parts = [
+        f"{l_id} {l_seg} [{l_s:#x}, {l_e:#x}) overlaps {r_id} {r_seg} [{r_s:#x}, {r_e:#x})"
+        for (l_s, l_e, l_id, l_seg), (r_s, r_e, r_id, r_seg) in overlaps[:limit]
+    ]
+    if len(overlaps) > limit:
+        parts.append(f"... (+{len(overlaps) - limit} more)")
+    return "; ".join(parts)
+
+
+def verify_member_segments_non_overlapping(data: bytes) -> int:
+    try:
+        overlaps, count = find_member_segment_overlaps(data)
+    except ValueError as err:
+        fail(str(err))
+    if overlaps:
+        fail(f"KC member segments overlap: {format_member_overlaps(overlaps)}")
+    return count
 
 
 def verify_kc(data: bytes):
@@ -122,9 +200,11 @@ def verify_kc(data: bytes):
     if not entry_pc or not (min_va <= entry_pc < max_va):
         fail(f"Invalid kernel entry PC {entry_pc}")
 
+    n_member_segs = verify_member_segments_non_overlapping(data)
+
     print(
         f"[OK] KC verified: {len(data)/(1024*1024):.2f} MiB file, VA span {span/(1024*1024):.2f} MiB "
-        f"({len(fileset_entries)} fileset entries, entry PC={entry_pc:#x})"
+        f"({len(fileset_entries)} fileset entries, {n_member_segs} non-overlapping member segments, entry PC={entry_pc:#x})"
     )
 
 
@@ -280,6 +360,20 @@ def verify_ramdisk(data: bytes, trusted_hashes: set[bytes]):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kc-only", type=Path, help="Verify only an MH_FILESET KC binary (incl. member segment non-overlap)")
+    parser.add_argument("--trustcache-only", type=Path, help="Verify only a v2 TrustCache bundle")
+    args = parser.parse_args()
+    if args.kc_only is not None:
+        if not args.kc_only.is_file():
+            fail(f"Missing KC artifact: {args.kc_only}")
+        verify_kc(args.kc_only.read_bytes())
+        return
+    if args.trustcache_only is not None:
+        if not args.trustcache_only.is_file():
+            fail(f"Missing TrustCache artifact: {args.trustcache_only}")
+        verify_trustcache(args.trustcache_only.read_bytes())
+        return
     for p in (KC_PATH, ADT_PATH, TC_PATH, RD_PATH):
         if not p.is_file():
             fail(f"Missing required artifact: {p}")

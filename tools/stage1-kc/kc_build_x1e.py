@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Wrapper around xnulinux-dvm's kc-build.py using our local build/xnu-x1e/segaddrs.json."""
+import argparse
 import importlib.util
 import json
 import os
+import plistlib
 import re
 import struct
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from verify_stage1_kc import find_member_segment_overlaps, format_member_overlaps
 DVM = Path(os.environ.get("DVM_DIR", str(Path.home() / "Documents/Github/xnulinux-dvm")))
 SEGADDRS_JSON = Path(os.environ.get("SEGADDRS_JSON", str(ROOT / "build/xnu-x1e/segaddrs.json")))
 
@@ -115,11 +121,84 @@ def _stand_in_and_iomfb_compat(kc, image, keep, stand_ins, kext_sites, kext_targ
     )
 
 
+def _parse_kc_build_cli(argv):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("kc", type=Path)
+    parser.add_argument("kernel", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--keep", nargs="*", default=[])
+    parser.add_argument("--native", nargs="*", default=[])
+    parser.add_argument("--check", action="store_true")
+    args, _ = parser.parse_known_args(argv)
+    return args
+
+
+def precheck_kernel_vs_kept_kexts(cli_args):
+    """Abort before kc-build.py overwrites image bytes or runs relocate_text if kernel segments overlap any kept kext."""
+    kc = module.fileset_kc.Kernelcache(cli_args.kc.read_bytes())
+    kernel = module.Macho(cli_args.kernel.read_bytes())
+    shift = module.NEW_BASE - kc.base
+
+    prelink = next(s for s in kc.segments if s["name"] == "__PRELINK_INFO")
+    section = prelink["sections"][0]
+    plist = plistlib.loads(kc.data[section["fileoff"] : section["fileoff"] + section["size"]].split(b"\0", 1)[0])
+    native_specs = [json.loads(Path(p).read_text()) for p in cli_args.native]
+    roots = list(cli_args.keep) + [lib for spec in native_specs for lib in spec.get("libraries", {})]
+    stand_ins = {
+        name
+        for spec in native_specs
+        if "objects" in spec
+        for name in spec.get("stands_in_for", [])
+    }
+    keep = module.dependency_closure(plist["_PrelinkInfoDictionary"], roots, stand_ins) & set(kc.entries)
+
+    spans = []
+    for seg in kernel.segments:
+        if seg["name"] in ("__LINKEDIT", "__LINKINFO") or not seg["size"]:
+            continue
+        spans.append((seg["va"], seg["va"] + seg["size"], "com.apple.kernel", seg["name"]))
+    for name in sorted(keep):
+        for seg in kc.macho(name)["segments"]:
+            if seg["name"] == "__LINKEDIT" or not seg["size"]:
+                continue
+            va = seg["va"] + shift
+            spans.append((va, va + seg["size"], name, seg["name"]))
+
+    spans.sort()
+    overlaps = []
+    active = None
+    for span in spans:
+        if active is not None and active[1] > span[0]:
+            overlaps.append((active, span))
+        if active is None or span[1] > active[1]:
+            active = span
+    if overlaps:
+        raise SystemExit(
+            f"ERROR: pre-assembly segment overlap detected (would overwrite kept kext & corrupt XNU): "
+            f"{format_member_overlaps(overlaps)}"
+        )
+
+
 module.plistlib.dumps = _compact_plist_dumps
 module.kc_native.link = recording_link
 module.stand_in = _stand_in_and_iomfb_compat
+cli_args = _parse_kc_build_cli(sys.argv[1:])
+precheck_kernel_vs_kept_kexts(cli_args)
 module.main()
-pos_args = [a for a in sys.argv[1:] if not a.startswith("-")]
-output = Path(pos_args[2])
-output.with_suffix(".natives.json").write_text(json.dumps(natives, indent=2) + "\n")
-print(f"Wrote native kext symbol map: {output.with_suffix('.natives.json')}")
+if not cli_args.check:
+    output = cli_args.output
+    try:
+        overlaps, n_member_segs = find_member_segment_overlaps(output.read_bytes())
+    except ValueError as err:
+        output.unlink(missing_ok=True)
+        output.with_suffix(".natives.json").unlink(missing_ok=True)
+        raise SystemExit(f"ERROR: invalid assembled KC {output} (removed): {err}")
+    if overlaps:
+        output.unlink(missing_ok=True)
+        output.with_suffix(".natives.json").unlink(missing_ok=True)
+        raise SystemExit(
+            f"ERROR: assembled KC member segments overlap (removed {output}): {format_member_overlaps(overlaps)}"
+        )
+    print(f"[OK] kc_build_x1e: verified {n_member_segs} non-overlapping member segments in {output.name}")
+    output.with_suffix(".natives.json").write_text(json.dumps(natives, indent=2) + "\n")
+    print(f"Wrote native kext symbol map: {output.with_suffix('.natives.json')}")
