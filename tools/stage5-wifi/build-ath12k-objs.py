@@ -28,7 +28,9 @@ OBJ = ROOT / "build/ath12k/obj"
 CLANG = os.environ.get("CLANG") or shutil.which("clang-22") or shutil.which("clang-23") or shutil.which("clang") or "clang-23"
 AWDL_UNIT = "src/nw_awdl_bridge.c"
 AWDL_MAC_UNIT = "ath12k:mac.c"
+WMI_UNIT = "ath12k:wmi.c"
 AWDL_RESTART = Path(__file__).with_name("ath12k_awdl_restart.py")
+WMI_SCAN_PRIORITY = Path(__file__).with_name("ath12k_wmi_scan_priority.py")
 AWDL_FIX = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-deadline.patch"
 AWDL_SESSION = ROOT / "patches/drivers/Ath12kWifi-awdl-ba-session.patch"
 
@@ -95,9 +97,14 @@ def compile_one(j):
     source, dest, extra = j
     unit = [str(source)]
     contents = None
-    if source in (SRC / AWDL_UNIT, SRC / "out/ath12k-src/mac.c"):
+    if source in (SRC / AWDL_UNIT, SRC / "out/ath12k-src/mac.c", SRC / "out/ath12k-src/wmi.c"):
         try:
-            contents = patched_bridge(source) if source == SRC / AWDL_UNIT else patched_mac(source)
+            if source == SRC / AWDL_UNIT:
+                contents = patched_bridge(source)
+            elif source == SRC / "out/ath12k-src/mac.c":
+                contents = patched_mac(source)
+            else:
+                contents = patched_wmi(source)
         except ValueError as error:
             return str(error)
         unit = ["-x", "c", "-"]
@@ -177,11 +184,24 @@ def patched_mac(source):
     return mod.patch(source.read_text())
 
 
+def patched_wmi(source):
+    # Patch in memory so a generated symlink can never modify upstream sources.
+    spec = importlib.util.spec_from_file_location("ath12k_wmi_scan_priority", WMI_SCAN_PRIORITY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.patch(source.read_text())
+
+
 def awdl_signature(source, extra):
     digest = hashlib.sha256()
     digest.update(json.dumps([CLANG, *extra, *FLAGS]).encode())
     digest.update(subprocess.check_output([CLANG, "--version"]))
-    patches = (AWDL_FIX, AWDL_SESSION) if source == SRC / AWDL_UNIT else (AWDL_RESTART,)
+    if source == SRC / AWDL_UNIT:
+        patches = (AWDL_FIX, AWDL_SESSION)
+    elif source == SRC / "out/ath12k-src/mac.c":
+        patches = (AWDL_RESTART,)
+    else:
+        patches = (WMI_SCAN_PRIORITY,)
     for path in (source, *patches, Path(__file__)):
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
@@ -217,7 +237,11 @@ def build(incremental):
     objects = [str(dest) for _, dest, _ in jobs]
     if incremental and manifest.is_file() and json.loads(manifest.read_text()) == objects:
         if all(dest.is_file() or source == SRC / AWDL_UNIT for source, dest, _ in jobs):
-            return refresh_awdl_unit(AWDL_UNIT) or refresh_awdl_unit(AWDL_MAC_UNIT)
+            return (
+                refresh_awdl_unit(AWDL_UNIT)
+                or refresh_awdl_unit(AWDL_MAC_UNIT)
+                or refresh_awdl_unit(WMI_UNIT)
+            )
     patch_bhie_hooks()
     patch_reg_freq_range()
     patch_dp_peer_id_zero()
