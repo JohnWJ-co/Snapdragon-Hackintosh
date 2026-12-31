@@ -10,6 +10,7 @@
 #pragma once
 
 #include "X1EAneCore.hpp"
+#include <unordered_set>
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 
@@ -78,16 +79,18 @@ struct CpuProcAst {
 
     void clear_bnns_cache() const;
 
-    void release_resources() {
+    void release_resources(bool keep_metadata = false) {
         clear_bnns_cache();
         consts.clear();
         consts.rehash(0);
         calls.clear();
         calls.shrink_to_fit();
-        inputs.clear();
-        inputs.shrink_to_fit();
-        return_names.clear();
-        return_names.shrink_to_fit();
+        if (!keep_metadata) {
+            inputs.clear();
+            inputs.shrink_to_fit();
+            return_names.clear();
+            return_names.shrink_to_fit();
+        }
         loaded = false;
     }
 };
@@ -638,6 +641,22 @@ static bool build_cpu_proc_ast(const ParsedMilFunc &fn,
             continue;
         }
 
+        // Reject operations outside the run_cpu_mil_proc dispatch before a
+        // caller advertises this procedure as a runnable reference.
+        static const std::unordered_set<std::string> supported_ops = {
+            "pixel_buffer_to_tensor", "shape", "cast", "identity", "tensor_buffer_to_tensor",
+            "tensor_to_tensor_buffer", "squeeze", "expand_dims", "reshape", "transpose", "slice_by_index",
+            "concat", "split", "tile", "pad", "gather", "conv", "linear", "matmul", "batch_matmul", "add",
+            "sub", "mul", "real_div", "maximum", "minimum", "equal", "greater", "greater_equal", "less",
+            "select", "relu", "relu6", "clamped_relu", "sigmoid", "tanh", "gelu", "silu", "swish", "exp",
+            "sqrt", "rsqrt", "clip", "softmax", "layer_norm", "batch_norm", "max_pool", "avg_pool",
+            "reduce_mean", "reduce_sum", "reduce_max", "reduce_argmax", "upsample_bilinear",
+            "upsample_nearest_neighbor"
+        };
+        if (!supported_ops.count(mc.op_name)) {
+            fail_reason = "cpu ref: unsupported MIL op " + mc.op_name;
+            return false;
+        }
         proc.calls.push_back(std::move(mc));
     }
     return !proc.calls.empty();
@@ -913,12 +932,11 @@ inline void CpuProcAst::clear_bnns_cache() const {
     if (bnns_cache) bnns_cache->clear();
 }
 
-static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
-        NSURL *url, const std::string *only_proc_name = nullptr, int32_t only_proc_idx = -1) {
-    auto prog = std::make_shared<CpuMilProgram>();
+static inline std::vector<ParsedMilFunc> read_mil_functions(NSURL *url, std::string &file,
+                                                            bool &is_e5_ane_mil, std::string &failure) {
     if (!url || !url.path) {
-        prog->fail_reason = "cpu ref: nil modelURL";
-        return prog;
+        failure = "cpu ref: nil modelURL";
+        return {};
     }
     NSString *p = url.path;
     NSString *base = p;
@@ -927,7 +945,6 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
     BOOL pIsDir = NO;
     const BOOL pExists = [[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&pIsDir];
     if ([p hasSuffix:@".mil"] && !(pExists && pIsDir)) base = [p stringByDeletingLastPathComponent];
-    prog->base_path = base ? [base UTF8String] : "";
 
     NSArray<NSString *> *cands = @[
         p,
@@ -940,12 +957,15 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
         if ([[NSFileManager defaultManager] fileExistsAtPath:cand isDirectory:&isDir] && !isDir &&
             [cand hasSuffix:@".mil"]) {
             milText = [NSString stringWithContentsOfFile:cand encoding:NSUTF8StringEncoding error:nil];
-            if (milText) break;
+            if (milText) {
+                file = cand.UTF8String;
+                break;
+            }
         }
     }
     if (!milText) {
-        prog->fail_reason = "cpu ref: no .mil file found";
-        return prog;
+        failure = "cpu ref: no .mil file found";
+        return {};
     }
 
     std::string raw = [milText UTF8String];
@@ -965,21 +985,30 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
 
     auto funcs = parse_mil_functions(clean);
     if (funcs.empty()) {
-        prog->fail_reason = "cpu ref: no func main";
-        return prog;
+        failure = "cpu ref: no func main";
+        return {};
     }
     const std::string url_cstr = [p UTF8String] ? [p UTF8String] : "";
-    prog->is_e5_ane_mil = (url_cstr.find("ane_mil_model") != std::string::npos) ||
+    is_e5_ane_mil = (url_cstr.find("ane_mil_model") != std::string::npos) ||
                           (clean.find("func main_ane") != std::string::npos);
+    return funcs;
+}
 
-    struct Job { size_t fidx; std::string name; std::vector<std::string> aliases; ShapeDict fmap; };
-    std::vector<Job> jobs;
+struct MilJob {
+    size_t fidx;
+    std::string name;
+    std::vector<std::string> aliases;
+    ShapeDict fmap;
+};
+
+static inline std::vector<MilJob> mil_jobs(const std::vector<ParsedMilFunc> &funcs, const std::string &url_cstr) {
+    std::vector<MilJob> jobs;
     if (funcs.size() > 1u) {
         for (size_t fi = 0; fi < funcs.size(); ++fi) {
             ShapeDict ds;
             std::vector<std::pair<std::string, ShapeDict>> es;
             parse_flexible_shapes(funcs[fi].func_attrs, ds, es);
-            Job j{fi, funcs[fi].name, {}, std::move(ds)};
+            MilJob j{fi, funcs[fi].name, {}, std::move(ds)};
             if (fi == 0u && j.name != "main" && j.name != "main_ane") j.aliases = {"main", "main_ane"};
             jobs.push_back(std::move(j));
         }
@@ -989,7 +1018,7 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
         parse_flexible_shapes(funcs[0].func_attrs, ds, es);
         if (es.size() > 1u) {
             for (size_t ei = 0; ei < es.size(); ++ei) {
-                Job j{0u, "main_ane_" + es[ei].first, {"main_" + es[ei].first, es[ei].first}, es[ei].second};
+                MilJob j{0u, "main_ane_" + es[ei].first, {"main_" + es[ei].first, es[ei].first}, es[ei].second};
                 if (es[ei].second == ds || (ds.empty() && ei == 0u)) {
                     j.aliases.push_back("main");
                     j.aliases.push_back("main_ane");
@@ -997,7 +1026,7 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
                 jobs.push_back(std::move(j));
             }
         } else {
-            Job j{0u, funcs[0].name, {}, std::move(ds)};
+            MilJob j{0u, funcs[0].name, {}, std::move(ds)};
             std::string sk;
             size_t mk = url_cstr.rfind("/main_");
             if (mk != std::string::npos) {
@@ -1017,6 +1046,18 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
         }
     }
 
+    return jobs;
+}
+
+static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
+        NSURL *url, const std::string *only_proc_name = nullptr, int32_t only_proc_idx = -1,
+        bool defer_extra_procs = false) {
+    auto prog = std::make_shared<CpuMilProgram>();
+    std::string file;
+    auto funcs = read_mil_functions(url, file, prog->is_e5_ane_mil, prog->fail_reason);
+    if (funcs.empty()) return prog;
+    prog->base_path = file.substr(0, file.rfind('/'));
+    auto jobs = mil_jobs(funcs, url.path.UTF8String);
     const bool selective = (only_proc_idx >= 0) || (only_proc_name && !only_proc_name->empty());
     bool any_loaded = false;
     for (size_t ji = 0; ji < jobs.size(); ++ji) {
@@ -1041,6 +1082,9 @@ static inline std::shared_ptr<CpuMilProgram> compile_cpu_mil_from_url(
                 return prog;
             }
             ast.loaded = true;
+            // Validate every procedure, keeping only one set of expanded FP32
+            // weights resident until the other shapes are actually requested.
+            if (defer_extra_procs && ji > 0u) ast.release_resources(true);
             any_loaded = true;
         }
         prog->procs.push_back(std::move(ast));

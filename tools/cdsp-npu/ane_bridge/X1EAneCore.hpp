@@ -35,6 +35,13 @@
 
 namespace x1e_ane {
 
+// EXEC_GRAPH binds plan, weights and scratch before the external tensors.
+static constexpr size_t kGraphArgumentCount = 16u;
+static constexpr size_t kGraphSurfaceCount = kGraphArgumentCount - 3u;
+static inline bool graph_io_fits(size_t inputs, size_t outputs) {
+    return inputs <= kGraphSurfaceCount && outputs <= kGraphSurfaceCount - inputs;
+}
+
 static bool ane_log_enabled() {
     static int val = -1;
     if (val < 0) {
@@ -1403,8 +1410,8 @@ static bool compile_mil_func_to_proc(const ParsedMilFunc &fn,
         if (it != producer_idx.end()) calls[it->second].use_count++;
     }
 
-    if (3u + out_proc.inputs.size() + return_names.size() > 16u) {
-        fail_reason = "too many graph IO tensors";
+    if (!graph_io_fits(out_proc.inputs.size(), return_names.size())) {
+        fail_reason = "EXEC_GRAPH exceeds 16 arguments";
         return false;
     }
 
@@ -4434,8 +4441,12 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
     const size_t v_plan_len = spv ? spv->exec_plan.size() : plan->exec_plan.size();
     const x1e_npu_buf_t &v_buf_plan = spv ? spv->buf_plan : plan->buf_plan;
     const x1e_npu_buf_t &v_buf_scratch = spv ? spv->buf_scratch : plan->buf_scratch;
-    if (n_in != v_inputs.size() || n_out != v_outputs.size() || 3u + n_in + n_out > 16u) {
-        if (err_msg) *err_msg = "IO surface count mismatch or exceeds 16 args";
+    if (n_in != v_inputs.size() || n_out != v_outputs.size()) {
+        if (err_msg) *err_msg = "IO surface count mismatch";
+        return false;
+    }
+    if (!graph_io_fits(n_in, n_out)) {
+        if (err_msg) *err_msg = "EXEC_GRAPH exceeds 16 arguments";
         return false;
     }
 
@@ -4571,7 +4582,7 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
                 int dsp_ret = -1;
                 {
                     std::lock_guard<std::mutex> lk(st.mu);
-                    x1e_npu_arg_t args[16] = {};
+                    x1e_npu_arg_t args[kGraphArgumentCount] = {};
                     args[0] = { nullptr, v_plan_len, v_buf_plan.buf_id, 0u };
                     args[1] = { nullptr, plan->buf_wt.size, plan->buf_wt.buf_id, 0u };
                     args[2] = { nullptr, v_buf_scratch.size, v_buf_scratch.buf_id, 0u };
@@ -4752,7 +4763,7 @@ static bool exec_plan_on_surfaces(std::shared_ptr<CompiledModelPlan> &plan, int 
     int rc = 0;
     {
         std::lock_guard<std::mutex> lk(st.mu);
-        x1e_npu_arg_t args[16] = {};
+        x1e_npu_arg_t args[kGraphArgumentCount] = {};
         args[0] = { nullptr, v_plan_len, v_buf_plan.buf_id, 0u };
         args[1] = { nullptr, plan->buf_wt.size, plan->buf_wt.buf_id, 0u };
         args[2] = { nullptr, v_buf_scratch.size, v_buf_scratch.buf_id, 0u };
@@ -5171,7 +5182,7 @@ static constexpr uint32_t kX1ePlanCacheMagic = 0x58314543u; /* 'X1EC' */
  * v9: multi-procedure (EnumeratedShapes) proc_name + procs[] serialization.
  * v29: 3x3 stride-1 convs use the implicit-GEMM weight layout + X1E_NPU_CONV_FLAG_IG3 (needs skel ABI 0x00010012).
  * v30: Espresso static convolution IG3 plans. */
-static constexpr uint32_t kX1ePlanCacheVer   = 35u;
+static constexpr uint32_t kX1ePlanCacheVer   = 36u;
 
 [[maybe_unused]] static bool save_plan_cache(const char *path, const CompiledModelPlan &plan) {
     if (!path || !plan.supported) return false;

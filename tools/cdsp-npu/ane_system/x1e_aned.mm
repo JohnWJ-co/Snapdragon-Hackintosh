@@ -16,10 +16,12 @@
  *   - `X1E_ANED_LOG=1` enables verbose per-request logging to /var/log/x1e-aned.log.
  */
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #import <IOSurface/IOSurface.h>
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 
 #include <atomic>
 #include <cstdint>
@@ -42,6 +44,7 @@
 #include "../../stage1-kc/native-cdsp/X1ECdspAbi.h"
 #include "../ane_bridge/X1EAneCore.hpp"
 #include "../ane_bridge/X1EAneCpuRef.hpp"
+#include "../ane_bridge/X1EAneBnnsMil.hpp"
 #include "../ane_bridge/X1EAneEspressoCpu.hpp"
 #include "../ane_bridge/X1EAneEspressoCompiler.hpp"
 #include "../ane_bridge/X1EAneCompare.hpp"
@@ -69,6 +72,7 @@ static constexpr uint32_t kRequiredProbePasses = 3u;
 namespace {
 
 enum class BackendMode {
+    Unavailable,
     EspressoCpu,
     CpuMil,
     DualProbe,
@@ -77,6 +81,7 @@ enum class BackendMode {
 
 static const char *backend_mode_name(BackendMode m) {
     switch (m) {
+        case BackendMode::Unavailable: return "Unavailable";
         case BackendMode::EspressoCpu: return "EspressoCpu";
         case BackendMode::CpuMil:      return "CpuMil";
         case BackendMode::DualProbe:   return "DualProbe";
@@ -86,7 +91,7 @@ static const char *backend_mode_name(BackendMode m) {
 }
 
 struct DaemonProgram {
-    BackendMode mode = BackendMode::CpuMil;
+    BackendMode mode = BackendMode::Unavailable;
     std::string model_hash;
     std::string cache_id;
     std::string url_str;
@@ -94,11 +99,21 @@ struct DaemonProgram {
     std::shared_ptr<x1e_ane::EspressoCpuPlan> esp_plan;
     std::shared_ptr<x1e_ane::EspressoDynamicPlan> esp_dyn;
     std::shared_ptr<x1e_ane::CpuMilProgram> cpu_plan;
+    std::shared_ptr<x1e_ane::bnns_mil::Plan> bnns;
+    std::shared_ptr<x1e_ane::MilSource> stored_mil;
     std::shared_ptr<x1e_ane::CompiledModelPlan> npu_plan;
     std::vector<int> cpu_to_npu_proc;
     std::vector<BackendMode> proc_modes;
     std::vector<uint32_t> proc_pass_cnt;
-    bool npu_resident = false;
+    std::string fallback_reason;
+
+    ~DaemonProgram() {
+        if (npu_plan && npu_plan->npu_ready) {
+            auto &st = x1e_ane::g_state();
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.release_plan_bufs(*npu_plan);
+        }
+    }
     uint32_t probe_pass_cnt = 0u;
     std::unordered_map<std::string, std::unordered_set<uint64_t>> seen_probe_sigs;
     std::mutex mu;
@@ -113,7 +128,6 @@ static inline uint64_t steady_now_ms() {
 
 static std::atomic<uint64_t> g_lastActivityMs{0u};
 static std::atomic<uint64_t> g_reclaimEvictions{0u};
-static std::atomic<uint32_t> g_inflightEvals{0u};
 static std::shared_mutex &g_evalSharedMu() {
     static std::shared_mutex *m = new std::shared_mutex();
     return *m;
@@ -123,24 +137,16 @@ static inline bool is_multiproc_npu(const DaemonProgram &p) {
     return p.npu_plan && p.npu_plan->supported && !p.npu_plan->procs.empty();
 }
 
-/* Lazy per-proc loading produces a sparse CpuMilProgram where only requested procs are loaded.
- * Never let a sparse cpu_plan shadow npu_plan metadata, proc maps, or I/O counts. */
-static inline bool cpu_plan_is_complete(const std::shared_ptr<x1e_ane::CpuMilProgram> &cp) {
-    if (!cp || !cp->valid || cp->procs.empty()) return false;
-    for (const auto &p : cp->procs) {
-        if (!p.loaded) return false;
-    }
-    return true;
-}
-
-static std::mutex &g_cpuPlanMutateMu() {
-    static std::mutex *m = new std::mutex();
-    return *m;
+static bool has_mil_reference(const std::shared_ptr<x1e_ane::CpuMilProgram> &cp) {
+    return cp && cp->valid && !cp->procs.empty() &&
+           std::all_of(cp->procs.begin(), cp->procs.end(), [](const auto &proc) {
+               return !proc.inputs.empty() && !proc.return_names.empty();
+           });
 }
 
 static inline std::string proc_gate_key(const DaemonProgram &p, uint32_t procIdx) {
     if (p.cpu_plan && procIdx < p.cpu_plan->procs.size() &&
-        p.cpu_plan->procs[procIdx].loaded && !p.cpu_plan->procs[procIdx].name.empty()) {
+        !p.cpu_plan->procs[procIdx].name.empty()) {
         return p.model_hash + "#" + p.cpu_plan->procs[procIdx].name;
     }
     if (p.npu_plan && procIdx < p.npu_plan->procs.size() && !p.npu_plan->procs[procIdx].name.empty()) {
@@ -148,8 +154,6 @@ static inline std::string proc_gate_key(const DaemonProgram &p, uint32_t procIdx
     }
     return p.model_hash + "#proc" + std::to_string(procIdx);
 }
-
-static bool all_npu_procs_promoted(const std::string &modelHash, const x1e_ane::CompiledModelPlan &np);
 
 struct ProgramRegistry {
     std::mutex mu;
@@ -166,20 +170,17 @@ static ProgramRegistry &g_programs() {
 }
 
 struct CacheEntry {
-    std::shared_ptr<x1e_ane::CompiledModelPlan> npu_tmpl;
-    std::shared_ptr<x1e_ane::CompiledModelPlan> npu_prepared;
-    std::shared_ptr<x1e_ane::CpuMilProgram> cpu_plan;
-    std::shared_ptr<x1e_ane::EspressoCpuPlan> esp_plan;
-    std::shared_ptr<x1e_ane::EspressoDynamicPlan> esp_dyn;
-    std::shared_ptr<x1e_ane::EspressoDynamicPlan> esp_dyn_prepared;
-    std::string model_hash;
-    std::string url_str;
+    std::shared_ptr<DaemonProgram> program;
+    std::string request_path;
     std::string seg_key;
-    uint64_t last_used_ms = 0u;
+    struct stat source_stat;
+    uint64_t last_used_ms;
 };
 
 struct CacheRegistry {
     static constexpr size_t kMaxCacheEntries = 24u;
+    // Serialize misses and invalidation, never hold the index lock while compiling.
+    std::mutex build_mu;
     std::mutex mu;
     std::unordered_map<std::string, CacheEntry> byId;
     std::unordered_map<std::string, std::string> byUrlSeg;
@@ -205,12 +206,8 @@ static std::string sanitize_cache_id(const std::string &raw) {
     return out;
 }
 
-static std::string cache_file_path(const std::string &cid) {
-    return std::string(kCacheDirPath) + "/" + sanitize_cache_id(cid) + ".x1ec";
-}
-
-static std::string cache_url_path(const std::string &cid) {
-    return std::string(kCacheDirPath) + "/" + sanitize_cache_id(cid) + ".url";
+static NSString *cache_record_path(const std::string &cid) {
+    return [NSString stringWithFormat:@"%s/%s.model.plist", kCacheDirPath, sanitize_cache_id(cid).c_str()];
 }
 
 static NSString *extract_existing_cache_id(id model) {
@@ -231,213 +228,196 @@ static NSString *extract_existing_cache_id(id model) {
 static std::string resolve_or_create_cache_id(id model, const DaemonProgram &prog) {
     NSString *existing = extract_existing_cache_id(model);
     if (existing && existing.length > 0) return [existing UTF8String];
-    if (prog.npu_plan && prog.npu_plan->supported) {
-        return x1e_ane::compute_plan_cache_id(*prog.npu_plan);
-    }
     return prog.model_hash;
 }
 
-static std::string persist_tmp_mil_dir(const std::string &cid, const std::string &src_dir) {
-    if (src_dir.empty() || src_dir.find(".tmp.") == std::string::npos) return src_dir;
-    std::string dst_dir = std::string(kCacheDirPath) + "/" + sanitize_cache_id(cid) + ".mil";
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *srcNS = [NSString stringWithUTF8String:src_dir.c_str()];
-    NSString *dstNS = [NSString stringWithUTF8String:dst_dir.c_str()];
-    [fm createDirectoryAtPath:dstNS withIntermediateDirectories:YES attributes:nil error:nil];
-    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:srcNS error:nil];
-    bool copiedMil = false;
-    for (NSString *it in items) {
-        if ([it hasSuffix:@".mil"] || [it hasSuffix:@".bin"]) {
-            NSString *sp = [srcNS stringByAppendingPathComponent:it];
-            NSString *dp = [dstNS stringByAppendingPathComponent:it];
-            [fm removeItemAtPath:dp error:nil];
-            if ([fm copyItemAtPath:sp toPath:dp error:nil] && [it hasSuffix:@".mil"]) {
-                copiedMil = true;
-            }
-        }
-    }
-    return copiedMil ? dst_dir : src_dir;
+static x1e_ane::MilSourceStore &mil_sources() {
+    static x1e_ane::MilSourceStore store(kCacheDirPath);
+    return store;
 }
 
-static void store_cached_program(const std::string &cid,
-                                 const std::string &segKey,
-                                 const std::shared_ptr<DaemonProgram> &prog) {
-    if (cid.empty() || !prog) return;
-    prog->cache_id = cid;
-    CacheEntry ent;
-    if (prog->npu_plan && prog->npu_plan->supported) {
-        ent.npu_tmpl = x1e_ane::clone_compiled_plan_template(*prog->npu_plan);
-        if (prog->esp_dyn) {
-            ent.esp_dyn = x1e_ane::clone_espresso_dynamic_plan(*prog->esp_dyn,
-                                                               static_cast<uint32_t>(ent.npu_tmpl->procs.size()));
-        }
-        if (prog->npu_plan->npu_ready) {
-            ent.npu_prepared = prog->npu_plan;
-            ent.esp_dyn_prepared = prog->esp_dyn;
-            prog->npu_resident = true;
-        }
+static bool persist_tmp_mil_dir(DaemonProgram &prog) {
+    if (!prog.cpu_plan || prog.bnns || prog.stored_mil) return true;
+    NSString *path = @(prog.url_str.c_str());
+    NSString *store = [@(kCacheDirPath) stringByAppendingPathComponent:@"mil-sources-v1"];
+    if (![path containsString:@".tmp."] && ![path containsString:@"e5bundle"] &&
+        ![path.lastPathComponent isEqual:@"ane_mil_model"] &&
+        ![path.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent isEqual:store]) return true;
+    BOOL directory = NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path isDirectory:&directory]) return false;
+    if (directory) {
+        NSString *model = [path stringByAppendingPathComponent:@"model.mil"];
+        path = [fm fileExistsAtPath:model] ? model : [path stringByAppendingPathComponent:@"main.mil"];
     }
-    ent.cpu_plan = prog->cpu_plan;
-    ent.esp_plan = prog->esp_plan;
-    ent.model_hash = prog->model_hash;
-    ent.url_str = persist_tmp_mil_dir(cid, prog->url_str);
-    ent.seg_key = segKey;
-    ent.last_used_ms = steady_now_ms();
-    {
-        std::lock_guard<std::mutex> lk(g_cache().mu);
-        g_cache().byId[cid] = ent;
-        if (!ent.url_str.empty()) {
-            std::string uk = ent.url_str + "|" + segKey;
-            g_cache().byUrlSeg[uk] = cid;
-        }
+    prog.stored_mil = mil_sources().persist(path);
+    if (!prog.stored_mil) return false;
+    prog.url_str = prog.stored_mil->path;
+    return true;
+}
+
+static std::string url_segment_index(const std::string &path, const std::string &key) {
+    return path + '\0' + key;
+}
+
+static void erase_cached_program_locked(const std::string &cid) {
+    auto &c = g_cache();
+    auto it = c.byId.find(cid);
+    if (it == c.byId.end()) return;
+    auto idx = c.byUrlSeg.find(url_segment_index(it->second.request_path, it->second.seg_key));
+    if (idx != c.byUrlSeg.end() && idx->second == cid) {
+        // A second explicit identifier may share this source and segment.
+        auto other = std::find_if(c.byId.begin(), c.byId.end(), [&](const auto &kv) {
+            return kv.first != cid && kv.second.request_path == it->second.request_path &&
+                   kv.second.seg_key == it->second.seg_key;
+        });
+        if (other == c.byId.end()) c.byUrlSeg.erase(idx);
+        else idx->second = other->first;
     }
+    c.byId.erase(it);
+}
+
+static void trim_cache_locked() {
+    auto &c = g_cache();
+    while (c.byId.size() > CacheRegistry::kMaxCacheEntries) {
+        auto oldest = c.byId.end();
+        for (auto it = c.byId.begin(); it != c.byId.end(); ++it) {
+            if (it->second.program.use_count() != 1) continue;
+            if (oldest == c.byId.end() || it->second.last_used_ms < oldest->second.last_used_ms) oldest = it;
+        }
+        if (oldest == c.byId.end()) break;
+        erase_cached_program_locked(oldest->first);
+    }
+}
+
+// A .x1ec has no Espresso reference, segment or dynamic recipes. Rebuild once
+// from a single atomic source record. Legacy .url/.x1ec pairs are misses.
+static NSDictionary *read_cache_record(const std::string &cid) {
+    NSDictionary *r = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:cache_record_path(cid)] error:nil];
+    if (![r[@"version"] isEqual:@1] || ![r[@"id"] isEqual:[NSString stringWithUTF8String:cid.c_str()]]) return nil;
+    for (NSString *field in @[@"request", @"source", @"segment", @"hash"]) {
+        if (![r[field] isKindOfClass:NSString.class]) return nil;
+    }
+    if (![r[@"source"] isAbsolutePath] || ![r[@"request"] isAbsolutePath] || ![r[@"hash"] length]) return nil;
+    return r;
+}
+
+static void store_cached_program(const std::string &cid, const std::string &request,
+                                 const std::string &key, const std::shared_ptr<DaemonProgram> &prog) {
     mkdir(kCacheDirPath, 0755);
-    if (ent.npu_tmpl) {
-        (void)x1e_ane::save_plan_cache(cache_file_path(cid).c_str(), *ent.npu_tmpl);
+    prog->cache_id = cid;
+    if (!persist_tmp_mil_dir(*prog)) {
+        prog->mode = BackendMode::Unavailable;
+        prog->fail_reason = "MIL source copy failed or disk budget exceeded";
+        return;
     }
-    if (!ent.url_str.empty()) {
-        FILE *fp = fopen(cache_url_path(cid).c_str(), "w");
-        if (fp) {
-            fwrite(ent.url_str.data(), 1u, ent.url_str.size(), fp);
-            fclose(fp);
-        }
+    NSDictionary *record = @{@"version": @1, @"id": [NSString stringWithUTF8String:cid.c_str()],
+                             @"request": [NSString stringWithUTF8String:request.c_str()],
+                             @"source": [NSString stringWithUTF8String:prog->url_str.c_str()],
+                             @"segment": [NSString stringWithUTF8String:key.c_str()],
+                             @"hash": [NSString stringWithUTF8String:prog->model_hash.c_str()]};
+    NSString *path = cache_record_path(cid);
+    if (![record writeToFile:path atomically:YES]) {
+        prog->mode = BackendMode::Unavailable;
+        prog->fail_reason = "model cache record write failed";
+        return;
     }
+    auto &c = g_cache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    erase_cached_program_locked(cid);
+    struct stat stamp{};
+    stat(prog->url_str.c_str(), &stamp);
+    c.byId.emplace(cid, CacheEntry{prog, request, key, stamp, steady_now_ms()});
+    c.byUrlSeg[url_segment_index(request, key)] = cid;
+    trim_cache_locked();
 }
 
-static void touch_cache_entry(const std::string &cid) {
+static void touch_cache_entry(const DaemonProgram &prog) {
+    const auto &cid = prog.cache_id;
     if (cid.empty()) return;
     const uint64_t now = steady_now_ms();
     g_lastActivityMs.store(now, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_cache().mu);
     auto it = g_cache().byId.find(cid);
-    if (it != g_cache().byId.end()) {
+    if (it != g_cache().byId.end() && it->second.program.get() == &prog) {
         it->second.last_used_ms = now;
     }
 }
 
-static std::string lookup_cid_by_url_seg(const std::string &urlPath, const std::string &segKey) {
-    if (urlPath.empty()) return "";
-    std::lock_guard<std::mutex> lk(g_cache().mu);
-    auto it = g_cache().byUrlSeg.find(urlPath + "|" + segKey);
-    if (it != g_cache().byUrlSeg.end() && g_cache().byId.count(it->second) > 0) {
-        return it->second;
-    }
-    return "";
-}
-
-static std::shared_ptr<DaemonProgram> lookup_cached_program(const std::string &cid) {
-    if (cid.empty()) return nullptr;
-    CacheEntry ent;
-    bool hit = false;
-    {
-        std::lock_guard<std::mutex> lk(g_cache().mu);
-        auto it = g_cache().byId.find(cid);
-        if (it != g_cache().byId.end()) {
-            it->second.last_used_ms = steady_now_ms();
-            ent = it->second;
-            hit = true;
-        }
-    }
-    if (!hit) {
-        ent.npu_tmpl = x1e_ane::load_plan_cache(cache_file_path(cid).c_str());
-        FILE *fp = fopen(cache_url_path(cid).c_str(), "r");
-        if (fp) {
-            char buf[4096] = {};
-            size_t n = fread(buf, 1u, sizeof(buf) - 1u, fp);
-            fclose(fp);
-            if (n > 0u) ent.url_str.assign(buf, n);
-        }
-        if (ent.npu_tmpl || !ent.url_str.empty()) {
-            if (ent.npu_tmpl && ent.npu_tmpl->supported) {
-                ent.model_hash = x1e_ane::compute_plan_cache_id(*ent.npu_tmpl);
-            }
-            if (!ent.npu_tmpl && !ent.url_str.empty()) {
-                NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:ent.url_str.c_str()]];
-                /* Prefer compiling NPU plan directly from MIL without eager 22-proc CPU AST;
-                 * individual CPU procs are compiled lazily on-demand in DualProbe / CpuMil. */
-                auto np = x1e_ane::compile_mil_from_url_impl(u);
-                if (np && np->supported) {
-                    ent.npu_tmpl = x1e_ane::clone_compiled_plan_template(*np);
-                    (void)x1e_ane::save_plan_cache(cache_file_path(cid).c_str(), *ent.npu_tmpl);
-                    fprintf(stderr, "[x1e-aned] plan cache rebuilt cid=%s -> %s (procs=%zu)\n",
-                            cid.c_str(), x1e_ane::compute_plan_cache_id(*ent.npu_tmpl).c_str(),
-                            ent.npu_tmpl->procs.size());
-                } else {
-                    auto cp = x1e_ane::compile_cpu_mil_from_url(u);
-                    if (cp && cp->valid) {
-                        ent.cpu_plan = cp;
-                    } else {
-                        auto ep = x1e_ane::compile_espresso_cpu_from_url(u);
-                        if (ep && ep->ready) ent.esp_plan = ep;
-                    }
-                }
-            }
-            if (ent.npu_tmpl && ent.npu_tmpl->supported) {
-                ent.model_hash = x1e_ane::compute_plan_cache_id(*ent.npu_tmpl);
-            } else if (ent.model_hash.empty()) {
-                ent.model_hash = cid;
-            }
-            ent.last_used_ms = steady_now_ms();
-            std::lock_guard<std::mutex> lk(g_cache().mu);
-            g_cache().byId[cid] = ent;
-            hit = true;
-        }
-    }
-    if (!hit) return nullptr;
-    auto prog = std::make_shared<DaemonProgram>();
-    if (ent.npu_prepared && ent.npu_prepared->npu_ready) {
-        prog->npu_plan = ent.npu_prepared;
-        prog->esp_dyn = ent.esp_dyn_prepared ? ent.esp_dyn_prepared : ent.esp_dyn;
-        prog->npu_resident = true;
-    } else if (ent.npu_tmpl) {
-        prog->npu_plan = x1e_ane::clone_compiled_plan_template(*ent.npu_tmpl);
-        if (ent.esp_dyn) {
-            prog->esp_dyn = x1e_ane::clone_espresso_dynamic_plan(*ent.esp_dyn,
-                                                                static_cast<uint32_t>(prog->npu_plan->procs.size()));
-        }
-    }
-    prog->cpu_plan = ent.cpu_plan;
-    prog->esp_plan = ent.esp_plan;
-    prog->model_hash = ent.model_hash;
-    prog->cache_id = cid;
-    prog->url_str = ent.url_str;
-    if (prog->esp_plan && prog->esp_plan->ready && (!prog->cpu_plan || !prog->cpu_plan->valid)) {
-        if (!prog->npu_plan || !prog->npu_plan->supported) {
-            prog->mode = BackendMode::EspressoCpu;
-        }
-    }
-    return prog;
-}
-
 static bool cache_exists_for_id(const std::string &cid) {
     if (cid.empty()) return false;
+    auto &c = g_cache();
+    std::lock_guard<std::mutex> build(c.build_mu);
     {
-        std::lock_guard<std::mutex> lk(g_cache().mu);
-        if (g_cache().byId.count(cid) > 0) return true;
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (c.byId.count(cid)) return true;
     }
-    if (access(cache_file_path(cid).c_str(), R_OK) == 0) return true;
-    return false;
+    NSDictionary *r = read_cache_record(cid);
+    return r && [[NSFileManager defaultManager] fileExistsAtPath:r[@"source"]];
 }
 
 static void remove_cached_id(const std::string &cid) {
     if (cid.empty()) return;
-    {
-        std::lock_guard<std::mutex> lk(g_cache().mu);
-        g_cache().byId.erase(cid);
-    }
-    unlink(cache_file_path(cid).c_str());
-    unlink(cache_url_path(cid).c_str());
+    auto &c = g_cache();
+    std::lock_guard<std::mutex> build(c.build_mu);
+    if (read_cache_record(cid)) unlink(cache_record_path(cid).fileSystemRepresentation);
+    std::lock_guard<std::mutex> lk(c.mu);
+    erase_cached_program_locked(cid);
 }
 
 static std::atomic<bool> g_stopTunnel{false};
 
 static bool daemon_verbose_log() {
-    static int val = -1;
-    if (val < 0) {
-        const char *e = getenv("X1E_ANED_LOG");
-        val = (e && atoi(e) > 0) ? 1 : 0;
+    static const char *e = getenv("X1E_ANED_LOG");
+    return e && atoi(e) > 0;
+}
+
+static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t &nOut) {
+    if (prog.esp_plan && prog.esp_plan->ready) {
+        nIn = (uint32_t)prog.esp_plan->inputs.size();
+        nOut = (uint32_t)prog.esp_plan->outputs.size();
+    } else if (!prog.bnns && prog.npu_plan && prog.npu_plan->supported && prog.npu_plan->procs.empty()) {
+        nIn = (uint32_t)prog.npu_plan->inputs.size();
+        nOut = (uint32_t)prog.npu_plan->outputs.size();
+    } else if (has_mil_reference(prog.cpu_plan)) {
+        nIn = (uint32_t)prog.cpu_plan->procs[0].inputs.size();
+        nOut = (uint32_t)prog.cpu_plan->procs[0].return_names.size();
+    } else {
+        nIn = 0u;
+        nOut = 0u;
     }
-    return val == 1;
+}
+
+// Only model URLs enter the public field. Never log request data or source
+// image names. Collapse variable diagnostics to a bounded set of rate keys.
+static void log_backend_event(const DaemonProgram *prog, const char *mode, const std::string &reason,
+                              bool failed, uint32_t inputs = 0, uint32_t outputs = 0) {
+    static os_log_t log = os_log_create("com.x1e.aned", "model");
+    static std::mutex mu;
+    static std::unordered_map<std::string, uint64_t> last;
+    std::string detail = reason.empty() ? "CPU reference selected" : reason;
+    detail.resize(std::min(detail.size(), detail.find_first_of("\r\n")));
+    auto at = detail.find(" in ");
+    if (at != std::string::npos && detail.rfind("NPU=", 0) != 0) detail.resize(at);
+    std::string bucket = (failed ? "failure/" : "fallback/") + detail.substr(0, 80);
+    const uint64_t now = steady_now_ms();
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = last.find(bucket);
+        if (it != last.end() && now - it->second < 30000u) return;
+        if (last.size() >= 128u) last.erase(last.begin());
+        last[bucket] = now;
+    }
+    if (prog && !inputs && !outputs) program_io_counts(*prog, inputs, outputs);
+    NSString *path = prog ? [NSString stringWithUTF8String:prog->url_str.c_str()] : nil;
+    if (![path hasPrefix:@"/System/Library/"] && ![path hasSuffix:@".espresso.net"] &&
+        ![path hasSuffix:@".mlmodelc"] && ![path hasSuffix:@".mil"]) {
+        path = path.length ? @"<model directory>" : @"<unknown>";
+    }
+    os_log_with_type(log, failed ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT,
+                     "%{public}s model=%{public}@ hash=%{public}s mode=%{public}s reason=%{public}s io=%u+%u",
+                     failed ? "failure" : "fallback", path, prog ? prog->model_hash.c_str() : "-", mode,
+                     detail.c_str(), inputs, outputs);
 }
 
 enum class GateDecision {
@@ -744,22 +724,6 @@ static GateEntry gate_lookup(const std::string &hash, const std::string &expecte
         return (it != gc.map.end()) ? it->second : def;
     }
     return it->second;
-}
-
-static bool all_npu_procs_promoted(const std::string &modelHash, const x1e_ane::CompiledModelPlan &np) {
-    if (!np.supported || modelHash.empty()) return false;
-    if (np.procs.empty()) {
-        GateEntry ge = gate_lookup(modelHash);
-        return (ge.state == GateDecision::PROMOTED_NPU && ge.pass_cnt >= kRequiredProbePasses);
-    }
-    for (size_t ni = 0u; ni < np.procs.size(); ++ni) {
-        std::string pname = np.procs[ni].name.empty() ? ("proc" + std::to_string(ni)) : np.procs[ni].name;
-        GateEntry ge = gate_lookup(modelHash + "#" + pname);
-        if (ge.state != GateDecision::PROMOTED_NPU || ge.pass_cnt < kRequiredProbePasses) {
-            return false;
-        }
-    }
-    return true;
 }
 
 static void gate_upsert(const GateEntry &entry) {
@@ -1073,7 +1037,12 @@ static uint64_t extract_program_handle(id model) {
 static std::string compute_url_mil_hash(NSURL *u, const std::string &prefix) {
     if (u && u.path) {
         NSString *p = u.path;
-        NSString *mp = [p hasSuffix:@".mil"] ? p : [p stringByAppendingPathComponent:@"model.mil"];
+        BOOL isDir = NO;
+        [[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&isDir];
+        NSString *mp = isDir ? [p stringByAppendingPathComponent:@"model.mil"] : p;
+        if (isDir && ![[NSFileManager defaultManager] fileExistsAtPath:mp]) {
+            mp = [p stringByAppendingPathComponent:@"main.mil"];
+        }
         NSData *d = [NSData dataWithContentsOfFile:mp];
         if (d && d.length > 0) {
             return prefix + fnv1a_hex(d.bytes, d.length);
@@ -1118,6 +1087,16 @@ static NSDictionary *make_proc_dict(uint32_t pidx,
     };
 }
 
+// The client reads the name of an output up to its first "@". It knows a blob whose own name contains one by a digest instead.
+static std::string client_symbol(const std::string &blob) {
+    if (blob.find('@') == std::string::npos) return blob;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(blob.data(), CC_LONG(blob.size()), digest);
+    char hex[33];
+    for (int i = 0; i < 16; ++i) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    return hex;
+}
+
 static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog) {
     NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
     SEL s = sel_registerName("modelAttributes");
@@ -1136,7 +1115,7 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
     if (prog.esp_plan && prog.esp_plan->ready) {
         std::vector<std::string> inNames, outNames;
         for (const auto &b : prog.esp_plan->inputs) inNames.push_back(b.name);
-        for (const auto &b : prog.esp_plan->outputs) outNames.push_back(b.name);
+        for (const auto &b : prog.esp_plan->outputs) outNames.push_back(client_symbol(b.name) + "@output");
         NSMutableArray *inS = nil, *outS = nil;
         [procsArr addObject:make_proc_dict(0u, inNames, outNames, &inS, &outS)];
         if (inS) topInSyms = inS;
@@ -1151,21 +1130,24 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
          * So the map must be a bijection onto the procedures (aliases would overwrite
          * names[id]) and NetworkStatusList needs one entry per procedure. Otherwise only one
          * name gets registered, and a request for any other configuration comes out empty
-         * ("No input or output buffers", Vision Code=11). The CPU runner ignores the
-         * procedure index and reshapes from the input surface. */
+         * ("No input or output buffers", Vision Code=11). Procedure zero is the network's own
+         * shapes, which a client of a network with configurations asks for as "default" (measured
+         * on an M4); without configurations any single name is accepted. */
         const int sg = prog.esp_plan->segment;
         const auto &cfgs = prog.esp_plan->config_names;
-        if (cfgs.empty()) {
-            nameToId[[NSString stringWithFormat:@"%d@", sg]] = @0;
-        }
         for (size_t ci = 0; ci < cfgs.size(); ++ci) {
             if (ci > 0) [procsArr addObject:make_proc_dict((uint32_t)ci, inNames, outNames)];
-            nameToId[[NSString stringWithFormat:@"%d@%s", sg, cfgs[ci].c_str()]] = @(ci);
+            const char *name = ci || cfgs.size() == 1u ? cfgs[ci].c_str() : "default";
+            NSMutableString *segments = [NSMutableString string];
+            for (size_t i = 0; i < prog.esp_plan->combined; ++i) [segments appendFormat:@"%s%zu,", i ? "" : "C", i];
+            if (prog.esp_plan->combined) name = ci ? name : "default";
+            else [segments appendFormat:@"%d", sg];
+            nameToId[[NSString stringWithFormat:@"%@@%s", segments, name]] = @(ci);
         }
         NSMutableArray *nsl = [NSMutableArray arrayWithCapacity:procsArr.count];
         for (NSUInteger pi = 0; pi < procsArr.count; ++pi) [nsl addObject:@{}];
         attrs[@"NetworkStatusList"] = nsl;
-    } else if (prog.npu_plan && prog.npu_plan->supported && prog.npu_plan->procs.empty()) {
+    } else if (!prog.bnns && prog.npu_plan && prog.npu_plan->supported && prog.npu_plan->procs.empty()) {
         std::vector<std::string> inNames, outNames;
         for (const auto &d : prog.npu_plan->inputs) inNames.push_back(d.name);
         for (const auto &d : prog.npu_plan->outputs) outNames.push_back(d.name);
@@ -1175,47 +1157,7 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
         if (outS) topOutSyms = outS;
         nameToId[@"main"] = @0;
         nameToId[@"main_ane"] = @0;
-    } else if (cpu_plan_is_complete(prog.cpu_plan)) {
-        for (size_t pi = 0; pi < prog.cpu_plan->procs.size(); ++pi) {
-            const auto &cp = prog.cpu_plan->procs[pi];
-            std::vector<std::string> inNames, outNames;
-            for (const auto &ps : cp.inputs) inNames.push_back(ps.name);
-            for (const auto &rn : cp.return_names) outNames.push_back(rn);
-            NSMutableArray *inS = nil, *outS = nil;
-            [procsArr addObject:make_proc_dict((uint32_t)pi, inNames, outNames, &inS, &outS)];
-            if (pi == 0u) {
-                if (inS) topInSyms = inS;
-                if (outS) topOutSyms = outS;
-            }
-            if (!cp.name.empty()) nameToId[[NSString stringWithUTF8String:cp.name.c_str()]] = @(pi);
-            for (const auto &al : cp.aliases) {
-                if (!al.empty()) nameToId[[NSString stringWithUTF8String:al.c_str()]] = @(pi);
-            }
-            nameToId[[NSString stringWithFormat:@"%zu@", pi]] = @(pi);
-        }
-        if (!nameToId[@"main"] && procsArr.count > 0) nameToId[@"main"] = @0;
-        if (!nameToId[@"main_ane"] && procsArr.count > 0) nameToId[@"main_ane"] = @0;
-    } else if (prog.npu_plan && prog.npu_plan->supported && !prog.npu_plan->procs.empty()) {
-        for (size_t pi = 0; pi < prog.npu_plan->procs.size(); ++pi) {
-            const auto &sp = prog.npu_plan->procs[pi];
-            std::vector<std::string> inNames, outNames;
-            for (const auto &d : sp.inputs) inNames.push_back(d.name);
-            for (const auto &d : sp.outputs) outNames.push_back(d.name);
-            NSMutableArray *inS = nil, *outS = nil;
-            [procsArr addObject:make_proc_dict((uint32_t)pi, inNames, outNames, &inS, &outS)];
-            if (pi == 0u) {
-                if (inS) topInSyms = inS;
-                if (outS) topOutSyms = outS;
-            }
-            if (!sp.name.empty()) nameToId[[NSString stringWithUTF8String:sp.name.c_str()]] = @(pi);
-            for (const auto &al : sp.aliases) {
-                if (!al.empty()) nameToId[[NSString stringWithUTF8String:al.c_str()]] = @(pi);
-            }
-            nameToId[[NSString stringWithFormat:@"%zu@", pi]] = @(pi);
-        }
-        if (!nameToId[@"main"] && procsArr.count > 0) nameToId[@"main"] = @0;
-        if (!nameToId[@"main_ane"] && procsArr.count > 0) nameToId[@"main_ane"] = @0;
-    } else if (prog.cpu_plan && prog.cpu_plan->valid) {
+    } else if (has_mil_reference(prog.cpu_plan)) {
         for (size_t pi = 0; pi < prog.cpu_plan->procs.size(); ++pi) {
             const auto &cp = prog.cpu_plan->procs[pi];
             std::vector<std::string> inNames, outNames;
@@ -1237,7 +1179,7 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
         if (!nameToId[@"main_ane"] && procsArr.count > 0) nameToId[@"main_ane"] = @0;
     }
 
-    if (!attrs[@"ANEFModelDescription"] && procsArr.count > 0) {
+    if (procsArr.count > 0 && (prog.esp_plan || prog.bnns || !attrs[@"ANEFModelDescription"])) {
         attrs[@"ANEFModelDescription"] = @{
             @"ANEFModelProcedures": procsArr,
             @"kANEFModelProcedureNameToIDMapKey": nameToId,
@@ -1254,162 +1196,32 @@ static NSDictionary *build_model_attributes(id model, const DaemonProgram &prog)
     return attrs;
 }
 
-static std::shared_ptr<x1e_ane::CpuMilProgram> load_cpu_mil_for_model(id model, NSURL **usedUrlOut = nullptr) {
-    NSURL *u = extract_model_url(model);
-    if (u) {
-        auto cp = x1e_ane::compile_cpu_mil_from_url(u);
-        if (cp && cp->valid) {
-            if (usedUrlOut) *usedUrlOut = u;
-            return cp;
-        }
+static bool program_is_ready(const std::shared_ptr<DaemonProgram> &prog) {
+    if (!prog) return false;
+    const bool espresso = prog->esp_plan && prog->esp_plan->ready;
+    const bool mil = has_mil_reference(prog->cpu_plan);
+    switch (prog->mode) {
+        case BackendMode::Unavailable: return false;
+        case BackendMode::EspressoCpu: return espresso;
+        case BackendMode::CpuMil: return mil;
+        case BackendMode::DualProbe:
+        case BackendMode::NpuOnly:
+            return prog->npu_plan && prog->npu_plan->supported && (espresso || mil);
     }
-    SEL s2 = sel_registerName("sourceURL");
-    if (model && [model respondsToSelector:s2]) {
-        NSURL *su = ((id(*)(id, SEL))objc_msgSend)(model, s2);
-        if (su && (!u || ![su isEqual:u])) {
-            auto cp = x1e_ane::compile_cpu_mil_from_url(su);
-            if (cp && cp->valid) {
-                if (usedUrlOut) *usedUrlOut = su;
-                return cp;
-            }
-        }
-    }
-    return nullptr;
-}
-
-static std::shared_ptr<x1e_ane::CompiledModelPlan> compile_npu_mil_for_model(id model, NSURL **usedUrlOut = nullptr) {
-    NSURL *u = extract_model_url(model);
-    if (u) {
-        auto np = x1e_ane::compile_mil_from_url_impl(u);
-        if (np && np->supported) {
-            if (usedUrlOut) *usedUrlOut = u;
-            return np;
-        }
-    }
-    SEL s2 = sel_registerName("sourceURL");
-    if (model && [model respondsToSelector:s2]) {
-        NSURL *su = ((id(*)(id, SEL))objc_msgSend)(model, s2);
-        if (su && (!u || ![su isEqual:u])) {
-            auto np = x1e_ane::compile_mil_from_url_impl(su);
-            if (np && np->supported) {
-                if (usedUrlOut) *usedUrlOut = su;
-                return np;
-            }
-        }
-    }
-    return nullptr;
+    return false;
 }
 
 static void select_mode_from_gate(const std::shared_ptr<DaemonProgram> &prog, bool prepareDsp) {
-    if (!prog) return;
-    if (prog->esp_plan && prog->esp_plan->ready && (!prog->cpu_plan || !prog->cpu_plan->valid)) {
-        if (!prog->npu_plan || !prog->npu_plan->supported) {
-            prog->mode = BackendMode::EspressoCpu;
-            return;
-        }
-        if (prepareDsp && !x1e_ane::prepare_plan_on_dsp(prog->npu_plan)) {
-            prog->npu_plan.reset();
-            prog->esp_dyn.reset();
-            prog->mode = BackendMode::EspressoCpu;
-            return;
-        }
-        if (prog->esp_dyn && prog->esp_dyn->has_dynamic_width) {
-            uint32_t defW = prog->esp_dyn->default_in_shapes.empty() ? 0u : prog->esp_dyn->default_in_shapes[0][3];
-            const std::string curFp = current_espresso_runtime_fingerprint();
-            GateEntry ge = gate_lookup(prog->model_hash + "#w" + std::to_string(defW), curFp);
-            if (ge.state == GateDecision::PROMOTED_NPU && ge.pass_cnt >= kRequiredProbePasses &&
-                ge.runtime_fp == curFp) {
-                prog->mode = BackendMode::NpuOnly;
-            } else {
-                prog->mode = BackendMode::DualProbe;
-            }
-            return;
-        }
-        const std::string curFp = current_espresso_runtime_fingerprint();
-        GateEntry ge = gate_lookup(prog->model_hash, curFp);
-        if (ge.state == GateDecision::DEMOTED_CPU && ge.runtime_fp == curFp) {
-            prog->mode = BackendMode::EspressoCpu;
-        } else if (ge.state == GateDecision::PROMOTED_NPU && ge.pass_cnt >= kRequiredProbePasses &&
-                   ge.runtime_fp == curFp) {
-            prog->mode = BackendMode::NpuOnly;
-        } else {
-            prog->mode = BackendMode::DualProbe;
-            prog->probe_pass_cnt = ge.pass_cnt;
-        }
+    const bool espresso = prog->esp_plan && prog->esp_plan->ready;
+    if (!espresso && !has_mil_reference(prog->cpu_plan)) {
+        prog->mode = BackendMode::Unavailable;
+        if (prog->fail_reason.empty()) prog->fail_reason = "CPU reference unavailable";
         return;
     }
-    const bool hasCpu = cpu_plan_is_complete(prog->cpu_plan);
-    const bool hasLazyCpuUrl = !prog->url_str.empty();
-    const bool canRefCpu = hasCpu || hasLazyCpuUrl;
-    const bool npuSupported = (prog->npu_plan && prog->npu_plan->supported);
-    if (!npuSupported) {
-        if (prog->cpu_plan && prog->cpu_plan->valid) prog->mode = BackendMode::CpuMil;
-        return;
-    }
-    if (prog->model_hash.empty()) {
-        prog->model_hash = x1e_ane::compute_plan_cache_id(*prog->npu_plan);
-    }
-
-    if (!prog->npu_plan->procs.empty()) {
-        if (!hasCpu) {
-            const size_t nNpu = prog->npu_plan->procs.size();
-            if (all_npu_procs_promoted(prog->model_hash, *prog->npu_plan)) {
-                prog->cpu_to_npu_proc.resize(nNpu);
-                for (size_t i = 0u; i < nNpu; ++i) prog->cpu_to_npu_proc[i] = static_cast<int>(i);
-                prog->proc_modes.assign(nNpu, BackendMode::NpuOnly);
-                prog->proc_pass_cnt.assign(nNpu, kRequiredProbePasses);
-                if (prepareDsp && !x1e_ane::prepare_plan_on_dsp(prog->npu_plan)) {
-                    if (hasLazyCpuUrl) {
-                        std::fill(prog->proc_modes.begin(), prog->proc_modes.end(), BackendMode::CpuMil);
-                        prog->mode = BackendMode::CpuMil;
-                        return;
-                    }
-                    prog->fail_reason = "multiproc dsp prepare failed (no cpu ref)";
-                    prog->npu_plan.reset();
-                    prog->mode = BackendMode::CpuMil;
-                    return;
-                }
-                prog->mode = BackendMode::NpuOnly;
-                return;
-            }
-            if (hasLazyCpuUrl) {
-                prog->cpu_to_npu_proc.resize(nNpu);
-                for (size_t i = 0u; i < nNpu; ++i) prog->cpu_to_npu_proc[i] = static_cast<int>(i);
-                prog->proc_modes.assign(nNpu, BackendMode::DualProbe);
-                prog->proc_pass_cnt.assign(nNpu, 0u);
-                bool anyNpuActive = false;
-                bool anyProbing = false;
-                for (size_t ci = 0u; ci < nNpu; ++ci) {
-                    GateEntry ge = gate_lookup(proc_gate_key(*prog, static_cast<uint32_t>(ci)));
-                    if (ge.state == GateDecision::DEMOTED_CPU) {
-                        prog->proc_modes[ci] = BackendMode::CpuMil;
-                    } else if (ge.state == GateDecision::PROMOTED_NPU && ge.pass_cnt >= kRequiredProbePasses) {
-                        prog->proc_modes[ci] = BackendMode::NpuOnly;
-                        prog->proc_pass_cnt[ci] = ge.pass_cnt;
-                        anyNpuActive = true;
-                    } else {
-                        prog->proc_modes[ci] = BackendMode::DualProbe;
-                        prog->proc_pass_cnt[ci] = ge.pass_cnt;
-                        anyNpuActive = true;
-                        anyProbing = true;
-                    }
-                }
-                if (anyNpuActive && prepareDsp && !x1e_ane::prepare_plan_on_dsp(prog->npu_plan)) {
-                    std::fill(prog->proc_modes.begin(), prog->proc_modes.end(), BackendMode::CpuMil);
-                    prog->mode = BackendMode::CpuMil;
-                    return;
-                }
-                prog->mode = anyNpuActive ? (anyProbing ? BackendMode::DualProbe : BackendMode::NpuOnly)
-                                          : BackendMode::CpuMil;
-                return;
-            }
-            prog->fail_reason = "cpu reference unavailable for multi-proc DualProbe gate";
-            prog->npu_plan.reset();
-            prog->mode = BackendMode::CpuMil;
-            fprintf(stderr, "[x1e-aned] gate REJECT_NO_CPUREF (multiproc) hash=%s (%s)\n",
-                    prog->model_hash.c_str(), prog->url_str.c_str());
-            return;
-        }
+    prog->mode = espresso ? BackendMode::EspressoCpu : BackendMode::CpuMil;
+    if (!prog->npu_plan || !prog->npu_plan->supported) return;
+    if (!prog->bnns) prog->fallback_reason = "accuracy gate";
+    if (!espresso && !prog->npu_plan->procs.empty()) {
         const size_t nCpu = prog->cpu_plan->procs.size();
         prog->cpu_to_npu_proc.assign(nCpu, -1);
         prog->proc_modes.assign(nCpu, BackendMode::CpuMil);
@@ -1457,164 +1269,244 @@ static void select_mode_from_gate(const std::shared_ptr<DaemonProgram> &prog, bo
         if (anyNpuActive && prepareDsp && !x1e_ane::prepare_plan_on_dsp(prog->npu_plan)) {
             std::fill(prog->proc_modes.begin(), prog->proc_modes.end(), BackendMode::CpuMil);
             prog->mode = BackendMode::CpuMil;
-            fprintf(stderr, "[x1e-aned] multiproc dsp prepare failed -> CpuMil hash=%s (%s)\n",
-                    prog->model_hash.c_str(), prog->url_str.c_str());
+            if (!prog->bnns) prog->fallback_reason = "DSP prepare failed";
+            else if (prog->fallback_reason.find("DSP prepare failed") == std::string::npos) prog->fallback_reason += " DSP prepare failed";
             return;
         }
         prog->mode = anyNpuActive ? (anyProbing ? BackendMode::DualProbe : BackendMode::NpuOnly)
                                   : BackendMode::CpuMil;
-        if (prog->mode == BackendMode::NpuOnly) {
-            /* All procs promoted; free heavy FP32 CPU MIL AST/weights from memory. */
-            prog->cpu_plan.reset();
-        }
         return;
     }
-
-    GateEntry ge = gate_lookup(prog->model_hash);
-    if (ge.state == GateDecision::DEMOTED_CPU && canRefCpu) {
-        prog->mode = BackendMode::CpuMil;
-        return;
+    const bool dynamic = espresso && prog->esp_dyn && prog->esp_dyn->has_configurations;
+    std::string key = prog->model_hash;
+    if (dynamic && !prog->esp_dyn->default_in_shapes.empty()) {
+        key += "#w" + std::to_string(prog->esp_dyn->default_in_shapes[0][3]);
     }
+    const auto fp = espresso ? current_espresso_runtime_fingerprint() : current_runtime_fingerprint();
+    GateEntry ge = gate_lookup(key, fp);
+    // Dynamic widths have independent gates. Decide on each actual width at execution.
+    if (!dynamic && ge.state == GateDecision::DEMOTED_CPU) return;
     if (prepareDsp && !x1e_ane::prepare_plan_on_dsp(prog->npu_plan)) {
-        if (canRefCpu) prog->mode = BackendMode::CpuMil;
-        else {
-            prog->fail_reason = "dsp prepare failed and no cpu reference for DualProbe";
-            prog->npu_plan.reset();
-        }
+        if (!prog->bnns) prog->fallback_reason = "DSP prepare failed";
+        else if (prog->fallback_reason.find("DSP prepare failed") == std::string::npos) prog->fallback_reason += " DSP prepare failed";
         return;
     }
-    if (ge.state == GateDecision::PROMOTED_NPU && ge.pass_cnt >= kRequiredProbePasses) {
-        prog->mode = BackendMode::NpuOnly;
-        prog->cpu_plan.reset();
-    } else if (canRefCpu) {
-        prog->mode = BackendMode::DualProbe;
-        prog->probe_pass_cnt = ge.pass_cnt;
-    } else {
-        /* New NPU execution paths MUST go through DualProbe; never promote without CPU ref. */
-        prog->fail_reason = "cpu reference unavailable for DualProbe gate";
-        prog->npu_plan.reset();
-        prog->mode = BackendMode::CpuMil;
-        fprintf(stderr, "[x1e-aned] gate REJECT_NO_CPUREF hash=%s (%s)\n",
-                prog->model_hash.c_str(), prog->url_str.c_str());
-    }
+    prog->probe_pass_cnt = ge.pass_cnt;
+    prog->mode = ge.state == GateDecision::PROMOTED_NPU && ge.pass_cnt >= kRequiredProbePasses && ge.runtime_fp == fp
+                   ? BackendMode::NpuOnly : BackendMode::DualProbe;
 }
 
-/* Espresso segment key ({"isegment":N,"inputs":{name:{shape}},"outputs":{name:{shape}}}); empty if absent. */
-static x1e_ane::EspressoSegmentSpec parse_espresso_segment_key(id model, std::string *keyOut) {
-    x1e_ane::EspressoSegmentSpec seg;
+static std::string espresso_key(id model) {
     SEL ks = sel_registerName("key");
-    if (!model || ![model respondsToSelector:ks]) return seg;
+    if (!model || ![model respondsToSelector:ks]) return {};
     NSString *key = ((id(*)(id, SEL))objc_msgSend)(model, ks);
-    if (![key isKindOfClass:[NSString class]] || key.length == 0 || ![key hasPrefix:@"{"]) return seg;
-    NSDictionary *d = [NSJSONSerialization JSONObjectWithData:[key dataUsingEncoding:NSUTF8StringEncoding]
-                                                      options:0 error:nil];
-    if (![d isKindOfClass:[NSDictionary class]]) return seg;
-    NSDictionary *ins = d[@"inputs"], *outs = d[@"outputs"];
-    if (![ins isKindOfClass:[NSDictionary class]] || ![outs isKindOfClass:[NSDictionary class]]) return seg;
-    if ([d[@"isegment"] isKindOfClass:[NSNumber class]]) seg.segment = [d[@"isegment"] intValue];
-    /* Sort for a stable symbol order; Espresso maps by name, not position. */
-    for (NSString *n in [[ins allKeys] sortedArrayUsingSelector:@selector(compare:)]) seg.inputs.push_back([n UTF8String]);
-    for (NSString *n in [[outs allKeys] sortedArrayUsingSelector:@selector(compare:)]) seg.outputs.push_back([n UTF8String]);
-    if (keyOut) *keyOut = [key UTF8String];
-    return seg;
+    if (![key isKindOfClass:NSString.class]) return {};
+    NSString *trimmed = [key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (![trimmed hasPrefix:@"{"]) return {};
+    if (![key containsString:@"isegment"] && ![key containsString:@"inputs"] && ![key containsString:@"outputs"]) return {};
+    return key.UTF8String;
 }
 
-static std::shared_ptr<DaemonProgram> compile_for_model(id model, id sandboxExt, bool prepareDsp, bool recordStats) {
+static bool parse_espresso_segment_key(const std::string &key, x1e_ane::EspressoSegmentSpec &seg) {
+    NSData *data = [NSData dataWithBytes:key.data() length:key.size()];
+    NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![d isKindOfClass:NSDictionary.class]) return false;
+    if (NSArray *all = d[@"all_inputs"]) {
+        seg.combined = [all isKindOfClass:NSArray.class] ? all.count : 0;
+        return seg.combined > 0;
+    }
+    NSDictionary *ins = d[@"inputs"], *outs = d[@"outputs"];
+    if (![ins isKindOfClass:NSDictionary.class] || ![outs isKindOfClass:NSDictionary.class] ||
+        !ins.count || !outs.count || ins[@""] || outs[@""]) return false;
+    if (d[@"isegment"] && ![d[@"isegment"] isKindOfClass:NSNumber.class]) return false;
+    seg.segment = [d[@"isegment"] intValue];
+    for (NSString *n in [[ins allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSDictionary *blob = ins[n];
+        NSArray *shape = [blob isKindOfClass:NSDictionary.class] ? blob[@"shape"] : nil; // width, height, depth, channels, batch
+        const bool known = [shape isKindOfClass:NSArray.class] && shape.count > 3 && [shape[3] isKindOfClass:NSNumber.class];
+        seg.inputs.push_back(n.UTF8String);
+        seg.input_channels.push_back(known ? [shape[3] unsignedLongValue] : 0);
+    }
+    for (NSString *n in [[outs allKeys] sortedArrayUsingSelector:@selector(compare:)]) seg.outputs.push_back(n.UTF8String);
+    return true;
+}
+
+static std::shared_ptr<DaemonProgram> compile_source(NSURL *url, const std::string &key) {
     auto prog = std::make_shared<DaemonProgram>();
+    if (!url.path.length) {
+        prog->fail_reason = "missing model source";
+        return prog;
+    }
+    prog->url_str = url.path.UTF8String;
+    x1e_ane::EspressoSegmentSpec seg;
+    if (!key.empty() && !parse_espresso_segment_key(key, seg)) {
+        prog->fail_reason = "invalid Espresso segment key";
+        return prog;
+    }
+    if (key.empty() && ![url.path hasSuffix:@".espresso.net"]) {
+        auto np = x1e_ane::compile_mil_from_url_impl(url);
+        auto cp = x1e_ane::compile_cpu_mil_from_url(url, nullptr, -1, true);
+        if (has_mil_reference(cp)) {
+            prog->cpu_plan = cp;
+            if (np && np->supported) {
+                prog->npu_plan = np;
+                prog->model_hash = x1e_ane::compute_plan_cache_id(*np);
+            } else {
+                prog->fallback_reason = np ? np->fail_reason : "MIL lowering unavailable";
+                prog->model_hash = compute_url_mil_hash(url, "mil_");
+            }
+            return prog;
+        }
+        if ((np && np->supported) || (cp && !cp->fail_reason.empty() && cp->fail_reason != "cpu ref: no .mil file found")) {
+            auto diagnostic = [](std::string message) {
+                message.resize(std::min({message.size(), message.find(" in "), message.find_first_of("\r\n/"), size_t(128)}));
+                return message;
+            };
+            const std::string cause = "NPU=" + (np && np->supported ? "supported" :
+                diagnostic(np ? np->fail_reason : "MIL lowering unavailable")) +
+                " CPU=" + diagnostic(cp ? cp->fail_reason : "MIL CPU reference unavailable");
+            auto bnns = std::make_shared<x1e_ane::bnns_mil::Plan>();
+            auto symbols = std::make_shared<x1e_ane::CpuMilProgram>();
+            if (auto error = x1e_ane::bnns_mil::compile(url, mil_sources(), *bnns, *symbols)) {
+                prog->fail_reason = cause + " BNNS=" + error;
+                return prog;
+            }
+            prog->bnns = bnns;
+            prog->cpu_plan = symbols;
+            prog->url_str = bnns->source->path;
+            prog->model_hash = "bnns_" + bnns->source->digest;
+            prog->fallback_reason = cause + " BNNS=ready";
+            if (np && np->supported) prog->npu_plan = np;
+            return prog;
+        }
+    }
+    auto ep = x1e_ane::compile_espresso_cpu_from_url(url, key.empty() ? nullptr : &seg);
+    if (!ep || !ep->ready) {
+        prog->fail_reason = ep ? ep->fail_reason : "no runnable MIL or Espresso model found";
+        return prog;
+    }
+    prog->esp_plan = ep;
+    prog->url_str = ep->orig_net_path;
+    std::string identity = prog->url_str;
+    if (!key.empty()) identity += "|" + key;
+    if (x1e_ane::compile_espresso_npu_from_plan(ep, prog->npu_plan, prog->esp_dyn, prog->fallback_reason) &&
+        prog->esp_dyn && prog->esp_dyn->content_hash) {
+        identity += "|ch=" + std::to_string(prog->esp_dyn->content_hash);
+    }
+    prog->model_hash = "esp_" + fnv1a_hex(identity.data(), identity.size());
+    return prog;
+}
+
+// A load can carry only a cache identifier. A compile with a URL and no key
+// explicitly requests the full model, even if the caller reused an identifier.
+static std::shared_ptr<DaemonProgram> lookup_cached_program(id model, bool loading) {
+    auto &c = g_cache();
+    NSURL *url = extract_model_url(model);
+    std::string request = url.path.UTF8String ?: "";
+    std::string key = espresso_key(model);
+    std::string cid = extract_existing_cache_id(model).UTF8String ?: "";
+    auto matches = [&](const std::string &path, const std::string &segment) {
+        return (request.empty() || request == path) && (key == segment || (loading && key.empty()));
+    };
+    {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (cid.empty()) {
+            auto idx = c.byUrlSeg.find(url_segment_index(request, key));
+            if (idx != c.byUrlSeg.end()) cid = idx->second;
+        }
+        auto it = c.byId.find(cid);
+        if (it != c.byId.end() && matches(it->second.request_path, it->second.seg_key)) {
+            const auto &e = it->second;
+            struct stat st{};
+            const bool resubmit = !loading && url && (e.program->bnns || e.program->stored_mil);
+            if (!resubmit && stat(e.program->url_str.c_str(), &st) == 0 && st.st_ino == e.source_stat.st_ino &&
+                st.st_size == e.source_stat.st_size && st.st_mtimespec.tv_sec == e.source_stat.st_mtimespec.tv_sec &&
+                st.st_mtimespec.tv_nsec == e.source_stat.st_mtimespec.tv_nsec) {
+                it->second.last_used_ms = steady_now_ms();
+                return e.program;
+            }
+            if (!resubmit) erase_cached_program_locked(cid);
+        }
+    }
+    NSDictionary *r = cid.empty() ? nil : read_cache_record(cid);
+    std::shared_ptr<DaemonProgram> prog;
+    if (loading && !cid.empty() && !r && key.empty() &&
+        (access((std::string(kCacheDirPath) + "/" + sanitize_cache_id(cid) + ".url").c_str(), F_OK) == 0 ||
+         access((std::string(kCacheDirPath) + "/" + sanitize_cache_id(cid) + ".x1ec").c_str(), F_OK) == 0 ||
+         access(cache_record_path(cid).fileSystemRepresentation, F_OK) == 0)) {
+        // A legacy or corrupt record cannot distinguish a missing segment key
+        // from an explicit full-network request. Require a new compile.
+        prog = std::make_shared<DaemonProgram>();
+        prog->url_str = request;
+        prog->fail_reason = "cache requires fresh compile";
+        return prog;
+    }
+    // An explicit compilation may reuse a temporary pathname for new weights.
+    // Only load is allowed to substitute a persisted snapshot for that path.
+    const bool newSource = !loading && url && [r[@"source"] containsString:@"/mil-sources-v1/"];
+    if (!newSource && r && matches([r[@"request"] UTF8String], [r[@"segment"] UTF8String])) {
+        // The hash of a lowered MIL program covers the plan, so every compiler
+        // update changes it. The client keeps loading by its old identifier and
+        // never recompiles. Our own snapshot of the source cannot have changed.
+        const bool snapshot = [r[@"source"] hasPrefix:[@(kCacheDirPath) stringByAppendingString:@"/"]];
+        const bool needsStoredIdentity = !url || (loading && key.empty());
+        request = [r[@"request"] UTF8String];
+        key = [r[@"segment"] UTF8String];
+        prog = compile_source([NSURL fileURLWithPath:r[@"source"]], key);
+        if (needsStoredIdentity && prog->model_hash != [r[@"hash"] UTF8String] &&
+            !(snapshot && prog->fail_reason.empty())) {
+            if (prog->fail_reason.empty()) prog->fail_reason = "stale model cache";
+            // Preserve the stale identity until an explicit compile replaces it.
+            // A retry without a key must never turn a segment into a whole net.
+            return prog;
+        }
+    } else {
+        prog = compile_source(url, key);
+    }
+    auto retry = [&](NSURL *candidate) {
+        auto other = compile_source(candidate, key);
+        if (other->fail_reason.empty() || (prog->fail_reason.rfind("NPU=", 0) != 0 &&
+            other->fail_reason.rfind("NPU=", 0) == 0)) prog = std::move(other);
+    };
+    if (!prog->fail_reason.empty() && !newSource && url && r && ![url.path isEqual:r[@"source"]]) retry(url);
+    if (!prog->fail_reason.empty() && url) {
+        SEL source = sel_registerName("sourceURL");
+        if ([model respondsToSelector:source]) {
+            NSURL *alt = ((id(*)(id, SEL))objc_msgSend)(model, source);
+            if (alt && ![alt isEqual:url]) retry(alt);
+        }
+    }
+    if (prog->fail_reason.empty() && loading && key.empty() && cid.rfind("esp_", 0) == 0 && cid != prog->model_hash) {
+        prog->fail_reason = "Espresso cache identity mismatch";
+    }
+    if (prog->fail_reason.empty()) {
+        select_mode_from_gate(prog, false);
+        if (program_is_ready(prog)) store_cached_program(resolve_or_create_cache_id(model, *prog), request, key, prog);
+    }
+    return prog;
+}
+
+static std::shared_ptr<DaemonProgram> load_or_compile_model(id model, id sandboxExt, bool loading) {
+    g_lastActivityMs.store(steady_now_ms(), std::memory_order_relaxed);
+    std::shared_lock<std::shared_mutex> activity(g_evalSharedMu());
+    std::lock_guard<std::mutex> build(g_cache().build_mu);
     int64_t extHandle = -1;
-    if ([sandboxExt isKindOfClass:[NSString class]] && [sandboxExt length] > 0) {
+    if ([sandboxExt isKindOfClass:NSString.class] && [sandboxExt length]) {
         extHandle = sandbox_extension_consume([sandboxExt UTF8String]);
     }
-
-    NSURL *url = extract_model_url(model);
-    NSURL *milUrl = nil;
-    prog->url_str = (url && url.path) ? [url.path UTF8String] : "";
-    /* Try compiling NPU MIL plan directly first to avoid eager 22-proc FP32 CPU AST allocation. */
-    prog->npu_plan = compile_npu_mil_for_model(model, &milUrl);
-    if (prog->npu_plan && prog->npu_plan->supported) {
-        NSURL *uCompile = milUrl ? milUrl : url;
-        if (uCompile && uCompile.path) prog->url_str = [uCompile.path UTF8String];
-        prog->model_hash = x1e_ane::compute_plan_cache_id(*prog->npu_plan);
-        select_mode_from_gate(prog, prepareDsp);
-    } else if ((prog->cpu_plan = load_cpu_mil_for_model(model, &milUrl)) && prog->cpu_plan->valid) {
-        NSURL *uCompile = milUrl ? milUrl : url;
-        if (uCompile && uCompile.path) prog->url_str = [uCompile.path UTF8String];
-        prog->model_hash = compute_url_mil_hash(uCompile, "mil_");
-        select_mode_from_gate(prog, prepareDsp);
+    auto prog = lookup_cached_program(model, loading);
+    if (extHandle >= 0) sandbox_extension_release(extHandle);
+    std::lock_guard<std::mutex> plk(prog->mu);
+    if (loading && prog->fail_reason.empty()) select_mode_from_gate(prog, true);
+    if (!program_is_ready(prog)) {
+        log_backend_event(prog.get(), backend_mode_name(prog->mode), prog->fail_reason, true);
+        x1e_ane::record_bridge_stats(0u, 1u, "model-unavailable", 0u, 0u, 0u);
+    } else if (prog->mode == BackendMode::CpuMil || prog->mode == BackendMode::EspressoCpu) {
+        log_backend_event(prog.get(), prog->bnns ? "BNNS" : backend_mode_name(prog->mode), prog->fallback_reason, false);
+        x1e_ane::record_bridge_stats(0u, 1u, prog->mode == BackendMode::EspressoCpu ? "cpu-espresso" : "cpu-mil-fallback",
+                                     0u, 0u, 0u);
     } else {
-        /* Try Espresso CPU backend for .espresso.net models */
-        std::shared_ptr<x1e_ane::EspressoCpuPlan> ep;
-        NSURL *espUrl = nil;
-        std::string segKey;
-        const x1e_ane::EspressoSegmentSpec seg = parse_espresso_segment_key(model, &segKey);
-        const x1e_ane::EspressoSegmentSpec *segp = seg.empty() ? nullptr : &seg;
-        if (url) {
-            ep = x1e_ane::compile_espresso_cpu_from_url(url, segp);
-            if (ep && ep->ready) espUrl = url;
-        }
-        if (!ep || !ep->ready) {
-            SEL s2 = sel_registerName("sourceURL");
-            if (model && [model respondsToSelector:s2]) {
-                NSURL *su = ((id(*)(id, SEL))objc_msgSend)(model, s2);
-                if (su && (!url || ![su isEqual:url])) {
-                    auto ep2 = x1e_ane::compile_espresso_cpu_from_url(su, segp);
-                    if (ep2 && ep2->ready) {
-                        ep = ep2;
-                        espUrl = su;
-                    }
-                }
-            }
-        }
-        if (ep && ep->ready) {
-            prog->mode = BackendMode::EspressoCpu;
-            prog->esp_plan = ep;
-            if (espUrl && espUrl.path) prog->url_str = [espUrl.path UTF8String];
-            else prog->url_str = ep->orig_net_path;
-            const std::string hkey = segKey.empty() ? ep->orig_net_path : (ep->orig_net_path + "|" + segKey);
-            prog->model_hash = "esp_" + fnv1a_hex(hkey.data(), hkey.size());
-            std::shared_ptr<x1e_ane::CompiledModelPlan> npuPlan;
-            std::shared_ptr<x1e_ane::EspressoDynamicPlan> espDyn;
-            std::string npuErr;
-            if (x1e_ane::compile_espresso_npu_from_plan(ep, npuPlan, espDyn, npuErr) && npuPlan && npuPlan->supported) {
-                if (espDyn && espDyn->content_hash != 0u) {
-                    const std::string ckey = hkey + "|ch=" + std::to_string(espDyn->content_hash);
-                    prog->model_hash = "esp_" + fnv1a_hex(ckey.data(), ckey.size());
-                }
-                prog->npu_plan = npuPlan;
-                prog->esp_dyn = espDyn;
-                select_mode_from_gate(prog, prepareDsp);
-                fprintf(stderr, "[x1e-aned] espresso NPU compiled [%s] hash=%s dyn=%d procs=%zu\n",
-                        backend_mode_name(prog->mode), prog->model_hash.c_str(),
-                        (espDyn && espDyn->has_dynamic_width) ? 1 : 0, npuPlan->procs.size());
-            } else if (daemon_verbose_log() && !npuErr.empty()) {
-                fprintf(stderr, "[x1e-aned] espresso NPU skip -> EspressoCpu hash=%s reason=%s\n",
-                        prog->model_hash.c_str(), npuErr.c_str());
-            }
-            if (segp) {
-                fprintf(stderr, "[x1e-aned] espresso segment in=%zu out=%zu key=%s\n",
-                        ep->inputs.size(), ep->outputs.size(), segKey.c_str());
-            }
-        } else {
-            if (ep && !ep->fail_reason.empty()) prog->fail_reason = ep->fail_reason;
-            else if (prog->cpu_plan && !prog->cpu_plan->fail_reason.empty()) prog->fail_reason = prog->cpu_plan->fail_reason;
-            else prog->fail_reason = "no runnable MIL or Espresso model found";
-        }
-    }
-
-    if (recordStats) {
-        if (prog->mode == BackendMode::NpuOnly || prog->mode == BackendMode::DualProbe) {
-            x1e_ane::record_bridge_stats(1u, 0u, nullptr, 0u, 0u, 0u);
-        } else if (prog->mode == BackendMode::CpuMil || prog->mode == BackendMode::EspressoCpu) {
-            x1e_ane::record_bridge_stats(0u, 1u,
-                (prog->mode == BackendMode::EspressoCpu) ? "cpu-espresso" : "cpu-mil-fallback",
-                0u, 0u, 0u);
-        } else {
-            x1e_ane::record_bridge_stats(0u, 1u, prog->fail_reason.c_str(), 0u, 0u, 0u);
-        }
-    }
-
-    if (extHandle >= 0) {
-        sandbox_extension_release(extHandle);
+        x1e_ane::record_bridge_stats(1u, 0u, nullptr, 0u, 0u, 0u);
     }
     return prog;
 }
@@ -1640,14 +1532,8 @@ static void release_handles_for_connection(uint64_t connId) {
         }
         g_programs().connToHandles.erase(it);
     }
-    for (auto &prog : dropped) {
-        if (prog && prog->npu_plan && !prog->npu_resident) {
-            auto &st = x1e_ane::g_state();
-            std::lock_guard<std::mutex> lk(st.mu);
-            st.release_plan_bufs(*prog->npu_plan);
-        }
-    }
     if (!dropped.empty()) {
+        dropped.clear();
         malloc_zone_pressure_relief(nullptr, 0);
     }
 }
@@ -1693,12 +1579,12 @@ static void write_memstats_snapshot(const char *tag) {
         std::lock_guard<std::mutex> lk(g_cache().mu);
         cache_cnt = g_cache().byId.size();
         for (const auto &kv : g_cache().byId) {
-            const auto &e = kv.second;
-            if (e.npu_prepared) {
+            const auto &e = *kv.second.program;
+            if (e.npu_plan && e.npu_plan->npu_ready) {
                 ++npu_prep_cnt;
-                npu_wt_bytes += e.npu_prepared->total_wt_bytes;
+                npu_wt_bytes += e.npu_plan->total_wt_bytes;
             }
-            if (e.npu_tmpl) ++npu_tmpl_cnt;
+            if (e.npu_plan) ++npu_tmpl_cnt;
             if (e.cpu_plan) ++cpu_cnt;
             if (e.esp_plan) {
                 ++esp_cnt;
@@ -1733,135 +1619,47 @@ static void memory_reaper_loop() {
         const uint64_t lastAct = g_lastActivityMs.load(std::memory_order_relaxed);
         const bool daemonIdle = (lastAct > 0u && now > lastAct && (now - lastAct) >= 15000ULL);
 
-        std::unordered_set<std::string> activeCids;
-        {
-            std::lock_guard<std::mutex> lk(g_programs().mu);
-            for (const auto &kv : g_programs().map) {
-                if (kv.second && !kv.second->cache_id.empty()) {
-                    activeCids.insert(kv.second->cache_id);
-                }
-            }
-        }
-
-        std::vector<std::shared_ptr<x1e_ane::EspressoCpuPlan>> espsToEvict;
-        std::vector<std::shared_ptr<x1e_ane::CompiledModelPlan>> npusToRelease;
-        bool didFree = false;
-
-        std::unique_lock<std::shared_mutex> evalUlk;
-        bool safeIdleReclaim = false;
-        if (daemonIdle && g_inflightEvals.load(std::memory_order_acquire) == 0u) {
-            evalUlk = std::unique_lock<std::shared_mutex>(g_evalSharedMu(), std::try_to_lock);
-            if (evalUlk.owns_lock()) {
-                const uint64_t now2 = steady_now_ms();
-                const uint64_t la2 = g_lastActivityMs.load(std::memory_order_acquire);
-                safeIdleReclaim = (g_inflightEvals.load(std::memory_order_acquire) == 0u &&
-                                   la2 > 0u && now2 > la2 && (now2 - la2) >= 15000ULL);
-            }
-        }
-
-        if (safeIdleReclaim && (now - lastAct) >= 120000ULL) {
-            std::lock_guard<std::mutex> lk(g_programs().mu);
-            for (auto &kv : g_programs().map) {
-                auto &prog = kv.second;
-                if (!prog) continue;
-                if (prog->cpu_plan) {
-                    prog->cpu_plan.reset();
-                    didFree = true;
-                }
-                if (prog->npu_plan && prog->npu_plan->npu_ready) {
-                    npusToRelease.push_back(prog->npu_plan);
-                    prog->npu_resident = false;
-                    didFree = true;
-                }
-                if (prog->esp_plan && prog->esp_plan->active_subplan_count() > 0u) {
-                    espsToEvict.push_back(prog->esp_plan);
-                }
-            }
-        }
-
+        // Exclude compilation and evaluation while reclaiming shared plans. A
+        // handle or queued request keeps its program alive across invalidation.
+        std::unique_lock<std::shared_mutex> idle(g_evalSharedMu(), std::try_to_lock);
+        if (!idle.owns_lock()) continue;
+        bool didFree = x1e_ane::bnns_mil::graphs().reclaim() > 0;
+        std::vector<CacheEntry> entries;
         {
             std::lock_guard<std::mutex> lk(g_cache().mu);
-            std::vector<std::pair<uint64_t, std::string>> lruCandidates;
-            for (auto &kv : g_cache().byId) {
-                const std::string &cid = kv.first;
-                CacheEntry &e = kv.second;
-                const bool inUse = (activeCids.count(cid) > 0);
-                const uint64_t ageMs = (now > e.last_used_ms) ? (now - e.last_used_ms) : 0ULL;
-                if ((ageMs >= 12000ULL || safeIdleReclaim) && e.esp_plan && e.esp_plan->active_subplan_count() > 0u) {
-                    espsToEvict.push_back(e.esp_plan);
-                }
-                if ((!inUse && ageMs >= 120000ULL) || (safeIdleReclaim && ageMs >= 120000ULL)) {
-                    if (e.cpu_plan) {
-                        e.cpu_plan.reset();
-                        didFree = true;
-                    }
-                }
-                if ((daemonIdle && safeIdleReclaim && ageMs >= 12000ULL) ||
-                    (!inUse && daemonIdle && ageMs >= 15000ULL)) {
-                    if (e.npu_prepared) {
-                        npusToRelease.push_back(e.npu_prepared);
-                        e.npu_prepared.reset();
-                        didFree = true;
-                    }
-                    if (e.esp_dyn_prepared) {
-                        e.esp_dyn_prepared.reset();
-                        didFree = true;
-                    }
-                }
-                if (!inUse) {
-                    lruCandidates.emplace_back(e.last_used_ms, cid);
-                }
+            trim_cache_locked();
+            for (const auto &kv : g_cache().byId) entries.push_back(kv.second);
+        }
+        for (auto &entry : entries) {
+            auto &prog = *entry.program;
+            const uint64_t age = now > entry.last_used_ms ? now - entry.last_used_ms : 0;
+            if (age < 12000u) continue;
+            std::lock_guard<std::mutex> plk(prog.mu);
+            if (prog.esp_plan && prog.esp_plan->active_subplan_count()) {
+                prog.esp_plan->evict_idle_plans();
+                didFree = true;
             }
-            if (g_cache().byId.size() > CacheRegistry::kMaxCacheEntries && !lruCandidates.empty()) {
-                std::sort(lruCandidates.begin(), lruCandidates.end());
-                size_t toDrop = g_cache().byId.size() - CacheRegistry::kMaxCacheEntries;
-                for (size_t i = 0; i < lruCandidates.size() && toDrop > 0; ++i) {
-                    const std::string &dcid = lruCandidates[i].second;
-                    auto it = g_cache().byId.find(dcid);
-                    if (it != g_cache().byId.end()) {
-                        if (it->second.npu_prepared) npusToRelease.push_back(it->second.npu_prepared);
-                        if (!it->second.url_str.empty()) {
-                            g_cache().byUrlSeg.erase(it->second.url_str + "|" + it->second.seg_key);
-                        }
-                        g_cache().byId.erase(it);
-                        --toDrop;
+            if (age >= 120000u && prog.cpu_plan && prog.cpu_plan->procs.size() > 1u) {
+                for (auto &proc : prog.cpu_plan->procs) {
+                    if (proc.loaded) {
+                        proc.release_resources(true);
                         didFree = true;
                     }
                 }
             }
-        }
-
-        for (auto &ep : espsToEvict) {
-            ep->evict_idle_plans();
-            didFree = true;
-        }
-        espsToEvict.clear();
-        if (daemonIdle) {
-            size_t totalSubplans = 0u;
-            {
-                std::lock_guard<std::mutex> lk(g_cache().mu);
-                for (const auto &kv : g_cache().byId) {
-                    if (kv.second.esp_plan) totalSubplans += kv.second.esp_plan->active_subplan_count();
-                }
-            }
-            if (totalSubplans == 0u) {
-                if (x1e_ane::g_espresso_cpu_api().reclaim_idle_context()) {
-                    didFree = true;
-                }
+            if (daemonIdle && prog.npu_plan && prog.npu_plan->npu_ready) {
+                auto &st = x1e_ane::g_state();
+                std::lock_guard<std::mutex> lk(st.mu);
+                st.release_plan_bufs(*prog.npu_plan);
+                didFree = true;
             }
         }
-        if (!npusToRelease.empty()) {
-            auto &st = x1e_ane::g_state();
-            std::lock_guard<std::mutex> lk(st.mu);
-            for (auto &np : npusToRelease) {
-                st.release_plan_bufs(*np);
-            }
-        }
-        npusToRelease.clear();
+        entries.clear();
+        if (daemonIdle && x1e_ane::g_espresso_cpu_api().reclaim_idle_context()) didFree = true;
         if (didFree) {
             g_reclaimEvictions.fetch_add(1u, std::memory_order_relaxed);
             purge_all_malloc_zones();
-        } else if (daemonIdle && safeIdleReclaim) {
+        } else if (daemonIdle) {
             purge_all_malloc_zones();
         }
         write_memstats_snapshot(didFree ? "reclaimed" : "tick");
@@ -1897,47 +1695,6 @@ static void memory_reaper_loop() {
     return YES;
 }
 
-static bool program_is_ready(const std::shared_ptr<DaemonProgram> &prog) {
-    if (!prog) return false;
-    const bool hasCpu = (prog->cpu_plan && prog->cpu_plan->valid) ||
-                        (prog->esp_plan && prog->esp_plan->ready);
-    const bool hasNpu = (prog->npu_plan && prog->npu_plan->supported);
-    const bool canLazyCpu = hasNpu && !prog->url_str.empty();
-    switch (prog->mode) {
-        case BackendMode::EspressoCpu:
-            return prog->esp_plan && prog->esp_plan->ready;
-        case BackendMode::CpuMil:
-            return (prog->cpu_plan && prog->cpu_plan->valid) || canLazyCpu;
-        case BackendMode::DualProbe:
-            return (hasCpu || canLazyCpu) && hasNpu;
-        case BackendMode::NpuOnly:
-            return hasNpu;
-    }
-    return false;
-}
-
-static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t &nOut) {
-    if (prog.esp_plan && prog.esp_plan->ready) {
-        nIn = (uint32_t)prog.esp_plan->inputs.size();
-        nOut = (uint32_t)prog.esp_plan->outputs.size();
-    } else if (prog.npu_plan && prog.npu_plan->supported && prog.npu_plan->procs.empty()) {
-        nIn = (uint32_t)prog.npu_plan->inputs.size();
-        nOut = (uint32_t)prog.npu_plan->outputs.size();
-    } else if (cpu_plan_is_complete(prog.cpu_plan)) {
-        nIn = (uint32_t)prog.cpu_plan->procs[0].inputs.size();
-        nOut = (uint32_t)prog.cpu_plan->procs[0].return_names.size();
-    } else if (prog.npu_plan && prog.npu_plan->supported && !prog.npu_plan->procs.empty()) {
-        nIn = (uint32_t)prog.npu_plan->procs[0].inputs.size();
-        nOut = (uint32_t)prog.npu_plan->procs[0].outputs.size();
-    } else if (prog.cpu_plan && prog.cpu_plan->valid && !prog.cpu_plan->procs.empty()) {
-        nIn = (uint32_t)prog.cpu_plan->procs[0].inputs.size();
-        nOut = (uint32_t)prog.cpu_plan->procs[0].return_names.size();
-    } else {
-        nIn = 0u;
-        nOut = 0u;
-    }
-}
-
 - (void)compileModel:(id)model
     sandboxExtension:(id)sandboxExtension
              options:(id)options
@@ -1945,19 +1702,15 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
            withReply:(void (^)(BOOL, NSDictionary *, NSString *, NSError *))reply {
     (void)options;
     (void)qos;
-    auto prog = compile_for_model(model, sandboxExtension, false, true);
+    auto prog = load_or_compile_model(model, sandboxExtension, false);
+    std::unique_lock<std::mutex> plk(prog->mu);
     if (!program_is_ready(prog)) {
-        NSURL *u = extract_model_url(model);
-        fprintf(stderr, "[x1e-aned] compileModel failed (%s): %s\n",
-                u && u.path ? [u.path UTF8String] : "(nil)", prog->fail_reason.c_str());
+        plk.unlock();
         if (reply) reply(NO, nil, nil,
                          make_reject_err_for_reason(prog->fail_reason, @"compileModel:options:qos:error:"));
         return;
     }
-    std::string segKey;
-    (void)parse_espresso_segment_key(model, &segKey);
-    std::string cidStr = resolve_or_create_cache_id(model, *prog);
-    store_cached_program(cidStr, segKey, prog);
+    const auto &cidStr = prog->cache_id;
     NSDictionary *attrs = build_model_attributes(model, *prog);
     NSString *cid = [NSString stringWithUTF8String:cidStr.c_str()];
     if (daemon_verbose_log()) {
@@ -1968,6 +1721,7 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
                 backend_mode_name(prog->mode), prog->model_hash.c_str(), cidStr.c_str(),
                 nIn, nOut, u && u.path ? [u.path UTF8String] : "(nil)");
     }
+    plk.unlock();
     if (reply) reply(YES, attrs, cid, nil);
 }
 
@@ -1980,76 +1734,11 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
     (void)options;
     (void)qos;
     const auto loadT0 = std::chrono::steady_clock::now();
-    g_lastActivityMs.store(steady_now_ms(), std::memory_order_relaxed);
-    NSString *existingCid = extract_existing_cache_id(model);
-    std::string segKey;
-    (void)parse_espresso_segment_key(model, &segKey);
-    NSURL *reqUrl = extract_model_url(model);
-    std::shared_ptr<DaemonProgram> prog;
-    std::string cidStr;
-    if (existingCid && existingCid.length > 0) {
-        cidStr = [existingCid UTF8String];
-    } else if (reqUrl && reqUrl.path) {
-        cidStr = lookup_cid_by_url_seg([reqUrl.path UTF8String], segKey);
-    }
-    if (!cidStr.empty()) {
-        prog = lookup_cached_program(cidStr);
-        if (prog) {
-            if ((!prog->cpu_plan || !prog->cpu_plan->valid) &&
-                (!prog->esp_plan || !prog->esp_plan->ready) &&
-                (!prog->npu_plan || !prog->npu_plan->supported) &&
-                prog->mode != BackendMode::EspressoCpu) {
-                int64_t extHandle = -1;
-                if ([sandboxExtension isKindOfClass:[NSString class]] && [sandboxExtension length] > 0) {
-                    extHandle = sandbox_extension_consume([sandboxExtension UTF8String]);
-                }
-                auto cp = load_cpu_mil_for_model(model);
-                if ((!cp || !cp->valid) && !prog->url_str.empty()) {
-                    NSURL *pu = [NSURL fileURLWithPath:[NSString stringWithUTF8String:prog->url_str.c_str()]];
-                    cp = x1e_ane::compile_cpu_mil_from_url(pu);
-                }
-                if (cp && cp->valid) prog->cpu_plan = cp;
-                if (extHandle >= 0) sandbox_extension_release(extHandle);
-            }
-            if (prog->mode != BackendMode::EspressoCpu) {
-                select_mode_from_gate(prog, true);
-            }
-            if (prog->npu_plan && prog->npu_plan->supported && prog->npu_plan->npu_ready && !prog->npu_resident) {
-                std::lock_guard<std::mutex> lk(g_cache().mu);
-                auto &ent = g_cache().byId[cidStr];
-                if (!ent.npu_prepared) {
-                    ent.npu_prepared = prog->npu_plan;
-                    ent.esp_dyn_prepared = prog->esp_dyn;
-                } else {
-                    prog->npu_plan = ent.npu_prepared;
-                    if (ent.esp_dyn_prepared) prog->esp_dyn = ent.esp_dyn_prepared;
-                }
-                prog->npu_resident = true;
-            }
-            if (program_is_ready(prog)) {
-                if (prog->mode == BackendMode::NpuOnly || prog->mode == BackendMode::DualProbe) {
-                    x1e_ane::record_bridge_stats(1u, 0u, nullptr, 0u, 0u, 0u);
-                } else {
-                    x1e_ane::record_bridge_stats(0u, 1u,
-                        (prog->mode == BackendMode::EspressoCpu) ? "cpu-espresso" : "cpu-mil-fallback",
-                        0u, 0u, 0u);
-                }
-            }
-        }
-    }
-    if (!prog || !program_is_ready(prog)) {
-        prog = compile_for_model(model, sandboxExtension, true, true);
-        if (program_is_ready(prog)) {
-            cidStr = resolve_or_create_cache_id(model, *prog);
-            store_cached_program(cidStr, segKey, prog);
-        }
-    }
+    auto prog = load_or_compile_model(model, sandboxExtension, true);
+    std::unique_lock<std::mutex> plk(prog->mu);
+    const auto &cidStr = prog->cache_id;
     if (!program_is_ready(prog)) {
-        NSURL *u = extract_model_url(model);
-        fprintf(stderr, "[x1e-aned] loadModel failed (cid=%s url=%s): %s\n",
-                existingCid ? [existingCid UTF8String] : "(nil)",
-                u && u.path ? [u.path UTF8String] : "(nil)",
-                prog->fail_reason.c_str());
+        plk.unlock();
         NSError *err = make_reject_err_for_reason(prog->fail_reason, @"loadModel:options:qos:error:");
         if (reply) reply(NO, nil, 0ULL, 0ULL, 0, 0u, 0u, nil, err);
         return;
@@ -2074,16 +1763,17 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
         }
     }
 
-    if (daemon_verbose_log() || prog->mode == BackendMode::EspressoCpu) {
+    if (daemon_verbose_log()) {
         const auto loadT1 = std::chrono::steady_clock::now();
         const double t1ms = std::chrono::duration<double, std::milli>(loadT1.time_since_epoch()).count();
         const double dms = std::chrono::duration<double, std::milli>(loadT1 - loadT0).count();
         NSURL *u = extract_model_url(model);
         fprintf(stderr, "[x1e-aned] loadModel OK [%s] t=%.1f ms=%.2f resident=%d: handle=0x%llx hash=%s in=%u out=%u url=%s\n",
-                backend_mode_name(prog->mode), t1ms, dms, prog->npu_resident ? 1 : 0,
+                backend_mode_name(prog->mode), t1ms, dms, prog->npu_plan && prog->npu_plan->npu_ready ? 1 : 0,
                 (unsigned long long)progHandle, prog->model_hash.c_str(),
                 nIn, nOut, u && u.path ? [u.path UTF8String] : "(nil)");
     }
+    plk.unlock();
     if (reply) reply(YES, attrs, progHandle, ibufHandle, (int8_t)4, nIn, nOut, cid, nil);
 }
 
@@ -2129,17 +1819,6 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
                 if (vec.empty()) g_programs().connToHandles.erase(cit->second);
                 g_programs().handleToConn.erase(cit);
             }
-        }
-        if (prog && prog->npu_plan && !prog->npu_resident) {
-            auto &st = x1e_ane::g_state();
-            std::lock_guard<std::mutex> lk(st.mu);
-            st.release_plan_bufs(*prog->npu_plan);
-        }
-        if (daemon_verbose_log()) {
-            const double t1ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            fprintf(stderr, "[x1e-aned] unloadModel t=%.1f handle=0x%llx resident=%d\n",
-                    t1ms, (unsigned long long)h, (prog && prog->npu_resident) ? 1 : 0);
         }
     }
     if (reply) reply(YES, nil);
@@ -2242,7 +1921,23 @@ static void program_io_counts(const DaemonProgram &prog, uint32_t &nIn, uint32_t
 
 /* ==================== ANEDriver / H11ANEIn IOKit Tunnel Worker ==================== */
 
-static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &resp) {
+// make_proc_dict publishes independent, zero-based input and output indices.
+// Older clients may omit the index array (all zero), meaning positional I/O, or
+// number the outputs on from the inputs: then every index is at least `base`.
+static bool order_surfaces(const uint32_t *ids, const uint32_t *symbols, uint32_t count, uint32_t *ordered,
+                           uint32_t base = 0u) {
+    const bool positional = std::all_of(symbols, symbols + count, [](uint32_t idx) { return idx == 0; });
+    if (!std::all_of(symbols, symbols + count, [=](uint32_t idx) { return idx >= base && idx - base < count; })) base = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = positional ? i : symbols[i] - base;
+        if (!ids[i] || slot >= count || ordered[slot]) return false;
+        ordered[slot] = ids[i];
+    }
+    return true;
+}
+
+static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &resp,
+                                    std::shared_ptr<DaemonProgram> prog = nullptr) {
     /*
      * ANEProgramRequestArgs (3152 B) layout verified on macOS 27.3 (553d):
      *   +0x000 (u64) programHandle
@@ -2257,6 +1952,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
      */
     const uint32_t dsz = (req.structInSz < X1E_ANE_MAX_STRUCT) ? req.structInSz : X1E_ANE_MAX_STRUCT;
     if (dsz < 0x820u) {
+        log_backend_event(nullptr, "Unavailable", "short request", true);
         resp.kr = kIOReturnBadArgument;
         return;
     }
@@ -2264,17 +1960,16 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
     struct EvalActivityGuard {
         std::shared_lock<std::shared_mutex> slk;
         EvalActivityGuard() : slk(g_evalSharedMu()) {
-            g_inflightEvals.fetch_add(1u, std::memory_order_acq_rel);
             g_lastActivityMs.store(steady_now_ms(), std::memory_order_relaxed);
         }
         ~EvalActivityGuard() {
             g_lastActivityMs.store(steady_now_ms(), std::memory_order_relaxed);
-            g_inflightEvals.fetch_sub(1u, std::memory_order_acq_rel);
         }
     } evalGuard;
 
     const auto reqT0 = std::chrono::steady_clock::now();
-    const char *reqMode = "?";
+    const char *reqMode = "Unavailable";
+    std::string fallback;
     uint32_t reqProc = 0u;
     uint64_t progHandle = 0ULL;
     uint64_t transHandle = 0ULL;
@@ -2290,15 +1985,15 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
     const char *errMsg = nullptr;
     uint64_t copyBytes = 0ULL;
 
-    if (numInputs > 0u && numOutputs > 0u && numInputs + numOutputs <= 255u) {
-        std::shared_ptr<DaemonProgram> prog;
-        {
+    if (numInputs > 0u && numOutputs > 0u && numInputs < 255u && numOutputs <= 255u - numInputs) {
+        if (!prog) {
             std::lock_guard<std::mutex> lk(g_programs().mu);
             auto it = g_programs().map.find(progHandle);
             if (it != g_programs().map.end()) prog = it->second;
         }
         if (prog) {
-            touch_cache_entry(prog->cache_id);
+            touch_cache_entry(*prog);
+            std::lock_guard<std::mutex> plk(prog->mu);
             uint32_t procIdx = 0u;
             memcpy(&procIdx, req.structIn + 0x01c, 4u);
             const uint32_t *surfIds = reinterpret_cast<const uint32_t *>(req.structIn + 0x024);
@@ -2311,17 +2006,18 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
             uint32_t *orderedOut = orderedOutBuf;
             if (numInputs > 16u) { orderedInVec.assign(numInputs, 0u); orderedIn = orderedInVec.data(); }
             if (numOutputs > 16u) { orderedOutVec.assign(numOutputs, 0u); orderedOut = orderedOutVec.data(); }
-            for (uint32_t i = 0u; i < numInputs; ++i) {
-                uint32_t idx = symIds[i];
-                uint32_t slot = (idx < numInputs && orderedIn[idx] == 0u) ? idx : i;
-                orderedIn[slot] = surfIds[i];
-            }
-            for (uint32_t j = 0u; j < numOutputs; ++j) {
-                uint32_t idx = symIds[numInputs + j];
-                uint32_t slot = (idx < numOutputs && orderedOut[idx] == 0u) ? idx : j;
-                orderedOut[slot] = surfIds[numInputs + j];
-            }
+            const bool validOrder = order_surfaces(surfIds, symIds, numInputs, orderedIn) &&
+                                    order_surfaces(surfIds + numInputs, symIds + numInputs, numOutputs, orderedOut, numInputs);
 
+            if (validOrder && prog->bnns && procIdx < prog->bnns->procedures.size()) {
+                const auto &proc = prog->bnns->procedures[procIdx];
+                if (numInputs == proc.inputs && numOutputs == proc.outputs) {
+                    const std::vector<uint32_t> inputs(orderedIn, orderedIn + numInputs);
+                    const std::vector<uint32_t> outputs(orderedOut, orderedOut + numOutputs);
+                    for (size_t i = 0; i < numInputs; ++i) orderedIn[i] = inputs[proc.args[numOutputs + i].symbol];
+                    for (size_t i = 0; i < numOutputs; ++i) orderedOut[i] = outputs[proc.args[i].symbol];
+                }
+            }
             const bool isEsp = (prog->esp_plan && prog->esp_plan->ready && (!prog->cpu_plan || !prog->cpu_plan->valid));
             const bool isMulti = !isEsp && is_multiproc_npu(*prog);
             const bool mappedNpu = isMulti && procIdx < prog->cpu_to_npu_proc.size() &&
@@ -2330,7 +2026,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
             reqProc = procIdx;
 
             auto ensure_cpu_mil_proc = [&](uint32_t targetIdx, const std::string *targetName) -> bool {
-                std::lock_guard<std::mutex> cmk(g_cpuPlanMutateMu());
+                if (prog->bnns) return targetIdx < prog->bnns->procedures.size();
                 if (prog->cpu_plan && prog->cpu_plan->valid &&
                     targetIdx < prog->cpu_plan->procs.size() &&
                     prog->cpu_plan->procs[targetIdx].loaded) {
@@ -2338,31 +2034,28 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 }
                 if (prog->url_str.empty()) return false;
                 NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:prog->url_str.c_str()]];
-                bool okLoad = x1e_ane::ensure_cpu_mil_proc_loaded(u, prog->cpu_plan, targetIdx, targetName);
-                if (okLoad && prog->cpu_plan && !prog->cache_id.empty()) {
-                    std::lock_guard<std::mutex> lk(g_cache().mu);
-                    auto cit = g_cache().byId.find(prog->cache_id);
-                    if (cit != g_cache().byId.end() && !cit->second.cpu_plan) {
-                        cit->second.cpu_plan = prog->cpu_plan;
-                    }
-                }
-                return okLoad;
-            };
-            auto release_unused_cpu_mil_proc = [&](uint32_t targetIdx) {
-                std::lock_guard<std::mutex> cmk(g_cpuPlanMutateMu());
-                if (!prog->cpu_plan || targetIdx >= prog->cpu_plan->procs.size()) return;
-                prog->cpu_plan->procs[targetIdx].release_resources();
-                bool anyLoaded = false;
-                for (const auto &p : prog->cpu_plan->procs) {
-                    if (p.loaded) { anyLoaded = true; break; }
-                }
-                if (!anyLoaded) {
-                    prog->cpu_plan.reset();
-                }
-                malloc_zone_pressure_relief(nullptr, 0);
+                return x1e_ane::ensure_cpu_mil_proc_loaded(u, prog->cpu_plan, targetIdx, targetName);
             };
 
-            if (prog->mode == BackendMode::EspressoCpu ||
+            std::vector<size_t> bnnsPitches;
+            auto run_mil = [&](uint32_t index) {
+                if (prog->bnns) {
+                    errMsg = x1e_ane::bnns_mil::run(*prog->bnns, index, orderedIn, numInputs, orderedOut, numOutputs, &bnnsPitches);
+                    return errMsg == nullptr;
+                }
+                return x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, index, orderedIn, numInputs,
+                                                         orderedOut, numOutputs, nullptr, &errMsg);
+            };
+            if (prog->bnns && (procIdx >= prog->bnns->procedures.size() ||
+                prog->bnns->procedures[procIdx].inputs != numInputs || prog->bnns->procedures[procIdx].outputs != numOutputs)) {
+                errMsg = "BNNS invalid procedure or IO count";
+            } else if (!validOrder) {
+                errMsg = "invalid surface or symbol index";
+            } else if (isEsp && (numInputs != prog->esp_plan->inputs.size() || numOutputs != prog->esp_plan->outputs.size())) {
+                errMsg = "Espresso request IO count mismatch";
+            } else if (isEsp && procIdx >= prog->esp_plan->config_names.size()) {
+                errMsg = "invalid Espresso procedure";
+            } else if (prog->mode == BackendMode::EspressoCpu ||
                 (isEsp && (!prog->npu_plan || !prog->npu_plan->supported))) {
                 reqMode = "EspressoCpu";
                 if (daemon_verbose_log()) {
@@ -2370,11 +2063,10 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                             reqMode, (unsigned long long)progHandle, procIdx, numInputs, numOutputs);
                 }
                 ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                            orderedOut, numOutputs, &errMsg);
-            } else if (!isEsp && ((!isMulti && (prog->mode == BackendMode::CpuMil || procIdx != 0u)) ||
+                                                            orderedOut, numOutputs, &errMsg, procIdx);
+            } else if (!isEsp && (prog->mode == BackendMode::CpuMil || (!isMulti && procIdx != 0u) ||
                                   (isMulti && !mappedNpu))) {
-                std::lock_guard<std::mutex> plk(prog->mu);
-                reqMode = "CpuMil";
+                reqMode = prog->bnns ? "BNNS" : "CpuMil";
                 if (daemon_verbose_log()) {
                     fprintf(stderr, "[x1e-aned] req [CpuMil] handle=0x%llx proc=%u in=%u out=%u\n",
                             (unsigned long long)progHandle, procIdx, numInputs, numOutputs);
@@ -2387,37 +2079,24 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     errMsg = "cpu mil lazy load failed";
                     ok = false;
                 } else {
-                    ok = x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, effProc, orderedIn, numInputs,
-                                                           orderedOut, numOutputs, nullptr, &errMsg);
+                    ok = run_mil(effProc);
                 }
             } else {
-                std::lock_guard<std::mutex> plk(prog->mu);
-                const bool isDynEsp = isEsp && prog->esp_dyn && prog->esp_dyn->has_dynamic_width;
+                const bool isDynEsp = isEsp && prog->esp_dyn && prog->esp_dyn->has_configurations;
                 uint32_t npuProcIdx = isMulti ? static_cast<uint32_t>(prog->cpu_to_npu_proc[procIdx]) : 0u;
-                uint32_t detectedDynW = 0u;
                 std::string gateKey = isMulti ? proc_gate_key(*prog, procIdx) : prog->model_hash;
                 if (isDynEsp) {
-                    bool ambigW = false;
-                    detectedDynW = x1e_ane::detect_espresso_width_from_sid(
-                        orderedIn[0], numOutputs > 0u ? orderedOut[0] : 0u, prog->esp_dyn, 192u, &ambigW);
-                    if (ambigW) {
-                        fprintf(stderr, "[x1e-aned] esp ambiguous layout proc=%u -> EspressoCpu hash=%s\n",
-                                procIdx, prog->model_hash.c_str());
-                        reqMode = "EspressoCpu";
-                        ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                                    orderedOut, numOutputs, &errMsg);
-                        goto req_finish;
-                    }
                     std::string derr;
-                    int dpIdx = x1e_ane::ensure_espresso_proc_for_width(prog->esp_dyn, *prog->npu_plan, detectedDynW, derr);
+                    int dpIdx = x1e_ane::ensure_espresso_proc(prog->esp_dyn, *prog->npu_plan, procIdx, derr);
                     if (dpIdx < 0) {
+                        fallback = derr;
                         reqMode = "EspressoCpu";
                         ok = x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                                    orderedOut, numOutputs, &errMsg);
+                                                                    orderedOut, numOutputs, &errMsg, procIdx);
                         goto req_finish;
                     }
                     npuProcIdx = static_cast<uint32_t>(dpIdx);
-                    gateKey = prog->model_hash + "#w" + std::to_string(detectedDynW);
+                    gateKey = prog->model_hash + "#cfg" + std::to_string(procIdx);
                 }
                 const uint32_t cpuProcIdx = isMulti ? procIdx : 0u;
                 const BackendMode cpuFallbackMode = isEsp ? BackendMode::EspressoCpu : BackendMode::CpuMil;
@@ -2428,11 +2107,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
 
                 const std::string curFp = isEsp ? current_espresso_runtime_fingerprint() : current_runtime_fingerprint();
                 GateEntry latest = gate_lookup(gateKey, curFp);
-                const bool cpuLoaded = isEsp
-                    ? (prog->esp_plan && prog->esp_plan->ready)
-                    : (prog->cpu_plan && prog->cpu_plan->valid && cpuProcIdx < prog->cpu_plan->procs.size() &&
-                       prog->cpu_plan->procs[cpuProcIdx].loaded);
-                const bool cpuValid = isEsp ? cpuLoaded : (cpuLoaded || !prog->url_str.empty());
+                const bool cpuValid = isEsp || (has_mil_reference(prog->cpu_plan) &&
+                                                cpuProcIdx < prog->cpu_plan->procs.size());
                 if (latest.state == GateDecision::DEMOTED_CPU && cpuValid) activeMode = cpuFallbackMode;
                 else if (latest.state == GateDecision::PROMOTED_NPU &&
                          latest.pass_cnt >= kRequiredProbePasses &&
@@ -2453,14 +2129,13 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 auto run_cpu_ref = [&](x1e_ane::RawOutputLayout *layouts = nullptr) -> bool {
                     if (isEsp) {
                         return x1e_ane::run_espresso_cpu_surface_ids(prog->esp_plan, orderedIn, numInputs,
-                                                                     orderedOut, numOutputs, &errMsg, layouts);
+                                                                     orderedOut, numOutputs, &errMsg, procIdx, layouts);
                     }
                     if (!ensure_cpu_mil_proc(cpuProcIdx, cpuProcName)) {
                         errMsg = "cpu mil lazy load failed";
                         return false;
                     }
-                    return x1e_ane::run_cpu_mil_surface_ids(prog->cpu_plan, cpuProcIdx, orderedIn, numInputs,
-                                                            orderedOut, numOutputs, nullptr, &errMsg);
+                    return run_mil(cpuProcIdx);
                 };
 
                 auto ensure_dsp_ready = [&]() -> bool {
@@ -2469,15 +2144,6 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                     if (!x1e_ane::prepare_plan_on_dsp(prog->npu_plan)) {
                         errMsg = "dsp re-prepare failed";
                         return false;
-                    }
-                    prog->npu_resident = true;
-                    if (!prog->cache_id.empty()) {
-                        std::lock_guard<std::mutex> clk(g_cache().mu);
-                        auto cit = g_cache().byId.find(prog->cache_id);
-                        if (cit != g_cache().byId.end() && !cit->second.npu_prepared) {
-                            cit->second.npu_prepared = prog->npu_plan;
-                            cit->second.esp_dyn_prepared = prog->esp_dyn;
-                        }
                     }
                     return true;
                 };
@@ -2489,6 +2155,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                 if (npuBackoffCpu) reqMode = backend_mode_name(cpuFallbackMode);
 
                 if (npuBackoffCpu || activeMode == BackendMode::CpuMil || activeMode == BackendMode::EspressoCpu) {
+                    fallback = npuBackoffCpu ? "NPU retry backoff" : "accuracy gate";
                     ok = run_cpu_ref();
                 } else if (activeMode == BackendMode::NpuOnly) {
                     if (npu_inject_transient_error()) {
@@ -2504,8 +2171,7 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                         npu_backoff_clear(gateKey, latest);
                     } else if (cpuValid) {
                         const char *npuFail = errMsg ? errMsg : "npu eval failed";
-                        fprintf(stderr, "[x1e-aned] NPU runtime fallback to CPU key=%s err=%s\n",
-                                gateKey.c_str(), npuFail);
+                        fallback = npuFail;
                         ok = run_cpu_ref();
                         reqMode = backend_mode_name(cpuFallbackMode);
                         if (is_transient_npu_error(npuFail)) {
@@ -2553,10 +2219,6 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
 
                     if (npuOk) npu_backoff_clear(gateKey, latest);
                     ok = run_cpu_ref(isEsp ? cpuLayouts.data() : nullptr);
-                    if (!ok) {
-                        fprintf(stderr, "[x1e-aned] DualProbe CPU ref FAILED key=%s npuOk=%d err=%s\n",
-                                gateKey.c_str(), npuOk ? 1 : 0, errMsg ? errMsg : "(null)");
-                    }
                     if (ok) {
                         x1e_ane::CompareSummary cmp;
                         cmp.min_cos = 0.0;
@@ -2575,6 +2237,8 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                             if (!snapBothOk) {
                                 cmp.ok = false;
                                 cmp.note = "cpu output snapshot failed";
+                            } else if (prog->bnns) {
+                                cmp = x1e_ane::bnns_mil::compare(prog->bnns->procedures[cpuProcIdx], npuRaw, cpuRaw, bnnsPitches);
                             } else {
                                 const auto &outDescs = (!prog->npu_plan->procs.empty() && npuProcIdx < prog->npu_plan->procs.size())
                                                            ? prog->npu_plan->procs[npuProcIdx].outputs
@@ -2639,14 +2303,18 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                               std::to_string(s[2]) + "x" + std::to_string(s[3]);
                             }
                             fprintf(stderr,
-                                    "[x1e-aned] esp_probe req=%llu seg=%d proc=%u(%s)->npu=%u key=%s dynW=%u in_cap=%zu out_cap=%zu out_shape=%s in_sig=0x%016llx ok=%d cos=%.7f max_abs=%.5f rel_l2=%.5f norm_ratio=%.4f copyB=%llu note=%s\n",
+                                    "[x1e-aned] esp_probe req=%llu seg=%d proc=%u(%s)->npu=%u key=%s in_cap=%zu out_cap=%zu out_shape=%s ok=%d cos=%.7f max_abs=%.5f rel_l2=%.5f norm_ratio=%.4f copyB=%llu note=%s\n",
                                     (unsigned long long)reqId, prog->esp_plan ? prog->esp_plan->segment : -1,
-                                    procIdx, cfgName.c_str(), npuProcIdx, gateKey.c_str(), detectedDynW,
-                                    inCap, outCap, npuOutShape.c_str(), (unsigned long long)inSig,
+                                    procIdx, cfgName.c_str(), npuProcIdx, gateKey.c_str(),
+                                    inCap, outCap, npuOutShape.c_str(),
                                     cmp.ok ? 1 : 0, cmp.min_cos, cmp.worst_max_abs, cmp.worst_rel_l2,
                                     cmp.worst_norm_ratio, (unsigned long long)copyBytes, cmp.note.c_str());
                         }
 
+                        if (!cmp.ok) {
+                            reqMode = backend_mode_name(cpuFallbackMode);
+                            fallback = npuOk ? "accuracy check failed" : cmp.note;
+                        }
                         if (!cmp.ok && is_transient_npu_error(cmp.note)) {
                             /* DSP/npud availability problem, not a numeric verdict:
                              * the CPU result is already in the output surfaces. */
@@ -2662,42 +2330,30 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
                                                   ? GateDecision::PROMOTED_NPU
                                                   : GateDecision::PROBING;
                             char noteBuf[256];
-                            snprintf(noteBuf, sizeof(noteBuf), "%s|uniq=%zu|in_sig=0x%016llx",
-                                     prog->url_str.c_str(), uniq, (unsigned long long)inSig);
+                            snprintf(noteBuf, sizeof(noteBuf), "%s|uniq=%zu", prog->url_str.c_str(), uniq);
                             if (nd == GateDecision::PROMOTED_NPU) {
                                 activeMode = BackendMode::NpuOnly;
                                 fprintf(stderr, "[x1e-aned] gate PROMOTED_NPU key=%s pass=%u/%u uniq=%zu min_cos=%.7f (%s)\n",
                                         gateKey.c_str(), cnt, kRequiredProbePasses, uniq, cmp.min_cos,
                                         prog->url_str.c_str());
-                                if (!isEsp) release_unused_cpu_mil_proc(cpuProcIdx);
                             }
                             GateEntry ge{gateKey, nd, cnt, cmp.min_cos, noteBuf, curFp};
                             gate_upsert(ge);
                         } else {
                             activeMode = cpuFallbackMode;
-                            fprintf(stderr, "[x1e-aned] gate DEMOTED_CPU key=%s min_cos=%.7f reason=%s (%s)\n",
-                                    gateKey.c_str(), cmp.min_cos, cmp.note.c_str(), prog->url_str.c_str());
-                            if (const char *dumpPath = getenv("X1E_ANE_DUMP_FAIL_IN")) {
-                                if (*dumpPath && numInputs > 0u) {
-                                    std::vector<uint8_t> inRaw;
-                                    if (x1e_ane::dsp_read_iosurface_bytes(orderedIn[0], inRaw) && !inRaw.empty()) {
-                                        if (FILE *df = fopen(dumpPath, "wb")) {
-                                            size_t wr = std::min<size_t>(inRaw.size(), 921600u);
-                                            fwrite(inRaw.data(), 1, wr, df);
-                                            fclose(df);
-                                            fprintf(stderr, "[x1e-aned] dumped fail_in %zu/%zu bytes to %s\n",
-                                                    wr, inRaw.size(), dumpPath);
-                                        }
-                                    }
-                                }
-                            }
                             GateEntry ge{gateKey, GateDecision::DEMOTED_CPU, 0u, cmp.min_cos, cmp.note, curFp};
                             gate_upsert(ge);
                         }
                     }
                 }
             }
-            req_finish:;
+            req_finish:
+            if (ok && !fallback.empty()) log_backend_event(prog.get(), reqMode, fallback, false, numInputs, numOutputs);
+            if (!ok && errMsg) {
+                // A plan-owned diagnostic may change as soon as we unlock it.
+                fallback = errMsg;
+                errMsg = fallback.c_str();
+            }
         } else {
             errMsg = "unknown programHandle";
         }
@@ -2712,15 +2368,12 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
         fprintf(stderr, "[x1e-aned] reqdone t=%.1f [%s] handle=0x%llx proc=%u ok=%d ms=%.2f\n",
                 t1ms, reqMode, (unsigned long long)progHandle, reqProc, ok ? 1 : 0, dms);
     }
-    if (!ok && daemon_verbose_log()) {
-        fprintf(stderr, "[x1e-aned] request fail pid=%u handle=0x%llx in=%u out=%u err=%s\n",
-                req.pid, (unsigned long long)progHandle, numInputs, numOutputs, errMsg ? errMsg : "(null)");
-    }
+    if (!ok) log_backend_event(prog.get(), reqMode, errMsg ?: "execution failed", true, numInputs, numOutputs);
 
-    /* ANEReqCallbackData (64B): cb[0]=progHandle, cb[1]=transHandle, cb[4]=err, cb[5]=4 (success) */
+    // syncFrameDone compares the transaction first, then the program.
     uint64_t cb[8] = {0};
-    cb[0] = progHandle;
-    cb[1] = transHandle;
+    cb[0] = transHandle;
+    cb[1] = progHandle;
     cb[4] = ok ? 0ULL : 0xe00002bcULL;
     cb[5] = ok ? 4ULL : 0ULL;
     const uint32_t outSz = (req.structOutCap >= 64u) ? 64u : req.structOutCap;
@@ -2737,7 +2390,9 @@ static void handle_ane_send_request(const X1ECdspAneReq &req, X1ECdspAneResp &re
         resp.sendAsync = 1u;
         resp.asyncStatus = ok ? KERN_SUCCESS : kIOReturnAborted;
         resp.asyncRefCnt = 13u;
-        resp.asyncRefs[0] = ok ? 0ULL : 1ULL;
+        // FrameDone reserves 1 for a hardware overflow. Propagate the
+        // ordinary execution status without setting that flag on the request.
+        resp.asyncRefs[0] = static_cast<uint32_t>(resp.asyncStatus);
         resp.asyncRefs[1] = static_cast<uint64_t>(transHandle & 0xffffffffULL);
         resp.asyncRefs[2] = static_cast<uint64_t>(transHandle >> 32);
         resp.asyncRefs[3] = static_cast<uint64_t>(progHandle >> 32);
@@ -2802,9 +2457,13 @@ static void tunnel_worker_loop() {
                     auto it = g_programs().map.find(progHandle);
                     if (it != g_programs().map.end()) qprog = it->second;
                 }
-                if (qprog) {
-                    if (is_multiproc_npu(*qprog)) {
-                        std::lock_guard<std::mutex> plk(qprog->mu);
+                // Immutable after publication. DualProbe and retry can also execute BNNS.
+                if (qprog && !qprog->bnns) {
+                    // Never stall the dequeue thread behind an in-flight inference.
+                    std::unique_lock<std::mutex> plk(qprog->mu, std::try_to_lock);
+                    if (!plk.owns_lock()) {
+                        useNpuQueue = true;
+                    } else if (!qprog->esp_plan && is_multiproc_npu(*qprog)) {
                         BackendMode m = (procIdx < qprog->proc_modes.size()) ? qprog->proc_modes[procIdx] : BackendMode::CpuMil;
                         useNpuQueue = (m == BackendMode::NpuOnly || m == BackendMode::DualProbe);
                     } else {
@@ -2813,13 +2472,13 @@ static void tunnel_worker_loop() {
                 }
                 inflight->fetch_add(1u, std::memory_order_acq_rel);
                 dispatch_queue_t q = useNpuQueue ? npuQueue : cpuQueue;
-                dispatch_async(q, [conn, req, completeMu, inflight]() {
+                dispatch_async(q, [conn, req, completeMu, inflight, qprog]() {
                     X1ECdspAneResp resp;
                     memset(&resp, 0, sizeof(resp));
                     resp.reqId = req.reqId;
                     resp.kr = KERN_SUCCESS;
                     resp.structOutSz = (req.structOutCap <= X1E_ANE_MAX_STRUCT) ? req.structOutCap : X1E_ANE_MAX_STRUCT;
-                    handle_ane_send_request(req, resp);
+                    handle_ane_send_request(req, resp, qprog);
                     {
                         std::lock_guard<std::mutex> lk(*completeMu);
                         kern_return_t ckr = IOConnectCallStructMethod(conn, X1ECdspMethodAneComplete,
