@@ -2280,6 +2280,7 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuRawExtensions", raw.diag.extensions, 64);
     svc->setProperty("X1EGpuRawExtendedSuccess", raw.diag.extendedSuccess, 64);
     svc->setProperty("X1EGpuRawWaitPeakUs", raw.diag.waitPeakUs, 64);
+    svc->setProperty("X1EGpuRawProceeded", raw.diag.proceeded, 64);
     svc->setProperty("X1EGpuRawPartialOrLegacy", raw.incomplete, 64);
     svc->setProperty("X1EGpuRawReserve", __atomic_load_n(&gRawReserve,__ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuRawAllocErrors", __atomic_load_n(&gRawAllocErrors,__ATOMIC_RELAXED), 64);

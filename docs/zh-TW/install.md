@@ -245,7 +245,9 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 <a id="dynamic-island"></a>
 
-**實驗性 GPU 跨佇列相依性追蹤**預設關閉。頁表回收和緩衝區擴充不需要開啟此選項。僅在診斷時為獨立的測試開機項目加入 `x1e-gpu-raw=1`。高負載下，等待相依工作可能逾時並拒絕提交。可在 IORegistry 查看 `X1EGpuRawWaitTimeout`。移除參數並重新開機即可還原預設路徑。兩種模式均保留明確的柵欄同步。
+**GPU 跨佇列等待**預設開啟。`x1e-gpu-preempt=3` 讓 WindowServer 獨占高優先權的環 0，它可以插到其他程式的兩次提交之間。如果這時讀取對方還沒畫完的共享畫面，螢幕上會出現上一頁的殘塊。現在，提交前會先檢查對方對這些頁面的寫入是否完成，沒完成就等待，最長 80 ms；對方仍有進展時最長 240 ms。等不到就照常提交，不會拒絕。
+
+計數在 IORegistry：`X1EGpuRawWaitFromR0` / `FromR1` 是等待次數，`X1EGpuRawWaitUs` 是累計微秒，`X1EGpuRawProceeded` 是沒等到就放行的次數。放行次數持續增加，表示有程式長時間占用 GPU。如需對照，加上 `x1e-gpu-raw=0` 後重新開機即可關閉。明確的柵欄同步不受影響。
 
 ### 6.2 選配：靈動島按需顯示（僅限 26C60）
 

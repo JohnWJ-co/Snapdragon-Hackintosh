@@ -268,7 +268,10 @@ public:
         }
         return true;
     }
-    void record(uint32_t r, const Batch &batch, uint64_t fence) {
+    // Returns false and records nothing when the ring's table is full. Later
+    // readers then miss this writer, but the submission itself must still go on.
+    bool record(uint32_t r, const Batch &batch, uint64_t fence) {
+        if (!room(r, batch)) return false;
         Ring &q = rings[r];
         for (uint32_t i = 0; i < batch.count; ++i) {
             const Access &a = batch.items[i];
@@ -278,6 +281,7 @@ public:
             q.runs += a.view.map->count;
             ++q.count;
         }
+        return true;
     }
 };
 // Most calls take one of the service-owned scratch slots. No 4 KiB

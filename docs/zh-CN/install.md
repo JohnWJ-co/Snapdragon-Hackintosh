@@ -245,7 +245,9 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 <a id="dynamic-island"></a>
 
-**实验性 GPU 跨队列依赖跟踪**默认关闭。页表回收和缓冲区扩容无需开启此选项。仅在诊断时给独立测试项添加 `x1e-gpu-raw=1`。高并发负载下，依赖等待可能超时并拒绝提交。可在 IORegistry 查看 `X1EGpuRawWaitTimeout`。删除该参数并重启即可恢复默认路径。两种模式均保留显式栅栏同步。
+**GPU 跨队列等待**默认打开。`x1e-gpu-preempt=3` 让 WindowServer 独占高优先级的环 0，它可以插到其他程序的两次提交之间。如果这时读取对方还没画完的共享画面，屏幕上会出现上一页的残块。现在，提交前会先查对方对这些页面的写入是否完成，没完成就等，最长 80 ms；对方仍有进展时最长 240 ms。等不到就照常提交，不会拒绝。
+
+计数在 IORegistry：`X1EGpuRawWaitFromR0` / `FromR1` 是等待次数，`X1EGpuRawWaitUs` 是累计微秒，`X1EGpuRawProceeded` 是没等到就放行的次数。放行次数持续增加，说明有程序长时间占住 GPU。如需对照，加 `x1e-gpu-raw=0` 后重启即可关闭。显式栅栏同步不受影响。
 
 ### 6.2 可选：灵动岛按需显示（仅限 26C60）
 
