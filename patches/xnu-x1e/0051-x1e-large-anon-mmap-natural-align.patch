@@ -1,0 +1,122 @@
+Subject: [PATCH] x1e: naturally align large PROT_NONE anonymous mmaps on 39-bit arm64 VA
+
+On 4 KiB arm64 XNU without ARM_LARGE_MEMORY (39-bit user VA, 448 GiB max),
+Chromium/Electron/V8/PartitionAlloc/Oilpan runtimes reserve large aligned
+PROT_NONE anonymous cages (4/16/32/128 GiB) via POSIX mmap() with >1 TiB
+random hints. Without natural alignment, mmap() falls back to page_size
+with only a 16 KiB mask (anywhere_mask), returning an unaligned VA and
+forcing callers into 2x over-allocation (e.g. 64 GiB - 4 KiB for a 32 GiB
+Oilpan CagedHeap) that exhausts the 448 GiB VA space with ENOMEM.
+
+Naturally align >= 256 MiB non-fixed 64-bit PROT_NONE anonymous mappings to
+their largest power-of-two size divisor (capped at 128 GiB), with bounded
+power-of-two halving fallback down to anywhere_mask so fragmented address
+spaces never suffer false ENOMEM. Expose debug.x1e_mmap_large_align (RW,
+default 1, set 0 for immediate rollback) and debug.x1e_mmap_large_align_hits.
+
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -95,6 +95,7 @@
+ #include <sys/ubc.h>
+ #include <sys/ubc_internal.h>
+ #include <sys/sysproto.h>
++#include <sys/sysctl.h>
+ 
+ #include <sys/syscall.h>
+ #include <sys/kdebug.h>
+@@ -136,6 +137,34 @@
+ #endif
+ #include <os/overflow.h>
+ 
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++/*
++ * On 4 KiB arm64 XNU without ARM_LARGE_MEMORY (39-bit user VA, 448 GiB max),
++ * Chromium/Electron/V8/PartitionAlloc/Oilpan and similar runtimes reserve
++ * large aligned PROT_NONE anonymous cages (4/16/32/128 GiB) via POSIX mmap()
++ * with >1 TiB random hints. Without natural alignment, mmap() falls back to
++ * page_size with only a 16 KiB mask, returning an unaligned VA and forcing
++ * callers into 2x over-allocation (e.g. 64 GiB - 4 KiB for a 32 GiB Oilpan
++ * CagedHeap) that exhausts the 448 GiB VA space with ENOMEM.
++ *
++ * Naturally align >= 256 MiB non-fixed 64-bit PROT_NONE anonymous mappings to
++ * their largest power-of-two size divisor (capped at 128 GiB), with bounded
++ * power-of-two halving fallback down to anywhere_mask so fragmented address
++ * spaces never suffer false ENOMEM.
++ */
++#define X1E_MMAP_LARGE_ALIGN_MIN        (1ULL << 28)    /* 256 MiB */
++#define X1E_MMAP_LARGE_ALIGN_MAX        (1ULL << 37)    /* 128 GiB */
++
++static int x1e_mmap_large_align = 1;
++static uint32_t x1e_mmap_large_align_hits = 0;
++SYSCTL_INT(_debug, OID_AUTO, x1e_mmap_large_align,
++    CTLFLAG_RW | CTLFLAG_LOCKED, &x1e_mmap_large_align, 0,
++    "Naturally align large PROT_NONE anonymous mmaps on 39-bit arm64 VA");
++SYSCTL_UINT(_debug, OID_AUTO, x1e_mmap_large_align_hits,
++    CTLFLAG_RD | CTLFLAG_LOCKED, &x1e_mmap_large_align_hits, 0,
++    "Count of large PROT_NONE anonymous mmaps placed with natural alignment");
++#endif
++
+ /*
+  * this function implements the same logic as dyld's "dyld_fall_2020_os_versions"
+  * from dyld_priv.h. Basically, we attempt to draw the line of: "was this code
+@@ -811,11 +840,33 @@
+ 			maxprot |= VM_PROT_READ;
+ 		}
+ #endif  /* radar 3777787 */
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++		mach_vm_offset_t align_mask = anywhere_mask;
++		const vm_map_offset_t orig_user_addr = user_addr;
++		if (x1e_mmap_large_align != 0 &&
++		    (flags & MAP_FIXED) == 0 &&
++		    !vmk_flags.vmkf_32bit_map_va &&
++		    prot == VM_PROT_NONE &&
++		    proc_is64bit(p) &&
++		    user_size >= X1E_MMAP_LARGE_ALIGN_MIN) {
++			uint64_t lsb = (uint64_t)user_size & (~(uint64_t)user_size + 1ULL);
++			if (lsb >= X1E_MMAP_LARGE_ALIGN_MIN) {
++				if (lsb > X1E_MMAP_LARGE_ALIGN_MAX) {
++					lsb = X1E_MMAP_LARGE_ALIGN_MAX;
++				}
++				if ((lsb - 1ULL) > (uint64_t)align_mask) {
++					align_mask = (mach_vm_offset_t)(lsb - 1ULL);
++				}
++			}
++		}
++#else
++		const mach_vm_offset_t align_mask = anywhere_mask;
++#endif
+ map_anon_retry:
+ 
+ 		result = mach_vm_map_kernel(user_map,
+ 		    vm_sanitize_wrap_addr_ref(&user_addr), user_size,
+-		    anywhere_mask, vmk_flags,
++		    align_mask, vmk_flags,
+ 		    IPC_PORT_NULL, 0, FALSE,
+ 		    prot, maxprot,
+ 		    (flags & MAP_SHARED) ?
+@@ -831,6 +882,25 @@
+ 			user_addr = vm_map_page_size(user_map);
+ 			goto map_anon_retry;
+ 		}
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++		if ((result == KERN_NO_SPACE) && ((flags & MAP_FIXED) == 0) && (align_mask > anywhere_mask)) {
++			uint64_t next_align = ((uint64_t)align_mask + 1ULL) >> 1;
++			if (next_align >= X1E_MMAP_LARGE_ALIGN_MIN &&
++			    (next_align - 1ULL) > (uint64_t)anywhere_mask) {
++				align_mask = (mach_vm_offset_t)(next_align - 1ULL);
++				user_addr = vm_map_page_size(user_map);
++				num_retries = 1;
++			} else {
++				align_mask = anywhere_mask;
++				user_addr = orig_user_addr;
++				num_retries = 0;
++			}
++			goto map_anon_retry;
++		}
++		if (result == KERN_SUCCESS && align_mask > anywhere_mask) {
++			__atomic_fetch_add(&x1e_mmap_large_align_hits, 1u, __ATOMIC_RELAXED);
++		}
++#endif
+ 	} else {
+ 		if (vnode_isswap(vp)) {
+ 			/*

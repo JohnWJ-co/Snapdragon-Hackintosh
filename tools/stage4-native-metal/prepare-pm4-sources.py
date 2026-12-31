@@ -39,6 +39,40 @@ def prepare(src_dir: Path, out_dir: Path) -> None:
     text = replace_once(text, old_block, new_block)
     (out_dir / "emitter.cpp").write_text(text, encoding="utf-8")
 
+    sysmem_src = src_dir / "sysmem_3d.cpp"
+    sysmem_text = sysmem_src.read_text(encoding="utf-8")
+    sysmem_text = prepare_sysmem_3d(sysmem_text)
+    (out_dir / "sysmem_3d.cpp").write_text(sysmem_text, encoding="utf-8")
+
+
+def prepare_sysmem_3d(text: str) -> str:
+    """Honor NM_EXT2_FLAG_HAS_SAMPLE_MASK + ext2->reserved0 for RB_BLEND_CNTL.sample_mask
+    without changing NmRenderPipelineExt2Payload ABI size."""
+    old_rb_blend = """    const auto rb_blend = A6XX_RB_BLEND_CNTL(
+        .blend_reads_dest = blend_mask,
+        .independent_blend = true,
+        .dual_color_in_enable = blend_uses_dual_src,
+        .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
+        .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
+        .sample_mask = 0xFFFFu,
+    );"""
+    new_rb_blend = """#ifndef NM_EXT2_FLAG_HAS_SAMPLE_MASK
+#define NM_EXT2_FLAG_HAS_SAMPLE_MASK (1u << 12)
+#endif
+    const uint32_t hw_sample_mask =
+        (ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_HAS_SAMPLE_MASK) != 0u))
+            ? (ext2->reserved0 & 0xFFFFu)
+            : 0xFFFFu;
+    const auto rb_blend = A6XX_RB_BLEND_CNTL(
+        .blend_reads_dest = blend_mask,
+        .independent_blend = true,
+        .dual_color_in_enable = blend_uses_dual_src,
+        .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
+        .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
+        .sample_mask = hw_sample_mask,
+    );"""
+    return replace_once(text, old_rb_blend, new_rb_blend)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

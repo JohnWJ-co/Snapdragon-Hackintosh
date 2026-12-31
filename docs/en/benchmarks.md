@@ -26,6 +26,19 @@ The [branch retest](npu.md#retest) used three alternating pairs on one bundle. M
 
 In the [single run with rebuilt kernels](npu.md#kernel-ab), the candidate scored **20,689 → 22,671 (+9.58%)** on Metal (GPU only → NPU assisted). Unexpected restarts occurred with the old startup jobs. [Delayed startup and readiness checks](npu.md#startup-retest) passed three consecutive boots. Median same-buffer dispatch time with DCVS was 1.50 → 1.45 ms across three suite runs. The underlying reset cause is unknown.
 
+<a id="dec26-speakers"></a>
+
+### December 26: speakers on battery
+
+Yoga Slim 7x 83ED, macOS 27.3 (26C60). All values are measured. The two undervoltage settings were compared on one kernel with a silent audio file, while all 12 CPU cores were kept busy.
+
+| Undervoltage setting | Successful starts under full load | Shut-offs during playback with load pulses, two runs |
+| --- | ---: | ---: |
+| `0x77`, previous | 0 of 4 | 4 and 4 |
+| `0x33`, current | 4 of 4 | 0 and 0 |
+
+The lowest voltage read from the amplifiers was about 6.2 V. On AC power neither setting failed. The final driver then ran on battery from 40% to 37% with two lid-close sleeps of 158 s and 655 s (the test kernel also had the deep sleep of #29). It had no failed start in 3 playbacks and no shut-off in 179 checks. A build without the supply settings had 6 shut-offs in about 5 minutes of playback. Full load below 20% charge has not been tested.
+
 <a id="dec25-airdrop"></a>
 
 ### December 25: AirDrop transfers
@@ -127,10 +140,14 @@ An earlier v1 test measured disk read throughput. Four parallel reads totaling 8
 
 These measurements come from several builds on the 32 GB Yoga Slim 7x 83ED.
 
+- **App launcher flicker**. A submission with more than 160 surfaces has its access list cut short. The kernel took the list as complete and flipped 9.1 ms before the GPU had finished. It now treats such a submission as a possible write to any surface, and the flicker is gone. `X1EGpuManifestTooMany` and `X1EGpuManifestUnresolved` count them.
 - **Compatibility kernel**. Build 5.57 used XNU 12377.121.6 with Darwin 27.3.0 compatibility and 26C60 drivers. One reset after the first boot remains unexplained. The same build reached the desktop on retry, all 94 loaded entries matched the KC and 21/21 pixel checks passed. On 5.59 both Live Text samples matched the then current reference in six runs each.
 - **Battery**. After a cold boot on 5.55d, health read Normal, maximum capacity was visible and `powerd` restored the 80% stop and 75% resume thresholds. With PowerLog enabled and SMC polling disabled, `PerfPowerServices` averaged 0.013% CPU over 301 seconds and battery records appeared. The 24-hour chart and repeated lid sleep cycles await verification.
-- **Camera**. A real scene yielded 294 frames in 10 seconds. The CMIO extension delivered frames to Photo Booth and FaceTime. In two shutter cycles in Photo Booth on 5.52k the sensor powered down, the light went off and the stream went black. Reopening restored capture. Call quality and image quality await verification.
+- **Camera**. A real scene yielded 294 frames in 10 seconds. The CMIO extension delivered frames to Photo Booth and FaceTime. In two shutter cycles in Photo Booth on 5.52k the sensor powered down, the light went off and the stream went black. Reopening restored capture. Call quality awaits verification.
+
+  On 2026-12-27 the colours were calibrated on a Yoga Slim 7x (26C60) with a white sheet: raw R/G falls by 10 % and B/G rises by 8 % from the centre to the corners (fit error about 1 %), and `x1e_isp.h` undoes both. White balance uses only near-neutral areas. On made-up frames with a face over 40 % of the picture, the cast of a gray wall fell from 40 steps of 255 to less than one. Processing takes about 12 ms per frame, up from 11. The preview app used to leak 8 MB per frame and crash after 72 seconds; it now stays at 60 MB over 94 seconds. Apps received a steady 15 fps in room light; the sensor runs at 30 fps in good light.
 - **Hexagon**. The `cr_td` detection stage took 53.7 ms. After AIR metadata caching, warm median Live Text times on two images were 837 / 818 ms. Moving `cj_v3` W450 and W1000 to the NPU brought these to 832 / 816 ms. Both outputs differed from the reference and still had recognition errors. The Live Text times cover the entire mixed pipeline.
+- **HEIC pictures**. Preview used to take about 4 seconds to open a 4032×4032 HEIC: a VideoToolbox shader was over the compile budget and was tried 14 times. With a larger budget it compiles, in about 2.3 seconds the first time in each app and about 30 ms from the disk cache after that. Eight turns and flips match an M4 Pro byte for byte.
 
 ### Microbenchmarks and smoothness
 
@@ -197,9 +214,27 @@ The `sysinfo.txt`, `microbench-*.txt` and drag JSON files in the output folder a
 - `tools/frame-pacing/`: measures frame intervals in a browser (`frame-pacing.html`) and builds a report (`report.py`).
 - `tools/perf-suite/ui_smoothness_6layer.py`: p50 / p95 / p99 for each layer, from input through compositing to display.
 - The key numbers are **average FPS, 1% low, and the share of frames over 16 ms**. At 90 Hz each frame has an 11.11 ms budget.
+- On the kernel side, read `X1EPresentLatch` in IORegistry. `slow` counts frames that waited more than 60 ms for the GPU before they were shown, `slowmax` is the longest of them in microseconds, and `gaveup` counts frames that were still not drawn after 1 s and were completed without a flip. `gpuskip` and `gaveup` should stay at 0 in normal use; when they grow, the screen can flash a half-drawn frame. A few dozen `slow` frames around login are normal, but the number should not keep growing afterwards.
 
 ### Correctness
 
 If your change touches the GPU or display, also run `tools/stage4-native-metal/probes/pixel_regression.m`; it must pass 21/21. A PR that raises scores but breaks rendering will not be accepted.
 
+If it touches translucency, blur or `[[color(n)]]` reads, also run `framebuffer_fetch_order.mm`, `transient_attachments.mm`, `transient_sizes.mm` and `backdrop_vibrancy.mm` from the same directory. The build command is at the top of each file; exit status 0 means passed. Run the first three once more with `WS=1` to reach the code paths that are only enabled for WindowServer. `window_backdrop.mm` measures the speed of a window that is translucent as a whole: run it with `WS=1` and compare the times and digests of the two builds. The reference values in `backdrop_vibrancy` come from an Apple M4 Pro.
+
 To check compute stores at different mip levels, build and run `tools/stage4-native-metal/probes/mip_writes.mm` using the command in its header. The probe rotates bindings and switches pipelines for 2, 4 and 8 textures. All 12 rows should report `bad=0`. A value from a higher mip at level 0 can indicate that stores still target the base level.
+
+If your change touches the shader compiler, also build and run `tools/stage4-native-metal/probes/short_loops.mm` (the command is in its header). It runs the same loops on the GPU and on the CPU and compares the results; it should report `0 kernels wrong`. The first three rows should take about the same time; a difference of several times means that short loops are not unrolled.
+
+The five programs below cover broken browser drawing and cache errors. The build command is at the top of each file. They compute the right answer themselves, so no reference image is needed; exit status 0 means passed.
+
+| Program (`tools/stage4-native-metal/probes/`) | What it checks | Output when it passes |
+| --- | --- | --- |
+| `gl_depth_steps.m` | OpenGL depth written and read back one step at a time | `correct 1024 of 1024` for all three formats |
+| `resource_completion.mm` | A resource the GPU still uses must not report that it is complete | `0 of 20` on every line |
+| `buffer_texture_rows.mm` | Copies between buffers and textures, including row pitches that are not a multiple of 64 bytes | `0 of N copies wrong`; the slowest copy should take a few milliseconds |
+| `random_passes.mm` | Random drawing, copies and uploads compared with a CPU model | `0 of N cases wrong` |
+| `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |
+
+`texture_while_busy.mm` checks that creating a texture does not wait for the frame the GPU is drawing. The median should stay below 1 ms (83ED: 1240 µs before the fix, about 220 µs after it). With the argument `kill` it keeps killing clients that are drawing and checks the pictures of another one; a faulty driver can hang the machine, so save your work first.
+If your change touches how textures are made on an IOSurface, also build and run `tools/stage4-native-metal/probes/large_surface_reuse.mm` (the command is in its header). The GPU and the CPU take turns writing surfaces of up to 145 MB, with a new texture every time; it should end with `PASS`. The first row should be a few milliseconds a lap; tens of milliseconds mean that a large surface is mapped again for every texture.

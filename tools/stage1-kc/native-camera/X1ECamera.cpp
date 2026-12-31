@@ -643,19 +643,24 @@ int cameraSysctl SYSCTL_HANDLER_ARGS
 
 int cameraStatusSysctl SYSCTL_HANDLER_ARGS
 {
-    static char buf[6400];
+    /* per call, not static: the collection has little room for a native kext's __DATA */
+    constexpr size_t kBytes = 6400;
+    char *buf = static_cast<char *>(IOMalloc(kBytes));
     int n;
+    if (!buf) return ENOMEM;
     if (!gRunLock || !gLadder) {
-        n = snprintf(buf, sizeof(buf), "x1e-camera: not started\n");
+        n = snprintf(buf, kBytes, "x1e-camera: not started\n");
     } else {
         IOLockLock(gRunLock);
-        n = snprintf(buf, sizeof(buf), "allowed=%u level=%d result=%d opts=%x stream=%d/%d seq=%u\n%s", gAllowed, gLastLevel,
+        n = snprintf(buf, kBytes, "allowed=%u level=%d result=%d opts=%x stream=%d/%d seq=%u\n%s", gAllowed, gLastLevel,
                      gLastResult, gOpts, gStream.mode, gStream.lastError, pubSeq(), gLadder->rep.text);
         IOLockUnlock(gRunLock);
     }
     if (n < 0) n = 0;
-    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
-    return SYSCTL_OUT(req, buf, (size_t)n + 1u);
+    if ((size_t)n >= kBytes) n = (int)kBytes - 1;
+    const int err = SYSCTL_OUT(req, buf, (size_t)n + 1u);
+    IOFree(buf, kBytes);
+    return err;
 }
 
 int cameraOptsSysctl SYSCTL_HANDLER_ARGS
@@ -756,14 +761,14 @@ int shutterClosed()
 }
 
 /* One black RAW10 row: every pixel = black level (64 = MSB 0x10, LSBs 0), packing padded with zeros. */
-const uint8_t *blackRow()
+const uint8_t *blackRow()   /* gReadLock held; null if out of memory */
 {
-    static uint8_t row[kFrameStride];
-    static bool ready = false;
-    if (!ready) {
+    static uint8_t *row = nullptr;
+    if (!row) {
+        row = static_cast<uint8_t *>(IOMalloc(kFrameStride));
+        if (!row) return nullptr;
         for (uint32_t i = 0; i < kFrameStride; ++i)
             row[i] = i < kFrameWidth * 10u / 8u ? ((i % 5u) == 4u ? 0x00u : (uint8_t)kOvBlackMsb) : 0u;
-        ready = true;
     }
     return row;
 }
@@ -862,6 +867,7 @@ int liveOut(struct sysctl_req *req, bool wait, uint32_t after)
         if (!src || (h.shutter & X1E_CAM_SHUTTER_CLOSED)) {
             /* the shutter is closed: the sensor's data never leaves the kernel */
             const uint8_t *row = blackRow();
+            if (!row && !err) err = ENOMEM;
             for (uint32_t y = 0; !err && y < kFrameHeight; ++y) err = SYSCTL_OUT(req, row, kFrameStride);
         } else if (!err) {
             err = SYSCTL_OUT(req, src, kFrameBytes);
@@ -888,7 +894,7 @@ bool gSysctlsRegistered = false;
 } // namespace
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cameraSysctl, "I",
                   "X1E camera ladder trigger (1=survey, 2=chip id, 3=one frame), up to boot-arg x1e-camera");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_status,
@@ -896,7 +902,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_status,
                   nullptr, 0, cameraStatusSysctl, "A",
                   "X1E camera ladder last report");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_opts,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, cameraOptsSysctl, "I",
                   "X1E camera level 3 options (1 real image, 2 wrapper path, 4 no write master, bits 4-5 pattern)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_camera_stream,

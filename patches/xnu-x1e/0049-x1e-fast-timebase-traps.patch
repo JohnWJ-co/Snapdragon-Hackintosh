@@ -1,0 +1,127 @@
+From: Snapdragon-Hackintosh contributors
+Subject: [PATCH] x1e: answer the timebase traps in the exception vector
+
+The 19.2 MHz counter is presented to userspace as Apple's 24 MHz timebase
+(droidvm-timebase-hz), so EL0 cannot read it and every mach_absolute_time
+is a trap. It took the full exception path: 298 ns on a Yoga Slim 7x,
+against 4.7 ns on an M4 Pro, which reads its counter at EL0. libmalloc
+takes one per allocation above 256 bytes (330 ns against 13 ns).
+
+Read the counter in the EL0 vector instead, with two registers saved, and
+return. Also scale by 5/4 with a shift, not with two divisions; every
+kernel read of the clock goes through that function.
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2606,6 +2606,10 @@
+ 	if (__probable(num == den)) {
+ 		return counter;
+ 	}
++	/* 24 MHz over 19.2 MHz, the only scale X1E uses: the same floor(counter * 5 / 4) without two divisions. */
++	if (__probable(num == 5 && den == 4)) {
++		return counter + (counter >> 2);
++	}
+ 	return counter / den * num + counter % den * num / den;
+ }
+ 
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -330,6 +330,7 @@
+ #endif
+ 	DECLARE("CPU_NUMBER_GS", offsetof(cpu_data_t, cpu_number));
+ 	DECLARE("CPU_PENDING_AST", offsetof(cpu_data_t, cpu_pending_ast));
++	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));
+ 	DECLARE("CPU_INT_STATE", offsetof(cpu_data_t, cpu_int_state));
+ 	DECLARE("CPU_USER_DEBUG", offsetof(cpu_data_t, cpu_user_debug));
+ 	DECLARE("CPU_STAT_IRQ", offsetof(cpu_data_t, cpu_stat.irq_ex_cnt));
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -34,6 +34,7 @@
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <mach/exception_types.h>
++#include <mach/arm/traps.h>
+ #include <mach_kdp.h>
+ #include <config_dtrace.h>
+ #include "assym.s"
+@@ -1014,7 +1015,57 @@
+ 	mov		sp, x1
+ .endmacro
+ 
++#if defined(BCM2837) && !__ARM_KERNEL_PROTECT__
++/*
++ * X1E: the mach_absolute_time and mach_continuous_time traps, answered in the vector.
++ *
++ * Under a scaled timebase (droidvm-timebase-hz) userspace cannot read the counter itself (user_timebase_type), so every
++ * mach_absolute_time is one of these traps, and libsystem_malloc takes one per allocation above 256 bytes. The full exception
++ * path (all general and NEON registers saved and restored, two time accounting updates, the PAC key switch of an arm64 thread)
++ * costs about 300 ns for what is one register read. This path uses x0 and x1 only, saved on the exception stack as EL0_64_VECTOR
++ * does, touches no other state, and returns with the ELR and SPSR of the entry. Exceptions are masked, so the thread stays on
++ * this CPU between the two loads and the counter read. The exception entry is context synchronizing: the counter is not read
++ * before the instructions ahead of the svc.
++ *
++ * x16 can hold the trap number at any synchronous exception, so the syndrome decides.
++ */
++	.align 6
++Lel0_sync_timebase:
++	stp		x0, x1, [sp, #-16]!
++	mrs		x0, ESR_EL1
++	lsr		x0, x0, #ESR_EC_SHIFT
++	cmp		x0, #ESR_EC_SVC_64
++	b.ne	Lel0_sync_timebase_slow
++	adrp	x1, EXT(ml_timebase_fast_trap)@page
++	ldr		w1, [x1, EXT(ml_timebase_fast_trap)@pageoff]
++	cbz		w1, Lel0_sync_timebase_slow
++	mrs		x1, TPIDR_EL1
++	ldr		x1, [x1, ACT_CPUDATAP]
++	ldr		x1, [x1, CPU_BASE_TIMEBASE]
++	mrs		x0, CNTVCT_EL0
++	add		x0, x0, x0, lsr #2					// timebase_from_counter: floor(counter * 5 / 4)
++	add		x0, x0, x1
++	cmn		w16, #-(MACH_ARM_TRAP_CONTTIME)
++	b.ne	1f
++	adrp	x1, EXT(mach_absolutetime_asleep)@page
++	ldr		x1, [x1, EXT(mach_absolutetime_asleep)@pageoff]
++	add		x0, x0, x1
++1:
++	ldr		x1, [sp, #8]
++	add		sp, sp, #16
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++Lel0_sync_timebase_slow:
++	ldp		x0, x1, [sp], #16
++	b		Lel0_sync_common
++#endif /* defined(BCM2837) && !__ARM_KERNEL_PROTECT__ */
++
+ el0_synchronous_vector_64_long:
++#if defined(BCM2837) && !__ARM_KERNEL_PROTECT__
++	cmn		w16, #-(MACH_ARM_TRAP_ABSTIME)
++	ccmn	w16, #-(MACH_ARM_TRAP_CONTTIME), #4, ne
++	b.eq	Lel0_sync_timebase
++Lel0_sync_common:
++#endif /* defined(BCM2837) && !__ARM_KERNEL_PROTECT__ */
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -40,6 +40,8 @@
+  * counter read by target/hardware (machine_routines.c), converts decrementer values back, and reports the target frequency here.
+  */
+ extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
++/* Nonzero when the scale is 5/4, the one the EL0 vector's short timebase path (locore.s, Lel0_sync_timebase) computes. */
++uint32_t ml_timebase_fast_trap = 0;
+ static void
+ droidvm_virtual_timebase(void)
+ {
+@@ -61,6 +63,7 @@
+ 	}
+ 	ml_timebase_scale_num = (uint32_t)(target / a);
+ 	ml_timebase_scale_den = (uint32_t)(hardware / a);
++	ml_timebase_fast_trap = (ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4);
+ 	gPEClockFrequencyInfo.timebase_frequency_hz = target;
+ }
+ 

@@ -1,0 +1,220 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2722,6 +2722,11 @@
+     return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+ }
+ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
++// A surface too big for the idle budget still gets one slot of its own, for a short time. CoreMedia decodes a large
++// HEIC in more than a hundred tiles and makes a new texture on the same canvas for each: without the slot every tile
++// pins and maps the whole canvas again (10 ms for 138 MB).
++static constexpr uint64_t kNMV2IoSurfaceIdleMaxLargeBytes = 512ULL * 1024ULL * 1024ULL;
++static constexpr uint64_t kNMV2IoSurfaceIdleLargeTtlNs = 200ULL * 1000ULL * 1000ULL;
+ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
+     return nm_v2_is_window_server_proc() ? 256u : 128u;
+ }
+@@ -2774,6 +2779,16 @@
+ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+ }
++static inline BOOL nm_v2_iosurface_root_is_large(NMV2IoSurfaceRoot *r) {
++    return r->_totalPinBytes > std::min(kNMV2IoSurfaceIdleMaxSingleBytes, nm_v2_iosurface_idle_max_bytes());
++}
++// Large roots are limited by number (one), not by the byte budget the small ones share.
++static inline uint64_t nm_v2_iosurface_root_idle_charge(NMV2IoSurfaceRoot *r) {
++    return nm_v2_iosurface_root_is_large(r) ? 0ULL : r->_totalPinBytes;
++}
++static inline uint64_t nm_v2_iosurface_root_idle_ttl_ns(NMV2IoSurfaceRoot *r) {
++    return nm_v2_iosurface_root_is_large(r) ? kNMV2IoSurfaceIdleLargeTtlNs : nm_v2_iosurface_idle_ttl_ns();
++}
+ 
+ @implementation NMV2DeviceState
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -3459,8 +3474,8 @@
+             r->_iosurface = nullptr;
+         }
+         if (r->_chargedToIdleBudget) {
+-            if (_idleAndEvictingIoSurfaceBytes >= r->_totalPinBytes) {
+-                _idleAndEvictingIoSurfaceBytes -= r->_totalPinBytes;
++            if (_idleAndEvictingIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(r)) {
++                _idleAndEvictingIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(r);
+             } else {
+                 _idleAndEvictingIoSurfaceBytes = 0ULL;
+             }
+@@ -3540,12 +3555,12 @@
+     for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
+         NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
+         const BOOL expired = (!r ||
+-                              (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
++                              (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r)) ||
+                               !nm_v2_iosurface_has_external_owner(r->_iosurface));
+         if (expired) {
+             [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+             if (r) {
+-                if (_idleIoSurfaceBytes >= r->_totalPinBytes) _idleIoSurfaceBytes -= r->_totalPinBytes;
++                if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(r)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(r);
+                 else _idleIoSurfaceBytes = 0ULL;
+                 r->_state = NMV2IoSurfaceRootStateDestroying;
+                 r->_destroyInFlight = YES;
+@@ -3577,8 +3592,8 @@
+     if (!_ioSurfaceCacheClosing) {
+         for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
+             if (!r) continue;
+-            const uint64_t d = (r->_idleSinceNs <= UINT64_MAX - nm_v2_iosurface_idle_ttl_ns())
+-                ? (r->_idleSinceNs + nm_v2_iosurface_idle_ttl_ns())
++            const uint64_t d = (r->_idleSinceNs <= UINT64_MAX - nm_v2_iosurface_root_idle_ttl_ns(r))
++                ? (r->_idleSinceNs + nm_v2_iosurface_root_idle_ttl_ns(r))
+                 : UINT64_MAX;
+             if (d < nextDeadline) nextDeadline = d;
+         }
+@@ -3680,7 +3695,7 @@
+             }
+             if (r->_state == NMV2IoSurfaceRootStateIdle) {
+                 [_idleIoSurfaceLru removeObjectIdenticalTo:r];
+-                if (_idleIoSurfaceBytes >= r->_totalPinBytes) _idleIoSurfaceBytes -= r->_totalPinBytes;
++                if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(r)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(r);
+                 else _idleIoSurfaceBytes = 0ULL;
+                 r->_state = NMV2IoSurfaceRootStateDestroying;
+                 r->_destroyInFlight = YES;
+@@ -5367,11 +5382,11 @@
+                                   (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
+             if (r->_state == NMV2IoSurfaceRootStateIdle) {
+                 const BOOL expired = (nowNs >= r->_idleSinceNs &&
+-                                      (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
++                                      (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r)) ||
+                                      (!overlaps && !nm_v2_iosurface_has_external_owner(r->_iosurface));
+                 if (expired) {
+                     [_idleIoSurfaceLru removeObjectIdenticalTo:r];
+-                    if (_idleIoSurfaceBytes >= r->_totalPinBytes) _idleIoSurfaceBytes -= r->_totalPinBytes;
++                    if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(r)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(r);
+                     else _idleIoSurfaceBytes = 0ULL;
+                     r->_state = NMV2IoSurfaceRootStateDestroying;
+                     r->_destroyInFlight = YES;
+@@ -5404,7 +5419,7 @@
+                     // Evict ANY conflicting idle entry (RO->RW, base/size mismatch, partial overlap,
+                     // volatile surface, stale epoch, or duplicate) BEFORE returning or importing!
+                     [_idleIoSurfaceLru removeObjectIdenticalTo:r];
+-                    if (_idleIoSurfaceBytes >= r->_totalPinBytes) _idleIoSurfaceBytes -= r->_totalPinBytes;
++                    if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(r)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(r);
+                     else _idleIoSurfaceBytes = 0ULL;
+                     r->_state = NMV2IoSurfaceRootStateDestroying;
+                     r->_destroyInFlight = YES;
+@@ -5512,11 +5527,11 @@
+                 continue;
+             }
+             [_idleIoSurfaceLru removeObjectIdenticalTo:idleHit];
+-            if (_idleIoSurfaceBytes >= idleHit->_totalPinBytes) _idleIoSurfaceBytes -= idleHit->_totalPinBytes;
++            if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(idleHit)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(idleHit);
+             else _idleIoSurfaceBytes = 0ULL;
+             if (idleHit->_chargedToIdleBudget) {
+-                if (_idleAndEvictingIoSurfaceBytes >= idleHit->_totalPinBytes) {
+-                    _idleAndEvictingIoSurfaceBytes -= idleHit->_totalPinBytes;
++                if (_idleAndEvictingIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(idleHit)) {
++                    _idleAndEvictingIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(idleHit);
+                 } else {
+                     _idleAndEvictingIoSurfaceBytes = 0ULL;
+                 }
+@@ -5742,8 +5757,8 @@
+         (root->_iosurface != nullptr) &&
+         (root->_iosurfaceId != 0u) &&
+         nm_v2_iosurface_coherency_cacheable(root->_res.coherency_mode) &&
+-        (root->_totalPinBytes <= kNMV2IoSurfaceIdleMaxSingleBytes) &&
+-        (root->_totalPinBytes <= maxIdleBytes);
++        (root->_totalPinBytes <= kNMV2IoSurfaceIdleMaxLargeBytes);
++    const BOOL rootIsLarge = nm_v2_iosurface_root_is_large(root);
+     BOOL hasExtOwner = cacheCandidate ? nm_v2_iosurface_has_external_owner(root->_iosurface) : NO;
+     BOOL surfaceNonVolatile = (cacheCandidate && hasExtOwner)
+         ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
+@@ -5790,12 +5805,12 @@
+             for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
+                 NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
+                 const BOOL deadOrExpired =
+-                    (!r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
++                    (!r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_root_idle_ttl_ns(r)) ||
+                      !nm_v2_iosurface_has_external_owner(r->_iosurface));
+                 if (deadOrExpired) {
+                     [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+                     if (r) {
+-                        if (_idleIoSurfaceBytes >= r->_totalPinBytes) _idleIoSurfaceBytes -= r->_totalPinBytes;
++                        if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(r)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(r);
+                         else _idleIoSurfaceBytes = 0ULL;
+                         r->_state = NMV2IoSurfaceRootStateDestroying;
+                         r->_destroyInFlight = YES;
+@@ -5805,14 +5820,27 @@
+                     }
+                 }
+             }
++            // The slot for a large surface holds one: free the previous one now, on this thread, as before.
++            BOOL evictingLarge = NO;
++            for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; rootIsLarge && i >= 0; --i) {
++                NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
++                if (!nm_v2_iosurface_root_is_large(r)) continue;
++                [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
++                r->_state = NMV2IoSurfaceRootStateDestroying;
++                r->_destroyInFlight = YES;
++                _diagIoSurfaceEvictions += 1ULL;
++                evictingLarge = YES;
++                if (!toEvict) toEvict = [[NSMutableArray alloc] init];
++                [toEvict addObject:r];
++            }
+             // 2. Evict ONLY the minimum oldest LRU victims needed for count & live idle byte budget.
+             while (_idleIoSurfaceLru.count >= maxIdleCount ||
+-                   _idleIoSurfaceBytes > maxIdleBytes - root->_totalPinBytes) {
++                   _idleIoSurfaceBytes > maxIdleBytes - nm_v2_iosurface_root_idle_charge(root)) {
+                 if (_idleIoSurfaceLru.count == 0) break;
+                 NMV2IoSurfaceRoot *victim = _idleIoSurfaceLru[0];
+                 [_idleIoSurfaceLru removeObjectAtIndex:0];
+                 if (victim) {
+-                    if (_idleIoSurfaceBytes >= victim->_totalPinBytes) _idleIoSurfaceBytes -= victim->_totalPinBytes;
++                    if (_idleIoSurfaceBytes >= nm_v2_iosurface_root_idle_charge(victim)) _idleIoSurfaceBytes -= nm_v2_iosurface_root_idle_charge(victim);
+                     else _idleIoSurfaceBytes = 0ULL;
+                     victim->_state = NMV2IoSurfaceRootStateDestroying;
+                     victim->_destroyInFlight = YES;
+@@ -5824,8 +5852,8 @@
+             if (toEvict.count > 0) {
+                 // R5: Dispatch LRU evictions async on _ioSurfaceMaintQueue whenever total pinned+evicting
+                 // bytes stay within hard headroom, eliminating synchronous BO_FREE stalls on render threads.
+-                if (_ioSurfaceMaintQueue != nil &&
+-                    _idleAndEvictingIoSurfaceBytes <= hardTotalCap - root->_totalPinBytes) {
++                if (_ioSurfaceMaintQueue != nil && !evictingLarge &&
++                    _idleAndEvictingIoSurfaceBytes <= hardTotalCap - nm_v2_iosurface_root_idle_charge(root)) {
+                     asyncEvict = toEvict;
+                 } else {
+                     didEvictForBudget = YES;
+@@ -5841,23 +5869,29 @@
+ 
+         // Commit the 1 -> 0 transition while keeping total idle+evicting bytes strictly bounded.
+         root->_refCount = 0u;
++        BOOL largeSlotTaken = NO;
++        if (rootIsLarge) {
++            for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
++                if (r && nm_v2_iosurface_root_is_large(r)) largeSlotTaken = YES;
++            }
++        }
+         const BOOL fitsBudget =
+-            eligibleForIdle &&
++            eligibleForIdle && !largeSlotTaken &&
+             (_idleIoSurfaceLru.count < maxIdleCount) &&
+-            (_idleIoSurfaceBytes <= maxIdleBytes - root->_totalPinBytes) &&
+-            (_idleAndEvictingIoSurfaceBytes <= hardTotalCap - root->_totalPinBytes);
++            (_idleIoSurfaceBytes <= maxIdleBytes - nm_v2_iosurface_root_idle_charge(root)) &&
++            (_idleAndEvictingIoSurfaceBytes <= hardTotalCap - nm_v2_iosurface_root_idle_charge(root));
+         if (fitsBudget) {
+             root->_state = NMV2IoSurfaceRootStateIdle;
+             root->_idleSinceNs = nowNs;
+             root->_chargedToIdleBudget = YES;
+             [_idleIoSurfaceLru addObject:root];
+-            _idleIoSurfaceBytes += root->_totalPinBytes;
+-            _idleAndEvictingIoSurfaceBytes += root->_totalPinBytes;
++            _idleIoSurfaceBytes += nm_v2_iosurface_root_idle_charge(root);
++            _idleAndEvictingIoSurfaceBytes += nm_v2_iosurface_root_idle_charge(root);
+             if (_idleAndEvictingIoSurfaceBytes > _diagIoSurfacePeakIdleBytes) {
+                 _diagIoSurfacePeakIdleBytes = _idleAndEvictingIoSurfaceBytes;
+             }
+-            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - nm_v2_iosurface_idle_ttl_ns())
+-                ? (nowNs + nm_v2_iosurface_idle_ttl_ns())
++            const uint64_t deadlineNs = (nowNs <= UINT64_MAX - nm_v2_iosurface_root_idle_ttl_ns(root))
++                ? (nowNs + nm_v2_iosurface_root_idle_ttl_ns(root))
+                 : UINT64_MAX;
+             [_ioSurfaceRootCond unlock];
+             if (asyncEvict.count > 0 && _ioSurfaceMaintQueue) {

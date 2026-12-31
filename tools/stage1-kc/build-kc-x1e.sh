@@ -84,8 +84,41 @@ if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   }
 fi
 
+# 保留核心 kext 闭包（corecrypto、pthread、AppleImage4、AMFI、sandbox、quarantine、apfs、hfs 等）
+# 提前在此处按 profile 计算完整保留清单，确保 [2/5] kc_layout_x1e.py 与 [5/5] kc_build_x1e.py 使用同一清单。
+# FairPlayIOKit is retained by default on 26C60 (macOS 27.3); on legacy (kc27.bin 27.2) keep it
+# opt-in via X1E_KEEP_FAIRPLAY=1 (guarded by member-segment overlap checks) to preserve the
+# known-good legacy default profile.
+KEEP_FILTER_FAIRPLAY=0
+if [[ "${X1E_KC_PROFILE:-legacy}" != "26C60" && "${X1E_KEEP_FAIRPLAY:-0}" != "1" ]]; then
+  KEEP_FILTER_FAIRPLAY=1
+fi
+# smbfs/nfs on legacy kc27.bin with DEVELOPMENT XNU (0043=0) can overlap kernel __TEXT_EXEC
+# as it grows backwards. Exclude them on legacy unless explicitly requested via X1E_KEEP_NETFS=1
+# (guarded by member-segment overlap checks).
+KEEP_FILTER_NETFS=0
+if [[ "${X1E_KC_PROFILE:-legacy}" != "26C60" && "${X1E_KEEP_NETFS:-0}" != "1" ]]; then
+  KEEP_FILTER_NETFS=1
+  echo "==> Filtering com.apple.filesystems.{smbfs,nfs}: legacy kc27.bin DEVELOPMENT __TEXT_EXEC can overlap smbfs; set X1E_KEEP_NETFS=1 only if kernel fits without overlap"
+fi
+mapfile -t KEEP_KEXTS < <(
+  grep -v '^#' "$ROOT/tools/stage1-kc/kc-keep-x1e.txt" | \
+    awk 'NF' | \
+    if [ "$KEEP_FILTER_FAIRPLAY" = "1" ]; then grep -vx 'com\.apple\.driver\.FairPlayIOKit'; else cat; fi | \
+    if [ "$KEEP_FILTER_NETFS" = "1" ]; then grep -vxE 'com\.apple\.filesystems\.(smbfs|nfs)'; else cat; fi
+)
+EXTRA_DI=(
+  com.apple.driver.DiskImages
+  com.apple.driver.DiskImages.FileBackingStore
+  com.apple.driver.DiskImages.KernelBacked
+  com.apple.driver.DiskImages.RAMBackingStore
+  com.apple.driver.DiskImages.ReadWriteDiskImage
+  com.apple.driver.DiskImages.UDIFDiskImage
+)
+
 kernel_layout() {
-  python3 "$ROOT/tools/stage1-kc/kc_layout_x1e.py" "$DVM" "$KC27_BIN" "$1" --write "$SEG_SH"
+  X1E_LAYOUT_KEEP_LIST="$(printf '%s\n' "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}")" \
+    python3 "$ROOT/tools/stage1-kc/kc_layout_x1e.py" "$DVM" "$KC27_BIN" "$1" --write "$SEG_SH"
 }
 
 if [ "${KC_ONLY:-0}" != "1" ] || [ ! -f "$KC_KERNEL" ] || [ ! -f "$SEG_JSON" ]; then
@@ -179,7 +212,7 @@ fi
 python3 -I "$ROOT/tools/stage5-wifi/build-ath12k-objs.py"
 SDK_KERN_INC="$DVM/toolchains/sdks/MacOSX26.1.sdk/System/Library/Frameworks/Kernel.framework/Headers"
 NET_INC="$WORK/inc-net"
-mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$NET_INC/IOKit"
+mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$USB4_OUT" "$NET_INC/IOKit"
 # X1EEthernet needs Apple's open-source IONetworkingFamily-188 headers (APSL-2.0); the SDK's copy lacks the reserved
 # vtable slots it links against (_RESERVEDIONetworkController5 ...). Fetched once into build/.
 NET_HEADERS="${IONETWORKING_DIR:-$ROOT/build/IONetworkingFamily-188}"
@@ -746,26 +779,8 @@ gpu_svc_obj = gpu_probe_out / "X1EAdrenoService.o"
 gpu_fw_c = gpu_probe_out / "gen70500_fw_blobs.c"
 gpu_fw_obj = gpu_probe_out / "gen70500_fw_blobs.o"
 
-# Generate build-time firmware blobs from local /lib/firmware (never committed to git)
-fw_specs = [
-    ("x1e_gmu_fw", Path("/lib/firmware/qcom/gen70500_gmu.bin")),
-    ("x1e_sqe_fw", Path("/lib/firmware/qcom/gen70500_sqe.fw")),
-    ("x1e_zap_fw", Path("/lib/firmware/qcom/x1e80100/LENOVO/83ED/qcdxkmsuc8380.mbn")),
-]
-if not gpu_fw_c.exists():
-    parts = ["#include <stdint.h>\n"]
-    for sym, fpath in fw_specs:
-        raw = fpath.read_bytes() if fpath.is_file() else b""
-        parts.append(f"const uint32_t {sym}_size = {len(raw)}u;\n")
-        parts.append(f"const uint8_t {sym}[] = {{\n")
-        if raw:
-            for i in range(0, len(raw), 16):
-                chunk = raw[i:i+16]
-                parts.append("  " + ",".join(f"0x{b:02x}" for b in chunk) + ",\n")
-        else:
-            parts.append("  0x00\n")
-        parts.append("};\n")
-    gpu_fw_c.write_text("".join(parts))
+# Embed the GPU firmware from local /lib/firmware (never committed to git). Runs every time and stops if a file is missing.
+subprocess.run([sys.executable, str(gpu_probe_dir.parent / "gpu_fw_blobs.py"), str(gpu_fw_c)], check=True)
 
 compile_obj(gpu_probe_src, gpu_probe_obj, extra_flags=[f"-I{gpu_probe_dir}"])
 compile_obj(gpu_gmu_src, gpu_gmu_obj, extra_flags=[f"-I{gpu_probe_dir}"])
@@ -1022,6 +1037,9 @@ if os.environ.get("X1E_USB4_U1") == "1":
     usb4_flags = [f"-I{usb4_dir}", f"-I{disp_inc}"] + handoff_flags
     if os.environ.get("X1E_USB4_FW_CHECK") == "1":
         usb4_flags.append("-DX1E_USB4_FW_CHECK=1")
+    # Bind both preflight and R1 SMEM reads to the same 83ED profile as the ADT.
+    if os.environ.get("X1E_SOC") in ("x1p-64-100-16g", "x1p-64-100-32g"):
+        usb4_flags.append("-DX1E_USB4_83ED_X1P64_16G=1")
     if os.environ.get("X1E_USB4_ID_CHECK") == "1":
         usb4_flags.append("-DX1E_USB4_ID_CHECK=1")
     if os.environ.get("X1E_USB4_COLD_CHECK") == "1":
@@ -1099,17 +1117,6 @@ if os.environ.get("X1E_USB4_U1") == "1":
 PY
 
 echo "==> [5/5] Assembling MH_FILESET Kernel Collection in $OUT_EFI..."
-# 保留核心 kext 闭包（corecrypto、pthread、AppleImage4、AMFI、sandbox、quarantine、apfs、hfs 等）
-mapfile -t KEEP_KEXTS < <(grep -v '^#' "$ROOT/tools/stage1-kc/kc-keep-x1e.txt")
-EXTRA_DI=(
-  com.apple.driver.DiskImages
-  com.apple.driver.DiskImages.FileBackingStore
-  com.apple.driver.DiskImages.KernelBacked
-  com.apple.driver.DiskImages.RAMBackingStore
-  com.apple.driver.DiskImages.ReadWriteDiskImage
-  com.apple.driver.DiskImages.UDIFDiskImage
-)
-
 KC_OUT="$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho"
 EXTRA_NATIVE=()
 if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
@@ -1125,7 +1132,7 @@ SEGADDRS_JSON="$SEG_JSON" DVM_DIR="$DVM" \
   python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
   "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \
   --keep "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}" \
-  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
+  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$BT_OUT/X1EBluetooth.json" "$WIFI_OUT/X1EWifi.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
 
 grep -E "Unresolv|Error|not defined|lack|wrote|Traceback|vtable slot|conflict" "$WORK/kc-build${KCONF_SUFFIX}.log" | cut -c1-240 || true
 if [[ "$DARWIN_VERSION" == 27.3.0 ]] && grep -Eq ': [1-9][0-9]* problem slots' "$WORK/kc-build${KCONF_SUFFIX}.log"; then
@@ -1140,7 +1147,7 @@ ls -lh "$KC_OUT"
 # The .gpuaddon must be deployed next to the KC whenever the ADT has the placeholder (WIFI_ADDON=0 builds neither).
 ADT_ADDON=()
 ADT_SOC=()
-# Opt-in SoC/board profile for the ADT (default x1e80100-83ed = 12-core 32 GiB); e.g. X1E_SOC=x1p-64-100-16g.
+# Opt-in SoC/board profile for the ADT (default x1e80100-83ed = 12-core 32 GiB); e.g. X1E_SOC=x1e-78-100-16g, x1p-64-100-16g or x1p-64-100-32g.
 if [[ -n "${X1E_SOC:-}" ]]; then
   ADT_SOC=(--soc "$X1E_SOC")
 fi
@@ -1167,6 +1174,14 @@ if [[ "$DARWIN_VERSION" == 27.3.0 ]]; then
   fi
   DVM_DIR="$DVM" python3 -B "$ROOT/tools/stage1-kc/verify_26c60.py" "${verify_args[@]}" "$KC_OUT"
 else
-  python3 -B "$ROOT/tools/stage1-kc/desktop_payload.py" "$KC_OUT" --source "$OUT_EFI/kc-x1e-26C60-menubar.trustcache"
+  python3 -B "$ROOT/tools/stage1-kc/verify_stage1_kc.py" --kc-only "$KC_OUT"
+  TC_OUT="$OUT_EFI/kc-x1e${KCONF_SUFFIX}.macho.trustcache"
+  TC_26C60_SRC="$OUT_EFI/kc-x1e-26C60-menubar.trustcache"
+  if [[ "${X1E_PRESERVE_TRUSTCACHE:-0}" == "1" ]] || { [[ -s "$TC_OUT" ]] && [[ ! -f "$TC_26C60_SRC" ]]; }; then
+    python3 -B "$ROOT/tools/stage1-kc/verify_stage1_kc.py" --trustcache-only "$TC_OUT"
+    echo "==> Preserved existing validated trustcache: $TC_OUT"
+  else
+    python3 -B "$ROOT/tools/stage1-kc/desktop_payload.py" "$KC_OUT" --source "$TC_26C60_SRC"
+  fi
 fi
 echo "==> KC and ADT build complete!"

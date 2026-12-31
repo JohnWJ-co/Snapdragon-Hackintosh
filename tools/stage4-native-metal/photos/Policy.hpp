@@ -6,6 +6,7 @@
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #include <dlfcn.h>
+#include <unistd.h>
 #include <cstring>
 #include <atomic>
 #include "Receipt.hpp"
@@ -39,10 +40,36 @@ class Capability {
     }
 };
 
-// Permit a single known system build. No per-machine identity, global
-// preferences, filesystem markers or process environment overrides.
+// Accept macOS 27.3 ("26C*") builds such as 26C60, 26C62, 26C62a, without
+// hardcoding a single point build or admitting unrelated major releases.
+static inline bool buildSupported(const char *build) {
+    if (!build || build[0] != '2' || build[1] != '6' || build[2] != 'C')
+        return false;
+    size_t digits = 0;
+    const char *p = build + 3;
+    while (*p >= '0' && *p <= '9') {
+        ++digits;
+        ++p;
+    }
+    if (digits == 0 || digits > 4)
+        return false;
+    if (*p == '\0')
+        return true;
+    return (*p >= 'a' && *p <= 'z' && p[1] == '\0');
+}
+
+// Emergency zero-rebuild disable marker (same /Library/GPUBundles/NativeAdrenoMetal.*
+// convention as the other switches). Factored so host tests can exercise the check.
+static inline bool emergencyDisabledAt(const char *path) {
+    return path && path[0] != '\0' && access(path, F_OK) == 0;
+}
+static inline bool emergencyDisabled(void) {
+    return emergencyDisabledAt("/Library/GPUBundles/NativeAdrenoMetal.nophotosxr");
+}
+
+// Pure role selection (zero filesystem or env side effects, unit-testable).
 static inline Mode select(const char *process, const char *path, const char *bundle, const char *build) {
-    if (!process || !path || !build || strcmp(build, "26C60"))
+    if (!process || !path || !buildSupported(build))
         return Mode::Original;
     if (!strcmp(process, "Photos") && bundle && !strcmp(bundle, "com.apple.Photos") &&
         !strcmp(path, "/System/Applications/Photos.app/Contents/MacOS/Photos"))
@@ -58,6 +85,9 @@ static inline Mode mode() {
     static const Mode m = [] {
         const char *name = getprogname();
         if (!name || (strcmp(name, "Photos") && strcmp(name, "WindowServer")))
+            return Mode::Original;
+        // Emergency zero-rebuild disable marker matching other NativeAdrenoMetal.* switches.
+        if (emergencyDisabled())
             return Mode::Original;
         char path[4096], build[64] = {};
         uint32_t n = sizeof path;

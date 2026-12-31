@@ -32,7 +32,7 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| 笔记本 | 联想 Yoga Slim 7x Gen 9（型号 **83ED**，国内名 YOGA Air 14s 骁龙版），X1E-78-100（12 核 / 32 GB，默认配置）。同型号 83ED 的 **X1P-64-100（10 核 4+3+3 / 16 GB）** 可用 `X1E_SOC=x1p-64-100-16g` 构建，见第 6 节；其他内存 / 核心组合未验证 |
+| 笔记本 | 联想 Yoga Slim 7x Gen 9（型号 **83ED**，国内名 YOGA Air 14s 骁龙版），X1E-78-100（12 核 / 32 GB 默认配置；16 GB 用 `X1E_SOC=x1e-78-100-16g`）。同型号 83ED 的 **X1P-64-100（10 核 4+3+3 / 16 GB）** 可用 `X1E_SOC=x1p-64-100-16g` 构建，见第 6 节；其他内存 / 核心组合未验证 |
 | 存储 | NVMe 上至少 **100 GB** 未分配空间给 macOS（仅够最小验证，日常装软件建议 **≥ 200 GB**），Linux 侧另需约 **60 GB** 存放构建产物 |
 | Mac | 一台 Apple 芯片 Mac：制作系统盘（第 4.2 步）必须用到，之后还用来编译 GPU Metal 插件、音频 HAL 插件和视频守护进程 |
 | 可选 | 一个 USB-C 有线网卡（方便调试） |
@@ -42,7 +42,7 @@
 - Yoga 上保留 **Windows 11**，另装一个 **aarch64 Linux**（Arch / Omarchy、Ubuntu、Fedora 都可以），用 Limine、systemd-boot 或 GRUB 引导。之后所有命令都在这个 Linux 里执行。如果不想在 Yoga 本机划出第三个 Linux 分区，也可以仅保留 Windows 11 + macOS，在另一台 Linux / WSL2 主机上完成编译，再通过 Ubuntu Live U 盘部署到 ESP。
 - Linux 软件包：`git`、`clang`、`lld`、`llvm`、`python3`、`make`、`patch`、`gptfdisk`（提供 `sgdisk`）、`efibootmgr`、`rsync`，以及 `uuid` 开发头文件。
 - `/lib/firmware` 中需要有本机固件（项目只在本地读取，不会分发）：
-  - `qcom/gen70500_gmu.bin`、`qcom/gen70500_sqe.fw`（GPU，来自 linux-firmware）
+  - `qcom/gen70500_gmu.bin`、`qcom/gen70500_sqe.fw`（GPU，来自 linux-firmware。只有 `.zst` 压缩版也可以，构建时用 `zstd` 解压；缺少任何一个 GPU 固件，构建会报错停下）
   - `qcom/x1e80100/LENOVO/83ED/`（GPU ZAP、ADSP、CDSP 等，来自发行版的 X1E 支持包，或从 Windows 驱动中提取）
   - `ath12k/WCN7850/hw2.0/` 和 `qca/`（Wi-Fi / 蓝牙，来自 linux-firmware）
 - macOS **27.3（26C60）** UniversalMac IPSW。本项目实测基线为 **26C60**（[Issue #11](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/11) 已反馈 `ipsw.me` 当前 `27.3` 默认返回 `26C62`）。若使用 `26C62` 等其他小版本：务必使用同一版本 IPSW 配套生成 `trustcache`（设置 `X1E_MACOS_BUILD=custom`）并核对 `vma2` 内核缓存与符号，不要与 `26C60` 产物混用。可用 [blacktop/ipsw](https://github.com/blacktop/ipsw) 查询最新下载地址：
@@ -207,7 +207,9 @@ tools/stage1-kc/build-kc-x1e.sh
 - `prepare-ath12k.sh` 克隆 UniXNU/Ath12kWifi 的固定提交 `61c3fac`，打上 [Ath12kWifi-x1e-overlay.patch](../../patches/drivers/Ath12kWifi-x1e-overlay.patch)（AWDL / 隔空投送引擎和 WCN7850 数据通路修复），再下载锁定版本的 Linux、wpa_supplicant 源码，生成 `build/ath12k/src`。Wi-Fi 驱动 X1EWifi 和 wpa_supplicant 都从这里编译。
 - `build-kc-x1e.sh` 编译内核和全部原生 kext，再与 Apple kext 链接成 `build/efi/kc-x1e.macho`，同时生成 `.adt`（设备树，包含你的序列号）和 `.gpuaddon`（Wi-Fi / 蓝牙固件包）。
 - `build-kc-x1e.sh` 会自动把 Apple 开源的 [IONetworkingFamily-188](https://github.com/apple-oss-distributions/IONetworkingFamily/tree/IONetworkingFamily-188) 头文件克隆到 `build/`（APSL；已有副本可用 `IONETWORKING_DIR` 指定）。
+- **X1E-78-100 / 16 GB 机型（可选配置）**：默认 ADT 按 12 核 X1E-78-100（4+4+4）和 32 GiB DRAM 生成。若是同款 12 核 X1E-78-100 搭配 16 GB（Yoga Slim 7x 83ED），在构建命令前设置 `X1E_SOC=x1e-78-100-16g`（等价于 `build_x1e_adt.py --soc x1e-78-100-16g`：12 个 MPIDR、14 GiB 高 DRAM、8P+4E）。对应启动项保持 `cpus=12`；补丁 0035 会把 `hw.memsize` 报告为精确 16 GiB。不设置 `X1E_SOC` 时默认行为不变。
 - **X1P-64-100 / 16 GB 机型（可选配置）**：默认 ADT 按 12 核 X1E-78-100（4+4+4）和 32 GiB DRAM 生成。若是 10 核 4+3+3 的 X1P-64-100 + 16 GB（如 Yoga Slim 7 14Q8X9 83ED），在构建命令前设置 `X1E_SOC=x1p-64-100-16g`（等价于 `build_x1e_adt.py --soc x1p-64-100-16g`：10 个 MPIDR、14 GiB 高 DRAM、7P+3E）。CPU 调频的利用率分簇取样（`x1e-cpufreq`）和内存调频（`x1e-memlat`）的 SCMI 掩码会在运行时通过 `ml_get_cpu_number()` 探测 CPU 拓扑，探测失败时回退 12 核默认。对应启动项还需把 `cpus=12` 改为 `cpus=10`，并把 `x1e-gpu-va-gib=7` 改为 `x1e-gpu-va-gib=4`（16 GB 内存）；不设置 `X1E_SOC` 时行为不变。 贡献者在 26C62 上测试的 10 核构建还包含本地显示、NVRAM 和 ADSP 修复。仅合入机型适配时曾出现 WindowServer 循环崩溃。纯主线构建在 X1P 上的启动仍待验证。[社区实测 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
+- USB4 身份校验按构建配置匹配 SMEM 中的 SoC ID。仅 83ED 的 `X1E_SOC=x1p-64-100-16g` 和 `X1E_SOC=x1p-64-100-32g` 构建接受 615，默认构建只接受 555。更换配置时一同重建 KC 和 ADT。此检查不读取 DMI，`local-roundtrip` 仅确认本地身份数据往返校验成功。
 - `X1E_MACOS_BUILD=custom` 跳过只对维护者那份 26C60 信任缓存的哈希校验。信任缓存要和系统盘是同一个 macOS 版本，用 4.2 里那个 IPSW 生成（只在本机 `build/` 里用，不要提交或分享）：
 
 ```bash
@@ -228,11 +230,11 @@ tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw --out "bui
 X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 ```
 
-如果 WindowServer 每约 5 秒中止一次，崩溃报告提到 `b3a8` 帧缓冲（菜单栏空白、没有桌面），用 `X1E_ADT_GAMUT=sRGB` 重新构建。其他情况不要设置，27.3 默认色域是 Rec2020。这个办法来自社区（#63），我们的 83ED 不需要。
+如果 WindowServer 每约 5 秒中止一次，崩溃报告提到 `b3a8` 帧缓冲（菜单栏空白、没有桌面），或使用预编译 `XnuCpuMetal.bundle` 启动 `macos-safe` 时出现 `b3a8` 黑屏仅见鼠标（#102），用 `X1E_ADT_GAMUT=sRGB` 重新构建。其他情况不要设置，27.3 默认色域是 Rec2020。这个办法来自社区（#63、#102），我们的 83ED 在默认 GPU 启动项下不需要。
 
 `26C60-control` 对照组使用步骤 4.1 的输入。将 `profile` 改为该值，重新生成配套信任缓存并构建。各组产物分别位于 `build/xnu-x1e/<profile>/efi/`。部署前按步骤 2 备份，在步骤 7 用 `sudo tools/deploy-esp.sh --kc-profile 26C60` 选择实验组。回退时从 Linux 用默认命令部署已备好的 `legacy` 套件。首次上机曾意外复位，详见[实测记录](benchmarks.md)。
 
-- **电池**。充电上限需将 `tools/macos/x1e-smc-boot.sh` 放到 `/usr/local/libexec/`，配套的 `com.x1e.smc-enable.plist` 放到 `/Library/LaunchDaemons/`，两者归 `root:wheel`。重启后检查 `system_profiler SPPowerDataType`。如需命令行读写限充阈值，可在 Yoga 上编译 `clang -O2 -arch arm64 -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` 并做 ad-hoc 签名。`x1e-powerlog.sh` 提供 `status`、`enable`、`disable`、`guard 300 60`，用于可选的历史记录和 CPU 监测。
+- **电池**。充电上限需将 `tools/macos/x1e-smc-boot.sh` 放到 `/usr/local/libexec/`，配套的 `com.x1e.smc-enable.plist` 放到 `/Library/LaunchDaemons/`，两者归 `root:wheel`。自启脚本激活 SMC 时还会写入 `SMCMonitorCadence=0`（`/Library/Preferences/com.apple.powerlogd.plist`）并重启 `PerfPowerServices`，否则 PowerLog 轮询 SMC 仿真会占满一个核（CPU 发热、风扇常转）。重启后检查 `system_profiler SPPowerDataType`。如需命令行读写限充阈值，可在 Yoga 上编译 `clang -O2 -arch arm64 -framework IOKit -framework CoreFoundation -o /usr/local/bin/x1e-battery-set tools/macos/x1e-battery-set.c` 并做 ad-hoc 签名。`x1e-powerlog.sh` 提供 `status`、`enable`、`disable`、`guard 300 60`，用于可选的历史记录和 CPU 监测。
 - **摄像头**。在所选启动项追加 `x1e-camera=3`。用 `bash tools/stage5-camera/build-macos.sh` 构建本地预览，`bash tools/stage5-camera/cmio/build.sh` 构建扩展和安装器。若没有 Apple 付费开发者签名环境，已在两台 83ED（`26C60`）实测可行的免开发者账号激活流程如下：
   1. 在 `unixnu.toml` 保留原默认项（`lp-sip0=2050`）不变，另增一条非默认临时维护项，仅将 `lp-sip0=2050` 改为 `lp-sip0=2051`（放开 `CSR_ALLOW_UNTRUSTED_KEXTS` 单个 bit，使 `sysextd` 放行 ad-hoc 签名，无需开启 `systemextensionsctl developer on`）。
   2. 为避免系统相机激活后 `WindowServer` 渲染隐私指示灯（`CASecureIndicatorLayer`）因缺少 `ExclaveOS` 资产而崩溃，挂载 `/System/Volumes/Preboot` 可写并补建软链接指向系统自带原版框架（重启后 `Preboot` 自动恢复只读，不修改任何 Apple 二进制）：
@@ -243,7 +245,9 @@ X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 
 <a id="dynamic-island"></a>
 
-**实验性 GPU 跨队列依赖跟踪**默认关闭。页表回收和缓冲区扩容无需开启此选项。仅在诊断时给独立测试项添加 `x1e-gpu-raw=1`。高并发负载下，依赖等待可能超时并拒绝提交。可在 IORegistry 查看 `X1EGpuRawWaitTimeout`。删除该参数并重启即可恢复默认路径。两种模式均保留显式栅栏同步。
+**GPU 跨队列等待**默认打开。`x1e-gpu-preempt=3` 让 WindowServer 独占高优先级的环 0，它可以插到其他程序的两次提交之间。如果这时读取对方还没画完的共享画面，屏幕上会出现上一页的残块。现在，提交前会先查对方对这些页面的写入是否完成，没完成就等，最长 80 ms；对方仍有进展时最长 240 ms。等不到就照常提交，不会拒绝。
+
+计数在 IORegistry：`X1EGpuRawWaitFromR0` / `FromR1` 是等待次数，`X1EGpuRawWaitUs` 是累计微秒，`X1EGpuRawProceeded` 是没等到就放行的次数。放行次数持续增加，说明有程序长时间占住 GPU。如需对照，加 `x1e-gpu-raw=0` 后重启即可关闭。显式栅栏同步不受影响。
 
 ### 6.2 可选：灵动岛按需显示（仅限 26C60）
 
@@ -420,13 +424,17 @@ sudo tools/deploy-esp.sh
 
 ## 8. 进入桌面后的设置
 
+### 自动亮度
+
+X1E 环境光传感器通过 ADSP FastRPC `sensor_pd` listener 工作。启用电池/QRTR 开机初始化后，显示驱动会延迟启动 listener，并每 5 秒重试 listener 和传感器探测。自动亮度无响应时，可检查 `sysctl debug.x1e_fastrpc_status` 和 `sysctl debug.x1e_als_status`。
+
 | 项目 | 做法 |
 | --- | --- |
 | **APFS 扩容** | 在启动参数里临时加上 `x1e-apfs-grow=1`，启动一次，容器就会扩满整个分区；**扩容完成后务必从 `unixnu.toml` 移除该参数** |
 | **启动参数长度限制** | 仅限 ASCII，有效长度 **≤ 1,023 字节**（XNU `BOOT_LINE_LENGTH` = 1,024；`macos-dp` 占 1,001 字节，最长启动项占 1,012 字节，余 11 字节）。追加 `x1e-camera=3`、`x1e-apfs-grow=1` 等参数前先运行 `python3 tools/check-bootargs-len.py` |
 | **关闭系统自动更新** | 避免 macOS 自动升级破坏已配套的 `26C60` 信任缓存与驱动基线：将 `/Library/Preferences/com.apple.SoftwareUpdate.plist` 中 `AutomaticDownload`、`AutomaticallyInstallMacOSUpdates`、`ConfigDataInstall`、`CriticalUpdateInstall` 设为 `0` |
 | **新盘必查配置（自制盘防踩坑）** | 若按第 4.2 步自制全新系统盘，核对：① launchd 已禁用 `com.apple.watchdogd`（漏配会在开机 ~90 秒触发 `watchdogd exited` panic）；② `/Library/Preferences/com.apple.windowserver.plist` 与 `.GlobalPreferences.plist` 已设 `CAEnableFramebufferCompression=0`、`CAEnableIOSurfaceCompression=0`、`CAEnableDeepFramebuffer=0`（防黑屏仅见鼠标）；③ 已安装并签名 `x1e-absentd` |
-| **GPU 加速** | 在 Mac（Apple Silicon 或 Intel `x86_64`）上先运行一次 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh`（拉取 NativeMetal `f884d7e` 与 Mesa `85fda3b`，打上 `v59` 补丁并编译 Mesa），再运行 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` 生成 `NativeAdrenoMetalV2.bundle`，再运行 `TARGET=user@<Yoga 的 IP> tools/macos/install-native-metal.sh` 安装 |
+| **GPU 加速** | 在 Mac（Apple Silicon 或 Intel `x86_64`）上先运行一次 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/prepare-sources-on-mac.sh`（拉取 NativeMetal `f884d7e` 与 Mesa `85fda3b`，打上 `v59` 和 `NativeMetal-x1e-fix-*` 补丁并编译 Mesa；更新仓库后若提示源码需要刷新，加 `--force` 重跑一次），再运行 `MAC_HOST=<你的 Mac> tools/stage4-native-metal/build-bundle-on-mac.sh` 生成 `NativeAdrenoMetalV2.bundle`，再运行 `TARGET=user@<Yoga 的 IP> tools/macos/install-native-metal.sh` 安装 |
 | **外接显示器 / 触控屏** | 在 Mac 上执行 `clang -O2 -arch arm64 -o x1e-dp0d tools/stage1-kc/native-display/x1e-dp0d.c`，把 `x1e-dp0d` 和 `x1e-display-ready.sh` 复制到 Yoga 的 `/usr/local/libexec/`，把 `org.x1e.dp0.plist`、`org.x1e.display-ready.plist` 复制到 `/Library/LaunchDaemons/`（属主 `root:wheel`），再从启动菜单选 `macOS 27 (90 Hz, native GPU, USB-C displays)`。3 个 USB-C 口都能接 DP 显示器，带触控的显示器一根线即可 |
 | **Wi-Fi** | 在 Yoga 的终端执行 `sysctl -b debug.x1e_wifi_install > /tmp/i.sh && sudo sh /tmp/i.sh`，然后在菜单栏选择网络 |
 | **蓝牙** | 在 Mac 或 Yoga 的 macOS 上运行 `tools/stage5-bt/build-bluetool-macos.sh`，在 Yoga 上安装 `sudo install -o root -g wheel -m 755 build/stage5-bt/x1e-bluetool /usr/local/libexec/x1e-bluetool`（若在 Linux 交叉编译，需在靶机补做 `sudo codesign -s - -f /usr/local/libexec/x1e-bluetool`）和 `sudo install -o root -g wheel -m 644 tools/stage5-bt/org.x1e.bluetool.plist /Library/LaunchDaemons/org.x1e.bluetool.plist`，再执行 `sudo launchctl disable system/com.apple.BlueTool && sudo launchctl bootout system /System/Library/LaunchDaemons/com.apple.BlueTool.plist 2>/dev/null; sudo launchctl enable system/org.x1e.bluetool && sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.bluetool.plist && sudo launchctl kickstart -k system/com.apple.bluetoothd`（避免系统原版 `BlueTool` 退出码 `1` 致蓝牙停在 `Address: NULL / State: Off`） |
@@ -471,17 +479,21 @@ system_profiler SPDisplaysDataType
 ## 9. 恢复与排错
 
 - **Metal 着色器 / Clang PCM 缓存排错**：沙盒浏览器会将编译后的 MSL/IR3 着色器持久化到 `<应用缓存>/com.apple.metal/x1e-nmv2-v1/`，并只读复用 `/Library/GPUBundles/NativeAdrenoMetal.cache/msl-modules-<osversion>`。如需排查缓存问题，可设置 `NATIVE_METAL_DISABLE_RO_PCM=1` 关闭只读共享 PCM，或设置 `NATIVE_METAL_DISABLE_DISK_CACHE=1` 禁用磁盘着色器缓存。
+- **Metal 旧版 `.metallib`（LLVM Bitcode v1）兼容性**：`prepare-air-sources.py` 现已在 `bitcode_reader.cpp` 中解析模块级 `BLK_VALUE_SYMTAB`（`VST_CODE_ENTRY` 与 `VST_CODE_FNENTRY`），使旧 Xcode 预编译的 Bitcode v1 `.metallib`（例如 Telegram.app）能够正确解析着色器函数与全局变量名；Bitcode v2（`STRTAB`）路径保持不变，无需额外开关。
 - **Metal AIR-to-IR3 并行着色器编译调优**：`NativeAdrenoMetalV2` 默认启用 4 槽并行 AIR-to-IR3 编译池（`NATIVE_METAL_AIR_COMPILER_WORKERS=1..8`）并并行编译冷启动 VS/FS 管线阶段。调试时可设 `NATIVE_METAL_AIR_COMPILER_WORKERS=1` 退回单槽串行编译，或通过 `NATIVE_METAL_AIR_COMPILER_IDLE_MS=<ms>` 调整空闲释放超时。
 - **“照片”启动退出或图库缩略图空白（[社区实测 #5](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/5)）**。主线已合入 Photos/Color XR 像素与色域修复（PR #10，`b7acd86`），可选 `X1E_PHOTOS_XR=1` 构建现已同时修复 Color LCD 下“所有照片 / 月 / 年”图库缩略图空白与 NEON 554 写回（详见 [Photos XR 说明](../../tools/stage4-native-metal/photos/README.md)；默认仍为 `X1E_PHOTOS_XR=0`）。若仍在使用旧版或日志出现 `unsupported extended range format`，可将内屏颜色描述文件从 Color LCD 临时切为 sRGB IEC61966-2.1，再打开“照片”，遇到恢复提示选“不重新打开”。
+- **16 GiB / X1E-78-100 的 83ED（社区实测）**。Yoga Slim 7x（83ED，X1E-78-100，12 核 4+4+4，16 GB）使用 `X1E_SOC=x1e-78-100-16g` 构建 ADT（`dram-base=0x880000000`、`dram-size=0x380000000`、12 个 MPIDR、8P+4E），启动项保持 `cpus=12`，`hw.memsize = 17,179,869,184`；补丁 0035 在 12–16 GiB 区间把 `hw.memsize` / `mem_actual` 归整为 16 GiB。16 GiB Slim 7x 的物理 DRAM 区间为 `0x800000000 .. 0xC00000000`（32 GiB 为 `0x800000000 .. 0x1000000000`）。
 - **16 GiB / X1P-64-100 的 83ED（社区实测）**。Yoga Slim 7 14Q8X9（83ED，X1P-64-100，10 核 4+3+3，16 GB）使用 `X1E_SOC=x1p-64-100-16g` 构建 ADT（`dram-base=0x880000000`、`dram-size=0x380000000`、10 个 MPIDR、7P+3E），启动项设 `cpus=10` 和 `x1e-gpu-va-gib=4`；补丁 0035 在 12–16 GiB 区间把 `hw.memsize` / `mem_actual` 归整为 16 GiB。仅 16 GiB 内存的 Slim 7x 物理 DRAM 区间见[社区实测 #9](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/9)（`0x800000000 .. 0xC00000000`，32 GiB 为 `0x800000000 .. 0x1000000000`）。
 - **其他机型（[移植讨论 #7](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/7)）**。在 Linux 下运行 `python3 tools/board-info.py` 读取板型、CPU 拓扑、NVMe 控制器和内屏模式。ADT 默认仍为 83ED 的 12 核 X1E-78-100 和 32 GiB 布局，可用 `build_x1e_adt.py --soc` 选择内置配置，或用 `--mpidrs`、`--dram-base`、`--dram-size`、`--ecore-count` 覆盖；X1P-42-100 等其他机型适配欢迎在 #7 汇总。
 
 - **冷启动后时钟停在 `2026-12-02` 无法同步（实测）**。`ArmDTPlatform` 在无硬件 RTC 读回时以 `2026-12-02` 作为开机底值，联网后由 `timed` 通过 NTP 校回。若本机代理工具开启了 **TUN + Fake-IP** 模式，需对 UDP 123 配置直连（`DST-PORT,123,DIRECT`）并在 `fake-ip-filter` 中排除 `time.apple.com`、`time.asia.apple.com`、`time.euro.apple.com` 与 `time*.g.aaplimg.com`，否则 `timed` 会因 Fake-IP 超时无法校时。
 - **「系统设置 → 用户与群组」修改登录密码报 `5103`（实测）**。由于缺少 Apple SEP，`SecureToken` 不可用，属于当前架构限制而非装机损坏。
+  新建账户或改密码后登录总显示密码错误时，用管理员账户运行 `sudo bash tools/macos/x1e-fix-user.sh 用户名`，按提示重新设置密码。它会先备份原记录，失败时还原。
 - **Apple 账户登录卡住并超时（`akd` 返回 `-7029`）或 iCloud 照片不同步（[社区实测 #69](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/69)）**。Wi-Fi 驱动必须上报 en0 链路质量；可用 `echo 'show State:/Network/Interface/en0/LinkQuality' | scutil` 检查（应返回 20、50 或 100，而不是缺失或 -2）。iCloud 照片同步还需要 DuetActivityScheduler：不要把 `/usr/libexec/dasd` 放进 `k27-deny-exec`（默认 `config/unixnu.toml` 已不包含它）。
 - **隔空投送互相搜不到，或要等很久**。先看 `sysctl -b debug.x1e_wifi_awdl_stats` 里的 `cc=`。驱动按信号最强的 AP 广播的国家码选社交信道：`US` 以 44 为主，`CN` 只用 149 和 6。AP 广播的国家码与所在地不符或经常变化时，Yoga 会和周围的苹果设备错开。在启动项里加 `x1e-awdl-cc=CN`（或所在地的国家码，也可写成 `awdl-cc=CN`）即可固定；状态会显示 `cc=CN(locked)`。默认不加，保持原行为。
 - <a id="airdrop-slow"></a>**隔空投送能找到设备，但传得慢**。保留 `x1e-awdl-dp=4`，再在启动项里加 `x1e-awdl-dpbulk=24`，与[实测配置](benchmarks.md#dec25-airdrop)一致。全部启动参数加起来不能超过 1023 字节。传输期间，`sysctl -b debug.x1e_wifi_awdl_stats` 的 `hwdp:` 一行应显示 `active=1`。日常使用请去掉 `x1e-wifi-debug=1`，详细日志会拖慢传输（实测）。
 - **已知预期现象（勿误判为故障）**。冷启动 Wi-Fi 自动关联约需 90–100 秒；开机偶发一次 `locationd` 报告（系统自动拉起）与日志里的 `MTLAssetUpgraderD` / `akd BAA failed` 均属已知背景噪声，不影响日常使用。
+- **Chromium / Electron 大内存保留区自然对齐（39-bit VA）**：补丁 `0051-x1e-large-anon-mmap-natural-align.patch` 默认对 `>= 256 MiB` 的非固定 64 位 `PROT_NONE` 匿名 `mmap()` 按最大 2 的幂因子（上限 128 GiB）自然对齐，并在碎片化时逐级减半回退至原版 16 KiB 对齐，避免 V8 / Oilpan / PartitionAlloc 触发 2 倍超额保留导致 448 GiB VA 耗尽崩溃。如需临时回退到原版分配策略，可执行 `sudo sysctl -w debug.x1e_mmap_large_align=0`（可用 `sysctl debug.x1e_mmap_large_align_hits` 查看命中次数）。
 - **macOS 卡住或黑屏**：长按电源键关机，再开机就会按原来的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次启动的内核日志**：macOS 的驱动会把日志写到 iSC 分区尾部的 512 KiB 环形缓冲区。回到 Linux 后执行：
 

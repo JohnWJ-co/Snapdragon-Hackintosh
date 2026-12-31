@@ -267,7 +267,7 @@ index 2afe02d..7f19929 100644
  static void __attribute__((noreturn))
  x1e_psci_smc(uint64_t fid)
  {
-+	__asm__ volatile ("msr daifset, #0xf; isb; dsb sy" ::: "memory");
++	__asm__ volatile ("msr daifset, #0xf\n\tisb\n\tdsb sy" ::: "memory");
  	register uint64_t x0 __asm__("x0") = fid;
  	register uint64_t x1 __asm__("x1") = 0;
  	register uint64_t x2 __asm__("x2") = 0;
@@ -287,13 +287,13 @@ index 2afe02d..7f19929 100644
  	if (freq == 0) {
  		freq = 19200000ULL;
  	}
--	__asm__ volatile ("isb; mrs %0, CNTVCT_EL0" : "=r" (start));
-+	__asm__ volatile ("isb; mrs %0, CNTPCT_EL0" : "=r" (start));
+-	__asm__ volatile ("isb\n\tmrs %0, CNTVCT_EL0" : "=r" (start));
++	__asm__ volatile ("isb\n\tmrs %0, CNTPCT_EL0" : "=r" (start));
  	uint64_t target = start + (uint64_t)seconds * freq;
  	for (;;) {
  		uint64_t now = 0;
 -		__asm__ volatile ("mrs %0, CNTVCT_EL0" : "=r" (now));
-+		__asm__ volatile ("isb; mrs %0, CNTPCT_EL0" : "=r" (now));
++		__asm__ volatile ("isb\n\tmrs %0, CNTPCT_EL0" : "=r" (now));
  		if (now >= target) {
  			break;
  		}

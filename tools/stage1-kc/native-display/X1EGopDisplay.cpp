@@ -58,6 +58,7 @@
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
+#include "X1ECursorInteraction.h"
 #include "X1EIomfbSwapCompat.h"
 #include "../native-audio/X1EAudioEngine.h"
 #include "../native-video/X1EVpu33Engine.h"
@@ -902,7 +903,12 @@ private:
     bool fLatchPending = false, fLatchCompleting = false;
     uint64_t fGpuLateWork = 0;          // R2: main frames whose flip waited on GPU work submitted after swap_submit
     uint64_t fGpuFrameSkips = 0;
+    uint64_t fGpuSlowFrames = 0;        // main frames held for longer than one wait slice
+    uint64_t fGpuGaveUp = 0;            // main frames completed without a flip: the GPU did not finish within the limit
+    uint32_t fGpuSlowMaxUs = 0;
     uint32_t fLatchTicks = 0;
+    uint32_t fLatchHandledTicks = 0;    // VBLs since the copy thread handled the held swap
+    uint64_t fLatchArmed = 0;           // mach time the held swap was handed to the copy thread
     uint64_t fLatchDone = 0, fLatchHist[4] = {}, fLatchTimeouts = 0, fLatchNoFlip = 0, fLatchMaxTicks = 0;
     uint64_t fCopiesSkipped;
     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
@@ -970,15 +976,15 @@ static int x1eCursorKnobSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return 0;
 }
 
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_model, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorModel, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_model, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorModel, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor position model (0 legacy sum .. 4 learned delta)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorTest, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorTest, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor test square (0 off, 1 fixed place, 2 at the cursor)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_regs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorRegs, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_regs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorRegs, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor diag: 1 reads DMA_0/DMA_1 registers once");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_pipe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorPipe, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_pipe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorPipe, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor test pipe with fix bit 3 (0 DMA_0, 1 VIG_2)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_fix, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1ECursorFix, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cursor_fix, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1ECursorFix, 0,
             x1eCursorKnobSysctl, "I", "X1E cursor DMA pipe setup bits (1 PE, 2 QoS/CDP, 4 CLK_CTRL, 8 split, 16 VBIF)");
 static int x1ePresentLatchSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
 {
@@ -991,18 +997,18 @@ static int x1ePresentLatchSysctl(struct sysctl_oid *oidp, void *arg1, int, struc
     *static_cast<int *>(arg1) = value;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_present_latch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gX1EPresentLatch, 0,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_present_latch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gX1EPresentLatch, 0,
             x1ePresentLatchSysctl, "I", "X1E R2: complete main swaps once the DPU flip latched (1) or at once (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_swapwait_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_swapwait_release, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1ESwapWaitRelease, 0, x1ePresentLatchSysctl, "I",
             "X1E F0-1b: answer non-blocking swap_wait as done while a swap waits for its latch (1) or busy (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_relbuf_info, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_relbuf_info, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1ERelbufInfo, 0, x1ePresentLatchSysctl, "I",
             "X1E P-4: send RelbufInfo notifications on swap completion (1) or disable (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_fence, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_surface_fence, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1ESurfaceFence, 0, x1ePresentLatchSysctl, "I",
             "X1E 4.51: per-surface GPU fence wait in copyLoop (1) or global fallback (0)");
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vbl_log, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_vbl_log, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EVblLog, 0, x1ePresentLatchSysctl, "I",
             "X1E 4.51: enable periodic 2s/10s VBL IOLog summaries (0=off, 1=on)");
 static int x1eFtracePeriodSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
@@ -1016,7 +1022,7 @@ static int x1eFtracePeriodSysctl(struct sysctl_oid *oidp, void *arg1, int, struc
     *static_cast<int *>(arg1) = value;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_period, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_period, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             &gX1EFtracePeriod, 0, x1eFtracePeriodSysctl, "I",
             "X1E P-5: X1EFrameTrace auto-publish period in seconds (0 = on-demand only, 1..60)");
 static int x1eFtracePublishSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -1034,7 +1040,7 @@ static int x1eFtracePublishSysctl(struct sysctl_oid *oidp, void *, int, struct s
     IOReturn rc = display->triggerTracePublish(value);
     return rc == kIOReturnSuccess ? 0 : EIO;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_publish, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_publish, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eFtracePublishSysctl, "I",
             "X1E P-5: write 1=publish trace+diag, 2=trace+summary+diag, 3=diag only; read=last published seq");
 static int x1eFtraceEnableSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -1050,7 +1056,7 @@ static int x1eFtraceEnableSysctl(struct sysctl_oid *oidp, void *, int, struct sy
         return EINVAL;
     return (display->setTraceEnabled(value == 1) == kIOReturnSuccess) ? 0 : ENOMEM;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ftrace_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eFtraceEnableSysctl, "I",
             "X1E 4.90: runtime toggle for X1EFrameTrace v2 (0=off, 1=lazy alloc & enable)");
 static int x1eArm64MmRegsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1090,7 +1096,7 @@ static int x1eDpu90HzSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         return EBUSY;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_90hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_90hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpu90HzSysctl, "I",
             "X1E G5-3: read state (0=60Hz,1=switching,2=90Hz,-1=reverted); write 90 or 60 to switch");
 static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -1109,7 +1115,7 @@ static int x1eDpuUbwcSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
         __atomic_store_n(&gX1EDpuUbwc, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_ubwc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_ubwc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpuUbwcSysctl, "I",
             "X1E 4.53 G4e: DPU UBWC 4.0 scanout (0=off, 1=kernel-pattern, 2=sidecar-ubwc)");
 static volatile int gX1EDpu10BitTest = 0;
@@ -1131,7 +1137,7 @@ static int x1eDpu10BitTestSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     __atomic_store_n(&gX1EDpu10BitTest, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_10bit_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_10bit_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpu10BitTestSysctl, "I",
             "X1E 4.72: DPU 10-bit/XR10/RGBA16F scanout self-test (1=AR30, 2=XR30+PCC, 3=RGhA->AR30)");
 static int x1eBootWdogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -1264,7 +1270,7 @@ static int x1eHbWdogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     thread_call_enter_delayed(call, dl);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hb_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hb_wdog, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eHbWdogSysctl, "I",
             "X1E renewable heartbeat watchdog (seconds; write 0 to disarm, 15..3600 to arm/renew)");
 
@@ -1492,7 +1498,7 @@ static int x1eBrightnessSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
         return EINVAL;
     return x1eEdpSetPercent(value);
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eBrightnessSysctl, "I",
             "X1E G6-2 OLED brightness percent (0..100; -1 step down, -2 step up)");
 
@@ -1549,7 +1555,7 @@ static int x1eEdpAuxSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
     }
     return EINVAL;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_aux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edp_aux, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEdpAuxSysctl, "I",
             "X1E G6-2 eDP AUX DPCD probe (1=probe, 0/2..100=set brightness)");
 
@@ -1842,7 +1848,7 @@ static int x1eCpuFreqProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     IOLog("X1ECpuFreq: probe rc=%d %s\n", rc, buf);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eCpuFreqProbeSysctl, "I",
             "X1E SCMI CPUCP cpufreq probe (write 1 to probe domains & OPPs)");
 
@@ -1859,7 +1865,7 @@ static int x1eCpuFreqKhzSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     if (want < 500000u || want > 5000000u) return EINVAL;
     return x1eCpuFreqSetAllClustersKhz(want);
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eCpuFreqKhzSysctl, "I",
             "X1E SCMI CPU frequency in kHz (read=cur, write=target kHz; 1=max, 2=min, 3=balanced)");
 
@@ -2039,7 +2045,7 @@ static int x1eInputBoostSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     }
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_input_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eInputBoostSysctl, "I",
             "X1E S1: HID/cursor 250ms input boost for gov=3 (0=off, 1=on)");
 
@@ -2262,7 +2268,7 @@ static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     }
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eCpuFreqGovSysctl, "I",
             "X1E SCMI CPU governor (0=manual, 1=legacy UI/idle, 2=max, 3=cluster DVFS+TSENS)");
 
@@ -2370,7 +2376,7 @@ static int x1eMemlatControlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
     IOLog("X1EMemlat: ctl=%d rc=%d %s\n", val, rc, buf);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eMemlatControlSysctl, "I",
                   "X1E CPUCP SCMI 0x80 MEMLAT control (0=stop, 1=start, 2=probe-only)");
 
@@ -2418,7 +2424,7 @@ static int x1eMemlatDdrMinSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     if (gX1ECpuFreqLock) IOLockUnlock(gX1ECpuFreqLock);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_memlat_ddr_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eMemlatDdrMinSysctl, "I",
                   "X1E CPUCP MEMLAT DDR min frequency floor in kHz (200000..4224000)");
 
@@ -2472,16 +2478,70 @@ static int x1eThermalLimitCSysctl(struct sysctl_oid *oidp, void *arg1, int arg2,
     (void)x1eTsensSampleAndUpdate();
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eThermalLimitCSysctl, "I",
                   "X1E TSENS soft thermal throttle threshold in degC (70..105, default 95)");
 
 
 // ============================================================================
-// X1E80100 Yoga Slim 7x EC Fan Telemetry (I2C5 0xB94000 @ 0x76) & SMEM Probe (4.65)
+// X1E80100 Yoga Slim 7x EC Fan Telemetry & Auto-Fan Reset (I2C5 0xB94000 @ 0x76) (4.65)
 // ============================================================================
 static IOLock *gX1EEcLock = nullptr;
+static IOMemoryMap *gX1EEcMap = nullptr;
+static volatile uint8_t *gX1EEcBase = nullptr;
+static volatile int32_t gX1EEcShuttingDown = 0;
 static int gX1EEcFanRpm = -1;
+
+static volatile uint8_t *x1eEcEnsureMappedLocked()
+{
+    volatile uint8_t *base = __atomic_load_n(&gX1EEcBase, __ATOMIC_ACQUIRE);
+    if (base)
+        return base;
+    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
+    if (!m)
+        return nullptr;
+    IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+    m->release();
+    if (!mm)
+        return nullptr;
+    base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    gX1EEcMap = mm;
+    __atomic_store_n(&gX1EEcBase, base, __ATOMIC_RELEASE);
+    return base;
+}
+
+static void x1eEcBootResetLocked(volatile uint8_t *base)
+{
+    const x1e_yoga_ec::AutoResetReport r = x1e_yoga_ec::resetBootAuto(base, x1eAuxDelayUs);
+    IOLog("[x1e-ec] boot-reset: standbyExit(0x23=0) rc=%d dispOn(0x23=4) rc=%d fanAuto(0x30=0) f1=%d f2=%d\n",
+          r.standbyRc, r.displayRc, r.fanRc[0], r.fanRc[1]);
+}
+
+static void x1eEcHaltResetNoLock()
+{
+    // Panic/watchdog/reboot-safe lock-free EC reset: uses pre-mapped gX1EEcBase and
+    // bounded IODelay polling (< 5 ms per write) strictly AFTER NVMe panicFlushLog.
+    __atomic_store_n(&gX1EEcShuttingDown, 1, __ATOMIC_RELEASE);
+    volatile uint8_t *base = __atomic_load_n(&gX1EEcBase, __ATOMIC_ACQUIRE);
+    if (!base)
+        return;
+    (void)x1e_yoga_ec::resetHaltAuto(base, x1eAuxDelayUs);
+}
+
+static void x1eEcShutdownSafeAuto()
+{
+    __atomic_store_n(&gX1EEcShuttingDown, 1, __ATOMIC_RELEASE);
+    if (!gX1EEcLock) {
+        x1eEcHaltResetNoLock();
+        return;
+    }
+    IOLockLock(gX1EEcLock);
+    volatile uint8_t *base = x1eEcEnsureMappedLocked();
+    const x1e_yoga_ec::AutoResetReport r = x1e_yoga_ec::resetHaltAuto(base, x1eAuxDelayUs);
+    IOLockUnlock(gX1EEcLock);
+    IOLog("[x1e-ec] shutdown/restart -> EC AUTO (f1=%d f2=%d stby_rc=%d)\n",
+          r.fanRc[0], r.fanRc[1], r.standbyRc);
+}
 
 static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2490,15 +2550,10 @@ static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
     if (gX1EEcLock) IOLockLock(gX1EEcLock);
 
     x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
-    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
-    if (m) {
-        IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-        m->release();
-        if (mm) {
-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    if (!__atomic_load_n(&gX1EEcShuttingDown, __ATOMIC_ACQUIRE)) {
+        volatile uint8_t *base = x1eEcEnsureMappedLocked();
+        if (base)
             fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs);
-            mm->release();
-        }
     }
     if (fr.rc == 0)
         gX1EEcFanRpm = (int)fr.rpm;
@@ -2594,7 +2649,7 @@ static int x1eSmemProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     gX1ESmemState = part.found ? 1 : -1;
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_smem_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_smem_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eSmemProbeSysctl, "I",
             "X1E read-only Qualcomm SMEM TOC / ADSP partition probe");
 
@@ -3609,7 +3664,7 @@ static int x1eBattSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct s
     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_batt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_batt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eBattSysctl, "I",
             "X1E ADSP PMIC-GLINK Battery (write 1 to start/poll, read=percent)");
 
@@ -3821,7 +3876,7 @@ static int x1eQrtrProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eQrtrProbeSysctl, "I",
             "X1E read-only ADSP IPCRTR/QRTR probe (read=stage 0..3; write 1=start, 2=resend HELLO)");
 
@@ -3915,7 +3970,7 @@ static int x1eQrtrServlocSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_servloc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_qrtr_servloc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eQrtrServlocSysctl, "I",
             "X1E 5.12: enable local QRTR SERVLOC (0x40) PD responder for Yoga Slim 7x (0=off, 1=on)");
 
@@ -3935,7 +3990,7 @@ static int x1eAdspPasSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     }
     return rc;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_adsp_pas, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAdspPasSysctl, "I",
             "X1E 5.12: ADSP PAS/SCM loader (read=stage; write 1=read-only survey+PAS probe, 2=load full qcadsp8380.mbn)");
 
@@ -3977,7 +4032,7 @@ static int x1eSnsProbeSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     IOLog("[x1e-sns] probe rc=%d %s\n", rc, sbuf);
     return rc == 0 ? 0 : ENODEV;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_sns_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eSnsProbeSysctl, "I",
             "X1E 5.15: QMI_SNS_CLIENT_SVC (0x190) SUID lookup & ALS/RGB subscriber (write 1 to probe)");
 
@@ -4047,7 +4102,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_als_status, CTLTYPE_STRING | CTLFLAG_RD 
 static int x1eAudioStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[832];
+    char out[1536];
     x1e_audio::formatStatus(out, sizeof(out));
     if (gX1EDisplay) gX1EDisplay->setProperty("X1EAudioStatus", out);
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
@@ -4083,7 +4138,32 @@ static int x1eAudioCtrlSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eAudioCtrlSysctl, "I",
-            "X1E AudioReach (1=tone, 2=mic, 4=stop, 60=30s DOUT trial, 61=restore)");
+            "X1E AudioReach (1=tone, 2=mic, 4=stop, 8=sample amps, 60=30s DOUT trial, 61=restore)");
+
+static int x1eAudioChMaskSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = static_cast<int>(__atomic_load_n(&x1e_audio::gEng.chMask, __ATOMIC_ACQUIRE) & 0xFu);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 15) return EINVAL;
+    __atomic_store_n(&x1e_audio::gEng.chMask, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_chmask, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioChMaskSysctl, "I",
+            "X1E Audio 4-speaker channel mask (0..15: b0=L-W, b1=L-T, b2=R-W, b3=R-T)");
+
+static int x1eAudioRegsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    (void)oidp; (void)arg1; (void)arg2;
+    char out[1024];
+    x1e_audio::formatRegs(out, sizeof(out));
+    return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_audio_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, x1eAudioRegsSysctl, "A",
+            "X1E Audio live WSA0/WSA2/SWR0/SWR2/amp register telemetry");
 
 static int x1eAlsInjectSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4106,6 +4186,31 @@ static void x1eFrpcPumpGlinkCb(void *)
     x1eBattPollStepLocked();
 }
 
+static thread_call_t gX1EAlsFastRpcCall = nullptr;
+
+static void x1eAlsFastRpcStart(thread_call_param_t, thread_call_param_t)
+{
+    if (!gX1EBattRunning || !gX1EBattLock || !x1e_frpc::gFrpc.autoStartEnabled) return;
+    if (x1e_frpc::gFrpc.threadStarted && !x1e_frpc::gFrpc.running) {
+        IOLog("[x1e-als] FastRPC listener is still exiting; retrying\n");
+    } else {
+        const int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+        if (rc != 0 || !x1e_frpc::gFrpc.running) {
+            IOLog("[x1e-als] FastRPC start rc=%d; retrying\n", rc);
+        } else if (x1e_frpc::gFrpc.stage >= 4 && !gX1ESnsState.active) {
+            if (IOLockTryLock(gX1EBattLock)) {
+                (void)x1e_sns::runProbe(&gX1EQrtrState, &gX1ESnsState);
+                IOLockUnlock(gX1EBattLock);
+            }
+        }
+    }
+    if (gX1EAlsFastRpcCall) {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
+        thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+    }
+}
+
 static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1; (void)arg2;
@@ -4114,15 +4219,23 @@ static int x1eFastRpcStartSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
     if (val == 0) {
+        x1e_frpc::gFrpc.autoStartEnabled = false;
+        if (gX1EAlsFastRpcCall) thread_call_cancel(gX1EAlsFastRpcCall);
         x1e_frpc::stopListener();
         return 0;
     }
     if (val != 1) return EINVAL;
+    x1e_frpc::gFrpc.autoStartEnabled = true;
     if (!gX1EBattRunning) return ENODEV;
     int rc = x1e_frpc::startListener(&gX1EGlink, gX1EBattLock, x1eFrpcPumpGlinkCb, nullptr);
+    if (rc == 0 && gX1EAlsFastRpcCall) {
+        uint64_t dl = 0;
+        clock_interval_to_deadline(5000, kMillisecondScale, &dl);
+        thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+    }
     return rc == 0 ? 0 : EIO;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_fastrpc_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_fastrpc_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eFastRpcStartSysctl, "I",
             "X1E 5.21: Start/stop ADSP FastRPC SMQ v2 apps_std reverse file service for sensor_pd (1=start, 0=stop)");
 
@@ -4743,6 +4856,13 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     X1EPlatformShared *shared = x1ePlatformSharedInit();
     switch (messageType) {
     case kIOMessageCanSystemSleep:
+    case kIOMessageCanSystemPowerOff:
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillPowerOff:
+    case kIOMessageSystemWillRestart:
+        x1eEcShutdownSafeAuto();
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;
@@ -4861,6 +4981,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
+    if (!gX1EEcLock)
+        gX1EEcLock = IOLockAlloc();
+    if (gX1EEcLock) {
+        IOLockLock(gX1EEcLock);
+        volatile uint8_t *ecBase = x1eEcEnsureMappedLocked(); // pre-map I2C5 so shutdown/panic paths do zero heap allocations
+        x1eEcBootResetLocked(ecBase);
+        IOLockUnlock(gX1EEcLock);
+    }
+    if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
+        __atomic_store_n(&shared->ecHaltResetFn, x1eEcHaltResetNoLock, __ATOMIC_RELEASE);
+    }
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
     sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
@@ -4877,6 +5008,8 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_als_inject);
     sysctl_register_oid(&sysctl__debug_x1e_audio_status);
     sysctl_register_oid(&sysctl__debug_x1e_audio_ctrl);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_chmask);
+    sysctl_register_oid(&sysctl__debug_x1e_audio_regs);
     x1e_audio::startIfEnabled();
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_status);
     sysctl_register_oid(&sysctl__debug_x1e_vtpv_enable);
@@ -4944,6 +5077,14 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
             int brc = x1eBattStartLocked();
             if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
             IOLog("X1EBattery: boot-init rc=%d (qrtrProbe=%u servloc=%u)\n", brc, qrtrProbe, qrtrServloc);
+            if (brc == 0) x1e_frpc::gFrpc.autoStartEnabled = true;
+            if (brc == 0 && !gX1EAlsFastRpcCall)
+                gX1EAlsFastRpcCall = thread_call_allocate(x1eAlsFastRpcStart, nullptr);
+            if (brc == 0 && gX1EAlsFastRpcCall) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(3000, kMillisecondScale, &dl);
+                thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
+            }
         }
         if (adspPas == 1u || adspPas == 2u) {
             int prc = x1e_adsp_pas::triggerMode(static_cast<int>(adspPas));
@@ -5368,6 +5509,17 @@ void XnuDisplay::stop(IOService *provider)
         if (gX1ESleepNotifier) {
             gX1ESleepNotifier->remove();
             gX1ESleepNotifier = nullptr;
+        }
+        if (X1EPlatformShared *shared = x1ePlatformShared()) {
+            __atomic_store_n(&shared->ecHaltResetFn, (void (*)(void))nullptr, __ATOMIC_RELEASE);
+        }
+        if (gX1EEcLock) {
+            IOLockLock(gX1EEcLock);
+            __atomic_store_n(&gX1EEcBase, (volatile uint8_t *)nullptr, __ATOMIC_RELEASE);
+            OSSafeReleaseNULL(gX1EEcMap);
+            IOLockUnlock(gX1EEcLock);
+            IOLockFree(gX1EEcLock);
+            gX1EEcLock = nullptr;
         }
         gX1EDisplay = nullptr;
     }
@@ -6425,25 +6577,34 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long 
         return IOMobileFramebufferLegacy::set_parameter(name, values, count);
     if (count != 4 || !values)
         return kIOReturnBadArgument;
+    const int16_t newX = static_cast<int16_t>(values[1]);
+    const int16_t newY = static_cast<int16_t>(values[2]);
+    const bool newVisible = !!values[3];
     if (!fGpu.ready() && fScanoutLock) {
         IOLockLock(fScanoutLock);
-        fCursorX = static_cast<int16_t>(values[1]);
-        fCursorY = static_cast<int16_t>(values[2]);
-        fCursorVisible = !!values[3];
+        const bool interacted = x1eCursorParamChanged(fCursorX, fCursorY, fCursorVisible,
+                                                      newX, newY, newVisible);
+        fCursorX = newX;
+        fCursorY = newY;
+        fCursorVisible = newVisible;
         fCursorMoves++;
         fCursorParamCount++;
         fCursorLastSrc = 1;
         blitSwCursorLocked();
         IOLockUnlock(fScanoutLock);
-        x1eNoteUserInteraction();
+        if (interacted)
+            x1eNoteUserInteraction();
         return kIOReturnSuccess;
     }
-    fCursorX = static_cast<int16_t>(values[1]);
-    fCursorY = static_cast<int16_t>(values[2]);
-    bool changed = fCursorVisible != !!values[3];
-    fCursorVisible = !!values[3];
+    const bool interacted = x1eCursorParamChanged(fCursorX, fCursorY, fCursorVisible,
+                                                  newX, newY, newVisible);
+    fCursorX = newX;
+    fCursorY = newY;
+    bool changed = fCursorVisible != newVisible;
+    fCursorVisible = newVisible;
     fCursorMoves++;
-    x1eNoteUserInteraction();
+    if (interacted)
+        x1eNoteUserInteraction();
     return moveCursor(changed);
 }
 
@@ -6959,20 +7120,26 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
     if (surface == fCursorSurface && seed == fCursorSeed) {
         if (!fGpu.ready() && fScanoutLock) {
             IOLockLock(fScanoutLock);
+            const bool interacted = x1eCursorSwapChanged(fCursorOffsetX, fCursorOffsetY, fCursorVisible,
+                                                         x, y, true);
             noteCursorSwapPosLocked(x, y);
             fCursorVisible = true;
             fCursorMoves++;
             blitSwCursorLocked();
             IOLockUnlock(fScanoutLock);
-            x1eNoteUserInteraction();
+            if (interacted)
+                x1eNoteUserInteraction();
             return;
         }
+        const bool interacted = x1eCursorSwapChanged(fCursorOffsetX, fCursorOffsetY, fCursorVisible,
+                                                     x, y, true);
         fCursorOffsetX = x;
         fCursorOffsetY = y;
         bool hidden = !fCursorVisible;
         fCursorVisible = true;
         fCursorMoves++;
-        x1eNoteUserInteraction();
+        if (interacted)
+            x1eNoteUserInteraction();
         moveCursor(hidden);
         return;
     }
@@ -7237,6 +7404,8 @@ void XnuDisplay::program_hardware_gated()
                 fRefreshLeft = kRefreshTicks;
                 fLatchPending = true;
                 fLatchTicks = 0;
+                fLatchHandledTicks = 0;
+                fLatchArmed = mach_absolute_time();
                 return;
             }
         }
@@ -7380,23 +7549,39 @@ void XnuDisplay::copyLoop()
                 }
             }
             const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
-            const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) :
-                                    (seq && rate > 60 ? 6000000000ULL / rate : 100000000ULL);
-            const bool waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
-                [requestedAt]() {
-                    uint64_t elapsed = 0;
-                    absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
-                    return elapsed;
-                },
-                [&](uint64_t target, uint64_t remaining) {
-                    const uint32_t before = frameGpuWaitUs;
-                    const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
-                    if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
-                        ++fGpuLateWork;
-                        frameLateWork = true;
-                    }
-                    return ok;
+            const auto elapsedNs = [requestedAt]() {
+                uint64_t elapsed = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
+                return elapsed;
+            };
+            const auto waitFence = [&](uint64_t target, uint64_t remaining) {
+                const uint32_t before = frameGpuWaitUs;
+                const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
+                if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
+                    ++fGpuLateWork;
+                    frameLateWork = true;
+                }
+                return ok;
+            };
+            bool waitedOk = false;
+            if (queried && !seq) {
+                const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) : 100000000ULL;
+                waitedOk = x1e_gpu::waitForScanout(sf, work, budget, elapsedNs, waitFence);
+            } else if (queried) {
+                const x1e_gpu::SwapWait outcome = x1e_gpu::waitForSwap(sf, work, elapsedNs, waitFence, [&]() {
+                    return !__atomic_load_n(&fCopyStop, __ATOMIC_ACQUIRE) &&
+                           __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE) == seq;
                 });
+                waitedOk = outcome == x1e_gpu::SwapWait::Ready;
+                const uint64_t heldNs = elapsedNs();
+                if (heldNs > x1e_gpu::kSwapWaitSliceNs) {
+                    fGpuSlowFrames++;
+                    if (heldNs / 1000ULL > fGpuSlowMaxUs)
+                        fGpuSlowMaxUs = static_cast<uint32_t>(heldNs / 1000ULL);
+                }
+                if (outcome == x1e_gpu::SwapWait::GaveUp && ++fGpuGaveUp <= 20u)
+                    IOLog("XnuDisplay: frame not drawn after %llu us, completed without a flip\n", heldNs / 1000ULL);
+            }
             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                 fGpuFrameSkips++;
@@ -7804,10 +7989,12 @@ void XnuDisplay::publishDpuDiagProperties_gated()
     setProperty("X1EDpuHwCursorUpdates", fDpuHwCursorUpdates, 64);
     publishCursorDiag();
     {
-        char lb[192];
-        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu",
+        char lb[320];
+        snprintf(lb, sizeof(lb), "on=%d done=%llu t1=%llu t2=%llu t3+=%llu max=%llu timeouts=%llu noflip=%llu pending=%d gpuskip=%llu late=%llu "
+                 "slow=%llu slowmax=%u gaveup=%llu",
                  gX1EPresentLatch, fLatchDone, fLatchHist[1], fLatchHist[2], fLatchHist[3],
-                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork);
+                 fLatchMaxTicks, fLatchTimeouts, fLatchNoFlip, fLatchPending ? 1 : 0, fGpuFrameSkips, fGpuLateWork,
+                 fGpuSlowFrames, fGpuSlowMaxUs, fGpuGaveUp);
         setProperty("X1EPresentLatch", lb);
         snprintf(lb, sizeof(lb), "release=%d calls=%llu nonblock=%llu busy=%llu released=%llu latchReleased=%llu latchHeld=%llu relbuf=%llu",
                  gX1ESwapWaitRelease, fWaitCalls, fWaitNonBlock, fWaitBusy, fWaitReleased,
@@ -8467,7 +8654,7 @@ void XnuDisplay::revertDpuSmmuToBypass(const char *reason, uint32_t fsr)
         const uint32_t farHi  = fDpuCb[0x64u / 4u];
         const uint32_t fsynr0 = fDpuCb[0x68u / 4u];
         fDpuCb[0x00u / 4u] = fDpuCbSavedSctlr;
-        __asm__ volatile("dsb sy; isb" ::: "memory");
+        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
         fDpuCb[0x20u / 4u] = fDpuCbSavedRegs[0];
         fDpuCb[0x24u / 4u] = fDpuCbSavedRegs[1];
         fDpuCb[0x10u / 4u] = fDpuCbSavedRegs[2];
@@ -8681,7 +8868,7 @@ void XnuDisplay::initDpuSmmuStage1()
 
     // Enable Stage-1 translation: M | CFRE | CFIE (terminate faults cleanly instead of stalling DPU).
     cb[0x00u / 4u] = 1u | (1u << 5) | (1u << 6);
-    __asm__ volatile("dsb sy; isb" ::: "memory");
+    __asm__ volatile("dsb sy\n\tisb" ::: "memory");
 
     // Watch live 60 Hz GOP scanout for 50 ms (~3 frames); revert immediately on any fault.
     uint32_t fsr = 0;
@@ -9016,10 +9203,10 @@ void XnuDisplay::dpuUpdateHwCursorLocked()
 // release the previous swap's surfaces to WindowServer without it drawing into the buffer the DPU still scans out.
 void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
 {
-    static constexpr uint32_t kLatchTimeoutTicks = 8;   // GPU hang / lost request: never stall WindowServer for more than ~130 ms
     fLatchTicks++;
     bool ready = false;
     if (__atomic_load_n(&fFlipDoneSeq, __ATOMIC_ACQUIRE) == fLatchSeq) {
+        fLatchHandledTicks++;
         if (!__atomic_load_n(&fFlipDoneHw, __ATOMIC_RELAXED)) {
             fLatchNoFlip++;
             ready = true;
@@ -9031,10 +9218,13 @@ void XnuDisplay::checkPresentLatch_gated(uint64_t hwTs)
                 adrenoScanMark(0, 2u);   // F0-1: the previous buffer is off screen now
         }
     }
-    if (!ready && fLatchTicks < kLatchTimeoutTicks)
-        return;
-    if (!ready)
+    if (!ready) {
+        uint64_t heldNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - fLatchArmed, &heldNs);
+        if (!x1e_gpu::presentLatchExpired(fLatchHandledTicks, heldNs))
+            return;
         fLatchTimeouts++;
+    }
     fLatchDone++;
     fLatchHist[fLatchTicks < 4 ? fLatchTicks : 3]++;
     if (fLatchTicks > fLatchMaxTicks)

@@ -462,8 +462,48 @@ def prepare(source, output):
     text = wait_for_cg_surface_writes(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
-    marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
-    text = replace_once(text, marker, """    cb->_retainedRecent[idx] = p;
+    fused_marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];\n    nm_v2_cb_note_gpu_use_obj(cb, obj);"
+    if fused_marker in text:
+        text = replace_once(text, fused_marker, """    cb->_retainedRecent[idx] = p;
+    [cb->_retainedObjects addObject:obj];
+    {
+        static Class const sTexCls = [NMV2Texture class];
+        static Class const sBufCls = [NMV2Buffer class];
+        static Class const sHeapCls = [NMV2Heap class];
+        const Class oCls = object_getClass(obj);
+        std::atomic<uint32_t> *gpuUseCounter = nullptr;
+        IOSurfaceRef srf = nullptr;
+        if (oCls == sTexCls) {
+            __unsafe_unretained NMV2Texture *rootT = (NMV2Texture *)obj;
+            for (unsigned d = 0u; d < 16u; ++d) {
+                if (!srf) {
+                    srf = rootT->_iosurface;
+                    if (!srf && rootT->_parentBuffer) srf = rootT->_parentBuffer->_iosurface;
+                }
+                if (!rootT->_parentTexture) break;
+                rootT = rootT->_parentTexture;
+            }
+            gpuUseCounter = rootT->_parentBuffer ? &rootT->_parentBuffer->_gpuUses : &rootT->_gpuUses;
+        } else if (oCls == sBufCls) {
+            __unsafe_unretained NMV2Buffer *b = (NMV2Buffer *)obj;
+            srf = b->_iosurface;
+            gpuUseCounter = &b->_gpuUses;
+        } else if (oCls == sHeapCls) {
+            gpuUseCounter = &((NMV2Heap *)obj)->_gpuUses;
+        }
+        if (gpuUseCounter && __builtin_expect(!cb->_gpuUsesBegun, 1)) {
+            if (__builtin_expect(cb->_gpuUsesInlineCount < kNMV2GpuUsesInlineCap, 1)) {
+                cb->_gpuUsesInline[cb->_gpuUsesInlineCount++] = gpuUseCounter;
+            } else {
+                cb->_gpuUsesOverflow.push_back(gpuUseCounter);
+            }
+        }
+        if (__builtin_expect(!cb->_x1eHasMultiPlane && srf && IOSurfaceGetPlaneCount(srf) >= 2, 0))
+            cb->_x1eHasMultiPlane = YES;
+    }""")
+    else:
+        marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
+        text = replace_once(text, marker, """    cb->_retainedRecent[idx] = p;
     [cb->_retainedObjects addObject:obj];
     if (__builtin_expect(!cb->_x1eHasMultiPlane, 1)) {
         static Class const sTexCls = [NMV2Texture class];
@@ -933,6 +973,10 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = air_compiler_pool(text)
     text = dynamic_threadgroup_source(text)
     text = compute_mip_writes(text)
+    text = approximate_bicubic_with_linear(text)
+    text = accept_library_paths_without_scheme(text)
+    text = fix_gl_mipmap_and_target_arch(text)
+    text = upgrade_gl_bgfx_compat(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -2024,6 +2068,1532 @@ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
     }
     return alive ? YES : NO;
 #else""",
+    )
+    return text
+
+
+def approximate_bicubic_with_linear(text):
+    """Approximate SPI bicubic sampler filter (value 2) with LINEAR instead of NEAREST.
+
+    CoreAnimation/Dock Liquid Glass blurs request MTLSamplerMinMagFilter value 2 (SPI cubic).
+    Previously the strict `== MTLSamplerMinMagFilterLinear` comparison mapped value 2 to
+    NM_A740_FILTER_NEAREST, producing stepped nearest-neighbor scaling artifacts.
+    """
+    return replace_once(
+        text,
+        """        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
+        }
+        sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.mag_filter = (descriptor.magFilter == MTLSamplerMinMagFilterLinear)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
+        """        // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
+        // Approximate bicubic with bilinear (LINEAR), never NEAREST.
+        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+            NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by linear");
+        }
+        sp.min_filter = (descriptor.minFilter != MTLSamplerMinMagFilterNearest)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+        sp.mag_filter = (descriptor.magFilter != MTLSamplerMinMagFilterNearest)
+            ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
+    )
+
+
+def accept_library_paths_without_scheme(text):
+    """Load a metallib whose URL is only a path, as Metal does.
+
+    Espresso builds these URLs with +[NSURL URLWithString:] from a plain path, so they have no
+    "file" scheme and NSData refuses them. Without its library every GPU fallback layer fails
+    with "Failed creating a default shader library", which stops Photos video analysis.
+    """
+    return replace_once(
+        text,
+        """        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+        return nil;
+    }
+""",
+        """        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+        return nil;
+    }
+    if (url.scheme.length == 0 && url.path.length > 0) {
+        return [self newLibraryWithFile:url.path error:error];
+    }
+""",
+    )
+
+
+def fix_gl_mipmap_and_target_arch(text):
+    """Fix OpenGL glGenerateMipmap CPU abort (#37) and MTLAssetUpgraderD SIGABRT (#38).
+
+    - Issue #37: AppleMetalOpenGLRenderer on macOS 27.3 aborts unconditionally inside
+      GLDTextureRec::generateMipmapsWithCPU() if -[MTLTextureSPI canGenerateMipmapLevels]
+      returns YES. Match Apple AGXFamilyTexture and return NO so OpenGL-on-Metal takes the
+      GPU MTLBlitCommandEncoder -generateMipmapsForTexture: (Adreno 740 A2D blit) path.
+    - Issue #38: _MTLDevice -targetDeviceArchitecture returns nil, tripping
+      MTLReportFailure("Target device architecture is nil") at line 700 inside
+      +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] when
+      MTLAssetUpgraderD inspects app archives. Return a cached zero-initialized
+      MTLTargetDeviceArchitecture (cpuType=0, subType=0, driverVersion=0, versionCombined=0),
+      which is numerically identical to nil across all other Metal.framework callers without
+      spoofing an Apple GPU architecture.
+    """
+    text = replace_once(
+        text,
+        """- (BOOL)canGenerateMipmapLevels {
+    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
+    return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
+            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
+            (!_desc || (!nm_v2_is_compressed_mtl_pixel_format(_desc.pixelFormat) && _desc.sampleCount <= 1)));
+}""",
+        """- (BOOL)canGenerateMipmapLevels {
+    // macOS 27.3 AppleMetalOpenGLRenderer's GLDTextureRec::generateMipmapsWithCPU()
+    // unconditionally aborts when a texture advertises CPU mipmap generation.
+    // Match Apple AGXFamilyTexture and return NO so OpenGL-on-Metal uses
+    // MTLBlitCommandEncoder -generateMipmapsForTexture: (Adreno 740 A2D blit).
+    return NO;
+}""",
+    )
+    text = replace_once(
+        text,
+        "- (uint64_t)featureProfile { return 10002; }",
+        """- (uint64_t)featureProfile { return 10002; }
+// Non-nil zero-initialized MTLTargetDeviceArchitecture prevents SIGABRT in
+// +[MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:] (line 700)
+// during MTLAssetUpgraderD archive/dylib inspection without spoofing an Apple GPU.
+- (id)targetDeviceArchitecture {
+    static id sArch = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = objc_getClass("MTLTargetDeviceArchitecture");
+        if (cls) {
+            sArch = [[cls alloc] init];
+        }
+    });
+    return sArch;
+}""",
+    )
+    return text
+
+
+def upgrade_gl_bgfx_compat(text):
+    """AppleMetalOpenGLRenderer / bgfx white-block root-cause fixes:
+    1. MTLPixelFormatRGBX* (300..304 / 313..315 / 323..325):
+       - Force sampling swizzle alpha=1 (NM_A740_SWIZ_ONE) via nm_v2_effective_hw_swizzle() while
+         keeping API-visible tex.swizzle / tex.swizzleKey consistent with Apple AGX (0x05040302).
+       - Mask color attachment writeMask &= 7u and remap DST_ALPHA->ONE / ONE_MINUS_DST_ALPHA->ZERO
+         when rendering into RGBX* targets.
+    2. Real setColorResolveTexture:slice:depthPlane:level:[yInvert:]atIndex: and
+       setDepth/StencilResolveTexture:slice:depthPlane:level:[yInvert:] (plus MTLTools ordering
+       atIndex:yInvert: and NMV2DeferredRenderCommandEncoder forwarding + parallel encoder ordering),
+       handling 1x, single-sample-lowered MSAA, and true HW MSAA with GPU fullscreen-triangle Y-flip
+       plus bit-exact row-blit fallback.
+    3. Real setDepthStencilWriteDisabled: and setSampleMask: / setSampleCoverage: /
+       setSampleCoverageInvert: on BOTH MTLRenderPipelineDescriptor and MTLRenderCommandEncoder /
+       NMV2DeferredRenderCommandEncoder, wired to RB_DEPTH_CNTL / RB_STENCILWRMASK / RB_BLEND_CNTL
+       via NM_V2_RP_EXT2_HAS_SAMPLE_MASK + ext2.reserved0 (zero ABI size change).
+    4. MTLCompileOptions.additionalCompilerArguments passthrough (NSString and NSArray<NSString*>)
+       into nm_v2_msl_compile_args_ex (including cacheKeyArgs) + arm64 uint8_t ABI fix for all 3
+       sourceLanguage call sites.
+    5. Fix NMV2Texture -swizzleKey (returning packed R|G<<8|B<<16|A<<24 instead of 0) and
+       newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: for GL_RED/GL_ALPHA/
+       GL_LUMINANCE/etc. swizzled views across UBWC_4 (strict same-block UBWC compatibility check),
+       TILE6_3, and Linear multi-slice textures.
+    """
+    # 1. Helper functions right after nm_v2_init_swizzle_from_channels()
+    text = replace_once(
+        text,
+        """static inline void nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannels ch, uint8_t out[4]) {
+    out[0] = nm_v2_map_tex_swizzle(ch.red, NM_A740_SWIZ_RED);
+    out[1] = nm_v2_map_tex_swizzle(ch.green, NM_A740_SWIZ_GREEN);
+    out[2] = nm_v2_map_tex_swizzle(ch.blue, NM_A740_SWIZ_BLUE);
+    out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
+}""",
+        """static inline void nm_v2_init_swizzle_from_channels(MTLTextureSwizzleChannels ch, uint8_t out[4]) {
+    out[0] = nm_v2_map_tex_swizzle(ch.red, NM_A740_SWIZ_RED);
+    out[1] = nm_v2_map_tex_swizzle(ch.green, NM_A740_SWIZ_GREEN);
+    out[2] = nm_v2_map_tex_swizzle(ch.blue, NM_A740_SWIZ_BLUE);
+    out[3] = nm_v2_map_tex_swizzle(ch.alpha, NM_A740_SWIZ_ALPHA);
+}
+
+#ifndef NM_V2_RP_EXT2_HAS_SAMPLE_MASK
+#define NM_V2_RP_EXT2_HAS_SAMPLE_MASK (1u << 12)
+#endif
+
+// Apple OpenGL internal padded RGBX formats:
+//   300..304: RGBX8Unorm / _sRGB / Snorm / Uint / Sint
+//   313..315: RGBX16Uint / Sint / Float
+//   323..325: RGBX32Uint / Sint / Float
+static inline BOOL nm_v2_is_rgbx_mtl_format(MTLPixelFormat mtlFmt) {
+    const uint64_t f = (uint64_t)mtlFmt;
+    return (f >= 300ULL && f <= 304ULL) ||
+           (f >= 313ULL && f <= 315ULL) ||
+           (f >= 323ULL && f <= 325ULL);
+}
+
+static inline void nm_v2_effective_hw_swizzle(MTLPixelFormat mtlFmt,
+                                              const uint8_t logicalSwiz[4],
+                                              uint8_t outHwSwiz[4]) {
+    if (nm_v2_is_rgbx_mtl_format(mtlFmt)) {
+        static const uint8_t kRgbxBase[4] = {
+            NM_A740_SWIZ_RED, NM_A740_SWIZ_GREEN, NM_A740_SWIZ_BLUE, NM_A740_SWIZ_ONE
+        };
+        for (int c = 0; c < 4; ++c) {
+            outHwSwiz[c] = nm_v2_compose_tex_swizzle(logicalSwiz[c], kRgbxBase);
+        }
+    } else {
+        memcpy(outHwSwiz, logicalSwiz, 4);
+    }
+}
+
+static inline BOOL nm_v2_ubwc_formats_compatible(uint16_t parentFmt, uint16_t viewFmt) {
+    if (parentFmt == viewFmt) return YES;
+    auto canonical = [](uint16_t f) -> uint16_t {
+        switch (f) {
+            case NM_FMT_RGBA8_UNORM_SRGB: return NM_FMT_RGBA8_UNORM;
+            case NM_FMT_BGRA8_UNORM_SRGB: return NM_FMT_BGRA8_UNORM;
+            case NM_FMT_RG8_UNORM_SRGB:   return NM_FMT_RG8_UNORM;
+            case NM_FMT_DEPTH32_FLOAT:    return NM_FMT_R32_FLOAT;
+            case NM_FMT_DEPTH16_UNORM:    return NM_FMT_R16_UNORM;
+            default:                      return f;
+        }
+    };
+    return canonical(parentFmt) == canonical(viewFmt);
+}
+
+static inline uint16_t nm_v2_compute_effective_sample_mask(uint32_t sampleCount,
+                                                           NSUInteger sampleMask,
+                                                           float sampleCoverage,
+                                                           BOOL sampleCoverageInvert) {
+    const uint32_t sc = (sampleCount == 0u) ? 1u : (sampleCount > 16u ? 16u : sampleCount);
+    uint32_t covMask = 0xFFFFu;
+    if (sampleCoverage < 1.0f || sampleCoverageInvert) {
+        float c = sampleCoverage;
+        if (!(c >= 0.0f)) c = 0.0f;
+        else if (c > 1.0f) c = 1.0f;
+        const uint32_t n = (uint32_t)(c * (float)sc + 0.5f);
+        const uint32_t allSamplesMask = (sc >= 16u) ? 0xFFFFu : ((1u << sc) - 1u);
+        covMask = (n >= sc) ? allSamplesMask : ((n == 0u) ? 0u : ((1u << n) - 1u));
+        if (sampleCoverageInvert) {
+            covMask = (~covMask) & allSamplesMask;
+        }
+    }
+    return (uint16_t)((uint32_t)(sampleMask & 0xFFFFu) & covMask);
+}
+
+static inline BOOL nm_v2_is_signed_integer_nm_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_SINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RGBA8_SINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RGBA16_SINT:
+        case NM_FMT_RGBA32_SINT:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static inline BOOL nm_v2_is_unsigned_integer_nm_format(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_R32_UINT:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA32_UINT:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static inline BOOL nm_v2_is_integer_nm_format(uint16_t fmt) {
+    return nm_v2_is_unsigned_integer_nm_format(fmt) || nm_v2_is_signed_integer_nm_format(fmt);
+}""",
+    )
+
+    # 2. Apply RGBX alpha=1 swizzle in BOTH _packA740Descriptor: and _packA740DescriptorForMipLevel:.
+    text = replace_once(
+        text,
+        "    return nm_a740_pack_texture_descriptor_ex(&p, _swizzle, 0.0f, outDwords) == NM_EMIT_OK;",
+        """    uint8_t hwSwiz[4]{};
+    nm_v2_effective_hw_swizzle(_desc.pixelFormat, _swizzle, hwSwiz);
+    return nm_a740_pack_texture_descriptor_ex(&p, hwSwiz, 0.0f, outDwords) == NM_EMIT_OK;""",
+    )
+    text = replace_once(
+        text,
+        "    if (nm_a740_pack_texture_descriptor_ex(&p, swiz, _minLodClamp, localDesc) != NM_EMIT_OK) {",
+        """    uint8_t hwSwiz[4]{};
+    nm_v2_effective_hw_swizzle(_desc.pixelFormat, swiz, hwSwiz);
+    if (nm_a740_pack_texture_descriptor_ex(&p, hwSwiz, _minLodClamp, localDesc) != NM_EMIT_OK) {""",
+    )
+
+    # 3. Fix NMV2Texture -swizzleKey to return packed (R | G<<8 | B<<16 | A<<24) matching Apple AGX.
+    text = replace_once(
+        text,
+        "- (uint32_t)swizzleKey { return 0; }",
+        """- (uint32_t)swizzleKey {
+    const MTLTextureSwizzleChannels s = [self swizzle];
+    return ((uint32_t)(s.red & 0xFFu)) |
+           ((uint32_t)(s.green & 0xFFu) << 8u) |
+           ((uint32_t)(s.blue & 0xFFu) << 16u) |
+           ((uint32_t)(s.alpha & 0xFFu) << 24u);
+}""",
+    )
+
+    # 4. Fix newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: for UBWC_4 / TILE6_3 / Linear
+    #    swizzled font/UI views while enforcing strict same-block UBWC format compatibility.
+    text = replace_once(
+        text,
+        """    if (_layout == NM_LAYOUT_UBWC_4) {
+        // Contract 7: UBWC_4 views only allow full-surface format/swizzle reinterpret.
+        if (levelRange.location != 0 || levelRange.length != parentMips ||
+            sliceRange.location != 0 || sliceRange.length != parentSlices) {
+            return nil;
+        }
+    } else if (_layout == NM_LAYOUT_TILED_6_3) {""",
+        """    if (_layout == NM_LAYOUT_UBWC_4) {
+        // Contract 7 + X1-85 safety: UBWC_4 views allow full-surface swizzle/format reinterpret
+        // for UBWC-compatible formats (same format, UNORM<->sRGB, RGBX<->RGBA, D32F<->R32F, D16<->R16).
+        // Reject incompatible cross-block UBWC reinterpret (e.g. RG8 16x8 vs R16 16x4) and sub-ranges.
+        if (levelRange.location != 0 || levelRange.length != parentMips ||
+            sliceRange.location != 0 || sliceRange.length != parentSlices ||
+            !nm_v2_ubwc_formats_compatible(parentFmt, viewFmt) ||
+            textureType == MTLTextureType1D || textureType == MTLTextureType3D ||
+            textureType == MTLTextureTypeTextureBuffer) {
+            return nil;
+        }
+    } else if (_layout == NM_LAYOUT_TILED_6_3) {""",
+    )
+    text = replace_once(
+        text,
+        """    } else if (levelRange.location != 0 || sliceRange.location != 0) {
+        return nil;
+    }""",
+        """    } else if (levelRange.location == 0 && sliceRange.location > 0 && _layerSizeBytes > 0u) {
+        viewOffset = (uint64_t)sliceRange.location * (uint64_t)_layerSizeBytes;
+        viewBytes = (uint64_t)sliceRange.length * (uint64_t)_layerSizeBytes;
+        if (viewOffset >= parentRes.size_bytes || viewBytes > parentRes.size_bytes - viewOffset) {
+            return nil;
+        }
+    } else if (levelRange.location != 0 || sliceRange.location != 0) {
+        return nil;
+    }""",
+    )
+
+    # 5. RGBX* Color Attachment writeMask &= 7 + dst-alpha blend factor remap in newRenderPipelineStateWithDescriptor:
+    #    Placed AFTER ms.ps_output_half (outside photos/frontend.patch hunk context).
+    text = replace_once(
+        text,
+        """        ms.ps_output_half = isHalf ? 1u : 0u;
+        mrtCount = (uint32_t)(i + 1u);""",
+        """        ms.ps_output_half = isHalf ? 1u : 0u;
+        if (nm_v2_is_rgbx_mtl_format(ca.pixelFormat)) {
+            ms.color_write_mask &= 0x7u;
+            auto noDstAlpha = [](uint8_t factor) -> uint8_t {
+                if (factor == NM_BLEND_DST_ALPHA) return NM_BLEND_ONE;
+                if (factor == NM_BLEND_ONE_MINUS_DST_ALPHA || factor == NM_BLEND_SRC_ALPHA_SATURATED) {
+                    return NM_BLEND_ZERO;
+                }
+                return factor;
+            };
+            ms.src_rgb_factor = noDstAlpha(ms.src_rgb_factor);
+            ms.dst_rgb_factor = noDstAlpha(ms.dst_rgb_factor);
+            ms.src_alpha_factor = noDstAlpha(ms.src_alpha_factor);
+            ms.dst_alpha_factor = noDstAlpha(ms.dst_alpha_factor);
+        }
+        mrtCount = (uint32_t)(i + 1u);""",
+    )
+
+    # 6. Pipeline-level depthStencilWriteDisabled + sampleMask + sampleCoverage + sampleCoverageInvert.
+    text = replace_once(
+        text,
+        """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    uint64_t _sdsVa;""",
+        """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    BOOL _depthStencilWriteDisabled;
+    uint16_t _effectiveSampleMask;
+    uint64_t _sdsVa;""",
+    )
+    text = replace_once(
+        text,
+        """    uint8_t cacheDigest[16]{};
+    const uint64_t featureBits =
+        (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
+        (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
+        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL);""",
+        """    BOOL depthStencilWriteDisabled = NO;
+    NSUInteger psoRawSampleMask = NSUIntegerMax;
+    float psoSampleCoverage = 1.0f;
+    BOOL psoSampleCoverageInvert = NO;
+    {
+        const SEL dsDisSel = sel_registerName("isDepthStencilWriteDisabled");
+        if ([descriptor respondsToSelector:dsDisSel]) {
+            depthStencilWriteDisabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, dsDisSel);
+        }
+        const SEL smSel = sel_registerName("sampleMask");
+        if ([descriptor respondsToSelector:smSel]) {
+            psoRawSampleMask = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, smSel);
+        }
+        const SEL scSel = sel_registerName("sampleCoverage");
+        if ([descriptor respondsToSelector:scSel]) {
+            psoSampleCoverage = ((float (*)(id, SEL))objc_msgSend)(descriptor, scSel);
+        }
+        const SEL sciSel = sel_registerName("sampleCoverageInvert");
+        if ([descriptor respondsToSelector:sciSel]) {
+            psoSampleCoverageInvert = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, sciSel);
+        }
+    }
+    const uint16_t psoEffSampleMask = nm_v2_compute_effective_sample_mask(
+        sampleCount, psoRawSampleMask, psoSampleCoverage, psoSampleCoverageInvert);
+    uint8_t cacheDigest[16]{};
+    const uint64_t featureBits =
+        (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
+        (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
+        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
+        (depthStencilWriteDisabled ? (1ULL << 40) : 0ULL) |
+        ((psoEffSampleMask != 0xFFFFu) ? ((1ULL << 41) | ((uint64_t)psoEffSampleMask << 42)) : 0ULL);""",
+    )
+    text = replace_once(
+        text,
+        """    if (logicOpEnabled) {
+        ext2.ext2_flags |= NM_V2_RP_EXT2_LOGIC_OP_ENABLE |
+                           ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
+    }
+    pso->_ext2 = ext2;""",
+        """    if (logicOpEnabled) {
+        ext2.ext2_flags |= NM_V2_RP_EXT2_LOGIC_OP_ENABLE |
+                           ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
+    }
+    if (psoEffSampleMask != 0xFFFFu) {
+        ext2.ext2_flags |= NM_V2_RP_EXT2_HAS_SAMPLE_MASK;
+        ext2.reserved0 = (uint32_t)psoEffSampleMask;
+    }
+    pso->_depthStencilWriteDisabled = depthStencilWriteDisabled;
+    pso->_effectiveSampleMask = psoEffSampleMask;
+    pso->_ext2 = ext2;""",
+    )
+
+    # 7. Device-level cached GPU Y-flip resolve PSOs (parallel to _x1eClearPsos).
+    text = replace_once(
+        text,
+        """    id<MTLLibrary> _x1eClearLib;
+    BOOL _x1eClearLibFailed;""",
+        """    id<MTLLibrary> _x1eClearLib;
+    BOOL _x1eClearLibFailed;
+    NMV2Lock _x1eYFlipPsoLock;
+    id<MTLLibrary> _x1eYFlipLib;
+    BOOL _x1eYFlipLibFailed;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_x1eYFlipColorPsos;""",
+    )
+
+    # 8. Extend NMV2SingleSampleResolveCopy with yInvert and add dynamic GL SPI state on NMV2RenderCommandEncoder.
+    text = replace_once(
+        text,
+        """struct NMV2SingleSampleResolveCopy {
+    __unsafe_unretained NMV2Texture *src; // retained in _cmdBuf->_retainedObjects
+    __unsafe_unretained NMV2Texture *dst; // retained in _cmdBuf->_retainedObjects
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+    uint8_t slot;       // 0..7 color, 8 depth, 9 stencil
+    uint8_t aspectMask; // 0=color/full, 1=depth, 2=stencil, 3=depth+stencil
+    BOOL active;
+};""",
+        """struct NMV2SingleSampleResolveCopy {
+    __unsafe_unretained NMV2Texture *src; // retained in _cmdBuf->_retainedObjects
+    __unsafe_unretained NMV2Texture *dst; // retained in _cmdBuf->_retainedObjects
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+    uint8_t slot;       // 0..7 color, 8 depth, 9 stencil
+    uint8_t aspectMask; // 0=color/full, 1=depth, 2=stencil, 3=depth+stencil
+    BOOL active;
+    BOOL yInvert = NO;
+};""",
+    )
+    text = replace_once(
+        text,
+        """    BOOL _depthBiasDirty;
+    BOOL _viewportTransformEnabled;
+    BOOL _pipelineStateDirty;""",
+        """    BOOL _depthBiasDirty;
+    BOOL _viewportTransformEnabled;
+    BOOL _depthStencilWriteDisabled;
+    NSUInteger _sampleMask;
+    float _sampleCoverage;
+    BOOL _sampleCoverageInvert;
+    MTLStoreAction _colorStoreActions[8];
+    MTLStoreAction _depthStoreAction;
+    MTLStoreAction _stencilStoreAction;
+    BOOL _pipelineStateDirty;""",
+    )
+    text = replace_once(
+        text,
+        """    enc->_depthClipClamp = 0u;
+    enc->_viewportTransformEnabled = YES;
+    enc->_depthBiasDirty = NO;""",
+        """    enc->_depthClipClamp = 0u;
+    enc->_viewportTransformEnabled = YES;
+    enc->_depthStencilWriteDisabled = NO;
+    enc->_sampleMask = NSUIntegerMax;
+    enc->_sampleCoverage = 1.0f;
+    enc->_sampleCoverageInvert = NO;
+    for (int i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *ca = desc ? desc.colorAttachments[i] : nil;
+        enc->_colorStoreActions[i] = ca ? ca.storeAction : MTLStoreActionDontCare;
+    }
+    enc->_depthStoreAction = (desc && desc.depthAttachment) ? desc.depthAttachment.storeAction : MTLStoreActionDontCare;
+    enc->_stencilStoreAction = (desc && desc.stencilAttachment) ? desc.stencilAttachment.storeAction : MTLStoreActionDontCare;
+    enc->_depthBiasDirty = NO;""",
+    )
+    text = replace_once(
+        text,
+        """    _depthClipClamp = 0u;
+    _viewportTransformEnabled = YES;
+    _depthBiasDirty = YES;""",
+        """    _depthClipClamp = 0u;
+    _viewportTransformEnabled = YES;
+    _depthStencilWriteDisabled = NO;
+    _sampleMask = NSUIntegerMax;
+    _sampleCoverage = 1.0f;
+    _sampleCoverageInvert = NO;
+    _depthBiasDirty = YES;""",
+    )
+
+    # 9. Wire depthStencilWriteDisabled and sampleMask/sampleCoverage into setRenderPipelineState: & draw flush.
+    text = replace_once(
+        text,
+        """    _pipeline = pso;
+    nm_v2_cb_retain_fast(_cmdBuf, pso);
+    _pipelineStateDirty = YES;""",
+        """    const BOOL prevEffDsDis = (_depthStencilWriteDisabled || (_pipeline && _pipeline->_depthStencilWriteDisabled));
+    const BOOL newEffDsDis = (_depthStencilWriteDisabled || pso->_depthStencilWriteDisabled);
+    _pipeline = pso;
+    nm_v2_cb_retain_fast(_cmdBuf, pso);
+    _pipelineStateDirty = YES;
+    if (prevEffDsDis != newEffDsDis || newEffDsDis) {
+        _depthStencilDirty = YES;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    const BOOL pipelineJustChanged = _pipelineStateDirty;
+    BOOL needDepthBias = _depthBiasDirty;
+    if (_pipelineStateDirty) {
+        pipeDesc = _pipeline->_descTemplate;
+        pipeDesc.cull_mode = _cullMode;
+        pipeDesc.front_facing_cw = _frontFacingCw;
+        if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
+        if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
+        const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
+        const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
+        bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE;
+        bnd.fill_mode = _fillMode;
+        bnd.pipe_desc = &pipeDesc;
+        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        bnd.vs_pvt_id = vsPvt.token_id;
+        bnd.vs_pvt_gen = vsPvt.token_generation;
+        bnd.vs_pvt_kind = vsPvt.token_kind;
+        bnd.vs_pvt_flags = vsPvt.token_flags;
+        bnd.fs_pvt_id = fsPvt.token_id;
+        bnd.fs_pvt_gen = fsPvt.token_generation;
+        bnd.fs_pvt_kind = fsPvt.token_kind;
+        bnd.fs_pvt_flags = fsPvt.token_flags;
+        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {""",
+        """    NmV2RenderPipelineExt2 dynExt2{};
+    const BOOL pipelineJustChanged = _pipelineStateDirty;
+    BOOL needDepthBias = _depthBiasDirty;
+    if (_pipelineStateDirty) {
+        // Re-emitting PSO resets A6XX_VFD_CNTL_0 to 0 in sysmem_3d; always force vertex input
+        // re-emission when the pipeline uses vertex attributes.
+        if (_pipeline && _pipeline->_vertexAttrCount > 0) {
+            _vertexBuffersDirty = YES;
+        }
+        pipeDesc = _pipeline->_descTemplate;
+        pipeDesc.cull_mode = _cullMode;
+        pipeDesc.front_facing_cw = _frontFacingCw;
+        if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
+        if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
+        const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
+        const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
+        bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE;
+        bnd.fill_mode = _fillMode;
+        bnd.pipe_desc = &pipeDesc;
+        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+        const uint16_t encSampleMask = nm_v2_compute_effective_sample_mask(
+            pipeDesc.sample_count ? pipeDesc.sample_count : 1u,
+            _sampleMask, _sampleCoverage, _sampleCoverageInvert);
+        const uint16_t combinedSampleMask = (uint16_t)(_pipeline->_effectiveSampleMask & encSampleMask);
+        const BOOL hasDynamicSampleMaskOverride = (combinedSampleMask != _pipeline->_effectiveSampleMask);
+        if (hasDynamicSampleMaskOverride) {
+            dynExt2 = _pipeline->_hasExt2 ? _pipeline->_ext2 : NmV2RenderPipelineExt2{};
+            dynExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_SAMPLE_MASK;
+            dynExt2.reserved0 = (uint32_t)combinedSampleMask;
+            bnd.ext2 = &dynExt2;
+        } else {
+            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        }
+        bnd.vs_pvt_id = vsPvt.token_id;
+        bnd.vs_pvt_gen = vsPvt.token_generation;
+        bnd.vs_pvt_kind = vsPvt.token_kind;
+        bnd.vs_pvt_flags = vsPvt.token_flags;
+        bnd.fs_pvt_id = fsPvt.token_id;
+        bnd.fs_pvt_gen = fsPvt.token_generation;
+        bnd.fs_pvt_kind = fsPvt.token_kind;
+        bnd.fs_pvt_flags = fsPvt.token_flags;
+        if (!hasDynamicSampleMaskOverride &&
+            _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {""",
+    )
+    text = replace_once(
+        text,
+        """    if (_depthStencilDirty) {
+        bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_STENCIL;
+        bnd.depth_test_enable = _depthStencil ? _depthStencil->_depthTestEnable : 0u;
+        bnd.depth_write_enable = _depthStencil ? _depthStencil->_depthWriteEnable : 0u;
+        bnd.depth_compare_func = _depthStencil ? _depthStencil->_depthCompareFunc : NM_COMPARE_ALWAYS;
+        bnd.stencil_enable = _depthStencil ? _depthStencil->_stencilEnable : 0u;
+        bnd.stencil_front_word = _depthStencil ? _depthStencil->_stencilFrontWord : 0u;
+        bnd.stencil_back_word = _depthStencil ? _depthStencil->_stencilBackWord : 0u;
+        bnd.stencil_front_read_mask = _depthStencil ? _depthStencil->_stencilFrontReadMask : 0xFFu;
+        bnd.stencil_back_read_mask = _depthStencil ? _depthStencil->_stencilBackReadMask : 0xFFu;
+        bnd.stencil_front_write_mask = _depthStencil ? _depthStencil->_stencilFrontWriteMask : 0xFFu;
+        bnd.stencil_back_write_mask = _depthStencil ? _depthStencil->_stencilBackWriteMask : 0xFFu;
+        bnd.stencil_front_ref = _stencilFrontRef;
+        bnd.stencil_back_ref = _stencilBackRef;
+    }""",
+        """    if (_depthStencilDirty) {
+        const BOOL effDsWriteDisabled =
+            _depthStencilWriteDisabled || (_pipeline && _pipeline->_depthStencilWriteDisabled);
+        bnd.flags |= NM_V2_DRAW_BUNDLE_DEPTH_STENCIL;
+        bnd.depth_test_enable = _depthStencil ? _depthStencil->_depthTestEnable : 0u;
+        bnd.depth_write_enable = effDsWriteDisabled ? 0u : (_depthStencil ? _depthStencil->_depthWriteEnable : 0u);
+        bnd.depth_compare_func = _depthStencil ? _depthStencil->_depthCompareFunc : NM_COMPARE_ALWAYS;
+        bnd.stencil_enable = _depthStencil ? _depthStencil->_stencilEnable : 0u;
+        bnd.stencil_front_word = _depthStencil ? _depthStencil->_stencilFrontWord : 0u;
+        bnd.stencil_back_word = _depthStencil ? _depthStencil->_stencilBackWord : 0u;
+        bnd.stencil_front_read_mask = _depthStencil ? _depthStencil->_stencilFrontReadMask : 0xFFu;
+        bnd.stencil_back_read_mask = _depthStencil ? _depthStencil->_stencilBackReadMask : 0xFFu;
+        bnd.stencil_front_write_mask = effDsWriteDisabled ? 0u : (_depthStencil ? _depthStencil->_stencilFrontWriteMask : 0xFFu);
+        bnd.stencil_back_write_mask = effDsWriteDisabled ? 0u : (_depthStencil ? _depthStencil->_stencilBackWriteMask : 0xFFu);
+        bnd.stencil_front_ref = _stencilFrontRef;
+        bnd.stencil_back_ref = _stencilBackRef;
+    }""",
+    )
+
+    # 10. Update setColorStoreAction / setDepthStoreAction / setStencilStoreAction to track store actions
+    #     and support both 1x/single-sample dynamic resolves and HW MSAA + yInvert two-stage resolves.
+    text = replace_once(
+        text,
+        """    const BOOL wantsResolve =
+        (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+         mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    BOOL handledSingleSample = NO;
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == (uint8_t)colorAttachmentIndex) {
+            _singleSampleResolveCopies[ri].active = wantsResolve;
+            if (wantsResolve) {
+                mapped = NM_STORE_ACTION_STORE;
+            }
+            handledSingleSample = YES;
+        }
+    }""",
+        """    _colorStoreActions[colorAttachmentIndex] = storeAction;
+    const BOOL wantsResolve =
+        (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+         mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    BOOL handledSingleSample = NO;
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == (uint8_t)colorAttachmentIndex) {
+            _singleSampleResolveCopies[ri].active = wantsResolve;
+            // Only replace MSAA resolve with STORE when copying directly from ctex (1x or single-sample-lowered).
+            // When src != ctex (true HW MSAA + yInvert), keep MSAA resolve into scratch tmp1x, then flip in endEncoding.
+            if (_singleSampleResolveCopies[ri].src == ctex) {
+                if (wantsResolve) {
+                    mapped = NM_STORE_ACTION_STORE;
+                }
+                handledSingleSample = YES;
+            }
+        }
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    const BOOL wantsResolve =
+        (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+         mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    BOOL handledSingleSample = NO;
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == 8u) {""",
+        """    _depthStoreAction = storeAction;
+    const BOOL wantsResolve =
+        (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+         mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    BOOL handledSingleSample = NO;
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == 8u) {""",
+    )
+    text = replace_once(
+        text,
+        """    const BOOL wantsResolve =
+        (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+         mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    BOOL handledSingleSample = NO;
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == 9u) {""",
+        """    _stencilStoreAction = storeAction;
+    const BOOL wantsResolve =
+        (mapped == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
+         mapped == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
+    BOOL handledSingleSample = NO;
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == 9u) {""",
+    )
+
+    # 11. Handle yInvert copies in endEncoding (GPU fullscreen-triangle Y-flip + bit-exact row-blit fallback).
+    text = replace_once(
+        text,
+        """            for (uint32_t j = 0u; j < activeCount; ++j) {
+                if (copies[j].src == c.src && copies[j].dst == c.dst) {
+                    copies[j].aspectMask |= c.aspectMask;
+                    dup = YES;
+                    break;
+                }
+            }""",
+        """            for (uint32_t j = 0u; j < activeCount; ++j) {
+                if (copies[j].src == c.src && copies[j].dst == c.dst && copies[j].yInvert == c.yInvert) {
+                    copies[j].aspectMask |= c.aspectMask;
+                    dup = YES;
+                    break;
+                }
+            }""",
+    )
+    text = replace_once(
+        text,
+        """                const BOOL singlePlaneD32S8 =
+                    (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.src->_layout == NM_LAYOUT_TILED_6_3 && c.dst->_layout == NM_LAYOUT_TILED_6_3 &&
+                     (c.aspectMask == 1u || c.aspectMask == 2u));
+                if (singlePlaneD32S8) {""",
+        """                if (c.yInvert) {
+                    if (blit) {
+                        [blit endEncoding];
+                        blit = nil;
+                    }
+                    BOOL flippedByGpuPass = NO;
+#if NM_V2_HAS_AIR_COMPILER
+                    const BOOL isColorYFlip =
+                        (c.aspectMask == 0u) &&
+                        !nm_v2_is_depth_stencil_format(c.dst->_nmPixelFormat) &&
+                        layerCount == 1u &&
+                        c.src->_desc && c.dst->_desc &&
+                        c.src->_desc.textureType == MTLTextureType2D &&
+                        c.dst->_desc.textureType == MTLTextureType2D;
+                    if (isColorYFlip) {
+                        NMV2DeviceState *devSt = _cmdBuf->_deviceState ?: nm_v2_state(_cmdBuf->_device);
+                        id<MTLRenderPipelineState> yflipPso = nil;
+                        if (devSt) {
+                            NSNumber *fmtKey = @((uint64_t)c.dst->_desc.pixelFormat);
+                            BOOL needBuild = NO;
+                            NMV2_LOCK_RAW(devSt->_x1eYFlipPsoLock) {
+                                yflipPso = devSt->_x1eYFlipColorPsos ? devSt->_x1eYFlipColorPsos[fmtKey] : nil;
+                                if (!yflipPso && !devSt->_x1eYFlipLibFailed) needBuild = YES;
+                            }
+                            if (needBuild) {
+                                id<MTLLibrary> ylib = nil;
+                                NMV2_LOCK_RAW(devSt->_x1eYFlipPsoLock) { ylib = devSt->_x1eYFlipLib; }
+                                if (!ylib) {
+                                    static NSString *const kYFlipSrc = @"#include <metal_stdlib>\\n"
+                                        "using namespace metal;\\n"
+                                        "vertex float4 nm_x1e_yflip_vs(uint vid [[vertex_id]]) {\\n"
+                                        "  float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);\\n"
+                                        "  return float4(p, 0.0f, 1.0f);\\n"
+                                        "}\\n"
+                                        "fragment float4 nm_x1e_yflip_fs(float4 pos [[position]],\\n"
+                                        "                                texture2d<float> src [[texture(0)]],\\n"
+                                        "                                constant uint &h [[buffer(0)]]) {\\n"
+                                        "  uint y = (h > 0u) ? (h - 1u - min((uint)pos.y, h - 1u)) : 0u;\\n"
+                                        "  return src.read(uint2((uint)pos.x, y));\\n"
+                                        "}\\n"
+                                        "fragment uint4 nm_x1e_yflip_uint_fs(float4 pos [[position]],\\n"
+                                        "                                    texture2d<uint> src [[texture(0)]],\\n"
+                                        "                                    constant uint &h [[buffer(0)]]) {\\n"
+                                        "  uint y = (h > 0u) ? (h - 1u - min((uint)pos.y, h - 1u)) : 0u;\\n"
+                                        "  return src.read(uint2((uint)pos.x, y));\\n"
+                                        "}\\n"
+                                        "fragment int4 nm_x1e_yflip_sint_fs(float4 pos [[position]],\\n"
+                                        "                                   texture2d<int> src [[texture(0)]],\\n"
+                                        "                                   constant uint &h [[buffer(0)]]) {\\n"
+                                        "  uint y = (h > 0u) ? (h - 1u - min((uint)pos.y, h - 1u)) : 0u;\\n"
+                                        "  return src.read(uint2((uint)pos.x, y));\\n"
+                                        "}\\n";
+                                    NSError *lerr = nil;
+                                    ylib = [(id<MTLDevice>)_cmdBuf->_device newLibraryWithSource:kYFlipSrc options:nil error:&lerr];
+                                    NMV2_LOCK_RAW(devSt->_x1eYFlipPsoLock) {
+                                        if (ylib) devSt->_x1eYFlipLib = ylib;
+                                        else devSt->_x1eYFlipLibFailed = YES;
+                                    }
+                                }
+                                if (ylib) {
+                                    NSString *fsName = @"nm_x1e_yflip_fs";
+                                    if (nm_v2_is_unsigned_integer_nm_format(c.dst->_nmPixelFormat)) {
+                                        fsName = @"nm_x1e_yflip_uint_fs";
+                                    } else if (nm_v2_is_signed_integer_nm_format(c.dst->_nmPixelFormat)) {
+                                        fsName = @"nm_x1e_yflip_sint_fs";
+                                    }
+                                    id<MTLFunction> vfn = [ylib newFunctionWithName:@"nm_x1e_yflip_vs"];
+                                    id<MTLFunction> ffn = [ylib newFunctionWithName:fsName];
+                                    if (vfn && ffn) {
+                                        MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+                                        rpd.vertexFunction = vfn;
+                                        rpd.fragmentFunction = ffn;
+                                        rpd.colorAttachments[0].pixelFormat = c.dst->_desc.pixelFormat;
+                                        rpd.colorAttachments[0].blendingEnabled = NO;
+                                        rpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+                                        NSError *perr = nil;
+                                        id<MTLRenderPipelineState> built = [(id<MTLDevice>)_cmdBuf->_device newRenderPipelineStateWithDescriptor:rpd error:&perr];
+                                        if (built) {
+                                            NMV2_LOCK_RAW(devSt->_x1eYFlipPsoLock) {
+                                                if (!devSt->_x1eYFlipColorPsos) {
+                                                    devSt->_x1eYFlipColorPsos = [[NSMutableDictionary alloc] init];
+                                                }
+                                                devSt->_x1eYFlipColorPsos[fmtKey] = built;
+                                            }
+                                            yflipPso = built;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (yflipPso) {
+                            MTLRenderPassDescriptor *yrp = [MTLRenderPassDescriptor renderPassDescriptor];
+                            yrp.colorAttachments[0].texture = c.dst;
+                            yrp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                            yrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                            yrp.renderTargetWidth = c.width;
+                            yrp.renderTargetHeight = c.height;
+                            id<MTLRenderCommandEncoder> yenc = [_cmdBuf renderCommandEncoderWithDescriptor:yrp];
+                            if (yenc) {
+                                const uint32_t flipH = c.height;
+                                [yenc setRenderPipelineState:yflipPso];
+                                [yenc setFragmentTexture:c.src atIndex:0];
+                                [yenc setFragmentBytes:&flipH length:sizeof(flipH) atIndex:0];
+                                [yenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                [yenc endEncoding];
+                                flippedByGpuPass = YES;
+                            }
+                        }
+                    }
+#endif
+                    if (!flippedByGpuPass) {
+                        id<MTLBlitCommandEncoder> yblit = [_cmdBuf blitCommandEncoder];
+                        if (yblit) {
+                            const BOOL d32s8Aspect =
+                                (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                                 c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                                 (c.aspectMask == 1u || c.aspectMask == 2u));
+                            for (NSUInteger layer = 0; layer < layerCount; ++layer) {
+                                for (uint32_t row = 0u; row < c.height; ++row) {
+                                    const NSUInteger dstY = (NSUInteger)(c.height - 1u - row);
+                                    if (d32s8Aspect) {
+                                        const MTLBlitOption opt = (c.aspectMask == 2u)
+                                            ? MTLBlitOptionStencilFromDepthStencil
+                                            : MTLBlitOptionDepthFromDepthStencil;
+                                        [(NMV2BlitCommandEncoder *)yblit copyFromTexture:c.src
+                                                   sourceSlice:layer
+                                                   sourceLevel:0
+                                                  sourceOrigin:MTLOriginMake(0, row, 0)
+                                                    sourceSize:MTLSizeMake(c.width, 1, 1)
+                                                     toTexture:c.dst
+                                              destinationSlice:layer
+                                              destinationLevel:0
+                                             destinationOrigin:MTLOriginMake(0, dstY, 0)
+                                                       options:opt];
+                                    } else {
+                                        [yblit copyFromTexture:c.src
+                                                   sourceSlice:layer
+                                                   sourceLevel:0
+                                                  sourceOrigin:MTLOriginMake(0, row, 0)
+                                                    sourceSize:MTLSizeMake(c.width, 1, 1)
+                                                     toTexture:c.dst
+                                              destinationSlice:layer
+                                              destinationLevel:0
+                                             destinationOrigin:MTLOriginMake(0, dstY, 0)];
+                                    }
+                                }
+                            }
+                            [yblit endEncoding];
+                        }
+                    }
+                    continue;
+                }
+                const BOOL singlePlaneD32S8 =
+                    (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                     c.src->_layout == NM_LAYOUT_TILED_6_3 && c.dst->_layout == NM_LAYOUT_TILED_6_3 &&
+                     (c.aspectMask == 1u || c.aspectMask == 2u));
+                if (singlePlaneD32S8) {""",
+    )
+
+    # 11b. Allow sub-rect / row-by-row copyFromTexture on single-sample-lowered Linear MSAA textures
+    #      (hwSamples == 1u; only reject true hardware MSAA where sSamples > 1u || dSamples > 1u).
+    text = replace_once(
+        text,
+        """    if (s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR ||
+        (s->_desc && s->_desc.sampleCount > 1) || (d->_desc && d->_desc.sampleCount > 1)) {""",
+        """    if (s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR ||
+        sSamples > 1u || dSamples > 1u) {""",
+    )
+
+    # 12. Implement real GL SPI resolve / depthStencilWriteDisabled / sampleMask / sampleCoverage on
+    #     NMV2RenderCommandEncoder and NMV2DeferredRenderCommandEncoder + Parallel encoder replay ordering.
+    text = replace_once(
+        text,
+        """- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    (void)threadsPerTile;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
+}
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+    (void)slice; (void)depthPlane; (void)level; (void)index;
+    if (texture) {
+        static dispatch_once_t sOnce;
+        dispatch_once(&sOnce, ^{
+            os_log(nm_v2_os_log(),
+                "nmv2-gl-spi: setColorResolveTexture:slice:depthPlane:level:atIndex: called with non-nil texture");
+        });
+    }
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setSampleCoverage:(float)coverage { (void)coverage; }
+- (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
+- (void)setSampleMask:(NSUInteger)mask { (void)mask; }
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }""",
+        """- (void)dispatchThreadsPerTile:(MTLSize)threadsPerTile {
+    (void)threadsPerTile;
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
+}
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+- (NMV2Texture *)_resolveSubViewForTexture:(id<MTLTexture>)texture
+                                     slice:(NSUInteger)slice
+                                depthPlane:(NSUInteger)depthPlane
+                                     level:(NSUInteger)level {
+    if (!texture || ![(id)texture isKindOfClass:[NMV2Texture class]]) return nil;
+    NMV2Texture *rtex = (NMV2Texture *)texture;
+    if (!rtex->_desc || rtex->_res.token_id == 0) return nil;
+    const uint32_t rSamples = rtex->_desc.sampleCount ? (uint32_t)rtex->_desc.sampleCount : 1u;
+    if (rSamples != 1u || rtex->_gpuReadOnly || rtex->_isImmutableGpuRo) return nil;
+    if (rtex->_desc.textureType == MTLTextureType3D) {
+        if (level > 0 || depthPlane > 0) {
+            const NSUInteger lw = (rtex->_desc.width >> level) ? (rtex->_desc.width >> level) : 1;
+            const NSUInteger lh = (rtex->_desc.height >> level) ? (rtex->_desc.height >> level) : 1;
+            const NSUInteger ld = (rtex->_desc.depth >> level) ? (rtex->_desc.depth >> level) : 1;
+            if (depthPlane >= ld) return nil;
+            uint64_t lvlOff = 0;
+            uint32_t lvlPitch = (uint32_t)rtex->_bytesPerRow;
+            if (rtex->_hasMipLayout) {
+                const NSUInteger absLvl = rtex->_baseMipLevel + level;
+                if (absLvl >= rtex->_mipLayout.mip_levels) return nil;
+                lvlOff = rtex->_mipLayout.level_offset[absLvl] - rtex->_mipLayout.level_offset[rtex->_baseMipLevel];
+                lvlPitch = rtex->_mipLayout.level_pitch[absLvl];
+            } else if (level > 0) {
+                return nil;
+            }
+            const uint64_t sliceStride = [rtex _sliceStrideForMipLevel:level pitch:lvlPitch height:lh];
+            const uint64_t planeOff = lvlOff + (uint64_t)depthPlane * sliceStride;
+            if (planeOff >= rtex->_res.size_bytes) return nil;
+            const uint64_t planeBytes = (sliceStride <= rtex->_res.size_bytes - planeOff)
+                ? sliceStride : (rtex->_res.size_bytes - planeOff);
+            NmV2Device *rdev = nm_v2_dev_ptr(rtex->_device, rtex->_backendBox);
+            NmV2ResourceInfo viewInfo{};
+            const uint16_t vfmt = rtex->_nmPixelFormat ? rtex->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)rtex->_desc.pixelFormat);
+            if (!rdev || nm_v2_resource_create_view_with_layout(
+                    rdev, rtex->_res.token_id, rtex->_res.token_generation,
+                    rtex->_res.token_kind, rtex->_res.token_flags,
+                    NM_RES_TEXTURE_VIEW, rtex->_layout, planeOff, planeBytes,
+                    vfmt, (uint32_t)lw, (uint32_t)lh, lvlPitch, &viewInfo) != NM_V2_OK) {
+                return nil;
+            }
+            MTLTextureDescriptor *vdesc = [rtex->_desc copy];
+            vdesc.textureType = MTLTextureType2D;
+            vdesc.width = lw;
+            vdesc.height = lh;
+            vdesc.depth = 1;
+            vdesc.mipmapLevelCount = 1;
+            vdesc.arrayLength = 1;
+            NMV2Texture *subTex = [[NMV2Texture alloc] init];
+            subTex->_device = rtex->_device;
+            subTex->_backendBox = rtex->_backendBox;
+            subTex->_parentTexture = rtex;
+            subTex->_res = viewInfo;
+            subTex->_desc = vdesc;
+            subTex->_bytesPerRow = lvlPitch;
+            subTex->_bytesPerImage = (NSUInteger)planeBytes;
+            subTex->_nmPixelFormat = vfmt;
+            subTex->_layout = rtex->_layout;
+            subTex->_hwSampleCount = 1u;
+            memcpy(subTex->_swizzle, rtex->_swizzle, sizeof(subTex->_swizzle));
+            rtex = subTex;
+        }
+    } else if (level > 0 || slice > 0) {
+        id<MTLTexture> subR = [rtex newTextureViewWithPixelFormat:rtex.pixelFormat
+                                                      textureType:MTLTextureType2D
+                                                           levels:NSMakeRange(level, 1)
+                                                           slices:NSMakeRange(slice, 1)];
+        if (![subR isKindOfClass:[NMV2Texture class]]) return nil;
+        rtex = (NMV2Texture *)subR;
+    }
+    if (_cmdBuf) nm_v2_cb_retain_fast(_cmdBuf, rtex);
+    return rtex;
+}
+- (void)_upsertDynamicResolveCopySlot:(uint8_t)slot
+                           aspectMask:(uint8_t)aspectMask
+                                  src:(NMV2Texture *)src
+                                  dst:(NMV2Texture *)dst
+                                width:(uint32_t)w
+                               height:(uint32_t)h
+                               active:(BOOL)active
+                              yInvert:(BOOL)yInvert {
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == slot) {
+            _singleSampleResolveCopies[ri] = NMV2SingleSampleResolveCopy{
+                src, dst, w, h, 1u, slot, aspectMask, active, yInvert
+            };
+            return;
+        }
+    }
+    if (_singleSampleResolveCount < 10u) {
+        _singleSampleResolveCopies[_singleSampleResolveCount++] = NMV2SingleSampleResolveCopy{
+            src, dst, w, h, 1u, slot, aspectMask, active, yInvert
+        };
+    }
+}
+- (void)_clearDynamicResolveCopySlot:(uint8_t)slot {
+    for (uint32_t ri = 0u; ri < _singleSampleResolveCount; ++ri) {
+        if (_singleSampleResolveCopies[ri].slot == slot) {
+            _singleSampleResolveCopies[ri].active = NO;
+            _singleSampleResolveCopies[ri].dst = nil;
+        }
+    }
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert
+                       atIndex:(NSUInteger)index {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || index >= 8u) return;
+    NMV2Texture *ctex = _colorAttachments[index];
+    if (!ctex || !ctex->_desc) return;
+    if (!texture) {
+        _resolveAttachments[index] = nil;
+        [self _clearDynamicResolveCopySlot:(uint8_t)index];
+        return;
+    }
+    NMV2Texture *rtex = [self _resolveSubViewForTexture:texture slice:slice depthPlane:depthPlane level:level];
+    if (!rtex || rtex == ctex || rtex->_res.token_id == ctex->_res.token_id ||
+        rtex->_nmPixelFormat != ctex->_nmPixelFormat ||
+        rtex->_desc.width < ctex->_desc.width || rtex->_desc.height < ctex->_desc.height) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid dynamic color resolveTexture"];
+        return;
+    }
+    const uint32_t hwSamples = nm_v2_tex_hw_sample_count(ctex);
+    const MTLStoreAction curAct = _colorStoreActions[index];
+    const BOOL curWantsResolve =
+        (curAct == MTLStoreActionMultisampleResolve || curAct == MTLStoreActionStoreAndMultisampleResolve);
+    if (hwSamples > 1u && !yInvert) {
+        _resolveAttachments[index] = rtex;
+        [self _clearDynamicResolveCopySlot:(uint8_t)index];
+        if (curWantsResolve) {
+            [self setColorStoreAction:curAct atIndex:index];
+        }
+    } else if (hwSamples > 1u && yInvert) {
+        MTLTextureDescriptor *tmpDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ctex->_desc.pixelFormat
+                                                                                           width:ctex->_desc.width
+                                                                                          height:ctex->_desc.height
+                                                                                       mipmapped:NO];
+        tmpDesc.storageMode = MTLStorageModePrivate;
+        tmpDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> tmpObj = [(id<MTLDevice>)_cmdBuf->_device newTextureWithDescriptor:tmpDesc];
+        if (![tmpObj isKindOfClass:[NMV2Texture class]]) {
+            [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate 1x scratch texture for yInvert MSAA resolve"];
+            return;
+        }
+        NMV2Texture *tmp1x = (NMV2Texture *)tmpObj;
+        nm_v2_cb_retain_fast(_cmdBuf, tmp1x);
+        _resolveAttachments[index] = tmp1x;
+        [self _upsertDynamicResolveCopySlot:(uint8_t)index aspectMask:0u
+                                        src:tmp1x dst:rtex
+                                      width:(uint32_t)ctex->_desc.width
+                                     height:(uint32_t)ctex->_desc.height
+                                     active:curWantsResolve
+                                    yInvert:YES];
+        if (curWantsResolve) {
+            [self setColorStoreAction:curAct atIndex:index];
+        }
+    } else {
+        _resolveAttachments[index] = rtex;
+        [self _upsertDynamicResolveCopySlot:(uint8_t)index aspectMask:0u
+                                        src:ctex dst:rtex
+                                      width:(uint32_t)ctex->_desc.width
+                                     height:(uint32_t)ctex->_desc.height
+                                     active:curWantsResolve
+                                    yInvert:yInvert];
+        if (curWantsResolve) {
+            [self setColorStoreAction:curAct atIndex:index];
+        }
+    }
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+    [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:NO atIndex:index];
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index yInvert:(BOOL)yInvert {
+    [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:yInvert atIndex:index];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture
+                         slice:(NSUInteger)slice
+                    depthPlane:(NSUInteger)depthPlane
+                         level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || !_depthAttachment || !_depthAttachment->_desc) return;
+    if (!texture) {
+        [self _clearDynamicResolveCopySlot:8u];
+        return;
+    }
+    if (nm_v2_tex_hw_sample_count(_depthAttachment) > 1u) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED
+                   message:@"dynamic depth resolveTexture on hardware MSAA depth attachment is unsupported"];
+        return;
+    }
+    NMV2Texture *rtex = [self _resolveSubViewForTexture:texture slice:slice depthPlane:depthPlane level:level];
+    if (!rtex || rtex == _depthAttachment || rtex->_res.token_id == _depthAttachment->_res.token_id ||
+        rtex->_nmPixelFormat != _depthAttachment->_nmPixelFormat ||
+        rtex->_desc.width < _depthAttachment->_desc.width || rtex->_desc.height < _depthAttachment->_desc.height) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid dynamic depth resolveTexture"];
+        return;
+    }
+    const BOOL curWantsResolve =
+        (_depthStoreAction == MTLStoreActionMultisampleResolve ||
+         _depthStoreAction == MTLStoreActionStoreAndMultisampleResolve);
+    [self _upsertDynamicResolveCopySlot:8u aspectMask:1u
+                                    src:_depthAttachment dst:rtex
+                                  width:(uint32_t)_depthAttachment->_desc.width
+                                 height:(uint32_t)_depthAttachment->_desc.height
+                                 active:curWantsResolve
+                                yInvert:yInvert];
+    if (curWantsResolve) {
+        [self setDepthStoreAction:_depthStoreAction];
+    }
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    [self setDepthResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:NO];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture
+                           slice:(NSUInteger)slice
+                      depthPlane:(NSUInteger)depthPlane
+                           level:(NSUInteger)level
+                         yInvert:(BOOL)yInvert {
+    if (_ended || !_cmdBuf || !_cmdBuf->_batch || !_stencilAttachment || !_stencilAttachment->_desc) return;
+    if (!texture) {
+        [self _clearDynamicResolveCopySlot:9u];
+        return;
+    }
+    if (nm_v2_tex_hw_sample_count(_stencilAttachment) > 1u) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED
+                   message:@"dynamic stencil resolveTexture on hardware MSAA stencil attachment is unsupported"];
+        return;
+    }
+    NMV2Texture *rtex = [self _resolveSubViewForTexture:texture slice:slice depthPlane:depthPlane level:level];
+    if (!rtex || rtex == _stencilAttachment || rtex->_res.token_id == _stencilAttachment->_res.token_id ||
+        rtex->_nmPixelFormat != _stencilAttachment->_nmPixelFormat ||
+        rtex->_desc.width < _stencilAttachment->_desc.width || rtex->_desc.height < _stencilAttachment->_desc.height) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"invalid dynamic stencil resolveTexture"];
+        return;
+    }
+    const BOOL curWantsResolve =
+        (_stencilStoreAction == MTLStoreActionMultisampleResolve ||
+         _stencilStoreAction == MTLStoreActionStoreAndMultisampleResolve);
+    [self _upsertDynamicResolveCopySlot:9u aspectMask:2u
+                                    src:_stencilAttachment dst:rtex
+                                  width:(uint32_t)_stencilAttachment->_desc.width
+                                 height:(uint32_t)_stencilAttachment->_desc.height
+                                 active:curWantsResolve
+                                yInvert:yInvert];
+    if (curWantsResolve) {
+        [self setStencilStoreAction:_stencilStoreAction];
+    }
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    [self setStencilResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:NO];
+}
+- (void)setSampleCoverage:(float)coverage {
+    if (_ended) return;
+    if (nm_v2_f32_bits_eq(_sampleCoverage, coverage)) return;
+    _sampleCoverage = coverage;
+    _pipelineStateDirty = YES;
+    if (_pipeline && _pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+}
+- (void)setSampleCoverageInvert:(BOOL)invert {
+    if (_ended) return;
+    const BOOL b = invert ? YES : NO;
+    if (_sampleCoverageInvert == b) return;
+    _sampleCoverageInvert = b;
+    _pipelineStateDirty = YES;
+    if (_pipeline && _pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+}
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert {
+    if (_ended) return;
+    const BOOL b = invert ? YES : NO;
+    if (nm_v2_f32_bits_eq(_sampleCoverage, coverage) && _sampleCoverageInvert == b) return;
+    _sampleCoverage = coverage;
+    _sampleCoverageInvert = b;
+    _pipelineStateDirty = YES;
+    if (_pipeline && _pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+}
+- (void)setSampleMask:(NSUInteger)mask {
+    if (_ended) return;
+    if (_sampleMask == mask) return;
+    _sampleMask = mask;
+    _pipelineStateDirty = YES;
+    if (_pipeline && _pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+}
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setDepthStencilWriteDisabled:(BOOL)disabled {
+    if (_ended) return;
+    const BOOL b = disabled ? YES : NO;
+    if (_depthStencilWriteDisabled == b) return;
+    _depthStencilWriteDisabled = b;
+    _depthStencilDirty = YES;
+}""",
+    )
+    text = replace_once(
+        text,
+        """@interface NMV2DeferredRenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+@public
+    id<MTLDevice> _device;
+    NSMutableArray<void (^)(NMV2RenderCommandEncoder *)> *_ops;
+    BOOL _ended;
+}""",
+        """@interface NMV2DeferredRenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+@public
+    id<MTLDevice> _device;
+    NSMutableArray<void (^)(NMV2RenderCommandEncoder *)> *_ops;
+    BOOL _ended;
+    BOOL _hasDeferredDynamicResolve;
+}""",
+    )
+    text = replace_once(
+        text,
+        """- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+    (void)slice; (void)depthPlane; (void)level; (void)index;
+    if (texture) {
+        static dispatch_once_t sOnce;
+        dispatch_once(&sOnce, ^{
+            os_log(nm_v2_os_log(),
+                "nmv2-gl-spi: setColorResolveTexture:slice:depthPlane:level:atIndex: called with non-nil texture");
+        });
+    }
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    (void)texture; (void)slice; (void)depthPlane; (void)level;
+}
+- (void)setSampleCoverage:(float)coverage { (void)coverage; }
+- (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
+- (void)setSampleMask:(NSUInteger)mask { (void)mask; }
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }""",
+        """- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)index {
+    if (texture) _hasDeferredDynamicResolve = YES;
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:yInvert atIndex:index];
+    }];
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+    [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:NO atIndex:index];
+}
+- (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index yInvert:(BOOL)yInvert {
+    [self setColorResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:yInvert atIndex:index];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level yInvert:(BOOL)yInvert {
+    if (texture) _hasDeferredDynamicResolve = YES;
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e setDepthResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:yInvert];
+    }];
+}
+- (void)setDepthResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    [self setDepthResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:NO];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level yInvert:(BOOL)yInvert {
+    if (texture) _hasDeferredDynamicResolve = YES;
+    [self _push:^(NMV2RenderCommandEncoder *e) {
+        [e setStencilResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:yInvert];
+    }];
+}
+- (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
+    [self setStencilResolveTexture:texture slice:slice depthPlane:depthPlane level:level yInvert:NO];
+}
+- (void)setSampleCoverage:(float)coverage {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleCoverage:coverage]; }];
+}
+- (void)setSampleCoverageInvert:(BOOL)invert {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleCoverageInvert:invert]; }];
+}
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleCoverage:coverage invert:invert]; }];
+}
+- (void)setSampleMask:(NSUInteger)mask {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleMask:mask]; }];
+}
+- (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
+- (void)setDepthStencilWriteDisabled:(BOOL)disabled {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setDepthStencilWriteDisabled:disabled]; }];
+}""",
+    )
+    text = replace_once(
+        text,
+        """    if (!cb || !desc) return;
+    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
+    if (!realEnc) return;
+    NSUInteger idx = 0;
+    for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+        if (idx > 0) {
+            [realEnc _resetSubEncoderState];
+        }
+        [sub _replayInto:realEnc];
+        ++idx;
+    }
+    [realEnc endEncoding];""",
+        """    if (!cb || !desc) return;
+    // When any deferred sub-encoder dynamically sets a resolve texture while penc has
+    // MultisampleResolve/StoreAndMultisampleResolve with nil resolveTexture in desc,
+    // open realEnc with MTLStoreActionUnknown for those attachments, replay all sub-encoders
+    // (registering dynamic resolve targets), then apply the final pass store actions.
+    BOOL anyDynamicResolve = NO;
+    for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+        if (sub->_hasDeferredDynamicResolve) {
+            anyDynamicResolve = YES;
+            break;
+        }
+    }
+    MTLRenderPassDescriptor *openDesc = desc;
+    uint32_t deferredColorResolveMask = 0u;
+    MTLStoreAction deferredColorActions[8]{};
+    BOOL deferredDepthResolve = NO;
+    MTLStoreAction deferredDepthAction = MTLStoreActionDontCare;
+    BOOL deferredStencilResolve = NO;
+    MTLStoreAction deferredStencilAction = MTLStoreActionDontCare;
+    if (anyDynamicResolve) {
+        openDesc = [desc copy];
+        for (NSUInteger ci = 0u; ci < 8u; ++ci) {
+            MTLRenderPassColorAttachmentDescriptor *ca = openDesc.colorAttachments[ci];
+            if (ca && ca.texture && !ca.resolveTexture &&
+                (ca.storeAction == MTLStoreActionMultisampleResolve ||
+                 ca.storeAction == MTLStoreActionStoreAndMultisampleResolve)) {
+                deferredColorResolveMask |= (1u << ci);
+                deferredColorActions[ci] = ca.storeAction;
+                ca.storeAction = MTLStoreActionUnknown;
+            }
+        }
+        if (openDesc.depthAttachment && openDesc.depthAttachment.texture &&
+            !openDesc.depthAttachment.resolveTexture &&
+            (openDesc.depthAttachment.storeAction == MTLStoreActionMultisampleResolve ||
+             openDesc.depthAttachment.storeAction == MTLStoreActionStoreAndMultisampleResolve)) {
+            deferredDepthResolve = YES;
+            deferredDepthAction = openDesc.depthAttachment.storeAction;
+            openDesc.depthAttachment.storeAction = MTLStoreActionUnknown;
+        }
+        if (openDesc.stencilAttachment && openDesc.stencilAttachment.texture &&
+            !openDesc.stencilAttachment.resolveTexture &&
+            (openDesc.stencilAttachment.storeAction == MTLStoreActionMultisampleResolve ||
+             openDesc.stencilAttachment.storeAction == MTLStoreActionStoreAndMultisampleResolve)) {
+            deferredStencilResolve = YES;
+            deferredStencilAction = openDesc.stencilAttachment.storeAction;
+            openDesc.stencilAttachment.storeAction = MTLStoreActionUnknown;
+        }
+    }
+    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:openDesc];
+    if (!realEnc) return;
+    NSUInteger idx = 0;
+    for (NMV2DeferredRenderCommandEncoder *sub in subs) {
+        if (idx > 0) {
+            [realEnc _resetSubEncoderState];
+        }
+        [sub _replayInto:realEnc];
+        ++idx;
+    }
+    for (NSUInteger ci = 0u; ci < 8u; ++ci) {
+        if ((deferredColorResolveMask & (1u << ci)) != 0u) {
+            [realEnc setColorStoreAction:deferredColorActions[ci] atIndex:ci];
+        }
+    }
+    if (deferredDepthResolve) {
+        [realEnc setDepthStoreAction:deferredDepthAction];
+    }
+    if (deferredStencilResolve) {
+        [realEnc setStencilStoreAction:deferredStencilAction];
+    }
+    [realEnc endEncoding];""",
+    )
+
+    # 13. MTLCompileOptions.additionalCompilerArguments passthrough (NSString and NSArray<NSString*>)
+    #     + fix arm64 ABI cast for ALL 3 sourceLanguage call sites (uint8_t / C16@0:8).
+    text = replace_once(
+        text,
+        """    NSUInteger srcLang = 0;
+    const SEL srcLangSel = sel_registerName("sourceLanguage");
+    if ([options respondsToSelector:srcLangSel]) {
+        srcLang = ((NSUInteger (*)(id, SEL))objc_msgSend)(options, srcLangSel);
+    }""",
+        """    uint8_t srcLang = 0;
+    const SEL srcLangSel = sel_registerName("sourceLanguage");
+    if ([options respondsToSelector:srcLangSel]) {
+        srcLang = ((uint8_t (*)(id, SEL))objc_msgSend)(options, srcLangSel);
+    }""",
+    )
+    text = replace_once(
+        text,
+        """    const SEL srcLangSel = sel_registerName("sourceLanguage");
+    if ([options respondsToSelector:srcLangSel]) {
+        const NSUInteger srcLang = ((NSUInteger (*)(id, SEL))objc_msgSend)(options, srcLangSel);
+        if (srcLang != 0) {""",
+        """    const SEL srcLangSel = sel_registerName("sourceLanguage");
+    if ([options respondsToSelector:srcLangSel]) {
+        const uint8_t srcLang = ((uint8_t (*)(id, SEL))objc_msgSend)(options, srcLangSel);
+        if (srcLang != 0) {""",
+    )
+    text = replace_once(
+        text,
+        """static NSString *nm_v2_msl_compile_args_ex(MTLCompileOptions *options,
+                                           NSString **outCacheKeyArgs,
+                                           BOOL allowRoPcm,
+                                           BOOL *outUsedRoPcm) {
+    if (outUsedRoPcm) *outUsedRoPcm = NO;
+    NSUInteger srcLang = 0;
+    const SEL srcLangSel = sel_registerName("sourceLanguage");
+    if (options && [options respondsToSelector:srcLangSel]) {
+        srcLang = ((NSUInteger (*)(id, SEL))objc_msgSend)(options, srcLangSel);
+    }""",
+        """static void nm_v2_append_additional_compiler_args(MTLCompileOptions *options,
+                                                  NSMutableArray<NSString *> *args) {
+    if (!options || !args) return;
+    const SEL addArgsSel = sel_registerName("additionalCompilerArguments");
+    if (![options respondsToSelector:addArgsSel]) return;
+    id rawAddArgs = ((id (*)(id, SEL))objc_msgSend)(options, addArgsSel);
+    if (!rawAddArgs) return;
+    if ([rawAddArgs isKindOfClass:[NSString class]]) {
+        NSString *trimmed = [(NSString *)rawAddArgs stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length > 0) {
+            [args addObject:trimmed];
+        }
+    } else if ([rawAddArgs isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)rawAddArgs) {
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString *trimmed = [(NSString *)item stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmed.length > 0) {
+                    [args addObject:trimmed];
+                }
+            }
+        }
+    }
+}
+
+static NSString *nm_v2_msl_compile_args_ex(MTLCompileOptions *options,
+                                           NSString **outCacheKeyArgs,
+                                           BOOL allowRoPcm,
+                                           BOOL *outUsedRoPcm) {
+    if (outUsedRoPcm) *outUsedRoPcm = NO;
+    uint8_t srcLang = 0;
+    const SEL srcLangSel = sel_registerName("sourceLanguage");
+    if (options && [options respondsToSelector:srcLangSel]) {
+        srcLang = ((uint8_t (*)(id, SEL))objc_msgSend)(options, srcLangSel);
+    }""",
+    )
+    old_add_args_snippet = """        const SEL addArgsSel = sel_registerName("additionalCompilerArguments");
+        if (options && [options respondsToSelector:addArgsSel]) {
+            NSString *addArgs = ((id (*)(id, SEL))objc_msgSend)(options, addArgsSel);
+            if (addArgs.length > 0) {
+                [args addObject:addArgs];
+            }
+        }"""
+    text = replace_once(text, old_add_args_snippet, "        nm_v2_append_additional_compiler_args(options, args);")
+    old_add_args_snippet2 = """    const SEL addArgsSel = sel_registerName("additionalCompilerArguments");
+    if (options && [options respondsToSelector:addArgsSel]) {
+        NSString *addArgs = ((id (*)(id, SEL))objc_msgSend)(options, addArgsSel);
+        if (addArgs.length > 0) {
+            [args addObject:addArgs];
+        }
+    }"""
+    text = replace_once(text, old_add_args_snippet2, "    nm_v2_append_additional_compiler_args(options, args);")
+
+    # 14. Host-test introspection helpers for sampleMask/VFD dirty & yInvert format dispatch.
+    text = replace_once(
+        text,
+        """extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
+    return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;
+}""",
+        """extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
+    return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;
+}
+
+extern "C" BOOL nm_v2_host_test_verify_sample_mask_vbuf_dirty(id<MTLRenderCommandEncoder> encObj) {
+    if (![(id)encObj isKindOfClass:[NMV2RenderCommandEncoder class]]) return NO;
+    NMV2RenderCommandEncoder *enc = (NMV2RenderCommandEncoder *)encObj;
+    NMV2RenderPipelineState *dummyPso = [[NMV2RenderPipelineState alloc] init];
+    dummyPso->_vertexAttrCount = 2u;
+    NMV2RenderPipelineState *savedPso = enc->_pipeline;
+    enc->_pipeline = dummyPso;
+    BOOL ok = YES;
+    enc->_pipelineStateDirty = NO; enc->_vertexBuffersDirty = NO;
+    [(id)enc setSampleMask:0x3u];
+    ok = ok && enc->_pipelineStateDirty && enc->_vertexBuffersDirty;
+    enc->_pipelineStateDirty = NO; enc->_vertexBuffersDirty = NO;
+    [(id)enc setSampleCoverage:0.5f];
+    ok = ok && enc->_pipelineStateDirty && enc->_vertexBuffersDirty;
+    enc->_pipelineStateDirty = NO; enc->_vertexBuffersDirty = NO;
+    [(id)enc setSampleCoverageInvert:YES];
+    ok = ok && enc->_pipelineStateDirty && enc->_vertexBuffersDirty;
+    enc->_pipelineStateDirty = NO; enc->_vertexBuffersDirty = NO;
+    [(id)enc setSampleCoverage:0.75f invert:NO];
+    ok = ok && enc->_pipelineStateDirty && enc->_vertexBuffersDirty;
+    enc->_pipeline = savedPso;
+    enc->_pipelineStateDirty = NO;
+    return ok;
+}
+
+extern "C" int nm_v2_host_test_yflip_format_class(uint64_t mtlPixelFormat) {
+    const uint16_t fmt = nm_v2_map_mtl_pixel_format(mtlPixelFormat);
+    if (fmt == 0u || nm_v2_is_depth_stencil_format(fmt)) return -1;
+    if (nm_v2_is_unsigned_integer_nm_format(fmt)) return 1;
+    if (nm_v2_is_signed_integer_nm_format(fmt)) return 2;
+    return 0;
+}""",
     )
     return text
 

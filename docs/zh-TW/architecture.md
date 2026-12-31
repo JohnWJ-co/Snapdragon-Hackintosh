@@ -15,7 +15,7 @@
 
 - **不取代 Gunyah**：XNU 與 Windows、Linux 一樣執行在 EL1。看門狗、DSP 啟動與部分 SMMU 由 Gunyah 或 TrustZone 處理，驅動程式透過 SCM / PAS 呼叫使用這些服務。
 - **DarwinBoot 記憶體視窗**（[問題 #4](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/4)）：ADT 要求 8 GiB。連續可用區至少有 8.5 GiB 時，優先在高位址依核心偏移對齊，頂端保留 256 MiB 給 DXE。配置失敗便回到原低位址。0035 僅接管視窗下方的合格頁面。83ED 32 GB 歷史實測接管 5,701,120 頁，拒絕 0 頁，`hw.memsize_usable` 為 31,941,722,112 位元組。
-- **ADT**：由 `tools/stage1-kernel/build_x1e_adt.py` 產生，包含 CPU 拓撲、GIC、PSCI、機型身分（Mac17,11），以及從 `config/machine.env` 讀取的序號與卷宗 UUID。預設 `--soc x1e80100-83ed` 為 12 核 / 32 GiB；`--soc x1p-64-100-16g` 為 10 核 4+3+3 / 16 GiB 的選配配置。CPU 調頻的利用率分叢集取樣與 `x1e-memlat` 的 SCMI 遮罩在執行時透過 `ml_get_cpu_number()` 探測拓撲，失敗時回到 12 核預設。
+- **ADT**：由 `tools/stage1-kernel/build_x1e_adt.py` 產生，包含 CPU 拓撲、GIC、PSCI、機型身分（Mac17,11），以及從 `config/machine.env` 讀取的序號與卷宗 UUID。預設 `--soc x1e80100-83ed` 為 12 核 / 32 GiB；`--soc x1e-78-100-16g` 為 12 核 / 16 GiB 選配配置，`--soc x1p-64-100-16g` 為 10 核 4+3+3 / 16 GiB 選配配置。CPU 調頻的利用率分叢集取樣與 `x1e-memlat` 的 SCMI 遮罩在執行時透過 `ml_get_cpu_number()` 探測拓撲，失敗時回到 12 核預設。
 - 預設 `legacy` 使用 27.2（26B123）vma2 驅動程式搭配 27.3 系統碟。實驗設定 `26C60` 使用同版 27.3 驅動程式，`26C60-control` 用 27.2 驅動程式作對照。
 
 ## 核心修補（`patches/xnu-x1e/`）
@@ -27,7 +27,7 @@
 | CPU 啟動與 SMP | 0001（16 CPU、Aff2 三叢集）、0008、0031（快取幾何）、0032（SSBS） |
 | 主控台與診斷 | 0003、0004、0011–0014、0018、0019（NVMe 日誌環） |
 | 記憶體 | 0005、0027（16K 使用者 VA 對齊）、0035（DRAM 外區域、48 位元分頁表） |
-| macOS 27 相容 | 0015、0016、0017、0022、0030、0036、0039、0040 (ANE)、0041 (26C60)、0042 (VOLFS)、0043 (no-assert)、0044 (mockfs=24) |
+| macOS 27 相容 | 0015、0016、0017、0022、0030、0036、0039、0040 (ANE)、0041 (26C60)、0042 (VOLFS)、0043 (no-assert)、0044 (mockfs=24)、0047（使用者空間的壞指標不再讓核心 panic） |
 | 電源 | 0002、0020（重設追蹤）、0028、0029（開機卡住看門狗）、0038（S2Idle） |
 | 效能 | 0024（UI 關鍵執行緒群組）、0025（熱路徑快取與 idle）、0033、0037 |
 
@@ -42,9 +42,9 @@
 | `native-gpu/` | X1EAdreno* | Adreno X1-85：GMU、CP 環、分頁表、搶占、DCVS、slumber、UBWC 掃描輸出 |
 | `native-input/` | X1EI2CHID | GENI I²C + HID：鍵盤、精確式觸控板、Goodix 觸控螢幕（基於 Snapintosh SnapI2CHID，MIT） |
 | `native-usb/` | X1EUsbXhci | DWC3 xHCI |
-| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） |
+| `native-wifi/` | X1EWifi | WCN7850 Wi-Fi（獨立建置的 GPL Ath12k 元件）、Apple80211 介面、AWDL（AirDrop） 為找回更換頻道的已儲存網路，未連線時首次短多網路掃描會補查目前允許的非 DFS 頻道 36–48 和 149–165。AWDL 共存期間略過補查。保留原請求頻率和 macOS 選網偏好。 |
 | `native-bt/` | X1EBluetooth | GENI UART + QCA 藍牙、`/dev/cu.BLTH`、H4 |
-| `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire，以及配套的 CoreAudio HAL 外掛 |
+| `native-audio/` | X1EAudio | ADSP AudioReach、SoundWire v2.0 四揚聲器（4× WSA8845，依 `unique_id` 綁定低/高音通道與 `debug.x1e_audio_chmask`/`debug.x1e_audio_regs` 診斷），以及配套的 CoreAudio HAL 外掛 |
 | `native-video/` | X1EVpu33 | Iris VPU 3.3 硬體編解碼 + VideoToolbox 常駐程式 |
 | `native-camera/` | X1ECamera | OV02C10 / CAMSS → `tools/stage5-camera/` (ISP, CMIO) |
 | `native-cdsp/` | X1ECdspNpu | Hexagon v73 / FastRPC → `tools/cdsp-npu/` (HMX, `x1e-npud`, `x1e-aned`) |
@@ -74,6 +74,15 @@ GPU 使用者空間是 Metal 外掛 `NativeAdrenoMetalV2.bundle`，基於 UniXNU
 - **復原**　有資料未確認而對端 500 ms 沒有動靜時，驅動程式關閉資料路徑，退回時槽方式。韌體當機後，驅動程式等記憶體傾印寫完再重新啟動韌體，最多試三次。
 
 **已知限制**　傳輸前後 `en0` 可能中斷約一秒；AWDL 開啟期間，`en0` 的下載速度會下降。[設定](install.md#airdrop-slow) · [實測](benchmarks.md#dec25-airdrop)
+
+### 揚聲器
+
+四顆 WSA8845 功率放大器分布在兩條 SoundWire 匯流排上。放大器遇到時脈異常或電壓過低時會鎖存故障，此後音訊串流照常傳輸，但沒有聲音，要重設才能恢復。
+
+- **啟動**　DSP 確認收到首批音訊緩衝區後，驅動程式才開啟放大器，確保此時時脈已在運作。
+- **恢復**　播放期間，驅動程式每 2 秒檢查一次四顆放大器。連續兩次讀到故障，或者啟動失敗，就重設放大器並重新開始播放，最多三次。連續 30 秒沒有故障，或者開始下一次播放時，重新計數。`debug.x1e_audio_status` 中的 `paReset`、`paCheck`、`paLost` 分別是重設、檢查與中斷次數。
+- **供電**　欠壓、限流與升壓門檻取決於放大器自報的電池串聯數。驅動程式在初始化時讀取，再寫入對應的數值。音量與過電流保護不變。
+- **欠壓門檻**　83ED 的放大器自報三串電池，實際是兩串。常用門檻換算後約為 6.9 V，CPU 負載高時電池電壓會低於這個值，聲音隨即中斷。驅動程式改用較低的一檔，約 5.4 V。兩個電壓都由實測的每檔差值推算。[實測](benchmarks.md#dec26-speakers)
 
 ## 安全設計
 

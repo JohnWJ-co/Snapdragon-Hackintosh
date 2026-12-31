@@ -9,7 +9,7 @@ OUT_LOCAL="$ROOT/build/stage4-native-metal"
 MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Intel x86_64; Xcode, Rust nightly, Homebrew llvm@22 + bison)
 mkdir -p "$OUT_LOCAL"
 
-scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
+scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-rust-sources.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,NativeMetal-depth-frontend.patch,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -41,9 +41,11 @@ else
   OBJCOPY="$BREW_PREFIX/opt/llvm/bin/llvm-objcopy"
 fi
 
+RUST_STAGE="$WORK/build-rust-src"
 if [ "${SKIP_RUST:-0}" != "1" ]; then
-  echo "==> [0/5] Compiling Rust arm64e libnative_metal_v2_ffi.a (opt-level=${RUST_OPT_LEVEL:-3})..."
-  (cd "$SRC/rust" && RUSTFLAGS="-C opt-level=${RUST_OPT_LEVEL:-3}" cargo +nightly build -p native-metal-v2-ffi --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind)
+  echo "==> [0/5] Staging & compiling Rust arm64e libnative_metal_v2_ffi.a (opt-level=${RUST_OPT_LEVEL:-3})..."
+  python3 "$WORK/prepare-rust-sources.py" "$SRC" "$RUST_STAGE"
+  (cd "$RUST_STAGE/rust" && RUSTFLAGS="-C opt-level=${RUST_OPT_LEVEL:-3}" cargo +nightly build -p native-metal-v2-ffi --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind)
 fi
 
 rm -rf "$WORK/build-bundle"
@@ -54,10 +56,16 @@ COMMON_FLAGS=(
   -isysroot "$SDK"
   -O2 -g -fPIC -fstack-protector-strong
 )
+CXX_INCLUDE_FLAGS=()
+if [[ -d "$SDK/usr/include/c++/v1" ]]; then
+  CXX_INCLUDE_FLAGS=(-cxx-isystem "$SDK/usr/include/c++/v1")
+fi
 
 echo "==> [1/5] Compiling air-to-nir (arm64e, NM_AIR_HAS_MESA=1, X1-85 enabled)..."
 python3 "$WORK/prepare-air-sources.py" "$SRC/cpp/air-to-nir/src" "$OBJ/air"
 python3 "$WORK/prepare-frontend.py" "$SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" "$OBJ/NativeAdrenoMetalV2.mm"
+# The frontend half of patches/NativeMetal-x1e-fix-depth-mips.patch; the two go together.
+(cd "$OBJ" && git apply --whitespace=nowarn "$WORK/NativeMetal-depth-frontend.patch")
 cp "$WORK/X1EAirDigest.hpp" "$OBJ/air/"
 cp "$WORK/"{X1EMetalPackCache,X1EAirCompilerPool,X1ENpuOffload,X1EMpsGraphNpuCompiler,X1EMpsGraphNpuProfile,X1ESurfaceFence,X1EThreadgroup,X1EMipWrite,X1EFreeWakeup}.hpp "$OBJ/"
 PHOTOS_LDFLAGS=()
@@ -96,7 +104,7 @@ AIR_FLAGS=(
 for f in air_cache.cpp air_metadata.cpp air_to_nir.cpp air_to_nir_cabi.cpp bitcode_reader.cpp ir3_pipeline.cpp mtlb_parser.cpp; do
   unit="$SRC/cpp/air-to-nir/src/$f"
   if [[ -f "$OBJ/air/$f" ]]; then unit="$OBJ/air/$f"; fi
-  xcrun clang++ "${AIR_FLAGS[@]}" -c "$unit" -o "$OBJ/air_${f%.cpp}.o" &
+  xcrun clang++ "${COMMON_FLAGS[@]}" ${CXX_INCLUDE_FLAGS[@]+"${CXX_INCLUDE_FLAGS[@]}"} "${AIR_FLAGS[@]:${#COMMON_FLAGS[@]}}" -c "$unit" -o "$OBJ/air_${f%.cpp}.o" &
   compile_pids+=("$!")
 done
 
@@ -114,14 +122,14 @@ PM4_FLAGS=(
 for f in descriptors_a740.cpp emitter.cpp gmem_a740.cpp ib_writer.cpp sysmem_3d.cpp ubwc_a740.cpp; do
   unit="$SRC/cpp/pm4-a740/src/$f"
   if [[ -f "$OBJ/pm4/$f" ]]; then unit="$OBJ/pm4/$f"; fi
-  xcrun clang++ "${PM4_FLAGS[@]}" -c "$unit" -o "$OBJ/pm4_${f%.cpp}.o" &
+  xcrun clang++ "${COMMON_FLAGS[@]}" ${CXX_INCLUDE_FLAGS[@]+"${CXX_INCLUDE_FLAGS[@]}"} "${PM4_FLAGS[@]:${#COMMON_FLAGS[@]}}" -c "$unit" -o "$OBJ/pm4_${f%.cpp}.o" &
   compile_pids+=("$!")
 done
 
 echo "==> [3/5] Compiling RustPacBoundary.c & NativeAdrenoMetalV2.mm (arm64e)..."
 xcrun clang "${COMMON_FLAGS[@]}" -std=c11 -c "$SRC/objc/NativeAdrenoMetalV2/RustPacBoundary.c" -o "$OBJ/RustPacBoundary.o" &
 compile_pids+=("$!")
-xcrun clang++ "${COMMON_FLAGS[@]}" -std=c++20 -DX1E_PHOTOS_XR_TRACE="${X1E_PHOTOS_XR_TRACE:-0}" -fobjc-arc -Wno-deprecated-declarations \
+xcrun clang++ "${COMMON_FLAGS[@]}" ${CXX_INCLUDE_FLAGS[@]+"${CXX_INCLUDE_FLAGS[@]}"} -std=c++20 -DX1E_PHOTOS_XR_TRACE="${X1E_PHOTOS_XR_TRACE:-0}" -fobjc-arc -Wno-deprecated-declarations \
   -I"$OBJ" \
   -I"$OBJ/air" \
   -I"$SRC/objc/NativeAdrenoMetalV2" \
@@ -137,6 +145,10 @@ done
 if [ "$failed" != 0 ]; then exit 1; fi
 
 echo "==> [4/5] Applying PAC symbol renames to arm64e libnative_metal_v2_ffi.a..."
+RUST_FFI_LIB="$RUST_STAGE/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a"
+if [ ! -f "$RUST_FFI_LIB" ]; then
+  RUST_FFI_LIB="$SRC/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a"
+fi
 "$OBJCOPY" \
   --redefine-sym=_pthread_create=_nmb_pac_pthread_create \
   --redefine-sym=__tlv_atexit=_nmb_pac_tlv_atexit \
@@ -145,7 +157,7 @@ echo "==> [4/5] Applying PAC symbol renames to arm64e libnative_metal_v2_ffi.a..
   --redefine-sym=__dyld_register_func_for_add_image=_nmb_pac_dyld_register_func_for_add_image \
   --redefine-sym=__Unwind_Backtrace=_nmb_pac_Unwind_Backtrace \
   --redefine-sym=_dlsym=_nmb_pac_dlsym \
-  "$SRC/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a" \
+  "$RUST_FFI_LIB" \
   "$OBJ/libnative_metal_v2_ffi_pac.a"
 
 echo "==> [5/5] Linking arm64e NativeAdrenoMetalV2.bundle..."

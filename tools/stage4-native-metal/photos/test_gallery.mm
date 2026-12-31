@@ -2,6 +2,8 @@
 #include "Gallery.hpp"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <unistd.h>
 
 using namespace photos_gallery;
 
@@ -24,10 +26,44 @@ int main() {
     @autoreleasepool {
         using photos_policy::Mode;
         const char *path = "/System/Applications/Photos.app/Contents/MacOS/Photos";
+        const char *wsPathA =
+            "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer";
+        const char *wsPathB =
+            "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer";
         assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C60") == Mode::Photos);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62") == Mode::Photos);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62a") == Mode::Photos);
+        assert(photos_policy::select("WindowServer", wsPathA, nullptr, "26C60") == Mode::Consumer);
+        assert(photos_policy::select("WindowServer", wsPathA, nullptr, "26C62") == Mode::Consumer);
+        assert(photos_policy::select("WindowServer", wsPathB, nullptr, "26C62a") == Mode::Consumer);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26B60") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26D10") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C0") == Mode::Photos);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62b") == Mode::Photos);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62A") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62 ") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C12345") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "26C62ab") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", "") == Mode::Original);
+        assert(photos_policy::select("Photos", path, "com.apple.Photos", nullptr) == Mode::Original);
         assert(photos_policy::select("Photos", path, "com.apple.Photos", "other") == Mode::Original);
-        assert(photos_policy::select("Photos", path, "other", "26C60") == Mode::Original);
-        assert(photos_policy::select("Photos", "other", "com.apple.Photos", "26C60") == Mode::Original);
+        // Emergency .nophotosxr marker helper and path edge cases.
+        assert(!photos_policy::emergencyDisabledAt(nullptr));
+        assert(!photos_policy::emergencyDisabledAt(""));
+        assert(!photos_policy::emergencyDisabledAt("/tmp/x1e-nophotosxr-definitely-missing"));
+        char markerPath[] = "/tmp/x1e-nophotosxr-XXXXXX";
+        const int markerFd = mkstemp(markerPath);
+        assert(markerFd >= 0);
+        close(markerFd);
+        assert(photos_policy::emergencyDisabledAt(markerPath));
+        assert(unlink(markerPath) == 0);
+        assert(!photos_policy::emergencyDisabledAt(markerPath));
+        // The real marker, when present on a test host, must still disable XR.
+        if (photos_policy::emergencyDisabled())
+            assert(photos_policy::mode() == Mode::Original);
+        assert(photos_policy::select("Photos", path, "other", "26C62") == Mode::Original);
+        assert(photos_policy::select("Photos", "other", "com.apple.Photos", "26C62") == Mode::Original);
         assert(photos_policy::mode() == Mode::Original);
         assert(photos_policy::select("Safari", "/Applications/Safari.app/Contents/MacOS/Safari",
                                      "com.apple.Safari", "26C60") == Mode::Original);

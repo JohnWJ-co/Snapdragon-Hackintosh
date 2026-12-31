@@ -17,6 +17,7 @@ int main(void)
     uint8_t pkt[X1E_GPR_MAX_PACKET];
     X1EGprPacket dec;
     X1EArFormat f2 = { 48000u, 16u, 2u };
+    X1EArFormat f4 = { 48000u, 16u, 4u };
     uint32_t n;
 
     /* 1. Playback graph open/config packets fit in 1 GLINK 512B intent and decode cleanly */
@@ -43,7 +44,34 @@ int main(void)
     n = x1e_ar_config_playback_shmem(pkt, sizeof(pkt), 0x2001u, 5u, &f2);
     assert(n > 24u && n <= 512u);
     assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.dst_port == X1E_AR_IID_PLAY_SHMEM);
-    printf("  config_playback_shmem: %u bytes OK\n", n);
+    /* GPR(24) + CMD(16) + PARAM_HDR(16) + MEDIA_FMT(12) + PCM(16) + CHMAP(2) + PAD(2) = 88 */
+    assert(n == 88u);
+    assert(pkt[48] == 32u && pkt[49] == 0u); /* param_size == 32 */
+    assert(pkt[64] == 18u && pkt[65] == 0u); /* media_format.payload_size == 16 + 2 == 18 */
+    assert(pkt[84] == 1u && pkt[85] == 2u);  /* 2ch FL, FR */
+    printf("  config_playback_shmem(2ch): %u bytes OK\n", n);
+
+    /* 1b. 4-channel Yoga Slim 7x speaker playback checks (FL, LB, FR, RB + exact SHMEM payload_size) */
+    n = x1e_ar_config_speaker_device(pkt, sizeof(pkt), 0x2001u, 20u, &f4, 0xFu);
+    assert(n > 24u && n <= 512u);
+    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.opcode == X1E_AR_OP_SET_CFG);
+
+    n = x1e_ar_config_playback_stream(pkt, sizeof(pkt), 0x2001u, 21u, &f4);
+    assert(n > 24u && n <= 512u);
+    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.opcode == X1E_AR_OP_SET_CFG);
+    /* Two 48-byte PARAM_PCM_OUTPUT blocks starting at offset 40 and offset 88; channel_map at +44 inside each */
+    assert(n == 136u);
+    assert(pkt[40 + 44] == 1u && pkt[40 + 45] == 8u && pkt[40 + 46] == 2u && pkt[40 + 47] == 9u);
+    assert(pkt[88 + 44] == 1u && pkt[88 + 45] == 8u && pkt[88 + 46] == 2u && pkt[88 + 47] == 9u);
+    printf("  config_playback_stream(4ch): %u bytes map=[1,8,2,9] OK\n", n);
+
+    n = x1e_ar_config_playback_shmem(pkt, sizeof(pkt), 0x2001u, 22u, &f4);
+    assert(n == 88u);
+    assert(x1e_gpr_decode(pkt, n, &dec) == X1EGprOk && dec.dst_port == X1E_AR_IID_PLAY_SHMEM);
+    assert(pkt[48] == 32u && pkt[49] == 0u); /* param_size == 32 */
+    assert(pkt[64] == 20u && pkt[65] == 0u); /* media_format.payload_size == 16 + 4 == 20 (linux 394e1d6c5e) */
+    assert(pkt[84] == 1u && pkt[85] == 8u && pkt[86] == 2u && pkt[87] == 9u); /* FL, LB, FR, RB */
+    printf("  config_playback_shmem(4ch): %u bytes payload_size=20 map=[1,8,2,9] OK\n", n);
 
     /* 2. Capture graph open/config packets */
     n = x1e_ar_open_mic_device(pkt, sizeof(pkt), 0x2001u, 6u);

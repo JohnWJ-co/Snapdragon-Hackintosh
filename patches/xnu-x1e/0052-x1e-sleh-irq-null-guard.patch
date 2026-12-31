@@ -1,0 +1,32 @@
+Subject: [PATCH] x1e: guard null interrupt_handler in sleh_irq to prevent PAC panic
+
+On X1P-64-100 (10-core) boot paths, an IRQ can fire before
+cdp->interrupt_handler is registered, causing an IA-key PAC branch fault
+with x8=0. Guard the indirect call and mask ICC_IGRPEN1_EL1 when SRE=1.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3332,10 +3332,18 @@ sleh_irq(arm_saved_state_t *state)
+ 	PE_handle_ext_interrupt();
+ #else
+ 	/* Run the registered interrupt handler. */
+-	cdp->interrupt_handler(cdp->interrupt_target,
+-	    cdp->interrupt_refCon,
+-	    cdp->interrupt_nub,
+-	    cdp->interrupt_source);
++	if (__probable(cdp->interrupt_handler != NULL)) {
++		cdp->interrupt_handler(cdp->interrupt_target,
++		    cdp->interrupt_refCon,
++		    cdp->interrupt_nub,
++		    cdp->interrupt_source);
++	} else {
++		uint64_t sre = 0;
++		__asm__ volatile ("mrs %0, S3_0_C12_C12_5" : "=r" (sre));
++		if (sre & 1) {
++			__asm__ volatile ("msr S3_0_C12_C12_7, xzr\n\tisb" ::: "memory");
++		}
++	}
+ #endif
+ 
+ 	entropy_collect();

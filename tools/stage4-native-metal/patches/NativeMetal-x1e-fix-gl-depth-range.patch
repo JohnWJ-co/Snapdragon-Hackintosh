@@ -1,0 +1,168 @@
+Do not remap depth for Apple's OpenGL layer.
+
+AppleMetalOpenGLRenderer sets the private openGLModeEnabled on its pass and pipeline descriptors, but the
+vertex shaders it generates already convert clip-space z from GL's [-1,1] to Metal's [0,1]. The bundle read
+the flag as a request to do that conversion in the viewport as well, so [0,1] became [0.5,1] and every depth
+value lost one bit. WebRender (Firefox, Zen) puts its opaque layers one step of a 24-bit depth buffer apart:
+half of the neighbouring layers compared equal and tiles of the layer below stayed visible.
+Regression test: probes/gl_depth_steps.m
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9327,7 +9327,6 @@ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+     NMV2ShaderBinarySlab *_vsShaderSlab; // nm03 P0-3: retains parent VS shader slab
+     NMV2ShaderBinarySlab *_fsShaderSlab; // nm03 P0-3: retains parent FS shader slab
+     NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+-    BOOL _openGLModeEnabled;
+     uint64_t _sdsVa;
+     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+     uint32_t _sdsDwords;
+@@ -10096,7 +10095,6 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     float _depthBiasClamp;
+     uint32_t _depthClipClamp;
+     BOOL _depthBiasDirty;
+-    BOOL _passOpenGLModeEnabled;
+     BOOL _viewportTransformEnabled;
+     BOOL _pipelineStateDirty;
+     BOOL _depthStencilDirty;
+@@ -23560,21 +23558,7 @@ - (void)waitUntilCompleted {
+     enc->_depthBiasClamp = 0.0f;
+     enc->_depthClipClamp = 0u;
+     enc->_viewportTransformEnabled = YES;
+-    {
+-        SEL glModeSel = sel_registerName("openGLModeEnabled");
+-        if (desc && [desc respondsToSelector:glModeSel]) {
+-            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, glModeSel);
+-        } else {
+-            enc->_passOpenGLModeEnabled = NO;
+-        }
+-    }
+-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
+-    if (enc->_passOpenGLModeEnabled) {
+-        enc->_viewportScissorDirty = YES;
+-        enc->_depthBiasDirty = YES;
+-    } else {
+-        enc->_depthBiasDirty = NO;
+-    }
++    enc->_depthBiasDirty = NO;
+     enc->_pipelineStateDirty = NO;
+     enc->_depthStencilDirty = NO;
+     enc->_vertexBuffersDirty = NO;
+@@ -27980,15 +27964,9 @@ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
+     if (_pipeline == pso) {
+         return;
+     }
+-    const BOOL prevEffGl = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
+-    const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
+     _pipeline = pso;
+     nm_v2_cb_retain_fast(_cmdBuf, pso);
+     _pipelineStateDirty = YES;
+-    if (prevEffGl != newEffGl) {
+-        _viewportScissorDirty = YES;
+-        _depthBiasDirty = YES;
+-    }
+     // Only dirty VS/FS bindless stages whose descriptor layout, UBO/RW reflection, inline samplers,
+     // FB-fetch mask, or desc-set isolation actually differ from the last emitted stage PSO, or whose
+     // shader reads a higher slot than the slice emitted for that PSO covers.
+@@ -28038,8 +28016,9 @@ - (void)_flushViewportsAndScissors {
+     const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
+     const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
+     const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+-    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
+-    const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
++    // openGLModeEnabled is not a request to remap depth: the vertex shaders and viewports that Apple's
++    // OpenGL layer hands over already use Metal's [0,1] clip range. Applying the GL [-1,1] mapping here
++    // squeezed depth into [0.5,1] and cost one bit, so surfaces one step apart compared equal.
+     NmV2ViewportScissorEntry entries[kNMV2MaxViewports]{};
+     for (uint32_t i = 0; i < count; ++i) {
+         const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+@@ -28072,7 +28051,7 @@ - (void)_flushViewportsAndScissors {
+         entries[i].scissor_w = (uint32_t)sw;
+         entries[i].scissor_h = (uint32_t)sh;
+         entries[i].viewport_index = i;
+-        entries[i].flags = vpFlags;
++        entries[i].flags = 0u;
+     }
+     if (![self _flushPendingIndexedDraws]) return;
+     const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
+@@ -28698,17 +28677,15 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+             bnd.fs_prefetch = &_pipeline->_fsPrefetch;
+         }
+         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f || _depthClipClamp != 0u ||
+-            _passOpenGLModeEnabled || !_viewportTransformEnabled) {
++            !_viewportTransformEnabled) {
+             needDepthBias = YES;
+         }
+     }
+ 
+-    const BOOL effectiveOpenGLMode = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
+     if (_viewportScissorDirty) {
+         const uint32_t vpCount = (_viewportCount > 0 && _viewportCount <= kNMV2MaxViewports) ? _viewportCount : 1u;
+         const uint32_t scCount = (_scissorCount > 0 && _scissorCount <= kNMV2MaxViewports) ? _scissorCount : 1u;
+         const uint32_t count = (vpCount >= scCount) ? vpCount : scCount;
+-        const uint32_t vpFlags = effectiveOpenGLMode ? NM_V2_VIEWPORT_DEPTH_CLIP_NEG1_TO_1 : 0u;
+         for (uint32_t i = 0; i < count; ++i) {
+             const MTLViewport &vp = _slots->viewports[(i < vpCount) ? i : (vpCount - 1u)];
+             const MTLScissorRect &sc = _slots->scissors[(i < scCount) ? i : (scCount - 1u)];
+@@ -28737,7 +28714,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+             vpEntries[i].scissor_w = (uint32_t)sw;
+             vpEntries[i].scissor_h = (uint32_t)sh;
+             vpEntries[i].viewport_index = i;
+-            vpEntries[i].flags = vpFlags;
++            vpEntries[i].flags = 0u;
+         }
+         bnd.flags |= NM_V2_DRAW_BUNDLE_VIEWPORTS;
+         bnd.viewports = vpEntries;
+@@ -28757,9 +28734,6 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+         if (_depthBias != 0.0f || _depthSlopeScale != 0.0f) {
+             dbFlags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+         }
+-        if (effectiveOpenGLMode) {
+-            dbFlags |= NM_V2_DEPTH_BIAS_DEPTH_CLIP_NEG1_TO_1;
+-        }
+         if (!_viewportTransformEnabled) {
+             dbFlags |= NM_V2_DEPTH_BIAS_VP_XFORM_DISABLE;
+         }
+@@ -30143,9 +30117,6 @@ - (void)_resetSubEncoderState {
+     _depthClipClamp = 0u;
+     _viewportTransformEnabled = YES;
+     _depthBiasDirty = YES;
+-    if (_passOpenGLModeEnabled) {
+-        _viewportScissorDirty = YES;
+-    }
+     _pipelineStateDirty = NO;
+     _depthStencilDirty = YES;
+     _vertexBuffersDirty = YES;
+@@ -36159,19 +36130,11 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+             }
+         }
+     }
+-    BOOL openGLModeEnabled = NO;
+-    {
+-        SEL glModeSel = sel_registerName("openGLModeEnabled");
+-        if ([descriptor respondsToSelector:glModeSel]) {
+-            openGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, glModeSel);
+-        }
+-    }
+     uint8_t cacheDigest[16]{};
+     const uint64_t featureBits =
+         (uint64_t)(st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID) |
+         (1ULL << 32) | (fsFn->_usesDescSet1 ? (1ULL << 33) : 0ULL) |
+-        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL) |
+-        (openGLModeEnabled ? (1ULL << 39) : 0ULL);
++        (logicOpEnabled ? ((1ULL << 34) | ((uint64_t)(logicOpCode & 0xFu) << 35)) : 0ULL);
+     const uint32_t linkedHashCount = (uint32_t)(linkedHashes.size() / 32u);
+     const int32_t krc = nm_v2_pipeline_cache_key_digest_ex(
+         nm_v2_compiler_rev_str(), 2u, combinedShaderHash, combinedFcHash,
+@@ -36447,10 +36410,6 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         ext2.ext2_flags |= NM_V2_RP_EXT2_LOGIC_OP_ENABLE |
+                            ((logicOpCode & 0xFu) << NM_V2_RP_EXT2_LOGIC_OP_SHIFT);
+     }
+-    if (openGLModeEnabled) {
+-        ext2.ext2_flags |= NM_V2_RP_EXT2_DEPTH_CLIP_NEG1_TO_1;
+-    }
+-    pso->_openGLModeEnabled = openGLModeEnabled;
+     pso->_ext2 = ext2;
+     pso->_hasExt2 = YES;
+     pso->_fsPrefetch = fsFn->_fsPrefetch;

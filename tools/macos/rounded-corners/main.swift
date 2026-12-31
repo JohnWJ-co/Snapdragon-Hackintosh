@@ -116,6 +116,7 @@ final class Controller: NSObject, NSApplicationDelegate {
             window.isMovable = false
             window.level = .screenSaver
             window.sharingType = .none
+            window.animationBehavior = .none
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
 
             let view = MaskView(frame: NSRect(origin: .zero, size: frame.size))
@@ -126,8 +127,29 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Screen parameters can change during Dock minimize/restore animations (visibleFrame
+    /// changes). Rebuilding the windows then makes the masks fade/scale with the Dock
+    /// animation and leaves the corners square for a moment. Keep existing overlay windows
+    /// and only move/resize them in place; create or drop windows only when the set of
+    /// screens actually changes.
     @objc private func screensChanged() {
-        applyOverlay()
+        guard enabled else { return }
+        let screens = NSScreen.screens
+        // No structural change (same screen count): just update frames in place.
+        if windows.count == screens.count {
+            for (i, screen) in screens.enumerated() {
+                let w = windows[i]
+                if w.frame != screen.frame {
+                    w.setFrame(screen.frame, display: true)
+                    if let v = w.contentView as? MaskView {
+                        v.frame = NSRect(origin: .zero, size: screen.frame.size)
+                        v.radius = radius
+                    }
+                }
+            }
+            return
+        }
+        rebuildOverlays()
     }
 
     // MARK: - Menu

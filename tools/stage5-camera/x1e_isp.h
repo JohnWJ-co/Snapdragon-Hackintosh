@@ -2,9 +2,9 @@
 /*
  * x1e_isp.h: a small software ISP for the X1E front camera (OV02C10, 1928x1092 MIPI RAW10, SGRBG), plain C, header only.
  *
- *   statistics  black-level-corrected R/G/B means over a sparse grid (for gray-world white balance)
- *   process     unpack 10-bit -> black level -> bilinear demosaic -> white balance -> colour matrix -> sRGB gamma (LUT)
- *               into BGRA (or RGB) at the crop's size, optionally mirrored; an optional 2x box down-scale on the way
+ *   statistics  black-level-corrected R/G/B means over a sparse grid; white balance from the near-neutral blocks
+ *   process     unpack 10-bit -> black level -> bilinear demosaic -> lens shading, white balance, colour matrix -> sRGB
+ *               gamma (LUT) into BGRA (or RGB) at the crop's size, optionally mirrored; an optional 2x box down-scale on the way
  *
  * Written for this project from the MIPI CSI-2 RAW10 layout and textbook bilinear demosaicing; no camera vendor code.
  */
@@ -16,10 +16,20 @@
 
 #define X1E_ISP_MAX_WIDTH 2048
 
+/*
+ * Measured on a Yoga Slim 7x with a white sheet filling the picture: raw R/G and B/G at the centre, and how both change
+ * towards a corner (R/G falls by 10 %, B/G rises by 8 %, with the square of the distance; fit error 1 %).
+ */
+#define X1E_ISP_WHITE_RG 0.460f
+#define X1E_ISP_WHITE_BG 0.661f
+#define X1E_ISP_SHADE_R 0.106f
+#define X1E_ISP_SHADE_B (-0.077f)
+
 struct x1e_isp {
     uint32_t black;            /* 10-bit black level (64) */
     float wb[3];               /* R, G, B gains (G = 1) */
     float ccm[9];              /* row-major, applied to linear white-balanced RGB */
+    float shade[2];            /* lens colour shading: R and B gain change from the centre to a corner, 0 = off */
     float exposure;            /* extra digital gain */
     uint8_t lut[4096];         /* linear 12-bit -> sRGB 8-bit */
     uint16_t rows[3][X1E_ISP_MAX_WIDTH + 4];
@@ -87,15 +97,70 @@ static inline void x1e_isp_means(const uint8_t *raw, uint32_t stride, uint32_t w
     for (int c = 0; c < 3; ++c) mean[c] = n[c] ? (float)(sum[c] / n[c]) : 0.0f;
 }
 
-/* Gray world, clamped to plausible daylight..tungsten gains, blended with the previous gains (alpha 0..1). */
-static inline void x1e_isp_gray_world(struct x1e_isp *isp, const float mean[3], float alpha)
+/* 0 at the centre of the frame, 1 in a corner. */
+static inline float x1e_isp_radius2(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
 {
-    if (mean[0] < 2.0f || mean[1] < 2.0f || mean[2] < 2.0f) return;
-    float r = mean[1] / mean[0], b = mean[1] / mean[2];
-    if (r < 0.8f) r = 0.8f;
-    if (r > 3.0f) r = 3.0f;
-    if (b < 0.8f) b = 0.8f;
-    if (b > 3.0f) b = 3.0f;
+    const float cx = (float)width * 0.5f, cy = (float)height * 0.5f, dx = (float)x - cx, dy = (float)y - cy;
+    return (dx * dx + dy * dy) / (cx * cx + cy * cy);
+}
+
+/* For the sensor's own colour bars, which no lens or lamp has touched. */
+static inline void x1e_isp_plain(struct x1e_isp *isp)
+{
+    isp->wb[0] = isp->wb[1] = isp->wb[2] = isp->exposure = 1.0f;
+    isp->shade[0] = isp->shade[1] = 0.0f;
+}
+
+/*
+ * Turns the lens correction on and sets the white balance, blended with the previous gains (alpha 0..1). A plain average of the picture follows whatever fills it: a
+ * face or a wooden table pulls every gray towards cyan. Daylight and lamps move R/G and B/G in opposite directions and
+ * leave their product about the same (assumed, anchored at the measured white), while skin and wood are far above it and
+ * foliage far below. So only blocks near that product count, by brightness, and the result stays within 10 % of it.
+ */
+static inline void x1e_isp_white_balance(struct x1e_isp *isp, const uint8_t *raw, uint32_t stride, uint32_t width,
+                                         uint32_t height, float alpha)
+{
+    enum { BLOCK = 16 };
+    const float neutral = X1E_ISP_WHITE_RG * X1E_ISP_WHITE_BG;
+    isp->shade[0] = X1E_ISP_SHADE_R;
+    isp->shade[1] = X1E_ISP_SHADE_B;
+    double near[3] = { 0, 0, 0 }, all[3] = { 0, 0, 0 };
+    uint32_t blocks = 0, used = 0;
+    for (uint32_t y = 0; y + BLOCK <= height; y += BLOCK) {
+        for (uint32_t x = 0; x + BLOCK <= width; x += BLOCK) {
+            int sr = 0, sg = 0, sb = 0, clipped = 0;
+            for (uint32_t j = 0; j < BLOCK; j += 4u) {
+                const uint8_t *l0 = raw + (size_t)(y + j) * stride, *l1 = l0 + stride;
+                for (uint32_t i = 0; i < BLOCK; i += 4u) {
+                    const int g0 = x1e_raw10_px(l0, x + i), r = x1e_raw10_px(l0, x + i + 1u);
+                    const int b = x1e_raw10_px(l1, x + i), g1 = x1e_raw10_px(l1, x + i + 1u);
+                    clipped |= g0 >= 1000 || r >= 1000 || b >= 1000 || g1 >= 1000;
+                    sr += r; sg += g0 + g1; sb += b;
+                }
+            }
+            const float bl = (float)isp->black, r2 = x1e_isp_radius2(x + BLOCK / 2, y + BLOCK / 2, width, height);
+            const float g = (float)sg / 32.0f - bl;
+            const float r = ((float)sr / 16.0f - bl) * (1.0f + isp->shade[0] * r2);
+            const float b = ((float)sb / 16.0f - bl) * (1.0f + isp->shade[1] * r2);
+            if (clipped || g < 6.0f || r < 2.0f || b < 2.0f) continue;
+            ++blocks;
+            all[0] += r; all[1] += g; all[2] += b;
+            const float rg = r / g, bg = b / g, off = logf(rg * bg / neutral);
+            if (rg < 0.28f || rg > 0.85f || off < -0.2f || off > 0.2f) continue;
+            const float w = expf(-off * off * 100.0f);
+            ++used;
+            near[0] += w * r; near[1] += w * g; near[2] += w * b;
+        }
+    }
+    if (!blocks) return;
+    const double *m = used * 20u >= blocks ? near : all;
+    float r = (float)(m[1] / m[0]), b = (float)(m[1] / m[2]);
+    const float product = r * b * neutral;   /* 1 on the line, above it the gains would turn gray to magenta */
+    const float keep = sqrtf(product < 0.9f ? 0.9f / product : product > 1.1f ? 1.1f / product : 1.0f);
+    r *= keep;
+    b *= keep;
+    r = r < 0.8f ? 0.8f : r > 3.5f ? 3.5f : r;
+    b = b < 0.8f ? 0.8f : b > 3.5f ? 3.5f : b;
     isp->wb[0] += (r - isp->wb[0]) * alpha;
     isp->wb[2] += (b - isp->wb[2]) * alpha;
     isp->wb[1] = 1.0f;
@@ -128,6 +193,8 @@ static inline void x1e_isp_process(struct x1e_isp *isp, const uint8_t *raw, uint
         const uint16_t *up = rows[0] + 2, *mid = rows[1] + 2, *dn = rows[2] + 2;
         uint8_t *o = out + (size_t)oy * pitch;
         const int oddRow = (int)(y & 1u);
+        const float cx = (float)width * 0.5f, dy = (float)y - (float)height * 0.5f;
+        const float inv = 1.0f / (cx * cx + (float)height * (float)height * 0.25f);
         for (uint32_t ox = 0; ox < outW; ++ox) {
             const int x = (int)(x0 + ox);
             const int oddCol = x & 1;
@@ -144,7 +211,9 @@ static inline void x1e_isp_process(struct x1e_isp *isp, const uint8_t *raw, uint
             } else {                             /* G on a B row */
                 G = c; B = (mid[x - 1] + mid[x + 1]) >> 1; R = (up[x] + dn[x]) >> 1;
             }
-            const float fr = (float)(R - bl), fg = (float)(G - bl), fb = (float)(B - bl);
+            const float dx = (float)x - cx, r2 = (dx * dx + dy * dy) * inv;
+            const float fr = (float)(R - bl) * (1.0f + isp->shade[0] * r2), fg = (float)(G - bl);
+            const float fb = (float)(B - bl) * (1.0f + isp->shade[1] * r2);
             int vr = (int)(m[0] * fr + m[1] * fg + m[2] * fb);
             int vg = (int)(m[3] * fr + m[4] * fg + m[5] * fb);
             int vb = (int)(m[6] * fr + m[7] * fg + m[8] * fb);
@@ -168,6 +237,52 @@ static inline void x1e_isp_temporal(uint8_t *acc, const uint8_t *cur, size_t n, 
     for (size_t i = 0; i < n; ++i) {
         const int a = acc[i], d = (int)cur[i] - a;
         acc[i] = (uint8_t)(a + ((d * (int)weight256 + (d < 0 ? -128 : 128)) >> 8));
+    }
+}
+
+/* Clamp to [lo, hi]. */
+static inline uint8_t x1e_isp_clamp_u8(int v, int lo, int hi)
+{
+    return (uint8_t)(v < lo ? lo : v > hi ? hi : v);
+}
+
+/*
+ * Convert BGRA8888 (sRGB, A=255) to NV12 / kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange (420v) using the
+ * BT.709 matrix and video-range levels: Y in [16,235], Cb/Cr in [16,240] with 2x2 chroma averaging.
+ * Width and height must be even. This is the common system-camera output format for video-call clients;
+ * it avoids client-side BGRA->420v conversion and gives CMIO consistent BT.709 color tags.
+ */
+static inline void x1e_isp_bgra_to_420v(const uint8_t *bgra, size_t src_pitch,
+                                        uint8_t *y_plane, size_t y_pitch,
+                                        uint8_t *uv_plane, size_t uv_pitch,
+                                        uint32_t width, uint32_t height)
+{
+    if (!bgra || !y_plane || !uv_plane || width < 2u || height < 2u || (width & 1u) || (height & 1u)) return;
+    for (uint32_t y = 0; y < height; y += 2u) {
+        const uint8_t *r0 = bgra + (size_t)y * src_pitch;
+        const uint8_t *r1 = r0 + src_pitch;
+        uint8_t *yo0 = y_plane + (size_t)y * y_pitch;
+        uint8_t *yo1 = yo0 + y_pitch;
+        uint8_t *uv = uv_plane + (size_t)(y / 2u) * uv_pitch;
+        for (uint32_t x = 0; x < width; x += 2u) {
+            const uint8_t *p[4] = { r0 + (size_t)x * 4u, r0 + (size_t)(x + 1u) * 4u,
+                                    r1 + (size_t)x * 4u, r1 + (size_t)(x + 1u) * 4u };
+            int rsum = 0, gsum = 0, bsum = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int b = p[i][0], g = p[i][1], r = p[i][2];
+                rsum += r; gsum += g; bsum += b;
+                /* BT.709 video-range Y: 0.182586 R + 0.614231 G + 0.062007 B + 16 */
+                const int yv = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+                uint8_t *dst = (i < 2 ? yo0 : yo1) + x + (i & 1);
+                *dst = x1e_isp_clamp_u8(yv, 16, 235);
+            }
+            const int ra = (rsum + 2) >> 2, ga = (gsum + 2) >> 2, ba = (bsum + 2) >> 2;
+            /* BT.709 video-range Cb/Cr, zero-sum coefficients so neutral gray maps to 128 */
+            const int cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;
+            const int cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;
+            uv[x] = x1e_isp_clamp_u8(cb, 16, 240);
+            uv[x + 1u] = x1e_isp_clamp_u8(cr, 16, 240);
+        }
     }
 }
 

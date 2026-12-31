@@ -1,0 +1,185 @@
+Track which GPU caches are clean per cache instead of with one flag.
+
+Barriers are skipped when the writer believes the caches are already clean. Several paths claimed more than they
+had cleaned: a colour-only barrier marked depth, blit and shader writes as flushed too, a flush in the middle of
+a command cleared the dirty mark of the writes that followed it, and generateMipmaps never marked its own blits.
+The next reader then sampled old memory. The marks are now per cache and are set again after a mid-command flush.
+Regression test: probes/random_passes.mm
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -268,7 +268,7 @@ public:
+     // Lightweight SYSMEM A2D-clear -> 3D-RB barrier (no UCHE flush/invalidate).
+     NmEmitStatus emit_a740_sysmem_clear_barrier(bool clean_depth);
+     [[nodiscard]] bool sysmem_ccu_cntl_emitted() const { return sysmem_ccu_cntl_emitted_; }
+-    [[nodiscard]] bool barrier_rb_to_tpl1_satisfied() const { return barrier_ccu_flushed_ && barrier_uche_invalidated_ && barrier_wfi_done_; }
++    [[nodiscard]] bool barrier_rb_to_tpl1_satisfied() const { return barrier_color_flushed_ && barrier_uche_invalidated_ && barrier_wfi_done_; }
+     void set_sysmem_ccu_cntl_emitted(bool v) { sysmem_ccu_cntl_emitted_ = v; if (!v) sysmem_mrt_dirty_mask_ = 0xFFu; }
+     [[nodiscard]] uint8_t sysmem_mrt_dirty_mask() const { return sysmem_mrt_dirty_mask_; }
+     void set_sysmem_mrt_dirty_mask(uint8_t m) { sysmem_mrt_dirty_mask_ = m; }
+@@ -357,6 +357,7 @@ private:
+     void reset_barrier_state() {
+         barrier_uche_flushed_ = false;
+         barrier_ccu_flushed_ = false;
++        barrier_color_flushed_ = false;
+         barrier_uche_invalidated_ = false;
+         barrier_ccu_invalidated_ = false;
+         barrier_cche_invalidated_ = false;
+@@ -382,7 +383,8 @@ private:
+     uint32_t sysmem_fast_gras_sc_ = 0u;
+     bool in_barrier_emit_ = false;
+     bool barrier_uche_flushed_ = false;
+-    bool barrier_ccu_flushed_ = false;
++    bool barrier_ccu_flushed_ = false;    // colour, depth and blit caches all cleaned
++    bool barrier_color_flushed_ = false;  // colour cache cleaned
+     bool barrier_uche_invalidated_ = false;
+     bool barrier_ccu_invalidated_ = false;
+     bool barrier_cche_invalidated_ = false;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1805,6 +1805,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return (v && v[0]) ? atoi(v) : -1;
+     }();
+ 
++    bool np_cs_work = false;
++    bool np_blit_write = false;
+     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
+         const auto &cmd = commands[ci];
+         emit_set_current_command(ci, cmd.opcode);
+@@ -1818,6 +1820,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         // X1E_SYSMEM_TURBO_NON_PASS_FLUSH: flush deferred SYSMEM CCU before any non-render-pass command,
+         // EXCEPT graphics-only auto-hazard NM_CMD_BARRIER in mode >= 8 (handled precisely in case NM_CMD_BARRIER).
+         {
++            // The previous command may have flushed (and so cleared its own mark) part-way through.
++            if (np_cs_work) writer.mark_uche_write_dirty();
++            if (np_blit_write) writer.mark_blit_dirty();
++            np_cs_work = np_blit_write = false;
+             bool defer_gfx_barrier = false;
+             if (cmd.opcode == NM_CMD_BARRIER && cmd.pass_id == 0u && x1e_ws_gmem_live_mode() >= 8u) {
+                 const uint64_t src_s = cmd.inline_args[0];
+@@ -1849,13 +1855,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                      cmd.opcode == NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER ||
+                      cmd.opcode == NM_CMD_BLIT_COPY_TEXTURE ||
+                      cmd.opcode == NM_CMD_BLIT_GENERATE_MIPMAPS);
+-                if (is_cs_work) {
+-                    writer.invalidate_sysmem_fast_chain();
+-                    writer.mark_uche_write_dirty();
+-                } else if (is_blit_write) {
+-                    writer.invalidate_sysmem_fast_chain();
+-                    writer.mark_blit_dirty();
+-                }
++                if (is_cs_work || is_blit_write) writer.invalidate_sysmem_fast_chain();
++                np_cs_work = is_cs_work;
++                np_blit_write = is_blit_write;
+             }
+             if (!writer.in_pass() && cmd.opcode != NM_CMD_BEGIN_PASS && cmd.opcode != NM_CMD_NOP &&
+                 !defer_gfx_barrier &&
+@@ -1874,6 +1876,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (st != NM_EMIT_OK) return st;
+                 }
+             }
++            if (np_cs_work) writer.mark_uche_write_dirty();
++            if (np_blit_write) writer.mark_blit_dirty();
+         }
+         const auto &cmd_relocs = relocs_by_cmd[ci];
+         const uint32_t n_relocs = limits.skip_reloc_tables ? 0u : static_cast<uint32_t>(cmd_relocs.size());
+@@ -4376,6 +4380,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                 }
+                 // X1E_SYSMEM_TURBO_END_CALL
++                // A barrier inside the pass may have dropped these marks before the last draws.
++                writer.mark_ccu_color_dirty();
++                if (cur_sysmem_pass_has_depth) writer.mark_ccu_depth_dirty();
++                if (cur_sysmem_pass_has_uav_write) writer.mark_uche_write_dirty();
+                 {
+                     const uint32_t x1eEndMode = x1e_ws_gmem_live_mode();
+                     const bool lazy_mode = (x1eEndMode == 6u || x1eEndMode >= 8u);
+@@ -6218,6 +6226,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+                         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+                         if (st != NM_EMIT_OK) return st;
++                        writer.mark_blit_dirty();
+ 
+                         // Flush CCU/UCHE before next mip level reads lvl+1 as its TPL1 source!
+                         st = writer.emit_a740_barrier(true, true, true);
+@@ -6298,7 +6307,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     sysmem_dirty_ranges.clear();
+                     sysmem_dirty_has_depth = false;
+                 } else {
+-                    if (!sysmem_dirty_ranges.empty() || sysmem_dirty_has_depth) {
++                    if (clean_ccu) {
+                         sysmem_dirty_ranges.clear();
+                         sysmem_dirty_has_depth = false;
+                     }
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -759,13 +759,19 @@ NmEmitStatus IbWriter::emit_a740_submit_end_sync() {
+     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+     dirty_cp_mem_write_ = false;
+-    if (need_ccu_clean) barrier_ccu_flushed_ = true;
++    if (need_ccu_clean) { barrier_ccu_flushed_ = true; barrier_color_flushed_ = true; }
+     barrier_wfi_done_ = true;
+     return NM_EMIT_OK;
+ }
+ 
+ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                             uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints) {
++    // A shader-to-shader barrier leaves the written data in UCHE. The next barrier towards anything
++    // that does not read through UCHE has to write it back, even if it only orders reads itself.
++    constexpr uint32_t kUcheClients = NM_STAGE_TOP_OF_PIPE | NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
++    if (dirty_uche_writes_ && (dst_stages == 0u || (dst_stages & ~kUcheClients) != 0u)) {
++        flush_writes = true;
++    }
+     static const bool sDisableFastSync = []() {
+         const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+         return e && e[0] && e[0] != '0';
+@@ -930,7 +936,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
+             st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+             if (st != NM_EMIT_OK) return st;
+         }
+-        if (want_ccu_clean) { dirty_ccu_color_ = false; barrier_ccu_flushed_ = true; }
++        if (want_ccu_clean) { dirty_ccu_color_ = false; barrier_ccu_flushed_ = true; barrier_color_flushed_ = true; }
+         if (want_uche_clean) barrier_uche_flushed_ = true;
+         // Fresh clean superseded any older invalidations prior to this clean.
+         barrier_ccu_invalidated_ = false;
+@@ -1027,7 +1033,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+ NmEmitStatus IbWriter::emit_a740_sysmem_rb_to_tpl1_barrier(bool clean_depth, bool clean_blit) {
+     // X1E_B3_COALESCE_RB2TPL1: coalesce back-to-back RB->TPL1 barriers (e.g. END_PASS + auto-hazard)
+     if (x1e_ws_gmem_live_mode() >= 7u && !clean_depth && !clean_blit &&
+-        barrier_ccu_flushed_ && barrier_uche_invalidated_ && barrier_wfi_done_) {
++        barrier_rb_to_tpl1_satisfied()) {
+         return NM_EMIT_OK;
+     }
+     struct ScopedBarrierEmit {
+@@ -1074,8 +1080,12 @@ NmEmitStatus IbWriter::emit_a740_sysmem_rb_to_tpl1_barrier(bool clean_depth, boo
+     // If caller had no depth writes (!clean_depth), color CCU is now clean to RAM; mark flushed so
+     // back-to-back barriers (e.g. segment close / empty clear) coalesce without duplicate WFI!
+     dirty_ccu_color_ = false;
+-    barrier_ccu_flushed_ = true;
+-    barrier_uche_flushed_ = true;
++    if (clean_depth) dirty_ccu_depth_ = false;
++    if (clean_blit) dirty_blit_ = false;
++    barrier_color_flushed_ = true;
++    // Shader, depth and blit writes this barrier did not clean are still pending: a later barrier has to do it.
++    barrier_ccu_flushed_ = !dirty_ccu_depth_ && !dirty_blit_;
++    barrier_uche_flushed_ = !dirty_uche_writes_;
+     barrier_ccu_invalidated_ = false;
+     barrier_uche_invalidated_ = true;
+     barrier_wfi_done_ = true;
+@@ -1120,8 +1130,10 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_barrier(bool clean_depth) {
+     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    barrier_ccu_flushed_ = true;
+-    barrier_uche_flushed_ = true;
++    // Only the clear itself was cleaned: colour rendered earlier and shader writes keep their own state.
++    barrier_ccu_flushed_ = false;
++    barrier_color_flushed_ = false;
++    barrier_uche_flushed_ = !dirty_uche_writes_;
+     barrier_ccu_invalidated_ = true;
+     barrier_uche_invalidated_ = false;
+     barrier_wfi_done_ = true;

@@ -96,6 +96,9 @@ void testRetirement()
         ledger.record(r, writer, 0xffffffffULL);
         ledger.record(r, writer, 0x100000000ULL);
         assert(!ledger.room(r, writer) && ledger.room(r, reader));
+        // A full table drops the new entry only: no overwrite, no extra reference.
+        const uint32_t refs = m->refs;
+        assert(!ledger.record(r, writer, 0x100000001ULL) && m->refs == refs);
         uint64_t target = 0;
         assert(ledger.dependency(r, reader, target) && !target);
         assert(ledger.dependency(r ^ 1, reader, target) && target == 0x100000000ULL);

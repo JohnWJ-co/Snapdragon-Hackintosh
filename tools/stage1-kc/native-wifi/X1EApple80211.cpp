@@ -23,6 +23,7 @@
 //      over that link. A join from the menu takes over.
 // In both, switching Wi-Fi off only pauses the board's join (4.33: airportd power-cycles the radio on its own).
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
@@ -39,11 +40,15 @@ extern "C" {
 }
 #include "WifiScan.h"
 #include "WifiScanResult.h"
+#include "WifiJoinCoverage.h"
 #include "WifiScanPolicy.h"
 #include "WifiScanThrottle.h"
 #include "WifiScanCacheNotify.h"
+#include "X1EApple80211Power.h"
 #include "X1EWifiEthernet.h"
+#include "X1EWifiIoctlPolicy.h"
 #include "X1EWifiAwdl.h"
+#include "X1EApple80211Phy.h"
 
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
@@ -72,7 +77,11 @@ enum {
     kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29,
     kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90,
     kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254, kAbortScan = 382,
-    kAfterJoin450 = 450, kAfterLeave560 = 560,   // names unknown (4.33b kernel log)
+    kColocatedNetworkScopeId = 387,   // 0x183 GET: char[37] colocated scope UUID; ENOENT when non-colocated
+    kAfterJoin450 = 450,              // gateway addr / post-join (4.33b kernel log)
+    kDeviceTypeInDhcpAllow = 552,     // 0x228 GET: req_val (NOT req_data!) 1 = allow device type in DHCP
+    kProtocolCleanupComplete = 560,   // 0x230 SET: req_data uint32_t (4B) ackedConnId from IPConfiguration
+    kConnectionId = 563,              // 0x233 GET: req_data uint32_t (4B) monotonic connection session ID
 };
 enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
@@ -122,6 +131,7 @@ static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
 
 uint32_t gMode = 2;              // x1e-wifi-aj
+uint32_t gStrictSetIoctl = 1;    // x1e-wifi-strict-set (default 1 = EOPNOTSUPP on unknown SET; 0 = fallback accept)
 unsigned gPowerCycles;
 bool gPower = true;              // the radio as the framework set it
 bool gLinkSuppressed;            // hide the station while an explicit leave drains
@@ -132,30 +142,60 @@ uint32_t gAuthUpper;             // upper auth selector of the active/pending jo
 bool gUsedPassphrase;            // true when the active/pending join used cipher 10 (passphrase)
 int gAssocResult = kAssocPending;
 
+// The current link's SSID/BSSID as seen by airportd. The Ath12kWifi status is the primary source; these
+// values are kept from the join request and refreshed on link-up so kSsid, kBssid and kCurrentNetwork
+// still answer while the module snapshot or the scan cache has not caught up.
+uint8_t gLinkSsid[32];
+uint8_t gLinkSsidLen;
+uint8_t gLinkBssid[6];
+bool bssid_valid(const uint8_t bssid[6])
+{
+    return (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0;
+}
+void forget_link_identity()
+{
+    gLinkSsidLen = 0;
+    memset(gLinkSsid, 0, sizeof gLinkSsid);
+    memset(gLinkBssid, 0, sizeof gLinkBssid);
+}
+void remember_link_identity(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *bssid)
+{
+    if (ssid && ssid_len && ssid_len <= sizeof gLinkSsid) {
+        gLinkSsidLen = ssid_len;
+        memset(gLinkSsid, 0, sizeof gLinkSsid);
+        memcpy(gLinkSsid, ssid, ssid_len);
+    }
+    if (bssid && bssid_valid(bssid)) {
+        memcpy(gLinkBssid, bssid, 6);
+    }
+}
+
 constexpr uint32_t kCardCapsBytes = 23;
 constexpr uint32_t kAuthUpperWpa2Psk = 0x10;
 constexpr uint32_t kAuthUpperWpa3Sae = 0x1000;
 constexpr uint32_t kAuthUpperWpa3FtSae = 0x2000;
 
-constexpr uint32_t kChanWidth20  = 0x0002u;
-constexpr uint32_t kChanWidth40  = 0x0004u;
+constexpr uint32_t kChanWidth20  = X1E_CHAN_WIDTH_20;
 constexpr uint32_t kChanBand2Ghz = SHENG_WIFI_CHANNEL_2GHZ; // 0x0008u
 constexpr uint32_t kChanBand5Ghz = SHENG_WIFI_CHANNEL_5GHZ; // 0x0010u
 constexpr uint32_t kChanActive   = 0x0080u;
 constexpr uint32_t kChanDfs      = 0x0100u;
-constexpr uint32_t kChanWidth80  = 0x0400u;
-constexpr uint32_t kChanWidth160 = 0x0800u;
 constexpr uint32_t kChanBand6Ghz = 0x2000u;
 bool gAssocModern;
 bool gJoinPending;
 bool gDriverAvailablePosted;
 unsigned gScanCursor, gScanning, gResultsShown;
+// An unrelated background scan can populate the cache without the known
+// network. Track the initial multi-network attempt, not the BSS count.
+static unsigned gJoinCoverageDone;
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 thread_call_t gCachedScan;
 thread_call_t gScanCacheEv;
 IOSimpleLock *gScanCacheLock;
 x1e_wifi_scan_cache_notify_state gScanCacheNotify;
+IOLock *gConnStateLock;
+x1e_wifi_ioctl::IpConfigConnectionTracker gConnTracker;
 uint32_t gLogged[256 / 32];
 unsigned gRequests;
 
@@ -248,12 +288,15 @@ int post_event(uint32_t code, const void *payload, size_t length)
 }
 void post_link(bool up)
 {
+    if (up)
+        __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
     gLinkUpMs = up ? continuous_ms() : 0;
     x1e_wifi_en0_link(up);   // X1EEthernet: the family posts the BSD link events and sets the interface flags
 }
 void post_link_down(bool involuntary, int reason)
 {
     post_link(false);
+    forget_link_identity();
     link_event ev{};
     ev.down = 1;
     ev.involuntary = involuntary;
@@ -297,6 +340,13 @@ void leave()
     }
     if (gMode == 1)
         gUserActed = true;
+    if (gConnStateLock) {
+        IOLockLock(gConnStateLock);
+        gConnTracker.onDisconnected();
+        IOLockUnlock(gConnStateLock);
+    } else {
+        gConnTracker.onDisconnected();
+    }
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
     gLinkSuppressed = true;
     gBoardJoin = false;
@@ -323,6 +373,9 @@ int drain_leave()
     log("a80211: leave did not drain within 2000 ms\n");
     return ETIMEDOUT;
 }
+bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out);
+bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out);
+
 void visible_status(nw_wifi_status &st)
 {
     nw_wifi_status_get(&st);
@@ -333,6 +386,33 @@ void visible_status(nw_wifi_status &st)
         memset(st.bssid, 0, sizeof st.bssid);
         st.freq_mhz = 0;
         st.signal_dbm = 0;
+        return;
+    }
+    if (st.state >= NW_STA_ASSOC) {
+        if (!st.ssid_len && gLinkSsidLen) {
+            st.ssid_len = gLinkSsidLen;
+            memcpy(st.ssid, gLinkSsid, gLinkSsidLen);
+        }
+        if (!bssid_valid(st.bssid)) {
+            if (bssid_valid(gLinkBssid)) {
+                memcpy(st.bssid, gLinkBssid, 6);
+            } else if (st.ssid_len) {
+                nw_bss_info b;
+                if (find_bss_by_ssid(st.ssid, st.ssid_len, b))
+                    memcpy(st.bssid, b.bssid, 6);
+            }
+        }
+        nw_bss_info b;
+        if (bssid_valid(st.bssid) && find_bss_by_bssid(st.bssid, b)) {
+            if (!st.ssid_len && b.ssid_len) {
+                st.ssid_len = b.ssid_len;
+                memcpy(st.ssid, b.ssid, b.ssid_len);
+            }
+            if (!st.freq_mhz)
+                st.freq_mhz = b.freq_mhz;
+            if (!st.signal_dbm)
+                st.signal_dbm = b.signal_dbm;
+        }
     }
 }
 
@@ -397,62 +477,12 @@ void cached_scan_done(thread_call_param_t, thread_call_param_t)
 }
 
 // ---- Apple80211 structures
-// W8: Parse 802.11 Information Elements (HT/VHT/HE Capabilities & Operation) to report real PHY mode and channel width.
+// W8: Parse 802.11 Information Elements (HT/VHT/HE/EHT Capabilities & Operation) to report real PHY mode and channel width.
 // Apple80211 channel width flags: 0x2 = 20 MHz, 0x4 = 40 MHz, 0x400 = 80 MHz, 0x800 = 160 MHz.
-// Apple80211 PHY mode flags: 0x2 = 11a, 0x4 = 11b, 0x8 = 11g, 0x10 = 11n, 0x80 = 11ac, 0x100 = 11ax.
+// Apple80211 PHY mode flags: 0x2 = 11a, 0x4 = 11b, 0x8 = 11g, 0x10 = 11n, 0x80 = 11ac, 0x100 = 11ax, 0x200 = 11be.
 void parse_bss_phy_and_width(const uint8_t *ie, uint16_t ie_len, uint32_t mhz, uint32_t &phy_mode, uint32_t &width_flag)
 {
-    bool has_ht = false, has_vht = false, has_he = false;
-    uint32_t bw = 0x2;   // 20 MHz default
-    for (unsigned o = 0; o + 2 <= ie_len && o + 2 + ie[o + 1] <= ie_len; o += 2 + ie[o + 1]) {
-        const uint8_t id = ie[o];
-        const uint8_t len = ie[o + 1];
-        const uint8_t *d = ie + o + 2;
-        if (id == 45 && len >= 26) {
-            has_ht = true;
-        } else if (id == 61 && len >= 2) {
-            // HT Operation: d[1] bits 0..1 = secondary channel offset (1 above, 3 below), bit 2 = STA channel width (40 MHz)
-            if ((d[1] & 0x4) && (d[1] & 0x3) && bw == 0x2)
-                bw = 0x4;
-        } else if (id == 191 && len >= 12) {
-            has_vht = true;
-        } else if (id == 192 && len >= 3) {
-            // VHT Operation: d[0] = channel width (0 = 20/40, 1 = 80, 2 = 160, 3 = 80+80)
-            if (d[0] == 2 || d[0] == 3)
-                bw = 0x800;
-            else if (d[0] == 1 && bw != 0x800)
-                bw = 0x400;
-        } else if (id == 255 && len >= 1) {
-            if (d[0] == 35) {
-                has_he = true;   // HE Capabilities (802.11ax)
-            } else if (d[0] == 36 && len >= 7) {
-                // HE Operation: parse 6 GHz Operation Information bandwidth when present (IEEE 802.11ax)
-                has_he = true;
-                const bool vht_present = (d[2] & 0x40u) != 0;
-                const bool cohosted = (d[2] & 0x80u) != 0;
-                const bool op6g_present = (d[3] & 0x02u) != 0;
-                const unsigned pos = 7u + (vht_present ? 3u : 0u) + (cohosted ? 1u : 0u);
-                if (op6g_present && pos + 5u <= len) {
-                    const uint32_t ch_width = d[pos + 1] & 0x03u;
-                    if (ch_width == 3u)
-                        bw = kChanWidth160;
-                    else if (ch_width == 2u && bw != kChanWidth160)
-                        bw = kChanWidth80;
-                    else if (ch_width == 1u && bw == kChanWidth20)
-                        bw = kChanWidth40;
-                }
-            }
-        }
-    }
-    if (has_he)
-        phy_mode = 0x100;
-    else if (has_vht)
-        phy_mode = 0x80;
-    else if (has_ht)
-        phy_mode = 0x10;
-    else
-        phy_mode = mhz >= 5925u ? 0x100u : mhz >= 4900u ? 0x2u : 0x8u;
-    width_flag = bw;
+    x1e_a80211_parse_bss_phy_and_width(ie, ie_len, mhz, &phy_mode, &width_flag);
 }
 
 void parse_bss_rsn_akms(const uint8_t *ie, uint16_t ie_len, bool &has_psk, bool &has_sae)
@@ -497,6 +527,25 @@ bool find_bss_by_bssid(const uint8_t bssid[6], nw_bss_info &out)
             return true;
     }
     return false;
+}
+
+bool find_bss_by_ssid(const uint8_t *ssid, uint8_t len, nw_bss_info &out)
+{
+    bool found = false;
+    int best = -200;
+    if (!ssid || !len || len > 32)
+        return false;
+    for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+        nw_bss_info b;
+        if (nw_wifi_bss_get(i, &b) || b.ssid_len != len || memcmp(b.ssid, ssid, len))
+            continue;
+        if (!found || b.signal_dbm > best) {
+            out = b;
+            best = b.signal_dbm;
+            found = true;
+        }
+    }
+    return found;
 }
 
 void fill_channel(channel &c, uint32_t mhz, uint32_t width_flag = kChanWidth20, uint32_t extra_flags = 0)
@@ -854,6 +903,17 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
             }
         }
     }
+    const bool cover = hw_chans && joinCoverageEligible(type == kScanReqMultiple, scanType,
+            link == ShengWifiLinkNone, awdlCoex,
+            __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0, frequencies,
+            __atomic_load_n(&gJoinCoverageDone, __ATOMIC_ACQUIRE) != 0);
+    bool checkedChannels = false;
+    if (cover) {
+        const int n = nw_wifi_channels_get(hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
+        checkedChannels = n > 0;
+        frequencies = joinCoverage(mhz, frequencies, hw_chans, n,
+                                   NW_CHAN_DISABLED | NW_CHAN_NO_20MHZ | NW_CHAN_RADAR);
+    }
     const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
     gScanning = 1;
     gScanCursor = 0;
@@ -866,6 +926,8 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
         return ENETDOWN;
     }
     if (!merged) {
+        if (checkedChannels)
+            __atomic_store_n(&gJoinCoverageDone, 1u, __ATOMIC_RELEASE);
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         if (link == ShengWifiLinkNone)
             x1eWifiScanMark(gUnassocAirScans, asked, now);
@@ -923,6 +985,12 @@ int associate(apple80211req &rq)
     gAssocModern = rq.req_len == sizeof(assoc_request27);
     gLinkSuppressed = false;
     gBoardJoin = false;
+    remember_link_identity(a.ssid, static_cast<uint8_t>(a.ssid_length), hasBssid ? a.bssid : nullptr);
+    if (!hasBssid) {
+        nw_bss_info b;
+        if (find_bss_by_ssid(a.ssid, static_cast<uint8_t>(a.ssid_length), b))
+            remember_link_identity(nullptr, 0, b.bssid);
+    }
     __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
     log("a80211: join from the menu: layout %u, ssid length %u, bssid given %d, key length %u cipher %u\n", rq.req_len,
         a.ssid_length, hasBssid, a.key_length, a.key_cipher);
@@ -965,8 +1033,29 @@ int apple80211(bool set, apple80211req &rq)
             if (copy_in(rq, in, sizeof in))
                 return EFAULT;
             const bool on = in[2] != 0;
+            nw_wifi_status raw;
+            nw_wifi_status_get(&raw);
+            const x1e_a80211_power_action action =
+                x1e_a80211_classify_power_set(on, gPower, raw.state == NW_STA_OFF);
+            if (action == X1E_POWER_NOOP_ALREADY_ON) {
+                log("a80211: power set 1 (already on, state=%u; skipped nw_wifi_power)\n", raw.state);
+                if (raw.state < NW_STA_AUTH)
+                    gLinkSuppressed = false;
+                x1e_wifi_awdl_radio_power(1);
+                x1e_wifi_wake();
+                post_event(kEvPowerChanged, nullptr, 0);
+                return 0;
+            }
+            if (action == X1E_POWER_NOOP_ALREADY_OFF) {
+                log("a80211: power set 0 (already off; skipped nw_wifi_power)\n");
+                gLinkSuppressed = true;
+                cancel_scan_cache_updated();
+                x1e_wifi_awdl_radio_power(0);
+                post_event(kEvPowerChanged, nullptr, 0);
+                return 0;
+            }
             log("a80211: power set %u\n", on);
-            if (!on) {
+            if (action == X1E_POWER_TURN_OFF) {
                 // 4.33 log: airportd itself switches the radio off and on 2 ms after its ignored leave (128.310 s); that
                 // used to end the board's join for good (and the SSH link). Off only pauses it: power on resumes it,
                 // until the menu joins a network (gUserActed).
@@ -978,6 +1067,13 @@ int apple80211(bool set, apple80211req &rq)
                 gUsedPassphrase = false;
                 gAssocResult = kAssocFailed;
                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+                if (gConnStateLock) {
+                    IOLockLock(gConnStateLock);
+                    gConnTracker.onDisconnected();
+                    IOLockUnlock(gConnStateLock);
+                } else {
+                    gConnTracker.onDisconnected();
+                }
                 nw_wifi_disconnect();
                 post_link_down(false, 0);
                 cancel_scan_cache_updated();
@@ -985,6 +1081,8 @@ int apple80211(bool set, apple80211req &rq)
             } else {
                 gLinkSuppressed = false;
             }
+            if (!on)
+                __atomic_store_n(&gJoinCoverageDone, 0u, __ATOMIC_RELEASE);
             gPower = on;
             nw_wifi_power(on);
             x1e_wifi_awdl_radio_power(on ? 1 : 0);
@@ -1000,10 +1098,9 @@ int apple80211(bool set, apple80211req &rq)
             return 0;
         case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan:
             return 0;
-        case kAfterJoin450: case kAfterLeave560: {
+        case kAfterJoin450: {
             // 4.33b: airportd sends 450 (56 bytes, ioctl) ~4 s after every association and gives up the join when it is
-            // refused ("Failed to associate ... -3903" on the WPA/WPA2 networks); 560 (4 bytes) follows a leave. Their meaning
-            // is not known: accepted and logged (the first 64 bytes) so that the join completes.
+            // refused ("Failed to associate ... -3903" on the WPA/WPA2 networks). Accepted and logged so join completes.
             uint8_t b[64];
             const uint32_t n = rq.req_len < sizeof b ? rq.req_len : static_cast<uint32_t>(sizeof b);
             if (n && !copy_in(rq, b, n)) {
@@ -1016,11 +1113,52 @@ int apple80211(bool set, apple80211req &rq)
             }
             return 0;
         }
-        default:
-            // 4.33c: airportd abandons a WPA/WPA2 join 15 ms after it starts with -3903 (our EOPNOTSUPP to some set; which
-            // one was lost when the kernel log wrapped). A set we do not know is accepted and ignored (logged by handle());
-            // a get we do not know is still refused.
+        case kProtocolCleanupComplete: {
+            // 26C62 IPConfiguration _WiFiAcknowledgeConnectionID -> Apple80211Set(560, &conn_id, 4).
+            uint32_t ackedConnId = 0u;
+            if (rq.req_len < sizeof(ackedConnId) || !rq.req_data)
+                return EINVAL;
+            if (copy_in(rq, &ackedConnId, sizeof(ackedConnId)))
+                return EFAULT;
+            uint32_t count = 0u;
+            if (gConnStateLock) {
+                IOLockLock(gConnStateLock);
+                gConnTracker.onProtocolCleanupComplete(ackedConnId);
+                count = gConnTracker.cleanupAckCount;
+                IOLockUnlock(gConnStateLock);
+            } else {
+                gConnTracker.onProtocolCleanupComplete(ackedConnId);
+                count = gConnTracker.cleanupAckCount;
+            }
+            if (count <= 16u)
+                log("a80211: protocol cleanup complete ack conn_id=%u (count=%u)\n", ackedConnId, count);
             return 0;
+        }
+        default: {
+            if (x1e_wifi_ioctl::isKnownBenignSetIoctl(type))
+                return 0;
+            // Never silently swallow genuinely unknown SET IOCTLs in strict mode;
+            // return EOPNOTSUPP (overridable via x1e-wifi-strict-set=0) with rate-limited debug stats.
+            static x1e_wifi_ioctl::UnknownSetIoctlStats sUnknownSetStats{};
+            bool shouldLog = false;
+            uint64_t totalRej = 0ULL;
+            if (gConnStateLock) {
+                IOLockLock(gConnStateLock);
+                shouldLog = sUnknownSetStats.recordAndShouldLog(type);
+                totalRej = sUnknownSetStats.totalRejected;
+                IOLockUnlock(gConnStateLock);
+            } else {
+                shouldLog = sUnknownSetStats.recordAndShouldLog(type);
+                totalRej = sUnknownSetStats.totalRejected;
+            }
+            const bool strict = (__atomic_load_n(&gStrictSetIoctl, __ATOMIC_RELAXED) != 0u);
+            const int rc = x1e_wifi_ioctl::resolveUnknownSetErrno(strict, EOPNOTSUPP);
+            if (shouldLog)
+                log("a80211: unknown set type %d len %u val %d -> %s (strict=%u rejected=%llu)\n",
+                    type, rq.req_len, rq.req_val, rc ? "EOPNOTSUPP" : "0",
+                    strict ? 1u : 0u, static_cast<unsigned long long>(totalRej));
+            return rc;
+        }
         }
     }
     switch (type) {
@@ -1061,9 +1199,9 @@ int apple80211(bool set, apple80211req &rq)
             post_event(kEvDriverAvailable, &ev, sizeof ev);
         }
         return answer_bytes(rq, out.raw, kCardCapsBytes);
-    case kPhyMode: { // {version, supported, active}: 0x2 a, 0x4 b, 0x8 g, 0x10 n, 0x80 ac, 0x100 ax (W8)
+    case kPhyMode: { // {version, supported, active}: 0x2 a, 0x4 b, 0x8 g, 0x10 n, 0x80 ac, 0x100 ax, 0x200 be
         w[0] = 1;
-        w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x80 | 0x100;
+        w[1] = X1E_PHY_MODE_SUPPORTED_WCN7850;
         uint32_t active = 0;
         if (st.state == NW_STA_UP) {
             nw_bss_info b;
@@ -1142,16 +1280,62 @@ int apple80211(bool set, apple80211req &rq)
     }
     case kCurrentNetwork: {
         if (st.state < NW_STA_ASSOC) return ENOENT;
-        nw_bss_info b;
-        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++)
+        nw_bss_info b{};
+        bool found = false;
+        for (int i = 0, n = nw_wifi_bss_count(); i < n; i++) {
             if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
-                const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
-                fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
-                out.res.rssi = st.signal_dbm;
-                out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
-                return copy_out(rq, &out.res, sizeof out.res);
+                found = true;
+                break;
             }
+        }
+        if (!found && st.ssid_len)
+            found = find_bss_by_ssid(st.ssid, st.ssid_len, b);
+        if (!found) {
+            memset(&b, 0, sizeof b);
+            if (bssid_valid(st.bssid))
+                memcpy(b.bssid, st.bssid, 6);
+            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
+            memcpy(b.ssid, st.ssid, b.ssid_len);
+            b.freq_mhz = st.freq_mhz;
+            b.signal_dbm = st.signal_dbm;
+            log("a80211: current network not in scan cache; built from link state (ssid len %u, freq %u)\n",
+                b.ssid_len, b.freq_mhz);
+        } else if (st.ssid_len) {
+            b.ssid_len = st.ssid_len <= 32 ? st.ssid_len : 32;
+            memcpy(b.ssid, st.ssid, b.ssid_len);
+        }
+        const int chan_cnt = nw_wifi_channels_get(out.hw_chans, NW_WIFI_CHANNELS_MAX, nullptr);
+        fill_result(out.res, b, rq.req_len, out.hw_chans, chan_cnt);
+        out.res.rssi = st.signal_dbm;
+        out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
+        return copy_out(rq, &out.res, sizeof out.res);
+    }
+    case kColocatedNetworkScopeId:
+        // 26C62 IPConfiguration WiFiInfoCreate: normal non-colocated APs MUST return ENOENT.
         return ENOENT;
+    case kDeviceTypeInDhcpAllow:
+        // 26C62 IO80211.framework reads rq.req_val (NOT req_data!); allow DHCP device type reporting.
+        rq.req_val = 1;
+        rq.req_len = 0;
+        return 0;
+    case kConnectionId: {
+        // 26C62 IO80211.framework expects req_data + req_len == 4 (uint32_t monotonic session ID).
+        if (!rq.req_data || rq.req_len < sizeof(uint32_t))
+            return EINVAL;
+        uint32_t connId = 0u;
+        const bool visibleAssoc = (st.state >= NW_STA_ASSOC);
+        if (gConnStateLock) {
+            IOLockLock(gConnStateLock);
+            if (st.state == NW_STA_UP && !gConnTracker.associated)
+                (void)gConnTracker.onAssociated(st.bssid);
+            connId = gConnTracker.currentConnectionId(visibleAssoc);
+            IOLockUnlock(gConnStateLock);
+        } else {
+            if (st.state == NW_STA_UP && !gConnTracker.associated)
+                (void)gConnTracker.onAssociated(st.bssid);
+            connId = gConnTracker.currentConnectionId(visibleAssoc);
+        }
+        return answer_bytes(rq, &connId, sizeof(connId));
     }
     default: return EOPNOTSUPP;
     }
@@ -1211,9 +1395,12 @@ extern "C" void x1e_a80211_init(void)
     x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
     gScanCacheLock = IOSimpleLockAlloc();
     gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
+    gConnStateLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
-    log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u\n", gMode);
+    PE_parse_boot_argn("x1e-wifi-strict-set", &gStrictSetIoctl, sizeof gStrictSetIoctl);
+    log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u strict-set=%u\n",
+        gMode, gStrictSetIoctl);
 }
 
 // The ioctl on en0: the 40-byte request is a kernel copy, its data is in the caller's address space.
@@ -1279,7 +1466,34 @@ extern "C" void x1e_a80211_connect_done(int result)
         return;
     }
     gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+    if (result == NW_RES_OK) {
+        if (gConnStateLock) {
+            IOLockLock(gConnStateLock);
+            (void)gConnTracker.onAssociated(snapshot.bssid);
+            IOLockUnlock(gConnStateLock);
+        } else {
+            (void)gConnTracker.onAssociated(snapshot.bssid);
+        }
+    }
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
+    if (result == NW_RES_OK) {
+        if (snapshot.ssid_len && snapshot.ssid_len <= sizeof gLinkSsid)
+            remember_link_identity(snapshot.ssid, snapshot.ssid_len, nullptr);
+        if (bssid_valid(snapshot.bssid))
+            memcpy(gLinkBssid, snapshot.bssid, 6);
+        nw_bss_info b;
+        if (bssid_valid(gLinkBssid) && find_bss_by_bssid(gLinkBssid, b)) {
+            if (!gLinkSsidLen && b.ssid_len)
+                remember_link_identity(b.ssid, b.ssid_len, nullptr);
+        } else if (!bssid_valid(gLinkBssid) && gLinkSsidLen && find_bss_by_ssid(gLinkSsid, gLinkSsidLen, b)) {
+            memcpy(gLinkBssid, b.bssid, 6);
+        }
+        log("a80211: link up ssid \"%.*s\" length %u, bssid %02x:%02x:%02x:%02x:%02x:%02x, freq %u\n",
+            static_cast<int>(gLinkSsidLen), reinterpret_cast<const char *>(gLinkSsid), gLinkSsidLen,
+            gLinkBssid[0], gLinkBssid[1], gLinkBssid[2], gLinkBssid[3], gLinkBssid[4], gLinkBssid[5], snapshot.freq_mhz);
+    } else {
+        forget_link_identity();
+    }
     post_link(result == NW_RES_OK);
     if (pending)
         post_association_result();
@@ -1292,6 +1506,13 @@ extern "C" void x1e_a80211_connect_done(int result)
 
 extern "C" void x1e_a80211_link_lost(int reason)
 {
+    if (gConnStateLock) {
+        IOLockLock(gConnStateLock);
+        gConnTracker.onDisconnected();
+        IOLockUnlock(gConnStateLock);
+    } else {
+        gConnTracker.onDisconnected();
+    }
     gAssocResult = kAssocFailed;
     gBoardJoin = false;
     gAuthUpper = 0;

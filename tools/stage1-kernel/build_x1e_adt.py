@@ -7,7 +7,8 @@ Hardware values come from on-device Stage 0 measurements on Yoga Slim 7x:
   - 12x Oryon CPUs across 3 clusters (MPIDR Aff2 = 0..2), 19.2 MHz CNTVCT
   - GICv3: GICD 0x17000000 (64 KiB), GICR 0x17080000 (3 MiB), stride 0x40000
   - PSCI method: smc
-  - Contiguous ConventionalMemory window: 0x880000000 .. 0x1000000000 (30 GiB)
+  - Contiguous ConventionalMemory window: 0x880000000 .. 0x1000000000 (30 GiB) on the
+    default 32 GiB profile; 0x880000000 .. 0xC00000000 (14 GiB) on the 16 GiB profiles
 """
 import argparse
 import os
@@ -148,6 +149,18 @@ SOC_PROFILES = {
         "dram_size": 0x780000000,
         "ecore_count": 4,
     },
+    # Yoga Slim 7x 83ED 16 GiB (Snapdragon X Elite X1E-78-100): same 12 cores in 4+4+4, 8P+4E,
+    # but 14 GiB high DRAM instead of 30 GiB.
+    "x1e-78-100-16g": {
+        "mpidrs": (
+            0x00000, 0x00100, 0x00200, 0x00300,
+            0x10000, 0x10100, 0x10200, 0x10300,
+            0x20000, 0x20100, 0x20200, 0x20300,
+        ),
+        "dram_base": 0x880000000,
+        "dram_size": 0x380000000,
+        "ecore_count": 4,
+    },
     # Yoga Slim 7 14Q8X9 83ED 16 GiB (Snapdragon X Plus X1P-64-100): 10 online cores in 4+3+3
     # (cpu7 / 0x10300 and cpu11 / 0x20300 fused off), 14 GiB high DRAM, 7P+3E.
     "x1p-64-100-16g": {
@@ -158,6 +171,17 @@ SOC_PROFILES = {
         ),
         "dram_base": 0x880000000,
         "dram_size": 0x380000000,
+        "ecore_count": 3,
+    },
+    # Lenovo Yoga Air 14s Q8X9 / Yoga Slim 7x (83ED) X1P-64-100 32 GiB (10 cores 4+3+3, 7P+3E, 30 GiB high DRAM).
+    "x1p-64-100-32g": {
+        "mpidrs": (
+            0x00000, 0x00100, 0x00200, 0x00300,
+            0x10000, 0x10100, 0x10200,
+            0x20000, 0x20100, 0x20200,
+        ),
+        "dram_base": 0x880000000,
+        "dram_size": 0x780000000,
         "ecore_count": 3,
     },
 }
@@ -531,7 +555,8 @@ def main():
     parser.add_argument("--identity", default="Mac17,9", choices=sorted(IDENTITIES), help="Model identity (default Mac17,9 = 14-inch M5 Pro)")
     parser.add_argument("--root-model", default="", help="Override root device-tree 'model' property (default: identity preset)")
     parser.add_argument("--soc", choices=sorted(SOC_PROFILES), default=DEFAULT_SOC,
-                        help="SoC/board profile: x1e80100-83ed (default: 12-core 32 GiB) or x1p-64-100-16g (10-core 4+3+3 16 GiB)")
+                        help="SoC/board profile: x1e80100-83ed (default: 12-core 32 GiB), "
+                             "x1e-78-100-16g (12-core 16 GiB) or x1p-64-100-16g (10-core 4+3+3 16 GiB)")
     parser.add_argument("--ecore-count", type=int, default=None,
                         help="Number of trailing CPUs marked cluster-type 'E' for sched_amp (default: profile value)")
     parser.add_argument("--dram-base", type=lambda s: int(s, 0), default=None,

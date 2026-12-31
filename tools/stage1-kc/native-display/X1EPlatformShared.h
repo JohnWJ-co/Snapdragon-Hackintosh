@@ -52,6 +52,9 @@ struct X1EPlatformShared {
     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
     volatile uint32_t cdspActiveCount;
     IOLock *rpmhLock;
+
+    // EC halt/restart/panic lock-free auto-fan reset (invoked strictly AFTER NVMe klog flush)
+    void (*volatile ecHaltResetFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

@@ -11,6 +11,9 @@ backup=/private/var/db/x1e-cdsp-boot.previous
 files=(x1e-cdsp-npu-boot.sh x1e-npud-launch.sh)
 labels=(org.x1e.cdsp-npu com.x1e.npud)
 fail() { echo "$*" >&2; exit 1; }
+supported_build_version() {
+    [[ ${1:-} == 26C[0-9]* ]]
+}
 [[ $EUID == 0 && $(uname -s) == Darwin ]] || fail 'Run on the Yoga with sudo.'
 [[ -d $dir && ! -L $dir ]] || fail 'Unexpected libexec directory.'
 for file in "${files[@]}"; do
@@ -42,7 +45,8 @@ case ${1:-} in
     install) ;;
     *) fail 'Usage: manage-boot.sh install | restore' ;;
 esac
-[[ $(sw_vers -buildVersion) == 26C60 ]] || fail 'Only tested on 26C60.'
+build_version=$(sw_vers -buildVersion)
+supported_build_version "$build_version" || fail "Only tested on macOS 27.3 (26C*), got ${build_version:-unknown}."
 for key in cdsp_pas cdsp_stats cdsp_irq cdsp_coherent vpu_status; do
     sysctl -n "debug.x1e_$key" >/dev/null || fail "Missing $key"
 done

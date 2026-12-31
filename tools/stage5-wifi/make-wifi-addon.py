@@ -16,7 +16,9 @@
 #                 user. X1EWifi joins that network once the supplicant is on the control socket; never logged, never
 #                 exposed through sysctl. The lab ESP then holds the key in plain text: delete the file when done.
 import argparse
+import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -24,6 +26,19 @@ FILES = ("amss.bin", "m3.bin", "board-2.bin")
 BT_FILES = ("hmtbtfw20.tlv", "hmtnv20.b112", "hmtnv20.bin")
 BUNDLE = ("x1e-wpa_supplicant", "org.x1e.wifi.supplicant.plist", "x1e-wifi-install.sh")
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def read_firmware(directory: Path, name: str) -> bytes:
+    """Read raw firmware file, falling back to <name>.zst via zstd when needed."""
+    raw = directory / name
+    if raw.is_file():
+        return raw.read_bytes()
+    zst = directory / f"{name}.zst"
+    if zst.is_file():
+        if not shutil.which("zstd"):
+            raise FileNotFoundError(f"found {zst} but 'zstd' is not installed to decompress it")
+        return subprocess.check_output(["zstd", "-dc", str(zst)])
+    raise FileNotFoundError(f"missing firmware {raw} (and {zst})")
 
 
 def main():
@@ -35,11 +50,11 @@ def main():
     ap.add_argument("--usb4-uc", action="store_true", help="include verified local build/usb4/x1e-usb4-uc.bin")
     ap.add_argument("output", type=Path)
     a = ap.parse_args()
-    blobs = [(n, (a.fw_dir / n).read_bytes()) for n in FILES]
+    blobs = [(n, read_firmware(a.fw_dir, n)) for n in FILES]
     for n in BT_FILES:
         p = a.bt_fw_dir / n
-        if p.is_file():
-            blobs.append((n, p.read_bytes()))
+        if p.is_file() or (a.bt_fw_dir / f"{n}.zst").is_file():
+            blobs.append((n, read_firmware(a.bt_fw_dir, n)))
         else:
             print(f"note: optional BT firmware missing: {p}")
     if all((a.bundle / n).is_file() for n in BUNDLE):

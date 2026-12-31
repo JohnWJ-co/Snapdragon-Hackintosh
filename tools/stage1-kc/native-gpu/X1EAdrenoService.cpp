@@ -18,6 +18,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <libkern/libkern.h>
@@ -58,6 +59,8 @@ static uint64_t gPerfImports    = 0;
 static uint64_t gPerfAllocs     = 0;
 static uint64_t gPerfManifestSubmits = 0;
 static uint64_t gPerfManifestFlexSubmits = 0;
+static uint64_t gPerfManifestTooMany = 0;      // submissions whose access list was cut short
+static uint64_t gPerfManifestUnresolved = 0;   // submissions with an import the plugin could not resolve
 static uint64_t gPerfStatusPageMaps  = 0;
 // Activity Monitor / IOAccelerator PerformanceStatistics counters
 static uint64_t gLiveAllocBytes = 0;
@@ -244,7 +247,7 @@ static void maybeLogGpuPerf()
     X1EGpuTlbStats tlbs{};
     x1eGpuGetTlbStats(&tlbs);
     if (tlbs.pendingCount > 0u)
-        x1eGpuFlushPendingTlb();
+        x1eGpuFlushPendingTlb(false);
     char sb[256];
     ScanWatch s{};
     scanWatchFormat(sb, sizeof(sb), &s);
@@ -409,6 +412,13 @@ private:
     int32_t  fPriorityFg = -1;
     int32_t  fPriorityBg = -1;
     bool     fIsWindowServer = false;
+    // The default lock of IOUserClient is off (see start). fGate keeps the part of it that is needed: every call that
+    // touches client state holds it shared, clientClose() holds it exclusively. Fence waits must not hold it.
+    IORWLock *fGate = nullptr;
+    bool     fClosing = false;
+    uint64_t fLastFence[2] = {}; // newest fence of this client per ring, 0 = none
+    void noteFence(uint32_t ring, uint64_t fence);
+    void drainFences();
     void publishVa(bool force);
     void dumpVaLocked(const char *why);
     void accountUnmapLocked(ClientBo *bo);
@@ -419,6 +429,7 @@ private:
     void detachBoSlotLocked(ClientBo *bo, DetachedBo &out);
     void cleanupAllBos();
     IOReturn dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
+    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
 };
 
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService)
@@ -473,6 +484,10 @@ void NativeAdrenoUserClient::free()
     if (fRaw) {
         fRaw->release();
         fRaw = nullptr;
+    }
+    if (fGate) {
+        IORWLockFree(fGate);
+        fGate = nullptr;
     }
     IOUserClient::free();
 }
@@ -606,9 +621,10 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
     }
     fClientId = __atomic_fetch_add(&gNextClientId, 1ULL, __ATOMIC_RELAXED);
     fLock = IOLockAlloc();
+    fGate = IORWLockAlloc();
     fBos = static_cast<ClientBo *>(IOMallocZero(sizeof(ClientBo) * kMaxClientBos));
     fHandleIndex = static_cast<X1EHandleIndex *>(IOMallocZero(sizeof(X1EHandleIndex)));
-    if (!fLock || !fBos || !fHandleIndex)
+    if (!fLock || !fGate || !fBos || !fHandleIndex)
         return false;
     fHandleIndex->clear();
     // Assign a recyclable 1 GiB VA slice within 39-bit TTBR0 (slots 1..64) so
@@ -646,7 +662,40 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
 
 bool NativeAdrenoUserClient::start(IOService *provider)
 {
-    return IOUserClient::start(provider);
+    if (!IOUserClient::start(provider)) return false;
+    // By default IOKit holds a read-write lock of the client around every call: shared for external methods, exclusive
+    // for IOConnectMapMemory. A thread that sleeps in WaitFence then keeps the lock until the GPU is done, a thread that
+    // maps a new buffer waits for it, and every later call queues up behind that writer. WindowServer lost up to a whole
+    // GPU frame per new texture. This driver has its own locks, so turn the default one off.
+    setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
+    setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanFalse);
+    setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
+    return true;
+}
+
+void NativeAdrenoUserClient::noteFence(uint32_t ring, uint64_t fence)
+{
+    uint64_t *slot = &fLastFence[ring ? 1 : 0];
+    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while ((!cur || static_cast<int32_t>(static_cast<uint32_t>(fence) - static_cast<uint32_t>(cur)) > 0) &&
+           !__atomic_compare_exchange_n(slot, &cur, fence, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+// Waits until the GPU has finished everything this client submitted, so that its memory can go. fClosing is set, no new
+// submission can arrive. The slices stay below the 500 ms at which a wait resets the GPU; only the last one may do that.
+void NativeAdrenoUserClient::drainFences()
+{
+    for (uint32_t ring = 0; ring < 2u; ++ring) {
+        const uint64_t fence = __atomic_load_n(&fLastFence[ring], __ATOMIC_RELAXED);
+        if (!fence) continue;
+        IOReturn ret = kIOReturnTimeout;
+        for (uint32_t slice = 0; slice < 8u && ret == kIOReturnTimeout; ++slice)
+            ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
+        if (ret != kIOReturnSuccess)
+            IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
+                  static_cast<unsigned long long>(fClientId), ring, static_cast<unsigned long long>(fence), ret);
+    }
 }
 
 void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
@@ -877,6 +926,12 @@ void NativeAdrenoUserClient::releaseClientStorage()
 
 IOReturn NativeAdrenoUserClient::clientClose()
 {
+    if (fGate) {
+        IORWLockWrite(fGate);
+        fClosing = true;
+        IORWLockUnlock(fGate);
+        drainFences();
+    }
     cleanupAllBos();
     terminate();
     return kIOReturnSuccess;
@@ -966,6 +1021,17 @@ IOReturn NativeAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMet
 }
 
 IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
+{
+    // A fence wait uses no client state and may sleep for a whole GPU frame.
+    if (selector == NativeAdrenoMethodWaitFence)
+        return runAbiMethod(selector, args);
+    IORWLockRead(fGate);
+    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args);
+    IORWLockUnlock(fGate);
+    return ret;
+}
+
+IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
 {
     switch (selector) {
     case NativeAdrenoMethodQuery: {
@@ -1419,7 +1485,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                 static_cast<size_t>(hdr->buffer_count) * sizeof(NativeAdrenoAbiSubmitBuffer));
             accessCount = hdr->access_count;
             manifestFlags = hdr->manifest_flags;
-            writesComplete = true;
+            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
             bufferCount   = hdr->buffer_count;
             queue         = hdr->queue;
             waitFence     = hdr->wait_fence;
@@ -1436,7 +1502,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             accesses = m->accesses;
             accessCount = m->access_count;
             manifestFlags = m->manifest_flags;
-            writesComplete = true;
+            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
             submitBufs    = m->base.buffers;
             bufferCount   = m->base.buffer_count;
             queue         = m->base.queue;
@@ -1454,6 +1520,10 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             waitFence     = in->wait_fence;
             waitTimeoutNs = in->wait_timeout_ns;
         }
+        if (manifestFlags & x1e_gpu::kManifestTooMany)
+            __atomic_fetch_add(&gPerfManifestTooMany, 1ULL, __ATOMIC_RELAXED);
+        if (manifestFlags & x1e_gpu::kManifestUnresolved)
+            __atomic_fetch_add(&gPerfManifestUnresolved, 1ULL, __ATOMIC_RELAXED);
         auto *out = static_cast<NativeAdrenoAbiSubmitReply *>(args->structureOutput);
         if (!bufferCount || bufferCount > NativeAdrenoAbiMaxBuffers)
             return kIOReturnBadArgument;
@@ -1578,6 +1648,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                                      &ringIdx, writePas, writeCount, writesComplete,
                                      batch.count ? &batch : nullptr,
                                      fIsWindowServer ? nullptr : &pace);
+        if (ret == kIOReturnSuccess) noteFence(ringIdx, fence);
         releasePins();
         if (ret == kIOReturnSuccess) {
             scanWatchWrites(writePas, writeCount);
@@ -1848,27 +1919,27 @@ static int x1eGpuOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_opp_lock,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuOppLock), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E P-2: lock GPU OPP (0=auto DCVS, 1..effMaxOpp=fixed OPP)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_dcvs_target,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuDcvsTarget), (10 << 16) | 90,
                   x1eGpuDcvsSysctl, "I",
                   "X1E P-2: GPU DCVS target utilization percent (10..90)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_dcvs_swap_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuDcvsSwapOpp), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E P-2: minimum GPU OPP during active swaps (0=off, 1..effMaxOpp)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_anim_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuAnimOpp), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E 5.36: minimum GPU OPP during sustained >=25fps animations (0=off, 1..effMaxOpp)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_compute_boost,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuComputeBoost), 0,
                   x1eGpuOppSysctl, "I",
                   "X1E B4: compute DCVS floor OPP on compute submits (0=off, 1..effMaxOpp)");
@@ -1934,17 +2005,17 @@ static int x1eGpuPreemptAgingSysctl(struct sysctl_oid *oidp, void *arg1, int arg
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPreemptModeSysctl, "I",
                   "X1E 4.52: dual-ring GPU preemption mode (0=off, 1=low-bg, 2=ws-ring0)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_preempt_aging_us,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPreemptAgingSysctl, "I",
                   "X1E 4.52: Ring 1 anti-starvation aging threshold in us (1000..500000)");
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ddr_bw_floor,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EDdrBwFloor), (0 << 16) | 1,
                   x1eGpuDcvsSysctl, "I",
                   "X1E M3/S1: independent MC0/SH0 DDR bandwidth floor voting (0=off, 1=on)");
@@ -1963,7 +2034,7 @@ static int x1eGpu2mPagesSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_2m_pages,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpu2mPagesSysctl, "I",
                   "X1E M1: GPU SMMU CB0 2 MiB L2 block pages (0=off, 1=on)");
@@ -1983,7 +2054,7 @@ static int x1eGpuTlbVaSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_tlb_va,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuTlbVaSysctl, "I",
                   "X1E 5.12: GPU SMMU CB0 per-VA TLBIVAL for <=1 MiB unmaps (0=TLBIALL, 1=TLBIVAL)");
@@ -2003,7 +2074,7 @@ static int x1eGpuLlccSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struc
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_llcc,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuLlccSysctl, "I",
                   "X1E Wave2: GPU GBIF_SCACHE_CNTL0/1 LLCC SCID=9 tagging (0=off, 1=on)");
@@ -2048,7 +2119,7 @@ static int x1eGpuSlumberSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuSlumberSysctl, "I",
                   "X1E G-2a: GMU Slumber power collapse (0=off/wake, 1=auto, 2=force-enter now)");
@@ -2102,13 +2173,13 @@ static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_tlb_batch,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuTlbBatchSysctl, "I",
                   "X1E Route 2: bounded deferred CB0 TLB invalidation batching (0=off, 1=on)");
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_contig2m_alloc,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   const_cast<int32_t *>(&gX1EGpuContig2mAlloc), (0 << 16) | 1,
                   x1eGpuDcvsSysctl, "I",
                   "X1E Route 2: synchronous 2 MiB contiguous BO alloc attempt (0=off, 1=on)");
@@ -2129,7 +2200,7 @@ static int x1eGpuOcMaxOppSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, s
     return 0;
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_oc_max_opp,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuOcMaxOppSysctl, "I",
                   "X1E Route 2: optional GPU OC ceiling OPP (0=fuse-safe, 11..cmdDbMaxOpp)");
@@ -2280,6 +2351,7 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuRawExtensions", raw.diag.extensions, 64);
     svc->setProperty("X1EGpuRawExtendedSuccess", raw.diag.extendedSuccess, 64);
     svc->setProperty("X1EGpuRawWaitPeakUs", raw.diag.waitPeakUs, 64);
+    svc->setProperty("X1EGpuRawProceeded", raw.diag.proceeded, 64);
     svc->setProperty("X1EGpuRawPartialOrLegacy", raw.incomplete, 64);
     svc->setProperty("X1EGpuRawReserve", __atomic_load_n(&gRawReserve,__ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuRawAllocErrors", __atomic_load_n(&gRawAllocErrors,__ATOMIC_RELAXED), 64);
@@ -2287,6 +2359,8 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuStatusPageMaps", __atomic_load_n(&gPerfStatusPageMaps, __ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuManifestSubmits", __atomic_load_n(&gPerfManifestSubmits, __ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuManifestFlexSubmits", __atomic_load_n(&gPerfManifestFlexSubmits, __ATOMIC_RELAXED), 64);
+    svc->setProperty("X1EGpuManifestTooMany", __atomic_load_n(&gPerfManifestTooMany, __ATOMIC_RELAXED), 64);
+    svc->setProperty("X1EGpuManifestUnresolved", __atomic_load_n(&gPerfManifestUnresolved, __ATOMIC_RELAXED), 64);
     uint32_t ptUsed = 0, ptMax = 0;
     uint64_t ptL2Blocks = 0;
     x1eGpuGetPtStats(&ptUsed, &ptMax, &ptL2Blocks);

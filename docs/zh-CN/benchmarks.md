@@ -26,6 +26,19 @@ CPU 成绩实测于 12 月 12 日；纯 GPU 最高成绩为 12 月 14 日不同�
 
 在[重建内核后的单轮对照](npu.md#kernel-ab)中，候选版纯 GPU → NPU 协同为 **20,689 → 22,671 (+9.58%)**。原有自动启动配置曾出现意外重启。改用[延后启动并检查设备状态](npu.md#startup-retest)后连续通过 3 次启动。三轮套件的同缓冲区调度中位耗时（DCVS）为 1.50 → 1.45 ms，底层复位原因未确认。
 
+<a id="dec26-speakers"></a>
+
+### 12 月 26 日 电池供电时的扬声器
+
+Yoga Slim 7x 83ED，macOS 27.3（26C60）。以下均为实测。在同一个内核上对比两种欠压设置。播放静音文件，同时让 12 个 CPU 核心满载。
+
+| 欠压设置 | 满载时启动成功 | 间歇负载下播放时的掉线次数（两轮） |
+| --- | ---: | ---: |
+| `0x77`（原设置） | 0 / 4 | 4、4 |
+| `0x33`（现设置） | 4 / 4 | 0、0 |
+
+从功放读到的最低电压约 6.2 V。接电源时两种设置都没有出错。最终版驱动随后用电池运行，电量从 40% 降到 37%，期间合盖睡眠两次（158 秒和 655 秒，测试内核另含 #29 的深睡）。3 次播放都正常启动，179 次检查没有掉线。没有供电设置的版本，播放约 5 分钟掉线 6 次。电量 20% 以下满载的情况还没有测过。
+
 <a id="dec25-airdrop"></a>
 
 ### 12 月 25 日 隔空投送
@@ -127,10 +140,14 @@ Yoga Slim 7x（26C60）与一台 MacBook 放在一起，连接同一个 5 GHz �
 
 以下为 Yoga Slim 7x 83ED 32 GB 的分阶段实测，各项来自不同构建。
 
+- **启动台频闪**。一次提交登记的贴图超过 160 项时，清单会被截断，内核原先误当作完整清单，在 GPU 画完前 9.1 ms 就翻页。现在这类提交按“可能写入任何表面”处理，频闪消失。计数见 `X1EGpuManifestTooMany` 和 `X1EGpuManifestUnresolved`。
 - **兼容内核**。5.57 使用 XNU 12377.121.6、Darwin 27.3.0 兼容接口和 26C60 驱动。首次启动后意外复位一次，原因待查。同包再次启动进入桌面，94 项加载记录与 KC 一致，像素回归 21/21。5.59 上实况文本两张样图各 6 次均匹配当时的基准。
 - **电池**。5.55d 冷启动后健康状态正常、最大容量可读，`powerd` 重新下发 80% 停充、75% 恢复。启用 PowerLog 并关闭 SMC 轮询后，301 秒内 `PerfPowerServices` 平均占用 0.013% CPU，电量记录已写入。24 小时曲线及连续合盖唤醒待验。
-- **摄像头**。实景 10 秒采集 294 帧。CMIO 扩展在 Photo Booth 和 FaceTime 中持续出帧，5.52k 在 Photo Booth 中连续两次拨动开关，关闭时传感器断电、指示灯熄灭并输出黑帧，打开后恢复。通话和画质待验。
+- **摄像头**。实景 10 秒采集 294 帧。CMIO 扩展在 Photo Booth 和 FaceTime 中持续出帧，5.52k 在 Photo Booth 中连续两次拨动开关，关闭时传感器断电、指示灯熄灭并输出黑帧，打开后恢复。通话待验。
+
+  2026-12-27 在 Yoga Slim 7x（26C60）上按实机白纸校准颜色：原始 R/G 从中心到四角降 10%，B/G 升 8%，拟合误差约 1%，已在 `x1e_isp.h` 补偿。白平衡只参考接近中性的区域。模拟画面里人脸占 40% 时，灰墙偏色从 40 级（满量程 255）降到 1 级以内。每帧处理约 12 ms，原来约 11 ms。预览程序原先每帧漏 8 MB，72 秒后崩溃，修复后 94 秒内稳定在 60 MB。室内光线下应用稳定取得 15 fps，光线充足时传感器为 30 fps。
 - **Hexagon**。`cr_td` 文字检测阶段耗时 53.7 ms。加入 AIR 元数据缓存后，两张样图的实况文本热态中位数为 837 / 818 ms。再将 `cj_v3` 的 W450 和 W1000 路径迁到 NPU 后为 832 / 816 ms，两个结果都与逐字基准有差异，仍有错字。以上是混合执行的端到端耗时。
+- **HEIC 图片**。预览打开 4032×4032 的 HEIC 原先约 4 秒：VideoToolbox 的着色器超出编译预算，反复重试 14 次。提高预算后可以编译，每个应用首次约 2.3 秒，之后读磁盘缓存约 30 ms。旋转和翻转共 8 组结果与 M4 Pro 逐字节一致。
 
 ### 微基准与流畅度
 
@@ -197,9 +214,27 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 - `tools/frame-pacing/`：在浏览器里测量帧间隔（`frame-pacing.html`）并生成报告（`report.py`）。
 - `tools/perf-suite/ui_smoothness_6layer.py`：从输入到合成到显示，逐层统计 p50 / p95 / p99。
 - 主要看**平均 FPS、1% low、超过 16 ms 的帧占比**。90 Hz 下每帧预算是 11.11 ms。
+- 内核侧看 IORegistry 的 `X1EPresentLatch`：`slow` 是等 GPU 超过 60 ms 才上屏的帧数，`slowmax` 是其中最长的一次（微秒），`gaveup` 是等满 1 秒仍没画完、放弃翻页的帧数。`gpuskip` 和 `gaveup` 在正常使用中应保持 0。它们增加时，屏幕可能闪出没画完的画面。登录前后有几十帧 `slow` 属正常，之后不应持续增加。
 
 ### 正确性
 
 改动涉及 GPU 或显示时，必须同时跑 `tools/stage4-native-metal/probes/pixel_regression.m`，结果须为 21/21 通过。只提升跑分、但破坏渲染正确性的 PR 不会被接受。
 
+改动涉及半透明、模糊或 `[[color(n)]]` 读取时，再跑同一目录下的 `framebuffer_fetch_order.mm`、`transient_attachments.mm`、`transient_sizes.mm` 和 `backdrop_vibrancy.mm`。编译命令写在各文件开头，返回 0 即通过。前三个加 `WS=1` 再跑一次，可以走到只对 WindowServer 启用的代码路径。`window_backdrop.mm` 测整个窗口都是半透明时的速度：加 `WS=1` 运行，比较两个版本的耗时和画面摘要。`backdrop_vibrancy` 的标准值取自 Apple M4 Pro。
+
 要检查计算着色器向不同 mip 层写入的结果，请按 `tools/stage4-native-metal/probes/mip_writes.mm` 文件开头的命令编译并运行。测试轮换绑定并切换管线，分别覆盖 2、4、8 张纹理。12 行结果应全部为 `bad=0`。若第 0 层读到更高层的值，请检查写入是否仍指向纹理基准层。
+
+改动着色器编译器时，再编译并运行 `tools/stage4-native-metal/probes/short_loops.mm`（命令写在文件开头）。它把同一批循环分别放在显卡和 CPU 上跑并逐个比对，应显示 `0 kernels wrong`；前三项的耗时应当接近，差几倍说明短循环没有被展开。
+
+下面五个程序针对浏览器花屏和缓存错误，编译命令写在各文件开头。它们自带标准答案，不需要参考图，返回 0 即通过：
+
+| 程序（`tools/stage4-native-metal/probes/`） | 检查内容 | 通过时的输出 |
+| --- | --- | --- |
+| `gl_depth_steps.m` | OpenGL 深度逐级写入和回读 | 三种格式都是 `correct 1024 of 1024` |
+| `resource_completion.mm` | GPU 还在使用的资源不能回答“已完成” | 每行 `0 of 20` |
+| `buffer_texture_rows.mm` | 缓冲区与纹理互拷，含非 64 字节对齐的行距 | `0 of N copies wrong`，最慢一次应在几毫秒内 |
+| `random_passes.mm` | 随机绘制、拷贝、上传与 CPU 模型对比 | `0 of N cases wrong` |
+| `depth_reuse.mm` | 重新载入的深度不受早先画面影响 | `0 cases wrong` |
+
+`texture_while_busy.mm` 检查显卡忙时新建纹理要不要等当前这一帧画完。中位数应低于 1 ms（83ED 修复前 1240 µs，修复后约 220 µs）。加参数 `kill` 会反复强制结束正在绘制的程序，并核对另一个程序的画面；驱动有错时可能死机，请先保存文件。
+改动 IOSurface 纹理的导入或缓存时，再编译并运行 `tools/stage4-native-metal/probes/large_surface_reuse.mm`（命令写在文件开头）。它让显卡和 CPU 轮流读写最大 145 MB 的画布，每次都新建纹理，最后应显示 `PASS`；第一行应为每圈几毫秒，到几十毫秒说明大画布每次都被重新映射。

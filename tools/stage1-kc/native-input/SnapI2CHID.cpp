@@ -161,7 +161,7 @@ static int x1eHidIrqSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_hid_irq,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1eHidIrqSysctl, "I",
                   "X1E TLMM HID IRQ mode (0=poll, 1=survey, 2=irq)");
 
