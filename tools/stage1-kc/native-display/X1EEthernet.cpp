@@ -601,6 +601,7 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     IOReturn getHardwareAddress(IOEthernetAddress *address) override;
+    IOReturn setHardwareAddress(const IOEthernetAddress *address) override;
     IOReturn enable(IONetworkInterface *interface) override;
     IOReturn disable(IONetworkInterface *interface) override;
     UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
@@ -763,6 +764,26 @@ IOReturn X1EEthernet::getHardwareAddress(IOEthernetAddress *address)
     if (!address)
         return kIOReturnBadArgument;
     *address = fAddress;
+    return kIOReturnSuccess;
+}
+
+// wifip2pd gives awdl0 a new random address whenever AWDL goes to sleep, and derives the IPv6 address from it. IOEthernetInterface
+// calls this on the controller's gate, then sets the ifnet's address itself, but only if this succeeds: the ioctl reports success
+// either way, so without it the IPv6 address no longer matched the one on the air and peers could not connect.
+IOReturn X1EEthernet::setHardwareAddress(const IOEthernetAddress *address)
+{
+    if (!fIsAwdl)
+        return kIOReturnUnsupported; // en0 has the address of the chip
+    if (!address)
+        return kIOReturnBadArgument;
+    const uint8_t *m = address->bytes;
+    if ((m[0] & 1u) || !(m[0] | m[1] | m[2] | m[3] | m[4] | m[5]))
+        return kIOReturnBadArgument;
+    if (!memcmp(fAddress.bytes, m, 6))
+        return kIOReturnSuccess;
+    fAddress = *address; // X1EWifiAwdl reads it at the next request
+    setProperty(kIOMACAddress, (void *)m, kIOEthernetAddressSize);
+    IOLog("[x1e-net] awdl0 takes the address %02x:%02x:%02x:%02x:%02x:%02x\n", m[0], m[1], m[2], m[3], m[4], m[5]);
     return kIOReturnSuccess;
 }
 

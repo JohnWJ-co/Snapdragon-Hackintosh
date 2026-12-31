@@ -1258,6 +1258,45 @@ int main() {
     CHECK(d2.last_service_tlvs.empty());
   }
 
+  // x1e-awdl-cc: a pinned country survives beacons, COUNTRY_CODE, channel sequences and master channels from macOS.
+  {
+    MockDriver d3;
+    static struct sheng_awdl_ioctl_state s3;
+    sheng_awdl_state_init(&s3, en0_mac);
+    const struct sheng_awdl_ops o3 = {
+      &d3, m_configure, m_set_chanseq, m_status_get, m_country_get,
+      m_sleep_quiesce, m_post_event, m_set_link, m_wake, m_tx_action, m_set_service_tlvs, m_presence_done
+    };
+    CHECK(sheng_awdl_lock_country(&s3, &o3, "XX") != 0 && sheng_awdl_lock_country(&s3, &o3, "cn") != 0 &&
+          sheng_awdl_lock_country(&s3, &o3, "CHN") != 0 && !s3.country_locked && d3.chanseq_calls == 0);
+    auto is_cn = [&]() {
+      for (size_t i = 0; i < 16u; i++) {
+        const uint8_t want = (i == 0u || i == 2u || i == 10u) ? 149u : (i == 8u ? 6u : 0u);
+        if (s3.chanseq[i] != want || d3.st.chanseq[i] != want) return false;
+      }
+      return s3.master_chan == 149u && s3.sec_master_chan == 6u && !strcmp(s3.country_code, "CN");
+    };
+    CHECK(sheng_awdl_lock_country(&s3, &o3, "CN") == 0 && d3.chanseq_calls == 1 && is_cn());
+    d3.country[0] = 'U'; d3.country[1] = 'S';                       // the AP announces US
+    char now_cc[3];
+    sheng_awdl_refresh_country(&s3, &o3, now_cc);
+    CHECK(!strcmp(now_cc, "CN") && is_cn());
+    uint8_t us[4] = { 'U', 'S', 0, 0 };
+    int32_t v3 = 0; uint32_t l3 = sizeof(us);
+    CHECK(sheng_awdl_handle_ioctl(&s3, &o3, &err, 1, SHENG_A80211_COUNTRY_CODE, &v3, &l3, us, sizeof(us)) == 0 && is_cn());
+    v3 = 44; l3 = 0;
+    CHECK(sheng_awdl_handle_ioctl(&s3, &o3, &err, 1, SHENG_A80211_AWDL_MASTER_CHAN, &v3, &l3, NULL, 0) == 0 && is_cn());
+    uint8_t seq3[16] = { 44, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 };   // macOS sends the US sequence
+    v3 = 0; l3 = sizeof(seq3);
+    CHECK(sheng_awdl_handle_ioctl(&s3, &o3, &err, 1, SHENG_A80211_AWDL_SYNC_CHANSEQ, &v3, &l3, seq3, sizeof(seq3)) == 0);
+    CHECK(d3.chanseq_calls == 2 && is_cn());
+    CHECK(sheng_awdl_lock_country(&s3, &o3, "JP") == 0 && s3.master_chan == 44u && sheng_awdl_locked_chan(&s3, 149u) == 44u);
+    // Not pinned: the live country still decides, and sequences pass unchanged.
+    sheng_awdl_state_init(&s3, en0_mac);
+    sheng_awdl_refresh_country(&s3, &o3, now_cc);
+    CHECK(!strcmp(now_cc, "US") && s3.master_chan == 44u && sheng_awdl_locked_chan(&s3, 44u) == 44u);
+  }
+
   printf("PASS: check-wifi-awdl-host (%d checks, sleep-ack=%lld ms)\n", g_checks, (long long)elapsed_ms);
   return 0;
 }

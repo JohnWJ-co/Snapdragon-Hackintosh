@@ -16,6 +16,8 @@ extern "C" {
 #define X1E_BT_H4_FRAME_MAX       2048u
 #define X1E_BT_H4_VSC_RULES_MAX   16u
 #define X1E_BT_H4_VSC_PAYLOAD_MAX 32u
+#define X1E_BT_H4_MADV_MAX        8u
+#define X1E_BT_H4_LE_LINKS_MAX    16u
 
 enum x1e_bt_h4_vsc_action {
     X1E_BT_VSC_ACT_SYNTH = 0,
@@ -29,6 +31,21 @@ struct x1e_bt_h4_vsc_rule {
     uint8_t status;      // HCI status byte (e.g. 0x00 or 0x01)
     uint8_t payload_len; // 0..X1E_BT_H4_VSC_PAYLOAD_MAX
     uint8_t payload[X1E_BT_H4_VSC_PAYLOAD_MAX];
+};
+
+// One advertising instance as created by the host with the vendor multi-advertising commands.
+struct x1e_bt_h4_madv_inst {
+    bool used;
+    bool enabled;
+    bool dirty;          // on air with outdated parameters or data
+    uint8_t adv_type;    // HCI LE Set Advertising Parameters: Advertising_Type
+    uint8_t own_type;    // 0 public, 1 random
+    uint8_t chan_map;
+    uint8_t filter;
+    uint16_t int_min;    // 0.625 ms units
+    uint16_t int_max;
+    uint8_t data_len;
+    uint8_t data[31];
 };
 
 struct x1e_bt_h4_ops {
@@ -58,6 +75,7 @@ struct x1e_bt_h4_stats {
     uint64_t edl_blocked;
     uint64_t vsc_shimmed;
     uint64_t lemask_patched;
+    uint64_t le_dlc_injected;
     uint64_t tx_resyncs;
     uint64_t rx_resyncs;
     uint64_t rand_addr_injected;
@@ -68,6 +86,10 @@ struct x1e_bt_h4_stats {
     uint16_t last_scan_int_raw;
     uint16_t last_scan_win_eff;
     uint16_t last_scan_int_eff;
+    uint64_t madv_cmds;     // host multi-advertising commands handled
+    uint64_t madv_starts;   // advertising enables the controller accepted
+    uint64_t madv_errors;   // controller rejected or did not answer a step
+    uint8_t madv_last_error;
 };
 
 struct x1e_bt_h4 {
@@ -103,6 +125,19 @@ struct x1e_bt_h4 {
     uint8_t coex_hold_tx_cmd[264];
     size_t coex_hold_tx_len;
 
+    // Multi-advertising on top of the controller's single legacy advertiser
+    bool madv_enabled;
+    struct x1e_bt_h4_madv_inst madv[X1E_BT_H4_MADV_MAX]; // instance id = index + 1
+    uint8_t madv_cur;       // index on air or being set up
+    bool madv_on_air;
+    bool madv_host_adv;     // the host drives the legacy advertiser itself
+    bool madv_slow_nonconn; // controller wants >= 100 ms for non-connectable advertising
+    uint8_t madv_step;
+    uint16_t madv_wait_opcode;
+    uint64_t madv_step_ms;
+    uint64_t madv_switch_ms;
+    uint64_t madv_retry_ms;
+
     uint8_t tx_buf[X1E_BT_H4_FRAME_MAX];
     size_t tx_pos;
     size_t tx_expected;
@@ -110,6 +145,9 @@ struct x1e_bt_h4 {
     uint8_t rx_buf[X1E_BT_H4_FRAME_MAX];
     size_t rx_pos;
     size_t rx_expected;
+
+    // LE links whose controller has already reported a Data Length Change (handle + 1; 0 = free slot)
+    uint16_t le_dlc_seen[X1E_BT_H4_LE_LINKS_MAX];
 
     uint8_t vsc_default_action;
     uint8_t vsc_default_status;
@@ -123,6 +161,9 @@ void x1e_bt_h4_init(struct x1e_bt_h4 *h4, const struct x1e_bt_h4_ops *ops,
 void x1e_bt_h4_set_trace_data(struct x1e_bt_h4 *h4, bool enabled);
 void x1e_bt_h4_set_coex_enabled(struct x1e_bt_h4 *h4, bool enabled);
 void x1e_bt_h4_set_coex_2g(struct x1e_bt_h4 *h4, bool active);
+void x1e_bt_h4_set_madv_enabled(struct x1e_bt_h4 *h4, bool enabled);
+// Advances the advertising rotation; returns the ms until it wants to be called again (0 = nothing to do).
+uint32_t x1e_bt_h4_poll(struct x1e_bt_h4 *h4);
 void x1e_bt_h4_reset(struct x1e_bt_h4 *h4);
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);
 void x1e_bt_h4_feed_rx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len);

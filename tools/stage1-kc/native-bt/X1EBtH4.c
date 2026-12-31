@@ -28,13 +28,40 @@
 #define HCI_OP_LE_SET_EVENT_MASK         0x2001u
 #define HCI_OP_LE_SET_RANDOM_ADDR        0x2005u
 #define HCI_OP_LE_SET_ADV_PARAMS         0x2006u
+#define HCI_OP_LE_SET_ADV_DATA           0x2008u
+#define HCI_OP_LE_SET_SCAN_RSP           0x2009u
+#define HCI_OP_LE_SET_ADV_ENABLE         0x200Au
 #define HCI_OP_LE_SET_SCAN_PARAMS        0x200Bu
 #define HCI_OP_LE_SET_SCAN_ENABLE        0x200Cu
 #define HCI_OP_LE_CREATE_CONN            0x200Du
 #define HCI_OP_LE_SET_EXT_SCAN_PARAMS    0x2041u
 #define HCI_OP_LE_SET_EXT_SCAN_ENABLE    0x2042u
 #define QCA_OP_EDL_PATCH                 0xFC00u
-#define BCM_OP_CREATE_MULTI_ADV_INST     0xFD48u
+// Multi-advertising vendor commands bluetoothd uses on this chipset family; the last three octets of the
+// parameters are taken in the order of HCI LE Set Advertising Parameters (type, channel map, filter policy).
+#define BCM_OP_CREATE_MULTI_ADV_INST     0xFD48u // addr type, addr[6] -> status, instance
+#define BCM_OP_REMOVE_MULTI_ADV_INST     0xFD49u // instance
+#define BCM_OP_SET_MULTI_ADV_PARAMS      0xFD4Au // instance, int min[2], int max[2], type, channel map, filter
+#define BCM_OP_SET_MULTI_ADV_DATA        0xFD4Bu // instance, len, data[31]
+#define BCM_OP_SET_MULTI_ADV_ENABLE      0xFD4Du // instance, enable, duration[4], flag
+#define BCM_OP_SET_MULTI_ADV_ADDR        0xFD4Eu // instance, addr type, addr[6]
+
+#define MADV_DWELL_MS        200u  // time on air per instance while several are enabled
+#define MADV_STEP_TIMEOUT_MS 500u
+#define MADV_RETRY_MS        1000u
+#define MADV_INT_MIN         0x0020u // 20 ms, lower limit of the specification
+#define MADV_INT_ROTATE_MAX  0x0060u // 60 ms, so that every dwell carries a few events
+#define MADV_INT_SLOW        0x00A0u // 100 ms, non-connectable limit before Bluetooth 5.0
+
+enum {
+    MADV_IDLE = 0u,
+    MADV_WAIT_OFF,
+    MADV_WAIT_ADDR,
+    MADV_WAIT_PARAMS,
+    MADV_WAIT_DATA,
+    MADV_WAIT_RSP,
+    MADV_WAIT_ON,
+};
 
 // Bluetooth Core Spec v5.4 Vol 4 Part E §7.8.10/§7.8.64:
 // 1 tick = 0.625 ms. Under 2.4 GHz Wi-Fi/AWDL coexistence, clamp LE scan window
@@ -151,6 +178,82 @@ static void emit_synthetic_cc_payload(struct x1e_bt_h4 *h4, uint16_t opcode, uin
 static void emit_synthetic_cc(struct x1e_bt_h4 *h4, uint16_t opcode, uint8_t status)
 {
     emit_synthetic_cc_payload(h4, opcode, status, NULL, 0u);
+}
+
+// LE Data Length Change tracking. bluetoothd holds back "link ready", and with it GATT and pairing, until it gets
+// this event for every peer whose features include Data Packet Length Extension. The controller only sends the event
+// when a value changes (Bluetooth Core Spec v5.4 Vol 4 Part E 7.7.65.7), so a peer that stays at the defaults is
+// dropped after 30 s without a pairing attempt.
+#define HCI_EVT_DISCONNECTION_COMPLETE   0x05u
+#define HCI_EVT_LE_META                  0x3Eu
+#define LE_SUB_CONNECTION_COMPLETE       0x01u
+#define LE_SUB_READ_REMOTE_FEATURES      0x04u
+#define LE_SUB_DATA_LENGTH_CHANGE        0x07u
+#define LE_SUB_ENH_CONNECTION_COMPLETE   0x0Au
+#define LE_SUB_ENH_CONNECTION_COMPLETE2  0x29u
+#define LE_FEATURE0_DATA_LENGTH_EXT      0x20u
+
+static uint16_t *le_dlc_slot(struct x1e_bt_h4 *h4, uint16_t key)
+{
+    for (size_t i = 0; i < X1E_BT_H4_LE_LINKS_MAX; i++) {
+        if (h4->le_dlc_seen[i] == key)
+            return &h4->le_dlc_seen[i];
+    }
+    return NULL;
+}
+
+static void le_dlc_forget(struct x1e_bt_h4 *h4, uint16_t handle)
+{
+    uint16_t *slot = le_dlc_slot(h4, (uint16_t)(handle + 1u));
+    if (slot)
+        *slot = 0u;
+}
+
+// Returns true when the event just forwarded must be followed by a Data Length Change with the current (default) values.
+static bool le_dlc_track_event(struct x1e_bt_h4 *h4, const uint8_t *frame, uint16_t *handle)
+{
+    const uint8_t evt = frame[1];
+    const uint8_t plen = frame[2];
+    if (evt == HCI_EVT_DISCONNECTION_COMPLETE && plen >= 4u) {
+        if (frame[3] == 0u)
+            le_dlc_forget(h4, get_le16(frame + 4) & 0x0FFFu);
+        return false;
+    }
+    if (evt != HCI_EVT_LE_META || plen < 4u)
+        return false;
+    const uint8_t sub = frame[3];
+    if (sub == LE_SUB_CONNECTION_COMPLETE || sub == LE_SUB_ENH_CONNECTION_COMPLETE ||
+        sub == LE_SUB_ENH_CONNECTION_COMPLETE2) {
+        if (frame[4] == 0u)
+            le_dlc_forget(h4, get_le16(frame + 5) & 0x0FFFu);
+    } else if (sub == LE_SUB_DATA_LENGTH_CHANGE && plen >= 11u) {
+        const uint16_t key = (uint16_t)((get_le16(frame + 4) & 0x0FFFu) + 1u);
+        if (!le_dlc_slot(h4, key)) {
+            uint16_t *slot = le_dlc_slot(h4, 0u);
+            if (slot)
+                *slot = key;
+        }
+    } else if (sub == LE_SUB_READ_REMOTE_FEATURES && plen >= 12u && frame[4] == 0u &&
+               (frame[7] & LE_FEATURE0_DATA_LENGTH_EXT) != 0u) {
+        *handle = get_le16(frame + 5) & 0x0FFFu;
+        // With no free slot an earlier report may have gone unrecorded; stay silent rather than contradict it.
+        return !le_dlc_slot(h4, (uint16_t)(*handle + 1u)) && le_dlc_slot(h4, 0u);
+    }
+    return false;
+}
+
+static void emit_default_data_length(struct x1e_bt_h4 *h4, uint16_t handle)
+{
+    // 27 octets / 328 us both ways: the values every LE link starts with, still in force on this one.
+    const uint8_t ev[14] = {
+        H4_PKT_EVT, HCI_EVT_LE_META, 11u, LE_SUB_DATA_LENGTH_CHANGE,
+        (uint8_t)(handle & 0xFFu), (uint8_t)(handle >> 8),
+        0x1Bu, 0x00u, 0x48u, 0x01u, 0x1Bu, 0x00u, 0x48u, 0x01u
+    };
+    h4->stats.le_dlc_injected++;
+    h4_trace(h4, "RX EVT 0x3e sub=0x07 INJECT handle=0x%04x 27/328 (controller kept the defaults)\n", handle);
+    if (h4->ops.emit_to_host)
+        (void)h4->ops.emit_to_host(h4->ops.ctx, ev, sizeof(ev));
 }
 
 static inline void h4_lock_rules(struct x1e_bt_h4 *h4)
@@ -348,7 +451,7 @@ static void coex_try_start_reconfig(struct x1e_bt_h4 *h4)
 {
     if (!h4 || !h4->coex_reconfig_pending || !h4->coex_enabled)
         return;
-    if (h4->coex_fsm != COEX_FSM_IDLE || h4->host_cmd_inflight || h4->suppress_next_2005_cc)
+    if (h4->coex_fsm != COEX_FSM_IDLE || h4->madv_step != MADV_IDLE || h4->host_cmd_inflight || h4->suppress_next_2005_cc)
         return;
     if (!h4->scan_active) {
         h4->coex_reconfig_pending = false;
@@ -392,12 +495,333 @@ static void coex_flush_held_host_cmd(struct x1e_bt_h4 *h4)
     handle_tx_frame(h4, local, n);
 }
 
+// ---- Multi-advertising -------------------------------------------------------------------------------------------
+// The WCN7850 takes the standard legacy advertising commands only, i.e. one advertiser, and the extended ones must
+// not be mixed with the legacy scan commands the host uses. The enabled instances therefore take turns on air.
+
+static uint64_t madv_now(const struct x1e_bt_h4 *h4)
+{
+    return h4->ops.now_ms ? h4->ops.now_ms(h4->ops.ctx) : 0u;
+}
+
+static void madv_reset(struct x1e_bt_h4 *h4)
+{
+    memset(h4->madv, 0, sizeof(h4->madv));
+    h4->madv_cur = 0u;
+    h4->madv_on_air = false;
+    h4->madv_host_adv = false;
+    h4->madv_step = MADV_IDLE;
+    h4->madv_wait_opcode = 0u;
+    h4->madv_retry_ms = 0u;
+}
+
+static uint32_t madv_count_enabled(const struct x1e_bt_h4 *h4)
+{
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < X1E_BT_H4_MADV_MAX; i++)
+        n += (h4->madv[i].used && h4->madv[i].enabled) ? 1u : 0u;
+    return n;
+}
+
+static void madv_send(struct x1e_bt_h4 *h4, uint8_t step, uint16_t opcode, const uint8_t *param, uint8_t plen)
+{
+    uint8_t cmd[4u + 32u] = {H4_PKT_CMD, (uint8_t)(opcode & 0xFFu), (uint8_t)(opcode >> 8), plen};
+    if (plen)
+        memcpy(cmd + 4u, param, plen);
+    h4->madv_step = step;
+    h4->madv_wait_opcode = opcode;
+    h4->madv_step_ms = madv_now(h4);
+    send_frame_to_uart(h4, cmd, 4u + (size_t)plen);
+}
+
+static void madv_send_params(struct x1e_bt_h4 *h4)
+{
+    struct x1e_bt_h4_madv_inst *in = &h4->madv[h4->madv_cur];
+    in->dirty = false; // a change from here on starts another round
+    uint16_t lo = in->int_min;
+    uint16_t hi = in->int_max;
+    if (madv_count_enabled(h4) > 1u && hi > MADV_INT_ROTATE_MAX)
+        hi = MADV_INT_ROTATE_MAX;
+    if (hi < MADV_INT_MIN)
+        hi = MADV_INT_MIN;
+    if (h4->madv_slow_nonconn && in->adv_type >= 2u && hi < MADV_INT_SLOW)
+        lo = hi = MADV_INT_SLOW;
+    if (lo < MADV_INT_MIN)
+        lo = MADV_INT_MIN;
+    if (lo > hi)
+        lo = hi;
+    uint8_t p[15] = {0};
+    put_le16(p, lo);
+    put_le16(p + 2u, hi);
+    p[4] = in->adv_type;
+    p[5] = in->own_type;
+    p[13] = in->chan_map;
+    p[14] = in->filter;
+    madv_send(h4, MADV_WAIT_PARAMS, HCI_OP_LE_SET_ADV_PARAMS, p, sizeof(p));
+}
+
+static void madv_begin_setup(struct x1e_bt_h4 *h4)
+{
+    // A random own address must exist; one set by the host is never replaced, pairing depends on it.
+    if (h4->madv[h4->madv_cur].own_type == 0x01u && !h4->random_addr_set)
+        madv_send(h4, MADV_WAIT_ADDR, HCI_OP_LE_SET_RANDOM_ADDR, h4->fallback_rand_addr, 6u);
+    else
+        madv_send_params(h4);
+}
+
+static void madv_finish(struct x1e_bt_h4 *h4)
+{
+    h4->madv_step = MADV_IDLE;
+    h4->madv_wait_opcode = 0u;
+    coex_flush_held_host_cmd(h4);
+}
+
+static void madv_fail(struct x1e_bt_h4 *h4, uint8_t status)
+{
+    h4->stats.madv_errors++;
+    h4->stats.madv_last_error = status;
+    h4->madv_retry_ms = madv_now(h4) + MADV_RETRY_MS;
+    h4_trace(h4, "MADV inst=%u step=%u op=0x%04x FAILED st=0x%02x\n",
+             h4->madv_cur + 1u, h4->madv_step, h4->madv_wait_opcode, status);
+    madv_finish(h4);
+}
+
+static void madv_service(struct x1e_bt_h4 *h4)
+{
+    if (!h4->madv_enabled || !h4->vsc_shim || h4->madv_host_adv)
+        return;
+    if (h4->madv_step != MADV_IDLE || h4->coex_fsm != COEX_FSM_IDLE || h4->host_cmd_inflight ||
+        h4->suppress_next_2005_cc || h4->coex_hold_tx_len != 0u)
+        return;
+    const uint64_t now = madv_now(h4);
+    if (now < h4->madv_retry_ms)
+        return;
+    const uint32_t enabled = madv_count_enabled(h4);
+    struct x1e_bt_h4_madv_inst *cur = &h4->madv[h4->madv_cur];
+    if (h4->madv_on_air) {
+        const bool keep = cur->used && cur->enabled && !cur->dirty;
+        if (keep && (enabled == 1u || now - h4->madv_switch_ms < MADV_DWELL_MS))
+            return;
+        const uint8_t off = 0u;
+        madv_send(h4, MADV_WAIT_OFF, HCI_OP_LE_SET_ADV_ENABLE, &off, 1u);
+        return;
+    }
+    if (enabled == 0u)
+        return;
+    for (uint32_t i = 1u; i <= X1E_BT_H4_MADV_MAX; i++) {
+        const uint32_t k = (h4->madv_cur + i) % X1E_BT_H4_MADV_MAX;
+        if (h4->madv[k].used && h4->madv[k].enabled) {
+            h4->madv_cur = (uint8_t)k;
+            break;
+        }
+    }
+    madv_begin_setup(h4);
+}
+
+static void madv_step_done(struct x1e_bt_h4 *h4, uint8_t status)
+{
+    struct x1e_bt_h4_madv_inst *in = &h4->madv[h4->madv_cur];
+    switch (h4->madv_step) {
+    case MADV_WAIT_OFF:
+        // "Command Disallowed" means it had stopped already.
+        if (status != 0x00u && status != 0x0Cu) {
+            madv_fail(h4, status);
+            return;
+        }
+        h4->madv_on_air = false;
+        madv_finish(h4);
+        madv_service(h4);
+        return;
+    case MADV_WAIT_ADDR:
+        if (status != 0x00u) {
+            madv_fail(h4, status);
+            return;
+        }
+        h4->random_addr_set = true;
+        madv_send_params(h4);
+        return;
+    case MADV_WAIT_PARAMS:
+        if ((status == 0x12u || status == 0x11u) && in->adv_type >= 2u && !h4->madv_slow_nonconn) {
+            h4->madv_slow_nonconn = true;
+            madv_send_params(h4);
+            return;
+        }
+        if (status != 0x00u) {
+            madv_fail(h4, status);
+            return;
+        }
+        {
+            uint8_t p[32] = {0};
+            p[0] = in->data_len;
+            memcpy(p + 1u, in->data, in->data_len);
+            madv_send(h4, MADV_WAIT_DATA, HCI_OP_LE_SET_ADV_DATA, p, sizeof(p));
+        }
+        return;
+    case MADV_WAIT_DATA:
+        if (status != 0x00u) {
+            madv_fail(h4, status);
+            return;
+        }
+        if (in->adv_type == 0x00u || in->adv_type == 0x02u) {
+            const uint8_t p[32] = {0};
+            madv_send(h4, MADV_WAIT_RSP, HCI_OP_LE_SET_SCAN_RSP, p, sizeof(p));
+            return;
+        }
+        break;
+    case MADV_WAIT_RSP:
+        if (status != 0x00u) {
+            madv_fail(h4, status);
+            return;
+        }
+        break;
+    case MADV_WAIT_ON:
+        if (status != 0x00u) {
+            madv_fail(h4, status);
+            return;
+        }
+        h4->madv_on_air = true;
+        h4->madv_switch_ms = madv_now(h4);
+        if (h4->stats.madv_starts++ < 8u || (h4->stats.madv_starts & 0xFFu) == 0u)
+            h4_trace(h4, "MADV inst=%u ON AIR type=%u own=%u int=%u/%u len=%u (enabled=%u starts=%llu)\n",
+                     h4->madv_cur + 1u, in->adv_type, in->own_type, in->int_min, in->int_max, in->data_len,
+                     madv_count_enabled(h4), (unsigned long long)h4->stats.madv_starts);
+        madv_finish(h4);
+        madv_service(h4); // the host may have changed its mind meanwhile
+        return;
+    default:
+        return;
+    }
+    const uint8_t on = 1u;
+    madv_send(h4, MADV_WAIT_ON, HCI_OP_LE_SET_ADV_ENABLE, &on, 1u);
+}
+
+// Handles one host command; the reply is what the instance table really holds, not a blanket success.
+static bool madv_handle_host_cmd(struct x1e_bt_h4 *h4, uint16_t opcode, const uint8_t *p, uint8_t plen)
+{
+    uint8_t need;
+    switch (opcode) {
+    case BCM_OP_CREATE_MULTI_ADV_INST: need = 7u; break;
+    case BCM_OP_REMOVE_MULTI_ADV_INST: need = 1u; break;
+    case BCM_OP_SET_MULTI_ADV_PARAMS:  need = 8u; break;
+    case BCM_OP_SET_MULTI_ADV_DATA:    need = 33u; break;
+    case BCM_OP_SET_MULTI_ADV_ENABLE:  need = 2u; break;
+    case BCM_OP_SET_MULTI_ADV_ADDR:    need = 8u; break;
+    default: return false;
+    }
+    h4->stats.madv_cmds++;
+    char hex[64];
+    format_hex(p, plen, 16u, hex, sizeof(hex));
+    uint8_t st = 0x00u;
+    uint8_t id = 0u;
+    if (plen < need) {
+        st = 0x12u; // Invalid HCI Command Parameters
+    } else if (opcode == BCM_OP_CREATE_MULTI_ADV_INST) {
+        for (uint32_t i = 0u; i < X1E_BT_H4_MADV_MAX && id == 0u; i++)
+            if (!h4->madv[i].used)
+                id = (uint8_t)(i + 1u);
+        if (id == 0u) {
+            st = 0x07u; // Memory Capacity Exceeded
+        } else {
+            struct x1e_bt_h4_madv_inst *in = &h4->madv[id - 1u];
+            memset(in, 0, sizeof(*in));
+            in->used = true;
+            in->own_type = p[0] & 0x01u;
+            in->adv_type = 0x03u;
+            in->chan_map = 0x07u;
+            in->int_min = in->int_max = MADV_INT_SLOW;
+        }
+    } else {
+        id = p[0];
+        if (id == 0u || id > X1E_BT_H4_MADV_MAX || !h4->madv[id - 1u].used) {
+            st = 0x12u;
+        } else {
+            struct x1e_bt_h4_madv_inst *in = &h4->madv[id - 1u];
+            struct x1e_bt_h4_madv_inst old = *in;
+            if (opcode == BCM_OP_REMOVE_MULTI_ADV_INST) {
+                in->used = in->enabled = false;
+            } else if (opcode == BCM_OP_SET_MULTI_ADV_PARAMS) {
+                uint8_t map = p[6] & 0x07u;
+                uint8_t filter = p[7];
+                if (map == 0u) {
+                    map = 0x07u;
+                    filter = 0u;
+                }
+                if (p[5] > 0x04u || filter > 0x03u) {
+                    st = 0x12u;
+                } else {
+                    in->int_min = get_le16(p + 1u);
+                    in->int_max = get_le16(p + 3u);
+                    // Directed advertising needs a peer address the command does not carry.
+                    in->adv_type = (p[5] == 0x01u || p[5] == 0x04u) ? 0x00u : p[5];
+                    in->chan_map = map;
+                    in->filter = filter;
+                }
+            } else if (opcode == BCM_OP_SET_MULTI_ADV_DATA) {
+                if (p[1] > 31u) {
+                    st = 0x12u;
+                } else {
+                    in->data_len = p[1];
+                    memset(in->data, 0, sizeof(in->data));
+                    memcpy(in->data, p + 2u, p[1]);
+                }
+            } else if (opcode == BCM_OP_SET_MULTI_ADV_ENABLE) {
+                in->enabled = p[1] != 0u;
+            } else {
+                in->own_type = p[1] & 0x01u;
+            }
+            if (memcmp(&old, in, sizeof(old)) != 0) {
+                in->dirty = true;
+                h4->madv_retry_ms = 0u;
+            }
+        }
+    }
+    h4_trace(h4, "TX VSC op=0x%04x len=%u [%s] MADV inst=%u -> status=0x%02x\n", opcode, plen, hex, id, st);
+    const bool create = opcode == BCM_OP_CREATE_MULTI_ADV_INST && st == 0x00u;
+    emit_synthetic_cc_payload(h4, opcode, st, create ? &id : NULL, create ? 1u : 0u);
+    madv_service(h4);
+    return true;
+}
+
+// The controller stops advertising by itself once a central has connected.
+static void madv_note_le_event(struct x1e_bt_h4 *h4, const uint8_t *frame, uint8_t plen)
+{
+    if (plen < 5u || (frame[3] != 0x01u && frame[3] != 0x0Au) || frame[4] != 0x00u || frame[7] != 0x01u)
+        return;
+    if (h4->madv_on_air) {
+        h4->madv_on_air = false;
+        h4->madv[h4->madv_cur].enabled = false;
+        h4_trace(h4, "MADV inst=%u connected\n", h4->madv_cur + 1u);
+    }
+    h4->madv_host_adv = false;
+}
+
+void x1e_bt_h4_set_madv_enabled(struct x1e_bt_h4 *h4, bool enabled)
+{
+    if (h4)
+        h4->madv_enabled = enabled;
+}
+
+uint32_t x1e_bt_h4_poll(struct x1e_bt_h4 *h4)
+{
+    if (!h4 || !h4->madv_enabled)
+        return 0u;
+    if (h4->madv_step != MADV_IDLE && madv_now(h4) - h4->madv_step_ms >= MADV_STEP_TIMEOUT_MS) {
+        h4->madv_on_air = true; // unknown: start over by switching it off
+        madv_fail(h4, 0xFFu);
+    }
+    madv_service(h4);
+    if (h4->madv_step != MADV_IDLE)
+        return 50u;
+    const uint32_t enabled = madv_count_enabled(h4);
+    return (enabled > 1u || (enabled == 1u && !h4->madv_on_air)) ? 50u : 0u;
+}
+
 static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
 {
     const uint8_t pkt_type = frame[0];
     if (pkt_type == H4_PKT_CMD) {
         // Hold host HCI commands while an internal single-credit coex reconfig step is in flight.
-        if (h4->coex_fsm != COEX_FSM_IDLE && len <= sizeof(h4->coex_hold_tx_cmd) && h4->coex_hold_tx_len == 0u) {
+        if ((h4->coex_fsm != COEX_FSM_IDLE || h4->madv_step != MADV_IDLE) && len <= sizeof(h4->coex_hold_tx_cmd) && h4->coex_hold_tx_len == 0u) {
             memcpy(h4->coex_hold_tx_cmd, frame, len);
             h4->coex_hold_tx_len = len;
             return;
@@ -425,8 +849,12 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4->coex_fsm = COEX_FSM_IDLE;
             h4->coex_wait_opcode = 0u;
             h4->coex_hold_tx_len = 0u;
+            madv_reset(h4);
         } else if (opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
             h4->random_addr_set = true;
+        } else if (opcode == HCI_OP_LE_SET_ADV_ENABLE && plen == 1u) {
+            h4->madv_host_adv = frame[4] != 0u;
+            h4->madv_on_air = false;
         } else if (opcode == BCM_OP_CREATE_MULTI_ADV_INST && plen >= 7u) {
             memcpy(h4->fallback_rand_addr, frame + 5u, 6u);
             h4->fallback_rand_addr[5] = (uint8_t)((h4->fallback_rand_addr[5] & 0x3Fu) | 0xC0u);
@@ -482,6 +910,18 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 format_hex(frame + 4, 8u, 8u, after, sizeof(after));
                 h4_trace(h4, "TX CMD op=0x2001 LE_MASK_PATCHED [%s] -> [%s]\n", before, after);
             }
+        }
+
+        // An explicit rule for one of these opcodes still wins (sysctl debug.x1e_bt_vsc_rule).
+        if (h4->vsc_shim && h4->madv_enabled && opcode >= BCM_OP_CREATE_MULTI_ADV_INST &&
+            opcode <= BCM_OP_SET_MULTI_ADV_ADDR) {
+            bool ruled = false;
+            h4_lock_rules(h4);
+            for (size_t i = 0; i < X1E_BT_H4_VSC_RULES_MAX; i++)
+                ruled = ruled || (h4->vsc_rules[i].used && h4->vsc_rules[i].opcode == opcode);
+            h4_unlock_rules(h4);
+            if (!ruled && madv_handle_host_cmd(h4, opcode, frame + 4, plen))
+                return;
         }
 
         // Programmable command/VSC shim: explicit rule matches any opcode; default rule applies to OGF 0x3F.
@@ -594,6 +1034,16 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             }
             return;
         }
+        if (h4->madv_step != MADV_IDLE &&
+            ((evt == 0x0Eu && plen >= 4u && get_le16(frame + 4) == h4->madv_wait_opcode) ||
+             (evt == 0x0Fu && plen >= 4u && get_le16(frame + 5) == h4->madv_wait_opcode))) {
+            madv_step_done(h4, evt == 0x0Eu ? frame[6] : frame[3]);
+            if (h4->coex_reconfig_pending)
+                coex_try_start_reconfig(h4);
+            return;
+        }
+        if (evt == 0x3Eu)
+            madv_note_le_event(h4, frame, plen);
         // Internal single-credit coex scan reconfiguration state machine
         if (evt == 0x0Eu && plen >= 4u && h4->coex_fsm != COEX_FSM_IDLE &&
             get_le16(frame + 4) == h4->coex_wait_opcode) {
@@ -701,10 +1151,15 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             h4_trace(h4, "RX ISO handle=0x%04x len=%u\n", get_le16(frame + 1) & 0x0FFFu, get_le16(frame + 3) & 0x3FFFu);
     }
 
+    uint16_t dlc_handle = 0u;
+    const bool inject_dlc = h4->patch_le_mask && pkt_type == H4_PKT_EVT && le_dlc_track_event(h4, frame, &dlc_handle);
     if (h4->ops.emit_to_host)
         (void)h4->ops.emit_to_host(h4->ops.ctx, frame, len);
+    if (inject_dlc)
+        emit_default_data_length(h4, dlc_handle);
     if (h4->coex_reconfig_pending)
         coex_try_start_reconfig(h4);
+    madv_service(h4);
 }
 
 void x1e_bt_h4_init(struct x1e_bt_h4 *h4, const struct x1e_bt_h4_ops *ops,
@@ -720,6 +1175,7 @@ void x1e_bt_h4_init(struct x1e_bt_h4 *h4, const struct x1e_bt_h4_ops *ops,
     h4->trace_enabled = trace_enabled;
     h4->trace_data = false;
     h4->coex_enabled = true;
+    h4->madv_enabled = true;
     // Default Static Random Address (LSB-first; MSB top two bits = 11)
     static const uint8_t kDefaultRand[6] = {0x03u, 0x00u, 0x45u, 0x31u, 0x58u, 0xC2u};
     memcpy(h4->fallback_rand_addr, kDefaultRand, sizeof(kDefaultRand));
@@ -778,6 +1234,8 @@ void x1e_bt_h4_reset(struct x1e_bt_h4 *h4)
     h4->coex_fsm = COEX_FSM_IDLE;
     h4->coex_wait_opcode = 0u;
     h4->coex_hold_tx_len = 0u;
+    madv_reset(h4);
+    memset(h4->le_dlc_seen, 0, sizeof(h4->le_dlc_seen));
 }
 
 void x1e_bt_h4_feed_tx(struct x1e_bt_h4 *h4, const uint8_t *data, size_t len)

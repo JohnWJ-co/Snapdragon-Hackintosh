@@ -503,12 +503,20 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
     bool logCtrlSet = false;
 
     IOLockLock(gAwdlLock);
+    // awdl0 may have a new address (X1EEthernet::setHardwareAddress, which cannot take this lock: requests hold it around calls
+    // into the interface). wifip2pd changes it right before it turns AWDL off, so the next enable uses it.
+    uint8_t ethMac[6];
+    const bool newMac = gAwdlEthAttached && gAwdlEthOps.mac(ethMac) && memcmp(gAwdlState->mac, ethMac, 6) != 0;
+    if (newMac)
+        memcpy(gAwdlState->mac, ethMac, 6);
     rc = sheng_awdl_handle_ioctl(gAwdlState, &kAwdlOps, &kAwdlErrnos,
                                  isSet ? 1 : 0, rq->req_type, &reqVal, &outLen, buf, cap);
     if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
         gAwdlCtrlLogCount++;
         logCtrlSet = true;
     }
+    if (newMac && gAwdlState->sync_enabled)
+        (void)opsConfigure(nullptr, 1, 1u, gAwdlState->mac);
     IOLockUnlock(gAwdlLock);
     if (isSet && rq->req_type == SHENG_A80211_AWDL_PEER_PRESENCE)
         drainAwdlNodes();
@@ -599,11 +607,28 @@ IOService *findAwdlEthernet()
     return found;
 }
 
+// "code:count,..." of the non-zero entries, "0" when there are none.
+void awdlFormatErrors(char *out, size_t size, const uint32_t err[NW_AWDL_RX_ERR_N])
+{
+    int pos = snprintf(out, size, "0");
+    bool first = true;
+    for (uint32_t i = 0u; i < NW_AWDL_RX_ERR_N; i++) {
+        if (err[i] == 0u)
+            continue;
+        const int at = first ? 0 : pos;
+        const int len = snprintf(out + at, size - static_cast<size_t>(at), "%s%u:%u", first ? "" : ",", i, err[i]);
+        if (len < 0 || static_cast<size_t>(at + len) >= size)
+            break;
+        pos = at + len;
+        first = false;
+    }
+}
+
 int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    char buf[2048];
+    char buf[3584];
     int pos = 0;
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) {
         pos = snprintf(buf, sizeof(buf), "started=0 attached=%u\n", gAwdlEthAttached ? 1u : 0u);
@@ -629,6 +654,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     masterCh = gAwdlState->master_chan;
     secCh = gAwdlState->sec_master_chan;
     memcpy(cc, gAwdlState->country_code, sizeof(cc));
+    const bool ccLocked = gAwdlState->country_locked != 0u;
     memcpy(selfMac, gAwdlState->mac, 6);
     IOLockUnlock(gAwdlLock);
 
@@ -636,52 +662,108 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const int hasUa = nw_awdl_bridge_ua_stats_get(&ua);
     nw_awdl_dp_stats dps = {};
     nw_awdl_get_dp_stats(&dps);
+    uint32_t capMs = 0u, capGap = 0u, capN = 0u;
+    nw_awdl_get_capture(&capMs, &capGap, &capN);
+    uint32_t dpStallResets = 0u, dpStallReleases = 0u;
+    const uint32_t dpStall = nw_awdl_get_dp_stall(&dpStallResets, &dpStallReleases);
+    uint32_t reoErr[NW_AWDL_RX_ERR_N], rxdmaErr[NW_AWDL_RX_ERR_N];
+    uint32_t txDrops[NW_AWDL_RX_ERR_N];
+    char reoText[96], rxdmaText[96], dropText[96], phaseText[112];
+    uint32_t dpPhase[NW_AWDL_DP_PHASE_N], dpAirCalls = 0u;
+    const int dpAir = nw_awdl_get_dp_airtime(dpPhase, &dpAirCalls);
+    phaseText[0] = '\0';
+    for (unsigned i = 0, n = 0; i < NW_AWDL_DP_PHASE_N && n < sizeof(phaseText); i++)
+        n += static_cast<unsigned>(snprintf(phaseText + n, sizeof(phaseText) - n, i ? ",%u" : "%u", dpPhase[i]));
+    const uint32_t dpDeclined = nw_awdl_get_dp_tx_drops(txDrops);
+    awdlFormatErrors(dropText, sizeof(dropText), txDrops);
+    (void)nw_awdl_get_dp_rx_errors(reoErr, rxdmaErr);
+    awdlFormatErrors(reoText, sizeof(reoText), reoErr);
+    awdlFormatErrors(rxdmaText, sizeof(rxdmaText), rxdmaErr);
+    nw_awdl_txq_stats txq = {};
+    nw_awdl_get_txq_stats(&txq);
+    uint32_t dpEntries = 0u;
+    const uint32_t dpBulk = nw_awdl_get_dp_bulk(&dpEntries);
+    uint32_t ucDrop = 0u, inflCap = 0u, inflBurst = 0u;
+    const uint32_t ucHold = nw_awdl_get_uc_hold(&ucDrop);
+    nw_awdl_get_tx_inflight(&inflCap, &inflBurst);
+    uint32_t monPpdu = 0u, monMpdu = 0u;
+    uint32_t mon[NW_AWDL_MON_DBG_N] = {};
+    (void)nw_awdl_mon_stats_get(&monPpdu, &monMpdu, mon);
     const uint32_t avgTxUs = (hasUa == 0 && ua.txl_n > 0u) ? (ua.txl_sum_us / ua.txl_n) : 0u;
     const uint32_t avgRocMs = (hasUa == 0 && ua.roc_lat_n > 0u) ? (ua.roc_lat_sum_ms / ua.roc_lat_n) : 0u;
 
     pos = snprintf(
         buf, sizeof(buf),
-        "started=1 attached=%u power=%u sleep=%u sync=%u drv_en=%u oper_mode=%u is_master=%u ch6_active=%u coex2g=%u freq=%u cc=%s master_ch=%u sec_ch=%u\n"
+        "started=1 attached=%u power=%u sleep=%u sync=%u drv_en=%u oper_mode=%u is_master=%u ch6_active=%u coex2g=%u freq=%u cc=%s%s master_ch=%u sec_ch=%u\n"
         "mac: self=%02x:%02x:%02x:%02x:%02x:%02x master=%02x:%02x:%02x:%02x:%02x:%02x\n"
         "ctrl: traffic=%u(explicit=%u infra=%u) services=%u advertisers=%u\n"
         "proto: psf_tx=%u psf_rx=%u mif_tx=%u mif_rx=%u drv_tx=%u drv_rx=%u drv_drop=%u\n"
         "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
-        "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
-        "hwdp: mode=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u\n"
+        "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u again=%u lost=%u free=%u/%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
+        "mon: rxcfg=%d/%d hold=%d cap=%u/%u n=%u uchold=%u ucdrop=%u infl=%u/%u ppdu=%u mpdu=%u start=%u fail=%u(e%u) stop=%u mgmt=%u data=%u other=%u crc=%u back=%u/%u\n"
+        "hwdp: mode=%u bulk=%u entries=%u active=%u freq=%u/%uMHz peers=%u tcl_tx=%llu/%llu compl=%llu/%llu rate=%u/mcs%u(sgi=%u) ba=%u/%u/%u/%u q=%u pass=%u/%u stall=%u:%u/%u reo=%s rxdma=%s bacfg=%u/%u/%u/%u decl=%u drop=%s air=%d:%u deaf=%u phase=%s\n"
         "peers: count=%u\n",
         gAwdlEthAttached ? 1u : 0u, powerOn, sleeping, syncEn, drv.enabled, operMode, drv.is_master, drv.ch6_active,
-        __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, masterCh, secCh,
+        __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, ccLocked ? "(locked)" : "", masterCh, secCh,
         selfMac[0], selfMac[1], selfMac[2], selfMac[3], selfMac[4], selfMac[5],
         drv.master_mac[0], drv.master_mac[1], drv.master_mac[2], drv.master_mac[3], drv.master_mac[4], drv.master_mac[5],
         peerTr, explTr, infraTr, svcCnt, advCnt,
         drv.tx_psf, drv.rx_psf, drv.tx_mif, drv.rx_mif, drv.tx_data, drv.rx_data, drv.rx_dropped,
         gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop, gAwdlAfRxCount, gAwdlAfRxDrop,
         ua.txl_n, avgTxUs, ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_OK], ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_DISCARD],
-        ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_NOACK], ua.rxd_self_retry, avgRocMs,
+        ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_NOACK], ua.txd_uc_again, ua.dp_lost, ua.txd_uc_free, ua.dp_slots_only, ua.rxd_self_retry, avgRocMs,
         __atomic_load_n(&gAwdlTxp0, __ATOMIC_RELAXED), __atomic_load_n(&gAwdlTxp1, __ATOMIC_RELAXED),
-        dps.dp_mode, dps.vdev_active, dps.vdev_freq_mhz, dps.vdev_bw_mhz, dps.peers,
+        nw_awdl_diag_rxcfg(0, 0), nw_awdl_get_rxcfg_default(), nw_awdl_get_discovery_hold(), capMs, capGap, capN, ucHold, ucDrop, inflCap, inflBurst, monPpdu, monMpdu,
+        mon[17], mon[18], mon[29], mon[19], mon[12], mon[13], mon[14], mon[15], mon[33], mon[32],
+        dps.dp_mode, dpBulk, dpEntries, dps.vdev_active, dps.vdev_freq_mhz, dps.vdev_bw_mhz, dps.peers,
         static_cast<unsigned long long>(dps.tcl_tx_ok), static_cast<unsigned long long>(dps.tcl_tx_err),
         static_cast<unsigned long long>(dps.tcl_compl_ok), static_cast<unsigned long long>(dps.tcl_compl_fail),
         dps.last_pkt_type, dps.last_mcs, dps.last_sgi,
         dps.ba_req_rx, dps.ba_resp_tx, dps.ba_req_tx, dps.ba_resp_rx,
+        txq.queued, txq.passes_sent, txq.passes_waiting,
+        dpStall, dpStallResets, dpStallReleases, reoText, rxdmaText,
+        nw_awdl_get_dp_ba(NW_AWDL_DP_BA_REQUEST), nw_awdl_get_dp_ba(NW_AWDL_DP_BA_AMPDU),
+        nw_awdl_get_dp_ba(NW_AWDL_DP_BA_RETRIES), nw_awdl_get_dp_ba(NW_AWDL_DP_BA_DECLINE), dpDeclined, dropText, dpAir, dpAirCalls, nw_awdl_get_dp_rebuilds(), phaseText,
         drv.peer_count);
     if (pos < 0)
         pos = 0;
     const unsigned pcnt = drv.peer_count < NW_WIFI_AWDL_MAX_PEERS ? drv.peer_count : NW_WIFI_AWDL_MAX_PEERS;
-    for (unsigned i = 0; i < pcnt && static_cast<size_t>(pos) + 96u < sizeof(buf); i++) {
+    for (unsigned i = 0; i < pcnt && static_cast<size_t>(pos) + 176u < sizeof(buf); i++) {
         const auto &p = drv.peers[i];
         int w = snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
-                         "  peer[%u]: %02x:%02x:%02x:%02x:%02x:%02x rssi=%d freq=%u age_ms=%u metric=%u\n",
+                         "  peer[%u]: %02x:%02x:%02x:%02x:%02x:%02x rssi=%d freq=%u age_ms=%u metric=%u seq=",
                          i, p.mac[0], p.mac[1], p.mac[2], p.mac[3], p.mac[4], p.mac[5],
                          static_cast<int>(p.rssi_dbm), p.last_freq_mhz, p.age_ms, p.metric);
         if (w > 0)
             pos += w;
+        uint8_t seq[16] = {};
+        const unsigned seqN = nw_awdl_get_peer_chanseq(p.mac, seq) == 0 ? 16u : 0u;
+        for (unsigned k = 0; k < seqN; k++)
+            pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "%s%u", k ? "," : "", seq[k]);
+        pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "\n");
     }
     if (static_cast<size_t>(pos) >= sizeof(buf))
         pos = static_cast<int>(sizeof(buf) - 1u);
     buf[pos] = '\0';
     return SYSCTL_OUT(req, buf, static_cast<size_t>(pos + 1));
 }
+
+// The firmware's transmit statistics of the hardware data path, as received (nw_awdl_fw_stats_read).
+int awdlFwTxSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    const size_t cap = nw_awdl_fw_stats_read(nullptr, 0);
+    if (req->oldptr == USER_ADDR_NULL)
+        return SYSCTL_OUT(req, nullptr, cap);
+    void *copy = IOMallocData(cap);
+    if (!copy)
+        return ENOMEM;
+    const int err = SYSCTL_OUT(req, copy, nw_awdl_fw_stats_read(copy, cap));
+    IOFreeData(copy, cap);
+    return err;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_fwtx, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, awdlFwTxSysctl, "S,nw_awdl_fw_stats_hdr", "AWDL firmware transmit statistics");
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
                   nullptr, 0, awdlStatsSysctl, "A", "X1E AirDrop/AWDL state, peer table & frame telemetry");
@@ -733,6 +815,12 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_txp0, CTLTYPE_INT | CTLFLAG_RW
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_txp1, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   reinterpret_cast<void *>(1), 0, awdlTxpSysctl, "I", "X1E AWDL offchan WMI tx_param_dword1 (0=default)");
 
+// With a bulk threshold a transfer starts on the offchannel path, so its segments have to fit that one too.
+uint32_t awdlMtuForDp(uint32_t mode)
+{
+    return (mode == 0u || (mode == 4u && nw_awdl_get_dp_bulk(nullptr) != 0u)) ? 1452u : 1500u;
+}
+
 int awdlDpModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
     int val = static_cast<int>(nw_awdl_get_dp_mode());
@@ -744,7 +832,7 @@ int awdlDpModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
     const uint32_t uval = static_cast<uint32_t>(val);
     __atomic_store_n(&gAwdlDpMode, uval, __ATOMIC_RELAXED);
     nw_awdl_set_dp_mode(uval);
-    const uint32_t targetMtu = (uval == 0u) ? 1452u : 1500u;
+    const uint32_t targetMtu = awdlMtuForDp(uval);
     __atomic_store_n(&gAwdlTargetMtu, targetMtu, __ATOMIC_RELAXED);
     if (ifnet_t ifp = awdlIfnet())
         (void)ifnet_set_mtu(ifp, targetMtu);
@@ -756,15 +844,173 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dp_mode, CTLTYPE_INT | CTLFLAG
                   nullptr, 0, awdlDpModeSysctl, "I",
                   "X1E AWDL HW DP mode (0=offchan, 1=TCL-nwifi, 2=TCL-raw, 3=REO-only, 4=STA-coex-REO)");
 
+int awdlDpBulkSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_dp_bulk(nullptr));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (val < 0 || nw_awdl_set_dp_bulk(static_cast<uint32_t>(val)) != 0)
+        return EINVAL;
+    const uint32_t targetMtu = awdlMtuForDp(nw_awdl_get_dp_mode());
+    __atomic_store_n(&gAwdlTargetMtu, targetMtu, __ATOMIC_RELAXED);
+    if (ifnet_t ifp = awdlIfnet())
+        (void)ifnet_set_mtu(ifp, targetMtu);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpbulk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlDpBulkSysctl, "I",
+                  "X1E AWDL: dp_mode 4 brings the HW data path up only with this many frames queued (0 = on any 8770 frame)");
+
+int awdlDpStallSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_dp_stall(nullptr, nullptr));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    return (val < 0 || nw_awdl_set_dp_stall(static_cast<uint32_t>(val)) != 0) ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpstall, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlDpStallSysctl, "I",
+                  "X1E AWDL: with dpbulk, ms without any answer before the peer is rebuilt, then the data path released (0 = off)");
+
+// arg2 = NW_AWDL_DP_BA_*
+int awdlDpBaSysctl(struct sysctl_oid *oidp, void *, int what, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_dp_ba(static_cast<uint32_t>(what)));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    return (val < 0 || nw_awdl_set_dp_ba(static_cast<uint32_t>(what), static_cast<uint32_t>(val)) != 0) ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpba, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_REQUEST, awdlDpBaSysctl, "I",
+                  "X1E AWDL: ADDBA requests (0 = none, 1 = once per hardware peer, 2 = repeat until answered)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpampdu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_AMPDU, awdlDpBaSysctl, "I",
+                  "X1E AWDL: 0 asks the firmware not to aggregate, from the next transfer");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpretry, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_RETRIES, awdlDpBaSysctl, "I",
+                  "X1E AWDL: firmware retry threshold from the next transfer (0 = its own)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpbadecl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, NW_AWDL_DP_BA_DECLINE, awdlDpBaSysctl, "I",
+                  "X1E AWDL: decline ADDBA requests that arrive while the data path is down (0 = ignore them)");
+
+// NW_AWDL_RXCFG_* bits, kept across awdl0 sleep: 8192 starts a monitor vdev while the radio is on an AWDL channel other
+// than en0's (without one WCN7850 does not hand frames of other BSSIDs to the host), 262144 puts it on that channel,
+// 4 keeps it up on en0's channel.
+int awdlRxcfgSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = nw_awdl_get_rxcfg_default();
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (nw_awdl_set_rxcfg_default(val) != 0)
+        return EINVAL;
+    awdlLog("wifi-awdl: rxcfg=%d\n", val);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlRxcfgSysctl, "I", "X1E AWDL RX path while en0 is associated (NW_AWDL_RXCFG_* bits)");
+
+int awdlHoldSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = nw_awdl_get_discovery_hold();
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (val < 0 || val > 1)
+        return EINVAL;
+    nw_awdl_set_discovery_hold(val);
+    awdlLog("wifi-awdl: discovery hold=%d\n", val);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlHoldSysctl, "I", "X1E AWDL: light en0 traffic does not stretch the listening gap");
+
+int awdlUcHoldSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_uc_hold(nullptr));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    return (val < 0 || nw_awdl_set_uc_hold(static_cast<uint32_t>(val)) != 0) ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_uchold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlUcHoldSysctl, "I", "X1E AWDL: ms a unicast frame waits for its peer to be on channel");
+
+// arg1 null: raw TX frames in flight inside a normal ROC, otherwise inside a long one.
+int awdlInflightSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
+{
+    uint32_t cap = 0u, burst = 0u;
+    nw_awdl_get_tx_inflight(&cap, &burst);
+    int val = static_cast<int>(arg1 ? burst : cap);
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (val < 0)
+        return EINVAL;
+    (arg1 ? burst : cap) = static_cast<uint32_t>(val);
+    return nw_awdl_set_tx_inflight(cap, burst) != 0 ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_inflight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlInflightSysctl, "I", "X1E AWDL: raw TX frames in flight");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_inflburst, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  reinterpret_cast<void *>(1), 0, awdlInflightSysctl, "I", "X1E AWDL: raw TX frames in flight, long ROC");
+
+// arg1 null: length of the acquisition listen in ms (0 = off); otherwise the pause between two.
+int awdlCaptureSysctl(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
+{
+    uint32_t ms = 0u, gap = 0u;
+    nw_awdl_get_capture(&ms, &gap, nullptr);
+    int val = static_cast<int>(arg1 ? gap : ms);
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    if (val < 0)
+        return EINVAL;
+    (arg1 ? gap : ms) = static_cast<uint32_t>(val);
+    if (nw_awdl_set_capture(ms, gap) != 0)
+        return EINVAL;
+    awdlLog("wifi-awdl: capture=%u ms gap=%u ms\n", ms, gap);
+    return 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_capture, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlCaptureSysctl, "I", "X1E AWDL: long listen while no peer is known, ms (0 = off)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_capgap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  reinterpret_cast<void *>(1), 0, awdlCaptureSysctl, "I", "X1E AWDL: pause between two long listens, ms");
+
 } // namespace
 
 extern "C" void x1e_wifi_awdl_register_sysctl(void)
 {
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_fwtx);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_mtu);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp0);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp1);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dp_mode);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpbulk);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpstall);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpba);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpampdu);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpretry);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpbadecl);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_rxcfg);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_hold);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_capture);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_capgap);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_uchold);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_inflight);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_inflburst);
 }
 
 extern "C" void x1e_wifi_awdl_sleep_quiesce(void)
@@ -879,8 +1125,10 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
     }
     __atomic_store_n(&gAwdlDpMode, dpMode, __ATOMIC_RELAXED);
     nw_awdl_set_dp_mode(dpMode);
-    if (dpMode == 0u)
-        __atomic_store_n(&gAwdlTargetMtu, 1452u, __ATOMIC_RELAXED);
+    uint32_t dpBulkArg = 0u;
+    if (PE_parse_boot_argn("x1e-awdl-dpbulk", &dpBulkArg, sizeof(dpBulkArg)) && nw_awdl_set_dp_bulk(dpBulkArg) != 0)
+        awdlLog("wifi-awdl: x1e-awdl-dpbulk=%u out of range\n", dpBulkArg);
+    __atomic_store_n(&gAwdlTargetMtu, awdlMtuForDp(dpMode), __ATOMIC_RELAXED);
 
     if (ifnet_t ifp = awdlIfnet()) {
         const uint32_t targetMtu = __atomic_load_n(&gAwdlTargetMtu, __ATOMIC_RELAXED);
@@ -889,6 +1137,24 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
     }
 
     nw_wifi_awdl_set_events(&kAwdlDriverEvents);
+    char lockCc[8] = {};
+    if (PE_parse_boot_argn("x1e-awdl-cc", lockCc, sizeof(lockCc)) || PE_parse_boot_argn("awdl-cc", lockCc, sizeof(lockCc))) {
+        lockCc[sizeof(lockCc) - 1u] = '\0';
+        const int lockRc = sheng_awdl_lock_country(gAwdlState, &kAwdlOps, lockCc);
+        awdlLog("wifi-awdl: country lock rc=%d cc=%s master_ch=%u\n", lockRc, gAwdlState->country_code,
+                gAwdlState->master_chan);
+    }
+    uint32_t rxcfg = 0u, hold = 0u;
+    if (PE_parse_boot_argn("x1e-awdl-rxcfg", &rxcfg, sizeof(rxcfg)) &&
+        nw_awdl_set_rxcfg_default(static_cast<int>(rxcfg)) != 0)
+        awdlLog("wifi-awdl: x1e-awdl-rxcfg=%u ignored\n", rxcfg);
+    if (PE_parse_boot_argn("x1e-awdl-hold", &hold, sizeof(hold)))
+        nw_awdl_set_discovery_hold(hold == 1u);
+    uint32_t capMs = 0u, capGap = 2000u;
+    PE_parse_boot_argn("x1e-awdl-capture", &capMs, sizeof(capMs));
+    PE_parse_boot_argn("x1e-awdl-capgap", &capGap, sizeof(capGap));
+    if (nw_awdl_set_capture(capMs, capGap) != 0)
+        awdlLog("wifi-awdl: x1e-awdl-capture=%u capgap=%u ignored\n", capMs, capGap);
     uint32_t txp0 = 0u, txp1 = 0u;
     if (PE_parse_boot_argn("x1e-awdl-txp0", &txp0, sizeof(txp0)))
         __atomic_store_n(&gAwdlTxp0, txp0, __ATOMIC_RELAXED);

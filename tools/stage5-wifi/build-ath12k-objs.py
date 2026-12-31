@@ -169,6 +169,89 @@ def patch_dp_peer_id_zero():
     p.write_text(s)
 
 
+def patch_crash_recovery():
+    # W16: ath12k cuts the power as soon as the firmware has crashed, while the firmware is still writing its RAM dump to
+    # host memory (measured: 0.2 s); upstream waits for the dump only with CONFIG_ATH12K_COREDUMP. It also ignores the
+    # result of the power up, for which it allows 90 s, and its power down does nothing until the firmware is fully up. So a
+    # restart that is interrupted or fails once leaves MHI set up, and every later one fails with -EINVAL (measured). Wait
+    # for the dump, log where the firmware asserted, clean up before a power up and try it three times, 10 s each.
+    def edit(name, *pairs):
+        p = SRC / "out/ath12k-src" / name
+        s = p.read_text()
+        if "W16 (X1E board build)" in s:
+            return
+        for old, new in pairs:
+            assert s.count(old) == 1, f"crash recovery mark in {name}"
+            s = s.replace(old, new, 1)
+        if p.is_symlink():
+            p.unlink()
+        p.write_text(s)
+
+    edit("mhi.c",
+         ("\tab_pci->mhi_ctrl->timeout_ms = MHI_TIMEOUT_DEFAULT_MS;\n",
+          "\tab_pci->mhi_ctrl->timeout_ms = test_bit(ATH12K_FLAG_RECOVERY, &ab_pci->ab->dev_flags) ?\n"
+          "\t\t\t\t\t10000 : MHI_TIMEOUT_DEFAULT_MS;\n"),
+         ("\tmhi_download_rddm_image(mhi_ctrl, in_panic);\n}\n", """\tmhi_download_rddm_image(mhi_ctrl, in_panic);
+}
+
+/* W16 (X1E board build): let the crashed firmware finish its RAM dump, and log where it asserted */
+void ath12k_mhi_finish_rddm(struct ath12k_base *ab);
+void ath12k_mhi_finish_rddm(struct ath12k_base *ab)
+{
+	struct mhi_controller *mhi_ctrl = ath12k_pci_priv(ab)->mhi_ctrl;
+	struct image_info *img = mhi_ctrl->rddm_image;
+	const char *p;
+	size_t i, n;
+	int ret;
+
+	if (!img || !img->entries)
+		return;
+	mhi_ctrl->timeout_ms = 2000;
+	ret = mhi_download_rddm_image(mhi_ctrl, false);
+	ath12k_warn(ab, "firmware RAM dump: %d\\n", ret);
+	if (ret)
+		return;
+	p = img->mhi_buf[0].buf;
+	n = min_t(size_t, img->mhi_buf[0].len, 1024);
+	for (i = 1; i + 2 < n; i++) {
+		if (p[i] != '.' || p[i + 1] != 'c' || p[i + 2] != ':')
+			continue;
+		while (i && p[i - 1] > 0x20 && p[i - 1] < 0x7f)
+			i--;
+		ath12k_warn(ab, "firmware asserted at %.*s\\n", (int)min_t(size_t, n - i, 100), p + i);
+		return;
+	}
+}
+"""))
+    edit("pci.c",
+         ("\tab_pci->register_window = 0;\n\tclear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);\n\tath12k_pci_sw_reset(ab_pci->ab, true);\n",
+          """\t/* W16 (X1E board build): what a power up that did not get as far as ath12k_pci_start() left behind */
+	if (ab_pci->mhi_state) {
+		ath12k_warn(ab, "unfinished power up, mhi state 0x%lx\\n", ab_pci->mhi_state);
+		set_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+		ath12k_pci_power_down(ab, false);
+	}
+
+	ab_pci->register_window = 0;
+	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+	ath12k_pci_sw_reset(ab_pci->ab, true);
+"""))
+    edit("core.c",
+         ("\tath12k_coredump_collect(ab);\n\tath12k_core_pre_reconfigure_recovery(ab);\n",
+          "\t{ extern void ath12k_mhi_finish_rddm(struct ath12k_base *ab); ath12k_mhi_finish_rddm(ab); }\n"
+          "\tath12k_coredump_collect(ab);\n\tath12k_core_pre_reconfigure_recovery(ab);\n"),
+         ("\t\tath12k_hif_power_up(ab);\n\t\tath12k_dbg(ab, ATH12K_DBG_BOOT, \"reset started\\n\");\n",
+          """\t\t/* W16 (X1E board build) */
+		for (int tries = 1; (time_left = ath12k_hif_power_up(ab)) != 0; tries++) {
+			ath12k_err(ab, "firmware restart %d failed: %ld\\n", tries, time_left);
+			if (tries == 3)
+				break;
+			msleep(100);
+		}
+		ath12k_dbg(ab, ATH12K_DBG_BOOT, "reset started\\n");
+"""))
+
+
 def patched_mac(source):
     # Patch in memory so a generated symlink can never modify upstream sources.
     spec = importlib.util.spec_from_file_location("ath12k_awdl_restart", AWDL_RESTART)
@@ -221,6 +304,7 @@ def build(incremental):
     patch_bhie_hooks()
     patch_reg_freq_range()
     patch_dp_peer_id_zero()
+    patch_crash_recovery()
     with tempfile.TemporaryDirectory(dir=OBJ) as directory:
         staging = Path(directory)
         staged = [(source, staging / dest.name, extra) for source, dest, extra in jobs]
