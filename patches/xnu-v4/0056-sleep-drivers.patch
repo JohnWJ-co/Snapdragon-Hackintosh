@@ -1,0 +1,1312 @@
+diff --git a/tools/stage1-kc/native-display/X1EGopDisplay.cpp b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+index ff981bd..4240fd5 100644
+--- a/tools/stage1-kc/native-display/X1EGopDisplay.cpp
++++ b/tools/stage1-kc/native-display/X1EGopDisplay.cpp
+@@ -2539,30 +2539,41 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_R
+ static IOLock *gX1EEcLock = nullptr;
+ static int gX1EEcFanRpm = -1;
+ 
+-static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++// Runs fn(registers) with the EC bus mapped and to itself. fn is not called without the lock or the mapping.
++template <typename Fn>
++static void x1eWithEc(Fn fn)
+ {
+-    (void)arg1; (void)arg2;
+-    if (!gX1EEcLock) gX1EEcLock = IOLockAlloc();
+-    if (gX1EEcLock) IOLockLock(gX1EEcLock);
+-
+-    x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
++    if (!gX1EEcLock) return;
++    IOLockLock(gX1EEcLock);
+     IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
+     if (m) {
+         IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+         m->release();
+         if (mm) {
+-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+-            fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs);
++            fn(reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress()));
+             mm->release();
+         }
+     }
++    IOLockUnlock(gX1EEcLock);
++}
++
++static void x1eEcReportSleep(bool sleep)
++{
++    int rc = -1;
++    x1eWithEc([&](volatile uint8_t *base) { rc = x1e_yoga_ec::notifySleep(base, x1eAuxDelayUs, sleep); });
++    IOLog("[x1e-sleep] EC told %s: rc=%d\n", sleep ? "suspend" : "resume", rc);
++}
++
++static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    (void)arg1; (void)arg2;
++    x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
++    x1eWithEc([&](volatile uint8_t *base) { fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs); });
+     if (fr.rc == 0)
+         gX1EEcFanRpm = (int)fr.rpm;
+     else
+         gX1EEcFanRpm = fr.rc;
+ 
+-    if (gX1EEcLock) IOLockUnlock(gX1EEcLock);
+-
+     if (gX1EDisplay) {
+         char buf[160];
+         snprintf(buf, sizeof(buf), "rc=%d rpm=%u fw=0x%08x irq=0x%08x reply=%02x,%02x,%02x",
+@@ -5152,9 +5163,15 @@ static thread_call_t gX1ECursorSysctlCall = nullptr;
+ // CTLFLAG_PERMANENT, __security_const_late oid with a startup entry, and sysctl_register_oid() panics on it
+ // ("Use sysctl_register_oid_early to register permanent nodes", 4.23 R1 boots 1 and 2, 2026-12-03). Registered from a
+ // thread call some seconds after start() so that a failure here cannot keep the framebuffer from coming up.
+-static constexpr uint64_t kX1ELidGpioPhys = 0x0F15C000ULL; // TLMM GPIO 92 (active-low: 1=open, 0=closed)
++static constexpr uint64_t kX1ELidGpioPhys = 0x0F15C000ULL;     // TLMM GPIO 92 (active-low: 1=open, 0=closed)
++static constexpr uint64_t kX1ELidPullGpioPhys = 0x0F147000ULL; // TLMM GPIO 71 (bridged with GPIO 92 on Yoga Slim 7x)
+ static IOMemoryMap *gX1ELidMap = nullptr;
+ static volatile uint32_t *gX1ELidReg = nullptr;
++static IOMemoryMap *gX1ELidPullMap = nullptr;
++static volatile uint32_t *gX1ELidPullReg = nullptr;
++static bool gX1ELidPullInited = false;
++static uint32_t gX1ELidPullCfgBefore = 0u;
++static uint32_t gX1ELidPullIoBefore = 0u;
+ static thread_call_t gX1ELidPollCall = nullptr;
+ static IONotifier *gX1ESleepNotifier = nullptr;
+ static volatile int32_t gX1ELidOpenCached = 1;
+@@ -5166,8 +5183,38 @@ static uint32_t gX1ELidCandStreak = 0u;
+ #endif
+ static bool gX1ELidSysctlRegistered = false;
+ 
++// On Lenovo Yoga Slim 7x (83ED), TLMM GPIO 71 and GPIO 92 are bridged together on the board.
++// UEFI leaves GPIO 71 configured as output-high, which clamps the net at 1 and masks lid events on GPIO 92.
++// Match the documented pin state: GPIO function (0), output-disable (OE=0), bias-pull-up (PULL=3).
++static void x1eInitLidPullGpio()
++{
++    if (gX1ELidPullInited)
++        return;
++    gX1ELidPullInited = true;
++    if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidPullGpioPhys, 0x1000ULL)) {
++        gX1ELidPullMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
++        m->release();
++        if (gX1ELidPullMap)
++            gX1ELidPullReg = reinterpret_cast<volatile uint32_t *>(gX1ELidPullMap->getVirtualAddress());
++    }
++    if (!gX1ELidPullReg) {
++        IOLog("[x1e-sleep] GPIO71 map failed at 0x%llx\n", (unsigned long long)kX1ELidPullGpioPhys);
++        return;
++    }
++    gX1ELidPullCfgBefore = gX1ELidPullReg[0];
++    gX1ELidPullIoBefore = gX1ELidPullReg[1];
++    uint32_t cfg = gX1ELidPullCfgBefore;
++    cfg &= ~((0x3u << 0) | (0xFu << 2) | (1u << 9)); // clear PULL[1:0], FUNC_SEL[5:2], OE[9]
++    cfg |= 0x3u;                                     // PULL_UP
++    gX1ELidPullReg[0] = cfg;
++    __asm__ volatile("dsb sy" ::: "memory");
++    IOLog("[x1e-sleep] GPIO71 lid-pull cfg 0x%08x -> 0x%08x (io 0x%08x -> 0x%08x)\n",
++          gX1ELidPullCfgBefore, gX1ELidPullReg[0], gX1ELidPullIoBefore, gX1ELidPullReg[1]);
++}
++
+ static int x1eReadLidOpenRaw()
+ {
++    x1eInitLidPullGpio();
+     if (!gX1ELidReg) {
+         if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidGpioPhys, 0x1000ULL)) {
+             gX1ELidMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+@@ -5192,6 +5239,26 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_open, CTLTYPE_INT | CTLFLAG_RD | CTL
+                   nullptr, 0, x1eLidOpenSysctl, "I",
+                   "X1E G-2b: Lenovo Yoga Slim 7x clamshell hall sensor GPIO 92 (1=open, 0=closed)");
+ 
++static int x1eLidDiagSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    (void)oidp; (void)arg1; (void)arg2;
++    (void)x1eReadLidOpenRaw();
++    char buf[160];
++    uint32_t cfg92 = gX1ELidReg ? gX1ELidReg[0] : 0u;
++    uint32_t io92  = gX1ELidReg ? gX1ELidReg[1] : 0u;
++    uint32_t cfg71 = gX1ELidPullReg ? gX1ELidPullReg[0] : 0u;
++    uint32_t io71  = gX1ELidPullReg ? gX1ELidPullReg[1] : 0u;
++    snprintf(buf, sizeof(buf),
++             "m92=%d cfg92=0x%08x io92=0x%08x m71=%d cfg71=0x%08x->0x%08x io71=0x%08x->0x%08x bit0=%u",
++             gX1ELidReg ? 1 : 0, cfg92, io92,
++             gX1ELidPullReg ? 1 : 0, gX1ELidPullCfgBefore, cfg71, gX1ELidPullIoBefore, io71,
++             io92 & 1u);
++    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
++}
++SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_lid_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  nullptr, 0, x1eLidDiagSysctl, "A",
++                  "X1E read-only TLMM GPIO 92/71 CFG/IN_OUT diagnostic");
++
+ #if !defined(X1E_V4_MINIMAL_GOP)
+ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+ {
+@@ -5201,9 +5268,10 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+     if (shared)
+         __atomic_store_n(&shared->lidOpen, curOpen ? 1u : 0u, __ATOMIC_RELEASE);
+ 
+-    if (x1e_sleep_enabled() && (!shared || __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) == 0u)) {
++    const bool sleeping = shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE) != 0u;
++    if (x1e_sleep_enabled() && (!sleeping || curOpen != 0)) {
+         if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+-            if (!gX1ELidPublished) {
++            if (!gX1ELidPublished && !sleeping) {
+                 gX1ELidPublished = true;
+                 gX1ELidReportedState = curOpen;
+                 gX1ELidCandState = curOpen;
+@@ -5211,7 +5279,7 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
+                 rd->receivePowerNotification(kIOPMEnableClamshell |
+                                              (curOpen ? kIOPMClamshellOpened : kIOPMClamshellClosed));
+                 IOLog("[x1e-sleep] Clamshell monitor initialized (GPIO92 lid=%d)\n", curOpen);
+-            } else if (curOpen != gX1ELidReportedState) {
++            } else if (gX1ELidPublished && curOpen != gX1ELidReportedState && (!sleeping || curOpen != 0)) {
+                 if (curOpen == gX1ELidCandState) {
+                     if (++gX1ELidCandStreak >= 3u) { // 150 ms debounce (3 * 50 ms)
+                         gX1ELidReportedState = curOpen;
+@@ -5259,6 +5327,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+                 hidFn();
+             if (auto gpuFn = __atomic_load_n(&shared->gpuPreSleepFn, __ATOMIC_ACQUIRE))
+                 gpuFn();
++            if (auto wifiFn = __atomic_load_n(&shared->wifiPreSleepFn, __ATOMIC_ACQUIRE))
++                wifiFn();
+         }
+         __atomic_store_n(&gX1ECpuGovSleeping, 1, __ATOMIC_RELEASE);
+ #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+@@ -5267,6 +5337,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+ #if X1E_USB4_HANDOFF
+         x1eInvalidateReservedPan();
+ #endif
++        x1eEcReportSleep(true);
+         if (gX1ECpuFreqReady)
+             (void)x1eCpuFreqSetAllClustersKhz(kX1EOppKhz[0]);
+         if (messageArgument)
+@@ -5275,6 +5346,7 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+     }
+     case kIOMessageSystemWillPowerOn: {
+         IOLog("[x1e-sleep] Driver PostWake coordinator resuming\n");
++        x1eEcReportSleep(false);
+         __atomic_store_n(&gX1EBattWakeReapply, 1, __ATOMIC_RELEASE);
+ #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+         x1eInvalidateTypecSnapshotsForPower();
+@@ -5291,6 +5363,8 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+                 gpuFn();
+             if (auto hidFn = __atomic_load_n(&shared->hidPostWakeFn, __ATOMIC_ACQUIRE))
+                 hidFn();
++            if (auto wifiFn = __atomic_load_n(&shared->wifiPostWakeFn, __ATOMIC_ACQUIRE))
++                wifiFn();
+             __atomic_store_n(&shared->systemSleeping, 0u, __ATOMIC_RELEASE);
+         }
+         if (gov >= 1 && gX1ECpuGovCall) {
+@@ -5307,12 +5381,17 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
+         __atomic_store_n(&gX1ELidOpenCached, lidOpen, __ATOMIC_RELEASE);
+         if (shared)
+             __atomic_store_n(&shared->lidOpen, lidOpen ? 1u : 0u, __ATOMIC_RELEASE);
+-        if (x1e_sleep_enabled() && lidOpen) {
++        if (x1e_sleep_enabled()) {
+             if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+-                gX1ELidReportedState = 1;
+-                gX1ELidCandState = 1;
++                gX1ELidPublished = true;
++                gX1ELidReportedState = lidOpen;
++                gX1ELidCandState = lidOpen;
+                 gX1ELidCandStreak = 0u;
+-                rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened);
++                if (lidOpen) {
++                    rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellOpened | kIOPMSetValue);
++                } else {
++                    rd->receivePowerNotification(kIOPMEnableClamshell | kIOPMClamshellClosed);
++                }
+             }
+         }
+         return kIOReturnSuccess;
+@@ -5451,6 +5530,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_tsens);
+     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
+     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
++    gX1EEcLock = IOLockAlloc();
+     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
+     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
+     sysctl_register_oid(&sysctl__debug_x1e_batt);
+@@ -5521,14 +5601,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
+     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
+     x1eAlsPublishStart();
+     sysctl_register_oid(&sysctl__debug_x1e_lid_open);
++    sysctl_register_oid(&sysctl__debug_x1e_lid_diag);
+     gX1ELidSysctlRegistered = true;
+     (void)x1eReadLidOpenRaw();
+-#if defined(X1E_EL2_NO_SLEEP)
+-    /* A battery makes macOS sleep when idle, and nothing here can wake up again. */
+-    if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
+-        const IOPMDriverAssertionID awake = rd->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit,
+-                                                                  kIOPMDriverAssertionLevelOn, gX1EDisplay, "x1e: no sleep under EL2");
+-        IOLog("[x1e-sleep] idle sleep blocked under EL2 (assertion %#llx)\n", static_cast<unsigned long long>(awake));
++#if defined(X1E_EL2_DEFAULTS)
++    /* A battery makes macOS sleep when idle, and without x1e-sleep=1 nothing here can wake up again. */
++    if (!x1e_sleep_enabled()) {
++        if (IOPMrootDomain *rd = IOService::getPMRootDomain()) {
++            const IOPMDriverAssertionID awake = rd->createPMAssertion(kIOPMDriverAssertionPreventSystemIdleSleepBit,
++                                                                      kIOPMDriverAssertionLevelOn, gX1EDisplay, "x1e: sleep is off");
++            IOLog("[x1e-sleep] idle sleep blocked (assertion %#llx)\n", static_cast<unsigned long long>(awake));
++        }
+     }
+ #endif
+     if (!gX1ESleepNotifier)
+@@ -5993,6 +6076,7 @@ void XnuDisplay::stop(IOService *provider)
+             sysctl_unregister_oid(&sysctl__debug_x1e_vbl_log);
+             if (gX1ELidSysctlRegistered) {
+                 sysctl_unregister_oid(&sysctl__debug_x1e_lid_open);
++                sysctl_unregister_oid(&sysctl__debug_x1e_lid_diag);
+                 gX1ELidSysctlRegistered = false;
+             }
+             gX1ECursorSysctlsRegistered = false;
+diff --git a/tools/stage1-kc/native-display/X1EPlatformShared.h b/tools/stage1-kc/native-display/X1EPlatformShared.h
+index 24e876f..6d2be78 100644
+--- a/tools/stage1-kc/native-display/X1EPlatformShared.h
++++ b/tools/stage1-kc/native-display/X1EPlatformShared.h
+@@ -54,6 +54,10 @@ struct X1EPlatformShared {
+     IOLock *rpmhLock;
+     // Level of mxc.lvl the video firmware needs as long as it is loaded, under rpmhLock. A vote replaces the one before from any driver.
+     uint32_t vpuMxcFloor;
++
++    // Sleep IRQ quiescing for PCIe4 Wi-Fi MSI (INTID 173 / SPI 141)
++    void (*volatile wifiPreSleepFn)(void);
++    void (*volatile wifiPostWakeFn)(void);
+ };
+ 
+ static inline X1EPlatformShared *x1ePlatformShared()
+diff --git a/tools/stage1-kc/native-display/X1EYogaEC.h b/tools/stage1-kc/native-display/X1EYogaEC.h
+index 68b8cbe..95aa372 100644
+--- a/tools/stage1-kc/native-display/X1EYogaEC.h
++++ b/tools/stage1-kc/native-display/X1EYogaEC.h
+@@ -2,6 +2,8 @@
+ // Clean-room Lenovo Yoga Slim 7x (83ED) EC Fan RPM reader over Qualcomm GENI I2C5 (0x00B94000, addr 0x76).
+ // Protocol verified from Yoga Slim 7x ACPI DSDT & Linux yoga_slim7x_fan:
+ //   Write { 0x22, 0x01 } with repeated-start (STOP_STRETCH), Read 3 bytes { 0x02, rpm_lo, rpm_hi }.
++// Suspend reports follow the values documented for the same EC on the linux-kernel list (2024-09, lenovo-yoga-slim7x):
++//   Write { 0x23, event }. The EC then runs the power LED and the keyboard backlight.
+ // Bounded microsecond polling only; never modifies clocks, GPIOs, or firmware cooling curves.
+ #pragma once
+ 
+@@ -41,6 +43,7 @@ static constexpr uint32_t kIrqErrMask       = kIrqNack | kIrqBusProto | kIrqArbL
+ static constexpr uint32_t kCtrlCancel       = (1u << 0);
+ static constexpr uint32_t kCtrlAbort        = (1u << 1);
+ 
++#ifndef X1E_YOGA_EC_TEST_IO // the host test supplies a simulated controller
+ static inline uint32_t rd32(volatile uint8_t *b, uint32_t off) {
+     return *reinterpret_cast<volatile uint32_t *>(b + off);
+ }
+@@ -48,6 +51,7 @@ static inline void wr32(volatile uint8_t *b, uint32_t off, uint32_t v) {
+     *reinterpret_cast<volatile uint32_t *>(b + off) = v;
+     __asm__ volatile("dsb sy" ::: "memory");
+ }
++#endif
+ 
+ static inline void cancelCmd(volatile uint8_t *b, void (*delayUs)(uint32_t)) {
+     wr32(b, kMCmdCtrl, kCtrlCancel);
+@@ -66,6 +70,58 @@ static inline void cancelCmd(volatile uint8_t *b, void (*delayUs)(uint32_t)) {
+     }
+ }
+ 
++// 0 = ready for a new command, negative = the error readFanRpm() and notify() report.
++static inline int prepare(volatile uint8_t *b, void (*delayUs)(uint32_t), uint32_t &fwRev) {
++    fwRev = rd32(b, kGeniFwRev);
++    if (fwRev == 0u || fwRev == 0xFFFFFFFFu) return -2; // controller not clocked/accessible
++    if (rd32(b, kGeniStatus) & kCmdActive) {
++        cancelCmd(b, delayUs);
++        if (rd32(b, kGeniStatus) & kCmdActive) return -3; // bus stuck active
++    }
++    return 0;
++}
++
++// Waits up to 5 ms for the running command and returns the final interrupt status.
++static inline uint32_t waitCmd(volatile uint8_t *b, void (*delayUs)(uint32_t)) {
++    uint32_t st = 0;
++    for (int i = 0; i < 200; ++i) {
++        st = rd32(b, kMIrqStatus);
++        if (st & (kIrqCmdDone | kIrqErrMask)) break;
++        delayUs(25);
++    }
++    return st;
++}
++
++static inline bool cmdOk(uint32_t st) {
++    return (st & kIrqCmdDone) && !(st & kIrqErrMask);
++}
++
++static constexpr uint8_t kRegSuspend = 0x23u;
++enum class Event : uint8_t { SuspendExit = 0x00u, SuspendEnter = 0x01u, ScreenOff = 0x03u, ScreenOn = 0x04u };
++
++static inline int notify(volatile uint8_t *b, void (*delayUs)(uint32_t), Event event) {
++    if (!b) return -1;
++    uint32_t fwRev = 0;
++    if (const int rc = prepare(b, delayUs, fwRev)) return rc;
++    wr32(b, kMIrqClear, 0xFFFFFFFFu);
++    wr32(b, kTxTransLen, 2u);
++    wr32(b, kMCmd0, kOpcodeWrite | ((uint32_t)kEcI2cAddr << 9));
++    wr32(b, kTxFifo, (uint32_t)kRegSuspend | ((uint32_t)event << 8));
++    const uint32_t st = waitCmd(b, delayUs);
++    wr32(b, kMIrqClear, st);
++    if (cmdOk(st)) return 0;
++    cancelCmd(b, delayUs);
++    return -4;
++}
++
++// The order the Linux driver uses: screen off before suspend, suspend exit before screen on. Returns the first error; the
++// second report is sent either way so that a lost first one cannot leave the EC in suspend.
++static inline int notifySleep(volatile uint8_t *b, void (*delayUs)(uint32_t), bool sleep) {
++    const int first = notify(b, delayUs, sleep ? Event::ScreenOff : Event::SuspendExit);
++    const int second = notify(b, delayUs, sleep ? Event::SuspendEnter : Event::ScreenOn);
++    return first ? first : second;
++}
++
+ struct FanResult {
+     int rc;           // 0 = OK, negative = error
+     uint32_t rpm;
+@@ -78,18 +134,10 @@ static inline FanResult readFanRpm(volatile uint8_t *b, void (*delayUs)(uint32_t
+     FanResult r = { -1, 0, 0, 0, {} };
+     if (!b) return r;
+ 
+-    r.fwRev = rd32(b, kGeniFwRev);
+-    if (r.fwRev == 0u || r.fwRev == 0xFFFFFFFFu) {
+-        r.rc = -2; // controller not clocked/accessible
++    if (const int rc = prepare(b, delayUs, r.fwRev)) {
++        r.rc = rc;
+         return r;
+     }
+-    if (rd32(b, kGeniStatus) & kCmdActive) {
+-        cancelCmd(b, delayUs);
+-        if (rd32(b, kGeniStatus) & kCmdActive) {
+-            r.rc = -3; // bus stuck active
+-            return r;
+-        }
+-    }
+ 
+     // 1. Write { 0x22, 0x01 } with STOP_STRETCH
+     wr32(b, kMIrqClear, 0xFFFFFFFFu);
+@@ -98,15 +146,10 @@ static inline FanResult readFanRpm(volatile uint8_t *b, void (*delayUs)(uint32_t
+     wr32(b, kMCmd0, cmdW);
+     wr32(b, kTxFifo, 0x00000122u); // LE bytes: 0x22, 0x01
+ 
+-    uint32_t st = 0;
+-    for (int i = 0; i < 200; ++i) {
+-        st = rd32(b, kMIrqStatus);
+-        if (st & (kIrqCmdDone | kIrqErrMask)) break;
+-        delayUs(25);
+-    }
++    uint32_t st = waitCmd(b, delayUs);
+     r.irqSt = st;
+     wr32(b, kMIrqClear, st);
+-    if (!(st & kIrqCmdDone) || (st & kIrqErrMask)) {
++    if (!cmdOk(st)) {
+         cancelCmd(b, delayUs);
+         r.rc = -4;
+         return r;
+@@ -118,14 +161,9 @@ static inline FanResult readFanRpm(volatile uint8_t *b, void (*delayUs)(uint32_t
+     uint32_t cmdR = kOpcodeRead | ((uint32_t)kEcI2cAddr << 9);
+     wr32(b, kMCmd0, cmdR);
+ 
+-    st = 0;
+-    for (int i = 0; i < 200; ++i) {
+-        st = rd32(b, kMIrqStatus);
+-        if (st & (kIrqCmdDone | kIrqErrMask)) break;
+-        delayUs(25);
+-    }
++    st = waitCmd(b, delayUs);
+     r.irqSt = st;
+-    if (!(st & kIrqCmdDone) || (st & kIrqErrMask)) {
++    if (!cmdOk(st)) {
+         wr32(b, kMIrqClear, st);
+         cancelCmd(b, delayUs);
+         r.rc = -5;
+diff --git a/tools/stage1-kc/native-display/test_yoga_ec.cpp b/tools/stage1-kc/native-display/test_yoga_ec.cpp
+new file mode 100644
+index 0000000..131fa61
+--- /dev/null
++++ b/tools/stage1-kc/native-display/test_yoga_ec.cpp
+@@ -0,0 +1,137 @@
++// Host test: c++ -std=c++17 -fsanitize=address,undefined test_yoga_ec.cpp -o /tmp/test_yoga_ec
++// A small model of the GENI I2C controller and of the EC behind it.
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace x1e_yoga_ec {
++static uint32_t rd32(volatile uint8_t *b, uint32_t off);
++static void wr32(volatile uint8_t *b, uint32_t off, uint32_t v);
++}
++#define X1E_YOGA_EC_TEST_IO
++#include "X1EYogaEC.h"
++
++using namespace x1e_yoga_ec;
++
++static unsigned checks;
++#define CHECK(v) do { ++checks; if (!(v)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #v); std::exit(1); } } while (0)
++
++struct Sim {
++    uint32_t fw = 0x00020001u, status = 0, irq = 0, txLen = 0, rxLen = 0, cmd = 0, fifo = 0, delays = 0;
++    bool active = false, stuck = false;
++    int nackAt = -1, hangAt = -1, transfers = 0; // which transfer fails, counted from 0
++    std::vector<uint32_t> writes;                // address << 16 | register << 8 | value
++    std::vector<bool> stretched;
++    uint32_t reply = 0;
++};
++static Sim s;
++static volatile uint8_t regs[4];
++
++uint32_t x1e_yoga_ec::rd32(volatile uint8_t *, uint32_t off)
++{
++    switch (off) {
++    case kGeniFwRev: return s.fw;
++    case kGeniStatus: return (s.active || s.stuck) ? kCmdActive : 0u;
++    case kMIrqStatus: return s.irq;
++    case kRxFifoStatus: return 1u;
++    case kRxFifo: return s.reply;
++    default: std::fprintf(stderr, "read %#x\n", off); std::abort();
++    }
++}
++
++void x1e_yoga_ec::wr32(volatile uint8_t *, uint32_t off, uint32_t v)
++{
++    switch (off) {
++    case kMIrqClear: s.irq &= ~v; break;
++    case kTxTransLen: s.txLen = v; break;
++    case kRxTransLen: s.rxLen = v; break;
++    case kMCmd0: CHECK(!s.active); s.cmd = v; s.active = true; s.fifo = 0; break;
++    case kTxFifo: CHECK(s.active); s.fifo = v; break;
++    case kMCmdCtrl:
++        s.irq |= (v & kCtrlCancel) ? kIrqCmdCancel : kIrqCmdAbort;
++        s.active = false;
++        break;
++    default: std::fprintf(stderr, "write %#x\n", off); std::abort();
++    }
++}
++
++static void delayUs(uint32_t us)
++{
++    s.delays += us;
++    if (!s.active) return;
++    const int n = s.transfers++;
++    if (n == s.hangAt) { --s.transfers; return; }
++    if (n == s.nackAt) { s.irq |= kIrqNack | kIrqCmdDone; s.active = false; return; }
++    const uint32_t addr = (s.cmd >> 9) & 0x7fu;
++    if ((s.cmd >> 27) == 1u) {
++        CHECK(s.txLen == 2u);
++        s.writes.push_back(addr << 16 | (s.fifo & 0xffu) << 8 | ((s.fifo >> 8) & 0xffu));
++        s.stretched.push_back(s.cmd & kStopStretch);
++    } else {
++        CHECK((s.cmd >> 27) == 2u && s.rxLen == 3u);
++        s.reply = 0x00u << 24 | 0x0fu << 16 | 0xa0u << 8 | 0x02u;
++    }
++    s.irq |= kIrqCmdDone;
++    s.active = false;
++}
++
++int main()
++{
++    // Going to sleep: screen off, then suspend. Each a complete write with a stop.
++    s = {};
++    CHECK(notifySleep(regs, delayUs, true) == 0);
++    CHECK((s.writes == std::vector<uint32_t>{0x762303u, 0x762301u}));
++    CHECK((s.stretched == std::vector<bool>{false, false}));
++    CHECK(s.irq == 0 && !s.active);
++
++    // Waking: suspend exit, then screen on.
++    s = {};
++    CHECK(notifySleep(regs, delayUs, false) == 0);
++    CHECK((s.writes == std::vector<uint32_t>{0x762300u, 0x762304u}));
++
++    // The first report is lost: the error is returned and the second still goes out.
++    s = {};
++    s.nackAt = 0;
++    CHECK(notifySleep(regs, delayUs, false) == -4);
++    CHECK((s.writes == std::vector<uint32_t>{0x762304u}));
++    s = {};
++    s.nackAt = 1;
++    CHECK(notifySleep(regs, delayUs, false) == -4);
++    CHECK((s.writes == std::vector<uint32_t>{0x762300u}));
++
++    // A bus that never answers: bounded, and the controller is left idle.
++    s = {};
++    s.hangAt = 0;
++    CHECK(notify(regs, delayUs, Event::SuspendEnter) == -4);
++    CHECK(s.writes.empty() && !s.active && s.delays <= 10000u);
++
++    // Controller without a clock, stuck, or not mapped: nothing is sent.
++    s = {};
++    s.fw = 0;
++    CHECK(notifySleep(regs, delayUs, true) == -2 && s.writes.empty() && s.transfers == 0);
++    s = {};
++    s.fw = 0xFFFFFFFFu;
++    CHECK(notifySleep(regs, delayUs, true) == -2 && s.transfers == 0);
++    s = {};
++    s.stuck = true;
++    CHECK(notifySleep(regs, delayUs, true) == -3 && s.transfers == 0);
++    CHECK(notifySleep(nullptr, delayUs, true) == -1);
++
++    // The fan reading is unchanged.
++    s = {};
++    FanResult f = readFanRpm(regs, delayUs);
++    CHECK(f.rc == 0 && f.rpm == 4000u && f.fwRev == 0x00020001u);
++    CHECK((s.writes == std::vector<uint32_t>{0x762201u}) && s.stretched[0]);
++    s = {};
++    s.nackAt = 0;
++    CHECK(readFanRpm(regs, delayUs).rc == -4);
++    s = {};
++    s.nackAt = 1;
++    CHECK(readFanRpm(regs, delayUs).rc == -5);
++    s = {};
++    s.fw = 0;
++    CHECK(readFanRpm(regs, delayUs).rc == -2);
++
++    std::printf("PASS yoga ec: %u checks\n", checks);
++}
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+index 27df50c..4e2d057 100644
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoCp.cpp
+@@ -1516,6 +1516,8 @@ static bool recoverHungGpuLocked(const char *reason)
+ 
+ static void initPreemptPagesLocked();
+ static void servicePreemptLocked();
++static bool writeWptrFenced(uint32_t value);
++static bool isHwIdleAtWptrLocked(uint32_t *outHwWptr);
+ 
+ // G-2a: Fast transparent resume from GMU Slumber power collapse (caller holds gCp.lock).
+ // Does NOT touch faults/recoveryEpoch/poisoned and preserves monotonic gCp.seqno & completed fences.
+@@ -1569,7 +1571,7 @@ static bool wakeFromSlumberLocked()
+         initPreemptPagesLocked();
+         if (gCp.preemptReady && !gCp.preempt.dead) {
+             const uint64_t post0 = kIovaMemptrs0 + 64u;
+-            uint32_t primeRing0[22] = {
++            const uint32_t primeRing0[17] = {
+                 pm4Type7(0x56u, 12u),
+                 0u, 0u, 0u,
+                 1u, static_cast<uint32_t>(kIovaPreemptRec0), static_cast<uint32_t>(kIovaPreemptRec0 >> 32),
+@@ -1577,9 +1579,31 @@ static bool wakeFromSlumberLocked()
+                 4u, 0u, 0u,
+                 pm4Type7(0x55u, 3u),
+                 static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
+-                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,
+             };
+-            ringSubmitAndWait(gpu, smmu, primeRing0, 22u, "SLUMBER_PREEMPT_PRIME");
++            // ringSubmitAndWait appends a fence. The idle ring must end in
++            // YIELD or the first switch waits for the scheduler's nudge.
++            bool idle = false;
++            if (ringSubmitAndWait(gpu, smmu, primeRing0, 17u, "SLUMBER_PREEMPT_PRIME")) {
++                const uint32_t yield[5] = { pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u };
++                ringEmit(yield, 5u);
++                __asm__ volatile("dsb sy" ::: "memory");
++                if (writeWptrFenced(gCp.wptr[0])) {
++                    for (unsigned t = 0; t < 1000u; ++t) {
++                        uint32_t wptr = 0;
++                        if (isHwIdleAtWptrLocked(&wptr) && wptr == gCp.wptr[0]) {
++                            idle = true;
++                            break;
++                        }
++                        IODelay(1);
++                    }
++                }
++            }
++            // Do not rewrite the records while the CP can still access them.
++            if (!idle) {
++                IOLog("[x1e-gpu] Slumber wake ring 0 prime failed\n");
++                __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
++                return false;
++            }
+             initPreemptPagesLocked();
+         }
+         gCp.preempt.reset(0u, true);
+diff --git a/tools/stage1-kc/native-gpu/test_slumber_prime.py b/tools/stage1-kc/native-gpu/test_slumber_prime.py
+new file mode 100644
+index 0000000..d50398b
+--- /dev/null
++++ b/tools/stage1-kc/native-gpu/test_slumber_prime.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Run the wake-time PM4 sequence on the host with a recording ring 0."""
++from pathlib import Path
++import subprocess
++import tempfile
++
++cp = Path(__file__).with_name("X1EAdrenoCp.cpp").read_text()
++start = cp.index("const uint64_t post0", cp.index("// Sync ring completion counters"))
++end = cp.index("initPreemptPagesLocked();", start)
++# Exercise the real fence emitter too. Stop at the first MMIO write.
++submit = cp[cp.index("static bool ringSubmitAndWait("):]
++submit = submit[:submit.index("__asm__")] + "return true; }"
++body = cp[start:end].replace('__asm__ volatile("dsb sy" ::: "memory");', '')
++test = r"""
++#include <cassert>
++#include <cstdint>
++#include <vector>
++static constexpr uint64_t kIovaMemptrs0 = 0x10000, kIovaPreemptRec0 = 0x20000;
++struct { uint64_t seqno, slumberFailures; uint32_t wptr[1]; } gCp{};
++std::vector<uint32_t> ring;
++uint32_t pm4Type7(uint32_t op, uint32_t count) { return (op << 16) | count; }
++void ringEmit(const uint32_t *p, uint32_t n) {
++    ring.insert(ring.end(), p, p + n);
++    gCp.wptr[0] += n;
++}
++bool writeWptrFenced(uint32_t w) { return w == ring.size(); }
++bool idle = true;
++bool isHwIdleAtWptrLocked(uint32_t *w) { *w = gCp.wptr[0]; return idle; }
++void IODelay(unsigned) {}
++void IOLog(const char *, ...) {}
++""" + submit + """
++bool prime() {
++    volatile uint32_t *gpu = nullptr, *smmu = nullptr;
++""" + body + """
++    return true;
++}
++int main() {
++    assert(prime());
++    assert(ring.size() == 27);
++    assert(ring[17] == pm4Type7(0x3d, 3));
++    assert(ring[21] == pm4Type7(0x12, 0));
++    assert(ring[22] == pm4Type7(0x6b, 4));
++    idle = false;
++    assert(!prime());
++    assert(gCp.slumberFailures == 1);
++}
++"""
++with tempfile.TemporaryDirectory() as tmp:
++    exe = Path(tmp) / "prime"
++    subprocess.run(["clang++", "-std=c++17", "-fsanitize=address,undefined",
++                    "-x", "c++", "-", "-o", exe], input=test, text=True, check=True)
++    subprocess.run([exe], check=True)
+diff --git a/tools/stage1-kc/native-usb/X1EUsbSleep.hpp b/tools/stage1-kc/native-usb/X1EUsbSleep.hpp
+new file mode 100644
+index 0000000..ef9538f
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/X1EUsbSleep.hpp
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: MIT
++// When the U3 guardian may start waking a root port.
++//
++// Awake, the guardian returns a root port that reads U3 to U0 within one pass. Across system sleep that is wrong twice: xHCI
++// wants every enabled port in U3 before Run/Stop is cleared, and at wake AppleUSBHostPort resumes the ports itself. So it keeps
++// away from the start of system sleep until a controller has run again for kWakeHoldPasses, then takes over as a fallback.
++#pragma once
++
++#include <stdint.h>
++
++namespace X1EUsbSleep {
++
++static constexpr uint32_t kGuardianPassMs = 5u;
++static constexpr uint32_t kWakeHoldPasses = 1000u / kGuardianPassMs;
++
++struct Gate {
++    uint32_t hold = 0;
++
++    // Call once per guardian pass and controller. running is USBCMD.Run/Stop.
++    bool allow(bool systemSleeping, bool running)
++    {
++        if (systemSleeping) {
++            hold = kWakeHoldPasses;
++            return false;
++        }
++        if (!running) return false;   // the hold counts running time only
++        if (hold) {
++            --hold;
++            return false;
++        }
++        return true;
++    }
++};
++
++// A USBCMD write that starts (+1) or stops (-1) the controller, 0 for one that does neither.
++static constexpr int runEdge(uint32_t before, uint32_t after)
++{
++    return int(after & 1u) - int(before & 1u);
++}
++
++} // namespace X1EUsbSleep
+diff --git a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+index 80692f9..381798d 100644
+--- a/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
++++ b/tools/stage1-kc/native-usb/X1EUsbXhci.cpp
+@@ -50,6 +50,7 @@ boolean_t ml_set_interrupts_enabled(boolean_t enable);
+ 
+ #include "X1EUsbRx.h"
+ #include "X1EUsbPoll.h"
++#include "X1EUsbSleep.hpp"
+ 
+ namespace {
+ 
+@@ -334,6 +335,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
+     volatile uint32_t *bases[3] = { nullptr, nullptr, nullptr };
+     uint32_t capLens[3] = { 0, 0, 0 };
+     uint32_t usb2ResumeCountdown[3] = { 0, 0, 0 };
++    X1EUsbSleep::Gate gates[3];
+     uint32_t wakeLogs = 0;
+ 
+     for (uint32_t i = 0; i < 3u; i++) {
+@@ -355,10 +357,14 @@ static void usbU3GuardianThread(void *, wait_result_t)
+     }
+ 
+     for (;;) {
++        const auto *shared = x1ePlatformShared();
++        const bool sleeping = shared && __atomic_load_n(&shared->systemSleeping, __ATOMIC_ACQUIRE);
+         for (uint32_t i = 0; i < 3u; i++) {
+             volatile uint32_t *base = bases[i];
+             if (!base || capLens[i] < 0x20u) continue;
+             uint32_t cmd = mmioRead32(base, capLens[i] + 0x00u);
++            // A USB2 resume already under way is still finished while the gate is closed.
++            const bool mayWake = gates[i].allow(sleeping, cmd & 1u);
+             if (!(cmd & 1u)) {
+                 usb2ResumeCountdown[i] = 0;
+                 continue; // controller halted / resetting
+@@ -380,7 +386,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
+                         }
+                     }
+                 }
+-            } else if ((p1 & 3u) == 3u && p1Pls == 3u) {
++            } else if (mayWake && (p1 & 3u) == 3u && p1Pls == 3u) {
+                 uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
+                 mmioWrite32(base, p1Off, wr15);
+                 usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
+@@ -393,7 +399,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
+             // Port 2 (USB3): direct LWS=1, PLS=0 (U0)
+             uint32_t p2Off = capLens[i] + 0x410u;
+             uint32_t p2 = mmioRead32(base, p2Off);
+-            if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
++            if (mayWake && (p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
+                 uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
+                 mmioWrite32(base, p2Off, wr0);
+                 if (wakeLogs < 24u) {
+@@ -403,7 +409,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
+                 }
+             }
+         }
+-        IOSleep(5);
++        IOSleep(X1EUsbSleep::kGuardianPassMs);
+     }
+ }
+ 
+@@ -1232,6 +1238,10 @@ public:
+         if (regOff == 0x20u) {
+             // USBCMD: clear EU3S (bit 10)
+             value &= ~(1u << 10);
++            const auto *op = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(base + offset - 0x20u));
++            if (const int edge = X1EUsbSleep::runEdge(op[0x20u / 4u], value))
++                IOLog("[x1e-usb] %s %s: PORTSC USB2 %#x USB3 %#x\n", getProvider() ? getProvider()->getName() : "?",
++                      edge > 0 ? "run" : "stop", op[0x420u / 4u], op[0x430u / 4u]);
+         } else if (isPortSc) {
+             // PORTSC: block LWS=1 && PLS=3 (U3 Suspend), keeping port active in U0
+             if ((value & (1u << 16)) && (((value >> 5) & 0xfu) == 3u)) {
+diff --git a/tools/stage1-kc/native-usb/test_usb_sleep.cpp b/tools/stage1-kc/native-usb/test_usb_sleep.cpp
+new file mode 100644
+index 0000000..361d9d3
+--- /dev/null
++++ b/tools/stage1-kc/native-usb/test_usb_sleep.cpp
+@@ -0,0 +1,52 @@
++// Host test: c++ -std=c++14 -fsanitize=address,undefined test_usb_sleep.cpp -o /tmp/test_usb_sleep
++#include "X1EUsbSleep.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++static unsigned checks;
++#define CHECK(v) do { ++checks; if (!(v)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #v); std::exit(1); } } while (0)
++
++using namespace X1EUsbSleep;
++
++int main()
++{
++    // Boot: no sleep yet, the guardian acts as soon as the controller runs.
++    Gate g;
++    CHECK(!g.allow(false, false));
++    CHECK(g.allow(false, true));
++    CHECK(g.allow(false, true));
++
++    // Going to sleep: quiet at once, while the controller still runs and after it has stopped.
++    CHECK(!g.allow(true, true));
++    for (unsigned i = 0; i < 5000; ++i) CHECK(!g.allow(true, false));
++
++    // Wake: the flag clears before the controller runs. The time it is still stopped does not use up the hold.
++    for (unsigned i = 0; i < 5000; ++i) CHECK(!g.allow(false, false));
++    unsigned held = 0;
++    while (!g.allow(false, true)) {
++        ++held;
++        CHECK(held <= kWakeHoldPasses);
++    }
++    CHECK(held == kWakeHoldPasses);
++    CHECK(held * kGuardianPassMs == 1000u);
++    CHECK(g.allow(false, true));
++
++    // Sleep again during the hold: it starts over.
++    CHECK(!g.allow(true, true));
++    for (unsigned i = 0; i < kWakeHoldPasses / 2; ++i) CHECK(!g.allow(false, true));
++    CHECK(!g.allow(true, false));
++    for (unsigned i = 0; i < kWakeHoldPasses; ++i) CHECK(!g.allow(false, true));
++    CHECK(g.allow(false, true));
++
++    // A controller reset while awake adds no hold.
++    CHECK(!g.allow(false, false));
++    CHECK(g.allow(false, true));
++
++    CHECK(runEdge(0x05u, 0x04u) == -1);
++    CHECK(runEdge(0x04u, 0x05u) == 1);
++    CHECK(runEdge(0x05u, 0x01u) == 0);
++    CHECK(runEdge(0x00u, 0x02u) == 0);
++
++    std::printf("PASS usb sleep: %u checks\n", checks);
++}
+diff --git a/tools/stage1-kc/native-wifi/X1EApple80211.cpp b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+index a09e094..f0f1e33 100644
+--- a/tools/stage1-kc/native-wifi/X1EApple80211.cpp
++++ b/tools/stage1-kc/native-wifi/X1EApple80211.cpp
+@@ -41,6 +41,7 @@ extern "C" {
+ #include "WifiScanResult.h"
+ #include "WifiScanPolicy.h"
+ #include "WifiScanCacheNotify.h"
++#include "X1EApple80211Power.h"
+ #include "X1EWifiEthernet.h"
+ #include "X1EWifiAwdl.h"
+ 
+@@ -972,8 +973,29 @@ int apple80211(bool set, apple80211req &rq)
+             if (copy_in(rq, in, sizeof in))
+                 return EFAULT;
+             const bool on = in[2] != 0;
++            nw_wifi_status raw;
++            nw_wifi_status_get(&raw);
++            const x1e_a80211_power_action action =
++                x1e_a80211_classify_power_set(on, gPower, raw.state == NW_STA_OFF);
++            if (action == X1E_POWER_NOOP_ALREADY_ON) {
++                log("a80211: power set 1 (already on, state=%u; skipped nw_wifi_power)\n", raw.state);
++                if (raw.state < NW_STA_AUTH)
++                    gLinkSuppressed = false;
++                x1e_wifi_awdl_radio_power(1);
++                x1e_wifi_wake();
++                post_event(kEvPowerChanged, nullptr, 0);
++                return 0;
++            }
++            if (action == X1E_POWER_NOOP_ALREADY_OFF) {
++                log("a80211: power set 0 (already off; skipped nw_wifi_power)\n");
++                gLinkSuppressed = true;
++                cancel_scan_cache_updated();
++                x1e_wifi_awdl_radio_power(0);
++                post_event(kEvPowerChanged, nullptr, 0);
++                return 0;
++            }
+             log("a80211: power set %u\n", on);
+-            if (!on) {
++            if (action == X1E_POWER_TURN_OFF) {
+                 // 4.33 log: airportd itself switches the radio off and on 2 ms after its ignored leave (128.310 s); that
+                 // used to end the board's join for good (and the SSH link). Off only pauses it: power on resumes it,
+                 // until the menu joins a network (gUserActed).
+diff --git a/tools/stage1-kc/native-wifi/X1EApple80211Power.h b/tools/stage1-kc/native-wifi/X1EApple80211Power.h
+new file mode 100644
+index 0000000..943fe8a
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EApple80211Power.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EApple80211Power: host-testable Apple80211 kPower (type 19) idempotency
++// classifier for X1EApple80211.cpp.
++//
++// On Clamshell Sleep user wake, airportd issues SIOCSA80211 kPower=1 while the
++// WCN7850 radio is already powered on (gPower == true && raw.state != NW_STA_OFF).
++// Forwarding a redundant kPower=1 into nw_wifi_power(1) unconditionally calls
++// clear_connection(NW_STA_IDLE) and sends NW_CONTROL_POWER_REQUEST(1) to
++// wpa_supplicant (DISCONNECT + REMOVE_NETWORK all), tearing down healthy links
++// and colliding with MHI recovery after sleep.
++#ifndef X1E_APPLE80211_POWER_H
++#define X1E_APPLE80211_POWER_H
++
++#include <stdbool.h>
++
++enum x1e_a80211_power_action {
++    X1E_POWER_NOOP_ALREADY_ON  = 0, // already enabled in framework & driver: skip nw_wifi_power(1)
++    X1E_POWER_NOOP_ALREADY_OFF = 1, // already disabled in framework & driver: skip nw_wifi_power(0)
++    X1E_POWER_TURN_ON          = 2, // off -> on transition, or retry after failed enable (NW_STA_OFF)
++    X1E_POWER_TURN_OFF         = 3, // on -> off transition, or finish turning off active driver
++};
++
++static inline enum x1e_a80211_power_action
++x1e_a80211_classify_power_set(bool want_on, bool current_power, bool driver_is_off)
++{
++    if (want_on)
++        return (current_power && !driver_is_off) ? X1E_POWER_NOOP_ALREADY_ON : X1E_POWER_TURN_ON;
++    return (!current_power && driver_is_off) ? X1E_POWER_NOOP_ALREADY_OFF : X1E_POWER_TURN_OFF;
++}
++
++#endif
+diff --git a/tools/stage1-kc/native-wifi/X1EWifi.cpp b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+index 12db82e..ee4116e 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifi.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifi.cpp
+@@ -47,6 +47,8 @@ extern "C" {
+ #include <libkern/c++/OSString.h>
+ #include "X1EWifiEthernet.h"
+ #include "X1EWifiAwdl.h"
++#include "X1EWifiSleepMask.h"
++#include "../native-display/X1EPlatformShared.h"
+ 
+ // W6: the Apple80211 side (X1EApple80211.cpp, same kext).
+ extern "C" {
+@@ -582,6 +584,46 @@ volatile uint32_t gMsiIrqBits = 0;
+ volatile uint32_t gMsiIrqEmpty = 0;
+ uint32_t gMsiReadback = 0;
+ uint64_t gMsiRouter = 0;
++x1e_wifi_sleep::State gWifiSleepState;
++
++uint32_t wifiDbiR32(void *, uint32_t off) { return gDbi.r32(off); }
++void wifiDbiW32(void *, uint32_t off, uint32_t val) { gDbi.w32(off, val); }
++void wifiDbiBarrier() { __asm__ volatile("dsb sy" ::: "memory"); }
++const x1e_wifi_sleep::RegOps kWifiSleepOps = { nullptr, wifiDbiR32, wifiDbiW32, wifiDbiBarrier };
++
++void wifiPreSleep()
++{
++    if (!gDbi.va)
++        return;
++    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
++    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
++    const uint32_t drained = x1e_wifi_sleep::enterSleep(&gWifiSleepState, &kWifiSleepOps,
++                                                        attached, fallback, &gMsiPending);
++    const uint32_t cyc = __atomic_load_n(&gWifiSleepState.sleepCycles, __ATOMIC_RELAXED);
++    if (cyc <= 8u || (cyc & 63u) == 0u) {
++        xlog("sleep mask enter #%u: attached=%u fallback=%u mask=%#x->%#x drained=%#x\n",
++             cyc, attached ? 1u : 0u, fallback ? 1u : 0u, gWifiSleepState.savedMask,
++             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), drained);
++    }
++}
++
++void wifiPostWake()
++{
++    if (!gDbi.va)
++        return;
++    const bool attached = __atomic_load_n(&gMsiAttached, __ATOMIC_ACQUIRE);
++    const bool fallback = __atomic_load_n(&gMsiStormFallback, __ATOMIC_ACQUIRE);
++    const uint32_t latched = x1e_wifi_sleep::exitSleep(&gWifiSleepState, &kWifiSleepOps,
++                                                       attached, fallback, &gMsiPending);
++    const uint32_t cyc = __atomic_load_n(&gWifiSleepState.wakeCycles, __ATOMIC_RELAXED);
++    if (cyc <= 8u || (cyc & 63u) == 0u) {
++        xlog("sleep mask exit #%u: attached=%u fallback=%u mask=%#x latched=%#x pending=%#x\n",
++             cyc, attached ? 1u : 0u, fallback ? 1u : 0u,
++             gDbi.r32(x1e_wifi_sleep::kDwcMsiMaskOff), latched,
++             __atomic_load_n(&gMsiPending, __ATOMIC_RELAXED));
++    }
++    wifiWake();
++}
+ 
+ void msiIrq(void *)
+ {
+@@ -592,7 +634,7 @@ void msiIrq(void *)
+         __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
+         __atomic_fetch_or(&gMsiIrqBits, status, __ATOMIC_RELAXED);
+         __atomic_add_fetch(&gMsiIrqCount, 1ULL, __ATOMIC_RELAXED);
+-    } else {
++    } else if (!__atomic_load_n(&gWifiSleepState.sleeping, __ATOMIC_ACQUIRE)) {
+         const uint32_t empty = gMsiIrqEmpty + 1u;
+         gMsiIrqEmpty = empty;
+         if (empty > 100000u) {
+@@ -620,6 +662,10 @@ void msiAttach()
+     const IOReturn rc = armcpu_spi_attach(32u + kWifiMsiSpi, false, msiIrq, nullptr, &gMsiReadback, &gMsiRouter);
+     if (rc == kIOReturnSuccess) {
+         __atomic_store_n(&gMsiAttached, true, __ATOMIC_RELEASE);
++        if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
++            __atomic_store_n(&shared->wifiPreSleepFn, wifiPreSleep, __ATOMIC_RELEASE);
++            __atomic_store_n(&shared->wifiPostWakeFn, wifiPostWake, __ATOMIC_RELEASE);
++        }
+         nw_wifi_irq_mode(1);
+         xlog("MSI IRQ attached: SPI %u (INTID %u) rb=%#x router=%#llx\n",
+              kWifiMsiSpi, 32u + kWifiMsiSpi, gMsiReadback, static_cast<unsigned long long>(gMsiRouter));
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h b/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h
+new file mode 100644
+index 0000000..65807b9
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/X1EWifiSleepMask.h
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// X1EWifiSleepMask.h: Pure testable state machine for masking PCIe DWC internal-MSI
++// group 0 (0x82C) during system s2idle sleep so level-triggered INTID 173 (SPI 141)
++// does not wake the SoC every ~80 ms, while preserving latched 0x830 status bits.
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_wifi_sleep {
++
++static constexpr uint32_t kDwcMsiEnableOff = 0x828u;
++static constexpr uint32_t kDwcMsiMaskOff   = 0x82Cu;
++static constexpr uint32_t kDwcMsiStatusOff = 0x830u;
++
++struct RegOps {
++    void *ctx;
++    uint32_t (*r32)(void *ctx, uint32_t off);
++    void (*w32)(void *ctx, uint32_t off, uint32_t val);
++    void (*barrier)(void);
++};
++
++struct State {
++    volatile uint32_t sleeping = 0u;
++    volatile uint32_t maskedBySleep = 0u;
++    volatile uint32_t sleepCycles = 0u;
++    volatile uint32_t wakeCycles = 0u;
++    volatile uint32_t drainedBits = 0u;
++    uint32_t savedMask = 0u;
++};
++
++// Enter sleep: mask DWC iMSI group 0 (0x82C) while leaving enable (0x828) intact,
++// then drain any already-latched 0x830 status bits into *pendingOut and W1C them
++// so the level-triggered SPI 141 / INTID 173 line drops low before WFI.
++static inline uint32_t enterSleep(State *st, const RegOps *ops, bool msiAttached,
++                                  bool stormFallback, volatile uint32_t *pendingOut)
++{
++    if (!st || !ops || !ops->r32 || !ops->w32)
++        return 0u;
++    __atomic_store_n(&st->sleeping, 1u, __ATOMIC_RELEASE);
++    if (!msiAttached || stormFallback)
++        return 0u;
++    if (!__atomic_load_n(&st->maskedBySleep, __ATOMIC_ACQUIRE)) {
++        st->savedMask = ops->r32(ops->ctx, kDwcMsiMaskOff);
++        __atomic_store_n(&st->maskedBySleep, 1u, __ATOMIC_RELEASE);
++    }
++    ops->w32(ops->ctx, kDwcMsiMaskOff, 0xffffffffu);
++    if (ops->barrier)
++        ops->barrier();
++    const uint32_t stale = ops->r32(ops->ctx, kDwcMsiStatusOff);
++    if (stale) {
++        if (pendingOut)
++            __atomic_fetch_or(pendingOut, stale, __ATOMIC_RELEASE);
++        ops->w32(ops->ctx, kDwcMsiStatusOff, stale);
++        if (ops->barrier)
++            ops->barrier();
++        __atomic_fetch_or(&st->drainedBits, stale, __ATOMIC_RELAXED);
++    }
++    __atomic_add_fetch(&st->sleepCycles, 1u, __ATOMIC_RELAXED);
++    return stale;
++}
++
++// Exit sleep: drain any status bits latched while masked (without losing them),
++// clear them via W1C before unmasking 0x82C, restore savedMask if MSI is still
++// active, and clear sleeping.
++static inline uint32_t exitSleep(State *st, const RegOps *ops, bool msiAttached,
++                                 bool stormFallback, volatile uint32_t *pendingOut)
++{
++    if (!st || !ops || !ops->r32 || !ops->w32)
++        return 0u;
++    const bool wasMasked = __atomic_exchange_n(&st->maskedBySleep, 0u, __ATOMIC_ACQ_REL) != 0u;
++    uint32_t latched = 0u;
++    if (wasMasked) {
++        latched = ops->r32(ops->ctx, kDwcMsiStatusOff);
++        if (latched) {
++            if (pendingOut)
++                __atomic_fetch_or(pendingOut, latched, __ATOMIC_RELEASE);
++            ops->w32(ops->ctx, kDwcMsiStatusOff, latched);
++            if (ops->barrier)
++                ops->barrier();
++            __atomic_fetch_or(&st->drainedBits, latched, __ATOMIC_RELAXED);
++        }
++        if (msiAttached && !stormFallback) {
++            ops->w32(ops->ctx, kDwcMsiMaskOff, st->savedMask);
++            if (ops->barrier)
++                ops->barrier();
++        }
++        __atomic_add_fetch(&st->wakeCycles, 1u, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&st->sleeping, 0u, __ATOMIC_RELEASE);
++    return latched;
++}
++
++} // namespace x1e_wifi_sleep
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_power_policy.cpp b/tools/stage1-kc/native-wifi/test_wifi_power_policy.cpp
+new file mode 100644
+index 0000000..e7f0548
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_power_policy.cpp
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan/UBSan test for X1EApple80211Power kPower idempotency classification.
++#include "X1EApple80211Power.h"
++
++#include <cassert>
++#include <cstdio>
++
++static void testPowerIdempotencyMatrix()
++{
++    // Clamshell Sleep wake: radio is already on in both framework & driver -> must NOT call nw_wifi_power(1).
++    assert(x1e_a80211_classify_power_set(true, true, false) == X1E_POWER_NOOP_ALREADY_ON);
++
++    // Genuine OFF -> ON transition (user toggle or airportd off/on cycle).
++    assert(x1e_a80211_classify_power_set(true, false, true) == X1E_POWER_TURN_ON);
++    assert(x1e_a80211_classify_power_set(true, false, false) == X1E_POWER_TURN_ON);
++
++    // Retry when framework believes radio is on, but a previous enable failed and left driver in NW_STA_OFF.
++    assert(x1e_a80211_classify_power_set(true, true, true) == X1E_POWER_TURN_ON);
++
++    // Redundant OFF when already off in both framework and driver.
++    assert(x1e_a80211_classify_power_set(false, false, true) == X1E_POWER_NOOP_ALREADY_OFF);
++
++    // Genuine ON -> OFF transition (or finish shutting down active driver).
++    assert(x1e_a80211_classify_power_set(false, true, false) == X1E_POWER_TURN_OFF);
++    assert(x1e_a80211_classify_power_set(false, true, true) == X1E_POWER_TURN_OFF);
++    assert(x1e_a80211_classify_power_set(false, false, false) == X1E_POWER_TURN_OFF);
++}
++
++int main()
++{
++    testPowerIdempotencyMatrix();
++    std::printf("test_wifi_power_policy: PASS\n");
++    return 0;
++}
+diff --git a/tools/stage1-kc/native-wifi/test_wifi_sleep_mask.cpp b/tools/stage1-kc/native-wifi/test_wifi_sleep_mask.cpp
+new file mode 100644
+index 0000000..c628c19
+--- /dev/null
++++ b/tools/stage1-kc/native-wifi/test_wifi_sleep_mask.cpp
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan/UBSan tests for X1EWifiSleepMask (PCIe DWC iMSI sleep masking).
++#include "X1EWifiSleepMask.h"
++
++#include <cstdint>
++#include <cstdio>
++
++using namespace x1e_wifi_sleep;
++
++static int gFailures = 0;
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++        ++gFailures; \
++    } \
++} while (0)
++
++struct FakeDbi {
++    uint32_t enable = 0xffffffffu;
++    uint32_t mask = 0u;
++    uint32_t status = 0u;
++    uint32_t writes = 0u;
++    uint32_t barriers = 0u;
++    bool unmaskedWhileStatusPending = false;
++
++    bool irqAsserted() const { return (status & enable & ~mask) != 0u; }
++};
++
++static uint32_t fakeR32(void *ctx, uint32_t off)
++{
++    auto *d = static_cast<FakeDbi *>(ctx);
++    switch (off) {
++    case kDwcMsiEnableOff: return d->enable;
++    case kDwcMsiMaskOff:   return d->mask;
++    case kDwcMsiStatusOff: return d->status;
++    default: return 0u;
++    }
++}
++
++static void fakeW32(void *ctx, uint32_t off, uint32_t val)
++{
++    auto *d = static_cast<FakeDbi *>(ctx);
++    d->writes++;
++    switch (off) {
++    case kDwcMsiEnableOff:
++        d->enable = val;
++        break;
++    case kDwcMsiMaskOff:
++        d->mask = val;
++        if ((d->status & d->enable & ~d->mask) != 0u)
++            d->unmaskedWhileStatusPending = true;
++        break;
++    case kDwcMsiStatusOff:
++        d->status &= ~val; // W1C
++        break;
++    default:
++        break;
++    }
++}
++
++static void fakeBarrier() {}
++
++static void testMaskDrainAndRestore()
++{
++    FakeDbi dbi;
++    dbi.mask = 0x00000010u; // non-zero prior mask must be preserved
++    dbi.status = 0x00000005u; // already-asserted level IRQ at sleep entry
++    CHECK(dbi.irqAsserted());
++
++    RegOps ops = { &dbi, fakeR32, fakeW32, fakeBarrier };
++    State st;
++    volatile uint32_t pending = 0u;
++
++    // Enter sleep: masks 0x82C, leaves 0x828 enabled, drains 0x830 into pending, drops IRQ line.
++    uint32_t stale = enterSleep(&st, &ops, true, false, &pending);
++    CHECK(stale == 0x00000005u);
++    CHECK(st.sleeping == 1u && st.maskedBySleep == 1u);
++    CHECK(dbi.enable == 0xffffffffu);
++    CHECK(dbi.mask == 0xffffffffu);
++    CHECK(dbi.status == 0u);
++    CHECK(!dbi.irqAsserted());
++    CHECK(pending == 0x00000005u);
++    CHECK(st.sleepCycles == 1u);
++
++    // Calling enterSleep twice must not clobber savedMask.
++    dbi.status = 0x00000002u;
++    CHECK(!dbi.irqAsserted());
++    uint32_t stale2 = enterSleep(&st, &ops, true, false, &pending);
++    CHECK(stale2 == 0x00000002u);
++    CHECK(st.savedMask == 0x00000010u);
++    CHECK(dbi.status == 0u && pending == 0x00000007u);
++
++    // New MSI arrives during sleep: latched in 0x830, line stays low because 0x82C is masked.
++    dbi.status = 0x00000008u;
++    CHECK(!dbi.irqAsserted());
++
++    // Exit sleep: drains 0x830 BEFORE unmasking 0x82C, restores savedMask 0x10.
++    uint32_t latched = exitSleep(&st, &ops, true, false, &pending);
++    CHECK(latched == 0x00000008u);
++    CHECK(!dbi.unmaskedWhileStatusPending);
++    CHECK(dbi.status == 0u);
++    CHECK(dbi.mask == 0x00000010u);
++    CHECK(dbi.enable == 0xffffffffu);
++    CHECK(pending == 0x0000000fu);
++    CHECK(st.sleeping == 0u && st.maskedBySleep == 0u);
++    CHECK(st.wakeCycles == 1u && st.drainedBits == 0x0000000fu);
++
++    // Idempotent second exitSleep is a no-op.
++    CHECK(exitSleep(&st, &ops, true, false, &pending) == 0u);
++    CHECK(st.wakeCycles == 1u);
++}
++
++static void testFallbackAndUnattached()
++{
++    FakeDbi dbi;
++    dbi.status = 0x1u;
++    RegOps ops = { &dbi, fakeR32, fakeW32, fakeBarrier };
++    State st;
++    volatile uint32_t pending = 0u;
++
++    // Unattached polling mode must not touch DBI registers.
++    CHECK(enterSleep(&st, &ops, false, false, &pending) == 0u);
++    CHECK(dbi.writes == 0u && dbi.mask == 0u && dbi.status == 0x1u);
++    CHECK(st.sleeping == 1u && st.maskedBySleep == 0u);
++    CHECK(exitSleep(&st, &ops, false, false, &pending) == 0u);
++    CHECK(dbi.writes == 0u && st.sleeping == 0u);
++
++    // Storm fallback happening during sleep must NOT unmask 0x82C on wake,
++    // while still draining 0x830 safely.
++    dbi.status = 0x4u;
++    CHECK(enterSleep(&st, &ops, true, false, &pending) == 0x4u);
++    dbi.status = 0x8u;
++    CHECK(exitSleep(&st, &ops, true, true, &pending) == 0x8u);
++    CHECK(dbi.mask == 0xffffffffu);
++    CHECK(pending == 0xcu);
++    CHECK(st.sleeping == 0u && st.maskedBySleep == 0u);
++
++    // Null arguments are ignored cleanly.
++    CHECK(enterSleep(nullptr, &ops, true, false, &pending) == 0u);
++    CHECK(exitSleep(&st, nullptr, true, false, &pending) == 0u);
++}
++
++int main()
++{
++    testMaskDrainAndRestore();
++    testFallbackAndUnattached();
++    if (gFailures != 0) {
++        std::fprintf(stderr, "test_wifi_sleep_mask: %d failure(s)\n", gFailures);
++        return 1;
++    }
++    std::printf("test_wifi_sleep_mask: PASS\n");
++    return 0;
++}

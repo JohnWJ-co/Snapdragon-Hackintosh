@@ -473,7 +473,7 @@ def check_usbc_gop_obj(obj_path) -> None:
         if bad in names:
             sys.exit(f"USB-C VIOLATION: forbidden symbol {bad!r} in {obj_path}")
     strings = sp.check_output(["strings", str(obj_path)], text=True)
-    for need in ("X1EBattery: boot-init", "X1EUsbRoute: port", "X1EAdspLink", "idle sleep blocked under EL2",
+    for need in ("X1EBattery: boot-init", "X1EUsbRoute: port", "X1EAdspLink", "idle sleep blocked (assertion",
                  "firmware started without TrustZone"):
         if need not in strings:
             sys.exit(f"USB-C: {need!r} is missing from {obj_path}")
@@ -789,7 +789,7 @@ def main() -> None:
     ]
     p4.GOP_EXTRA_DEFINES = ["-DX1E_V4_ALLOW_DPU=1", "-DX1E_V4_ALLOW_PERF=1"]
     if args.usbc:
-        p4.GOP_EXTRA_DEFINES += ["-DX1E_EL2_NO_GWDT=1", "-DX1E_EL2_NO_SLEEP=1", "-DX1E_EL2_NO_PAS=1",
+        p4.GOP_EXTRA_DEFINES += ["-DX1E_EL2_NO_GWDT=1", "-DX1E_EL2_NO_PAS=1",
                                  "-DX1E_EL2_DEFAULTS=1", "-DX1E_USB4_HANDOFF=1"]
         p4.check_p4_gop_obj = check_usbc_gop_obj
     base_compile = p4.make_compiler()
@@ -823,6 +823,9 @@ def main() -> None:
     assert "published IONVRAM resource" in ean_strs, "X1EEAN missing IONVRAM publish!"
     gop_strs = sp.check_output(["strings", str(out_dir / "native/X1EGopDisplay/X1EGopDisplay.o")], text=True)
     assert "DPU beam sync on" in gop_strs and "G4b Plan-A CB" in gop_strs and ("V4 perf GOP mode active" in gop_strs) != args.usbc
+    if args.usbc:
+        gop_undef = sp.check_output(["llvm-nm", "-u", str(out_dir / "native/X1EGopDisplay/X1EGopDisplay.o")], text=True)
+        assert "x1e_sleep_enabled" in gop_undef, "X1EGopDisplay does not ask the kernel whether sleep is on!"
     assert "slowmax=%u gaveup=%llu" in gop_strs, "PR 137 strings missing from X1EGopDisplay.o!"
     # A driver class that is compiled but not registered never starts, and nothing else reports it.
     gop_classes = {p["IOClass"] for p in json.loads((out_dir / "native/X1EGopDisplay/X1EGopDisplay.json").read_text())["personalities"].values()}

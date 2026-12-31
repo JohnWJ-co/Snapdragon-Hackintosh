@@ -381,7 +381,9 @@ def compile_natives(compile_obj):
          {"X1EUsbManager": {"CFBundleIdentifier": "com.x1e.driver.UsbXhci", "IOClass": "X1EUsbManager",
                             "IOProviderClass": "IOResources", "IOResourceMatch": "IOBSD", "IOMatchCategory": "X1EUsbManager"},
           "X1EUsbXhci": {"CFBundleIdentifier": "com.x1e.driver.UsbXhci", "IOClass": "X1EUsbXhci",
-                         "IOProviderClass": "X1EUsbXhciNub", "IOProbeScore": 1000},
+                         "IOProviderClass": "X1EUsbXhciNub", "IOProbeScore": 1000,
+                         # VBUS stays on in S2Idle: let AppleUSBHostPort keep devices suspended instead of powering them off.
+                         "kUSBSleepSupported": True, "kUSBSleepPortCurrentLimit": 900},
           "X1EUsbTouchNative": {"CFBundleIdentifier": "com.x1e.driver.UsbXhci", "IOClass": "X1EUsbTouchNative",
                                 "IOProviderClass": "IOHIDInterface",
                                 "IOPropertyMatch": {"VendorID": 0x32d7, "ProductID": 0x10, "PrimaryUsagePage": 13, "PrimaryUsage": 4, "MaxInputReportSize": 64},
