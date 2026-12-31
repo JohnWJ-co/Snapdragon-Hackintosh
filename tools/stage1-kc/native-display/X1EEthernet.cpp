@@ -51,6 +51,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include "../native-wifi/X1EWifiEthernet.h"
+#include "../native-wifi/X1EWifiIoctlPolicy.h"
 #include "../native-wifi/X1EWifiQuality.h"
 #include "../native-wifi/WifiAwdlIoucRing.h"
 
@@ -366,10 +367,7 @@ public:
             const bool set = code == X1E_SIOCSA80211;
             const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
             if (!length) {
-                if (set)
-                    length = sent;
-                else if (room > 4)
-                    length = room < dataMax ? room : dataMax;
+                length = x1e_wifi_ioctl::resolveIoucRequestLength(set, length, sent, room, dataMax);
                 memcpy(input + requestAt + 24, &length, 4);
             }
             if ((set || code == X1E_SIOCGA80211) && length <= dataMax && sent <= dataMax) {

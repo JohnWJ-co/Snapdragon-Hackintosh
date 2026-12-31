@@ -23,6 +23,7 @@
 //      over that link. A join from the menu takes over.
 // In both, switching Wi-Fi off only pauses the board's join (4.33: airportd power-cycles the radio on its own).
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
@@ -44,6 +45,7 @@ extern "C" {
 #include "WifiScanCacheNotify.h"
 #include "X1EApple80211Power.h"
 #include "X1EWifiEthernet.h"
+#include "X1EWifiIoctlPolicy.h"
 #include "X1EWifiAwdl.h"
 #include "X1EApple80211Phy.h"
 
@@ -74,7 +76,11 @@ enum {
     kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29,
     kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51, kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90,
     kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254, kAbortScan = 382,
-    kAfterJoin450 = 450, kAfterLeave560 = 560,   // names unknown (4.33b kernel log)
+    kColocatedNetworkScopeId = 387,   // 0x183 GET: char[37] colocated scope UUID; ENOENT when non-colocated
+    kAfterJoin450 = 450,              // gateway addr / post-join (4.33b kernel log)
+    kDeviceTypeInDhcpAllow = 552,     // 0x228 GET: req_val (NOT req_data!) 1 = allow device type in DHCP
+    kProtocolCleanupComplete = 560,   // 0x230 SET: req_data uint32_t (4B) ackedConnId from IPConfiguration
+    kConnectionId = 563,              // 0x233 GET: req_data uint32_t (4B) monotonic connection session ID
 };
 enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
@@ -124,6 +130,7 @@ static_assert(sizeof(channels_list) == 4824, "channel list layout");
 static_assert(sizeof(link_event) == 32, "link event layout");
 
 uint32_t gMode = 2;              // x1e-wifi-aj
+uint32_t gStrictSetIoctl = 1;    // x1e-wifi-strict-set (default 1 = EOPNOTSUPP on unknown SET; 0 = fallback accept)
 unsigned gPowerCycles;
 bool gPower = true;              // the radio as the framework set it
 bool gLinkSuppressed;            // hide the station while an explicit leave drains
@@ -186,6 +193,8 @@ thread_call_t gCachedScan;
 thread_call_t gScanCacheEv;
 IOSimpleLock *gScanCacheLock;
 x1e_wifi_scan_cache_notify_state gScanCacheNotify;
+IOLock *gConnStateLock;
+x1e_wifi_ioctl::IpConfigConnectionTracker gConnTracker;
 uint32_t gLogged[256 / 32];
 unsigned gRequests;
 
@@ -330,6 +339,13 @@ void leave()
     }
     if (gMode == 1)
         gUserActed = true;
+    if (gConnStateLock) {
+        IOLockLock(gConnStateLock);
+        gConnTracker.onDisconnected();
+        IOLockUnlock(gConnStateLock);
+    } else {
+        gConnTracker.onDisconnected();
+    }
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
     gLinkSuppressed = true;
     gBoardJoin = false;
@@ -1058,6 +1074,13 @@ int apple80211(bool set, apple80211req &rq)
                 gUsedPassphrase = false;
                 gAssocResult = kAssocFailed;
                 __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+                if (gConnStateLock) {
+                    IOLockLock(gConnStateLock);
+                    gConnTracker.onDisconnected();
+                    IOLockUnlock(gConnStateLock);
+                } else {
+                    gConnTracker.onDisconnected();
+                }
                 nw_wifi_disconnect();
                 post_link_down(false, 0);
                 cancel_scan_cache_updated();
@@ -1082,10 +1105,9 @@ int apple80211(bool set, apple80211req &rq)
             return 0;
         case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: case kAbortScan:
             return 0;
-        case kAfterJoin450: case kAfterLeave560: {
+        case kAfterJoin450: {
             // 4.33b: airportd sends 450 (56 bytes, ioctl) ~4 s after every association and gives up the join when it is
-            // refused ("Failed to associate ... -3903" on the WPA/WPA2 networks); 560 (4 bytes) follows a leave. Their meaning
-            // is not known: accepted and logged (the first 64 bytes) so that the join completes.
+            // refused ("Failed to associate ... -3903" on the WPA/WPA2 networks). Accepted and logged so join completes.
             uint8_t b[64];
             const uint32_t n = rq.req_len < sizeof b ? rq.req_len : static_cast<uint32_t>(sizeof b);
             if (n && !copy_in(rq, b, n)) {
@@ -1098,11 +1120,52 @@ int apple80211(bool set, apple80211req &rq)
             }
             return 0;
         }
-        default:
-            // 4.33c: airportd abandons a WPA/WPA2 join 15 ms after it starts with -3903 (our EOPNOTSUPP to some set; which
-            // one was lost when the kernel log wrapped). A set we do not know is accepted and ignored (logged by handle());
-            // a get we do not know is still refused.
+        case kProtocolCleanupComplete: {
+            // 26C62 IPConfiguration _WiFiAcknowledgeConnectionID -> Apple80211Set(560, &conn_id, 4).
+            uint32_t ackedConnId = 0u;
+            if (rq.req_len < sizeof(ackedConnId) || !rq.req_data)
+                return EINVAL;
+            if (copy_in(rq, &ackedConnId, sizeof(ackedConnId)))
+                return EFAULT;
+            uint32_t count = 0u;
+            if (gConnStateLock) {
+                IOLockLock(gConnStateLock);
+                gConnTracker.onProtocolCleanupComplete(ackedConnId);
+                count = gConnTracker.cleanupAckCount;
+                IOLockUnlock(gConnStateLock);
+            } else {
+                gConnTracker.onProtocolCleanupComplete(ackedConnId);
+                count = gConnTracker.cleanupAckCount;
+            }
+            if (count <= 16u)
+                log("a80211: protocol cleanup complete ack conn_id=%u (count=%u)\n", ackedConnId, count);
             return 0;
+        }
+        default: {
+            if (x1e_wifi_ioctl::isKnownBenignSetIoctl(type))
+                return 0;
+            // Never silently swallow genuinely unknown SET IOCTLs in strict mode;
+            // return EOPNOTSUPP (overridable via x1e-wifi-strict-set=0) with rate-limited debug stats.
+            static x1e_wifi_ioctl::UnknownSetIoctlStats sUnknownSetStats{};
+            bool shouldLog = false;
+            uint64_t totalRej = 0ULL;
+            if (gConnStateLock) {
+                IOLockLock(gConnStateLock);
+                shouldLog = sUnknownSetStats.recordAndShouldLog(type);
+                totalRej = sUnknownSetStats.totalRejected;
+                IOLockUnlock(gConnStateLock);
+            } else {
+                shouldLog = sUnknownSetStats.recordAndShouldLog(type);
+                totalRej = sUnknownSetStats.totalRejected;
+            }
+            const bool strict = (__atomic_load_n(&gStrictSetIoctl, __ATOMIC_RELAXED) != 0u);
+            const int rc = x1e_wifi_ioctl::resolveUnknownSetErrno(strict, EOPNOTSUPP);
+            if (shouldLog)
+                log("a80211: unknown set type %d len %u val %d -> %s (strict=%u rejected=%llu)\n",
+                    type, rq.req_len, rq.req_val, rc ? "EOPNOTSUPP" : "0",
+                    strict ? 1u : 0u, static_cast<unsigned long long>(totalRej));
+            return rc;
+        }
         }
     }
     switch (type) {
@@ -1254,6 +1317,33 @@ int apple80211(bool set, apple80211req &rq)
         out.res.snr = st.signal_dbm > -95 && st.signal_dbm < 0 ? static_cast<int16_t>(st.signal_dbm + 95) : 0;
         return copy_out(rq, &out.res, sizeof out.res);
     }
+    case kColocatedNetworkScopeId:
+        // 26C62 IPConfiguration WiFiInfoCreate: normal non-colocated APs MUST return ENOENT.
+        return ENOENT;
+    case kDeviceTypeInDhcpAllow:
+        // 26C62 IO80211.framework reads rq.req_val (NOT req_data!); allow DHCP device type reporting.
+        rq.req_val = 1;
+        rq.req_len = 0;
+        return 0;
+    case kConnectionId: {
+        // 26C62 IO80211.framework expects req_data + req_len == 4 (uint32_t monotonic session ID).
+        if (!rq.req_data || rq.req_len < sizeof(uint32_t))
+            return EINVAL;
+        uint32_t connId = 0u;
+        const bool visibleAssoc = (st.state >= NW_STA_ASSOC);
+        if (gConnStateLock) {
+            IOLockLock(gConnStateLock);
+            if (st.state == NW_STA_UP && !gConnTracker.associated)
+                (void)gConnTracker.onAssociated(st.bssid);
+            connId = gConnTracker.currentConnectionId(visibleAssoc);
+            IOLockUnlock(gConnStateLock);
+        } else {
+            if (st.state == NW_STA_UP && !gConnTracker.associated)
+                (void)gConnTracker.onAssociated(st.bssid);
+            connId = gConnTracker.currentConnectionId(visibleAssoc);
+        }
+        return answer_bytes(rq, &connId, sizeof(connId));
+    }
     default: return EOPNOTSUPP;
     }
 }
@@ -1312,9 +1402,12 @@ extern "C" void x1e_a80211_init(void)
     x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
     gScanCacheLock = IOSimpleLockAlloc();
     gScanCacheEv = thread_call_allocate(scan_cache_updated_cb, nullptr);
+    gConnStateLock = IOLockAlloc();
     sysctl_register_oid(&sysctl__debug_x1e_wifi_a80211_log);
     PE_parse_boot_argn("x1e-wifi-aj", &gMode, sizeof gMode);
-    log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u\n", gMode);
+    PE_parse_boot_argn("x1e-wifi-strict-set", &gStrictSetIoctl, sizeof gStrictSetIoctl);
+    log("a80211: Apple80211 requests served on en0; board join mode x1e-wifi-aj=%u strict-set=%u\n",
+        gMode, gStrictSetIoctl);
 }
 
 // The ioctl on en0: the 40-byte request is a kernel copy, its data is in the caller's address space.
@@ -1380,6 +1473,15 @@ extern "C" void x1e_a80211_connect_done(int result)
         return;
     }
     gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
+    if (result == NW_RES_OK) {
+        if (gConnStateLock) {
+            IOLockLock(gConnStateLock);
+            (void)gConnTracker.onAssociated(snapshot.bssid);
+            IOLockUnlock(gConnStateLock);
+        } else {
+            (void)gConnTracker.onAssociated(snapshot.bssid);
+        }
+    }
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
     if (result == NW_RES_OK) {
         if (snapshot.ssid_len && snapshot.ssid_len <= sizeof gLinkSsid)
@@ -1411,6 +1513,13 @@ extern "C" void x1e_a80211_connect_done(int result)
 
 extern "C" void x1e_a80211_link_lost(int reason)
 {
+    if (gConnStateLock) {
+        IOLockLock(gConnStateLock);
+        gConnTracker.onDisconnected();
+        IOLockUnlock(gConnStateLock);
+    } else {
+        gConnTracker.onDisconnected();
+    }
     gAssocResult = kAssocFailed;
     gBoardJoin = false;
     gAuthUpper = 0;
