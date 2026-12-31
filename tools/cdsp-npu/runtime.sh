@@ -10,6 +10,9 @@ fw=/private/var/firmware/qcom/x1e80100/LENOVO/83ED
 files=(/usr/local/lib/libcdsprpc.dylib /usr/local/bin/x1e-npud /usr/local/bin/x1e-ane-stat
        /usr/local/libexec/x1e-aned /usr/local/lib/dsp/libx1e_npu_skel.so "$fw/dsp/libx1e_npu_skel.so")
 fail() { echo "$*" >&2; exit 1; }
+supported_build_version() {
+    [[ ${1:-} == 26C[0-9]* ]]
+}
 [[ $(uname -s) == Darwin && $EUID == 0 ]] || fail 'Run with sudo on the macOS test Yoga.'
 if pgrep -x x1e-aned >/dev/null || pgrep -x x1e-npud >/dev/null || [[ -e /Library/LaunchDaemons/com.x1e.aned.plist ]]; then
     fail 'Roll back x1e-aned and stop x1e-npud first.'
@@ -36,7 +39,8 @@ case ${1:-} in
     install) ;;
     *) fail 'Usage: runtime.sh install | restore' ;;
 esac
-[[ $(sw_vers -buildVersion) == 26C60 ]] || fail 'Only tested with 26C60.'
+build_version=$(sw_vers -buildVersion)
+supported_build_version "$build_version" || fail "Only tested with macOS 27.3 (26C*), got ${build_version:-unknown}."
 sysctl -n debug.x1e_cdsp_stats | grep -q 'activeNpu=0 ' || fail 'CDSP driver unavailable or in use.'
 for f in "$fw/qccdsp8380.mbn" "$fw/cdsp_dtbs.elf" "$out/libx1e_npu_skel.so"; do
     [[ -s $f ]] || fail "Missing $f"
