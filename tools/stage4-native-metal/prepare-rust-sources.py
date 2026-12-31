@@ -781,10 +781,11 @@ def patch_ffi_tests(text: str) -> str:
     )
     marker = "    #[test]\n    fn ffi_fence_wait_and_fault_recovery_resets_registry() {"
     if marker not in text:
-        idx = text.rfind("\n}\n")
+        tests_header = "#[cfg(test)]\nmod tests {\n    use super::*;\n"
+        idx = text.find(tests_header)
         if idx == -1:
-            raise ValueError("native-metal-v2-ffi/src/lib.rs: unable to locate test module end")
-        insert_at = idx
+            raise ValueError("native-metal-v2-ffi/src/lib.rs: unable to locate #[cfg(test)] mod tests")
+        insert_at = idx + len(tests_header)
     else:
         insert_at = text.index(marker)
 
@@ -914,7 +915,8 @@ def patch_ffi_tests(text: str) -> str:
     }
 
 """
-    return text[:insert_at] + ffi_test + text[insert_at:]
+    prefix = "\n" if marker not in text else ""
+    return text[:insert_at] + prefix + ffi_test + text[insert_at:]
 
 
 def prepare(src_root: Path, out_root: Path) -> None:
