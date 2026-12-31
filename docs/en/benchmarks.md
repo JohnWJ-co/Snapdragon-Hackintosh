@@ -104,6 +104,7 @@ An earlier v1 test measured disk read throughput. Four parallel reads totaling 8
 
 These measurements come from several builds on the 32 GB Yoga Slim 7x 83ED.
 
+- **App launcher flicker**. A submission with more than 160 surfaces has its access list cut short. The kernel took the list as complete and flipped 9.1 ms before the GPU had finished. It now treats such a submission as a possible write to any surface, and the flicker is gone. `X1EGpuManifestTooMany` and `X1EGpuManifestUnresolved` count them.
 - **Compatibility kernel**. Build 5.57 used XNU 12377.121.6 with Darwin 27.3.0 compatibility and 26C60 drivers. One reset after the first boot remains unexplained. The same build reached the desktop on retry, all 94 loaded entries matched the KC and 21/21 pixel checks passed. On 5.59 both Live Text samples matched the then current reference in six runs each.
 - **Battery**. After a cold boot on 5.55d, health read Normal, maximum capacity was visible and `powerd` restored the 80% stop and 75% resume thresholds. With PowerLog enabled and SMC polling disabled, `PerfPowerServices` averaged 0.013% CPU over 301 seconds and battery records appeared. The 24-hour chart and repeated lid sleep cycles await verification.
 - **Camera**. A real scene yielded 294 frames in 10 seconds. The CMIO extension delivered frames to Photo Booth and FaceTime. In two shutter cycles in Photo Booth on 5.52k the sensor powered down, the light went off and the stream went black. Reopening restored capture. Call quality and image quality await verification.

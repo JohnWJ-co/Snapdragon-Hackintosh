@@ -58,6 +58,8 @@ static uint64_t gPerfImports    = 0;
 static uint64_t gPerfAllocs     = 0;
 static uint64_t gPerfManifestSubmits = 0;
 static uint64_t gPerfManifestFlexSubmits = 0;
+static uint64_t gPerfManifestTooMany = 0;      // submissions whose access list was cut short
+static uint64_t gPerfManifestUnresolved = 0;   // submissions with an import the plugin could not resolve
 static uint64_t gPerfStatusPageMaps  = 0;
 // Activity Monitor / IOAccelerator PerformanceStatistics counters
 static uint64_t gLiveAllocBytes = 0;
@@ -1419,7 +1421,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                 static_cast<size_t>(hdr->buffer_count) * sizeof(NativeAdrenoAbiSubmitBuffer));
             accessCount = hdr->access_count;
             manifestFlags = hdr->manifest_flags;
-            writesComplete = true;
+            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
             bufferCount   = hdr->buffer_count;
             queue         = hdr->queue;
             waitFence     = hdr->wait_fence;
@@ -1436,7 +1438,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             accesses = m->accesses;
             accessCount = m->access_count;
             manifestFlags = m->manifest_flags;
-            writesComplete = true;
+            writesComplete = x1e_gpu::manifestListsAllWrites(manifestFlags);
             submitBufs    = m->base.buffers;
             bufferCount   = m->base.buffer_count;
             queue         = m->base.queue;
@@ -1454,6 +1456,10 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
             waitFence     = in->wait_fence;
             waitTimeoutNs = in->wait_timeout_ns;
         }
+        if (manifestFlags & x1e_gpu::kManifestTooMany)
+            __atomic_fetch_add(&gPerfManifestTooMany, 1ULL, __ATOMIC_RELAXED);
+        if (manifestFlags & x1e_gpu::kManifestUnresolved)
+            __atomic_fetch_add(&gPerfManifestUnresolved, 1ULL, __ATOMIC_RELAXED);
         auto *out = static_cast<NativeAdrenoAbiSubmitReply *>(args->structureOutput);
         if (!bufferCount || bufferCount > NativeAdrenoAbiMaxBuffers)
             return kIOReturnBadArgument;
@@ -2288,6 +2294,8 @@ void x1eAdrenoServiceRefreshTelemetry()
     svc->setProperty("X1EGpuStatusPageMaps", __atomic_load_n(&gPerfStatusPageMaps, __ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuManifestSubmits", __atomic_load_n(&gPerfManifestSubmits, __ATOMIC_RELAXED), 64);
     svc->setProperty("X1EGpuManifestFlexSubmits", __atomic_load_n(&gPerfManifestFlexSubmits, __ATOMIC_RELAXED), 64);
+    svc->setProperty("X1EGpuManifestTooMany", __atomic_load_n(&gPerfManifestTooMany, __ATOMIC_RELAXED), 64);
+    svc->setProperty("X1EGpuManifestUnresolved", __atomic_load_n(&gPerfManifestUnresolved, __ATOMIC_RELAXED), 64);
     uint32_t ptUsed = 0, ptMax = 0;
     uint64_t ptL2Blocks = 0;
     x1eGpuGetPtStats(&ptUsed, &ptMax, &ptL2Blocks);
