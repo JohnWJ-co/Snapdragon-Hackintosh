@@ -28,6 +28,8 @@ enum {
     kInStream  = 4,
     kOutVolume = 5,
     kOutMute   = 6,
+    kInVolume  = 7,
+    kInMute    = 8,
 };
 
 #define kPlugInBundleID "com.x1e.audio.hal"
@@ -50,6 +52,8 @@ static int16_t         *gIn      = NULL;
 static UInt32   gIoUsers          = 0;
 static Float32  gVolume           = 0.50f; /* Conservative default output volume */
 static Boolean  gMuted            = false;
+static Float32  gInVolume         = 1.00f; /* Unity gain (0 dB) by default */
+static Boolean  gInMuted          = false;
 static Float64  gHostTicksPerFrame = 0.0;
 static uint64_t gZeroOrigin       = 0;
 static uint64_t gZeroSeed         = 0;
@@ -152,6 +156,11 @@ static Float32 outputGain(void) {
     return powf(10.0f, toDb(gVolume) / 20.0f);
 }
 
+static Float32 inputGain(void) {
+    if (gInMuted || gInVolume <= 0.0f) return 0.0f;
+    return powf(10.0f, toDb(gInVolume) / 20.0f);
+}
+
 #define REPLY(type, value)                                                    \
     do {                                                                      \
         if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; \
@@ -249,9 +258,10 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid,
                                    const AudioObjectPropertyAddress *a, Boolean *out) {
-    *out = (o == kOutVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue ||
-                                a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
-           (o == kOutMute   &&  a->mSelector == kAudioBooleanControlPropertyValue) ||
+    *out = ((o == kOutVolume || o == kInVolume) &&
+            (a->mSelector == kAudioLevelControlPropertyScalarValue ||
+             a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
+           ((o == kOutMute || o == kInMute) && a->mSelector == kAudioBooleanControlPropertyValue) ||
            ((o == kOutStream || o == kInStream) &&
             (a->mSelector == kAudioStreamPropertyVirtualFormat ||
              a->mSelector == kAudioStreamPropertyPhysicalFormat ||
@@ -264,7 +274,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
                                 const AudioObjectPropertyAddress *a, UInt32 qs, const void *q,
                                 UInt32 size, const void *data) {
     (void)d; (void)pid; (void)qs; (void)q;
-    if (o == kOutVolume && size >= sizeof(Float32)) {
+    if ((o == kOutVolume || o == kInVolume) && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) {
             v = toScalar(v);
@@ -272,9 +282,10 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
             return kAudioHardwareUnknownPropertyError;
         }
         const Float32 clamped = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-        const Boolean changedVal = (clamped != gVolume);
-        gVolume = clamped;
-        if (gControl) {
+        Float32 *slot = (o == kOutVolume) ? &gVolume : &gInVolume;
+        const Boolean changedVal = (clamped != *slot);
+        *slot = clamped;
+        if (o == kOutVolume && gControl) {
             X1EAudioDiag *diag = (X1EAudioDiag *)((uint8_t *)gControl + X1E_AUDIO_DIAG_OFFSET);
             diag->volume_milli = (uint32_t)(gVolume * 1000.0f);
             diag->volume_sets += 1;
@@ -284,19 +295,20 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
                 {kAudioLevelControlPropertyScalarValue,  kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                 {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}
             };
-            gHost->PropertiesChanged(gHost, kOutVolume, 2, changed);
+            gHost->PropertiesChanged(gHost, o, 2, changed);
         }
         return 0;
     }
-    if (o == kOutMute && a->mSelector == kAudioBooleanControlPropertyValue && size >= sizeof(UInt32)) {
+    if ((o == kOutMute || o == kInMute) && a->mSelector == kAudioBooleanControlPropertyValue && size >= sizeof(UInt32)) {
         const Boolean newMuted = (*(const UInt32 *)data) != 0;
-        const Boolean changedVal = (newMuted != gMuted);
-        gMuted = newMuted;
+        Boolean *slot = (o == kOutMute) ? &gMuted : &gInMuted;
+        const Boolean changedVal = (newMuted != *slot);
+        *slot = newMuted;
         if (changedVal && gHost) {
             AudioObjectPropertyAddress changed = {
                 kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
             };
-            gHost->PropertiesChanged(gHost, kOutMute, 1, &changed);
+            gHost->PropertiesChanged(gHost, o, 1, &changed);
         }
         return 0;
     }
@@ -328,6 +340,10 @@ static UInt32 ownedObjects(AudioObjectID o, AudioObjectPropertyScope scope, Audi
             list[n++] = kOutVolume;
             list[n++] = kOutMute;
         }
+        if (scope != kAudioObjectPropertyScopeOutput) {
+            list[n++] = kInVolume;
+            list[n++] = kInMute;
+        }
     }
     return n;
 }
@@ -338,7 +354,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     (void)d; (void)pid;
     const AudioObjectPropertySelector s = a->mSelector;
 
-    if (o <= kOutMute &&
+    if (o <= kInMute &&
         (s == kAudioObjectPropertyCustomPropertyInfoList ||
          (o == kPlugIn && (s == kAudioPlugInPropertyBoxList || s == kAudioPlugInPropertyClockDeviceList)))) {
         *outDataSize = 0;
@@ -426,10 +442,10 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyControlList: {
-            AudioObjectID list[4];
+            AudioObjectID list[6];
             UInt32 n = ownedObjects(kDevice, a->mScope, list), out = 0;
             for (UInt32 i = 0; i < n; ++i) {
-                const Boolean isCtrl = (list[i] == kOutVolume || list[i] == kOutMute);
+                const Boolean isCtrl = (list[i] == kOutVolume || list[i] == kOutMute || list[i] == kInVolume || list[i] == kInMute);
                 if (s == kAudioDevicePropertyStreams && isCtrl) continue;
                 if (s == kAudioObjectPropertyControlList && !isCtrl) continue;
                 if ((out + 1u) * sizeof(AudioObjectID) > inDataSize) break;
@@ -470,15 +486,19 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
     }
 
     case kOutVolume:
+    case kInVolume: {
+        const Float32 curVol = (o == kOutVolume) ? gVolume : gInVolume;
+        const AudioObjectPropertyScope cScope =
+            (o == kOutVolume) ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
         switch (s) {
         case kAudioObjectPropertyBaseClass:        REPLY(AudioClassID, kAudioLevelControlClassID);
         case kAudioObjectPropertyClass:            REPLY(AudioClassID, kAudioVolumeControlClassID);
         case kAudioObjectPropertyOwner:            REPLY(AudioObjectID, kDevice);
         case kAudioObjectPropertyOwnedObjects:     *outDataSize = 0; return 0;
-        case kAudioControlPropertyScope:           REPLY(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
+        case kAudioControlPropertyScope:           REPLY(AudioObjectPropertyScope, cScope);
         case kAudioControlPropertyElement:         REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
-        case kAudioLevelControlPropertyScalarValue:  REPLY(Float32, gVolume);
-        case kAudioLevelControlPropertyDecibelValue: REPLY(Float32, toDb(gVolume));
+        case kAudioLevelControlPropertyScalarValue:  REPLY(Float32, curVol);
+        case kAudioLevelControlPropertyDecibelValue: REPLY(Float32, toDb(curVol));
         case kAudioLevelControlPropertyDecibelRange: {
             AudioValueRange r = {kMinDb, 0.0};
             REPLY(AudioValueRange, r);
@@ -495,18 +515,24 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
             return 0;
         default: return kAudioHardwareUnknownPropertyError;
         }
+    }
 
     case kOutMute:
+    case kInMute: {
+        const Boolean curMuted = (o == kOutMute) ? gMuted : gInMuted;
+        const AudioObjectPropertyScope cScope =
+            (o == kOutMute) ? kAudioObjectPropertyScopeOutput : kAudioObjectPropertyScopeInput;
         switch (s) {
         case kAudioObjectPropertyBaseClass:        REPLY(AudioClassID, kAudioBooleanControlClassID);
         case kAudioObjectPropertyClass:            REPLY(AudioClassID, kAudioMuteControlClassID);
         case kAudioObjectPropertyOwner:            REPLY(AudioObjectID, kDevice);
         case kAudioObjectPropertyOwnedObjects:     *outDataSize = 0; return 0;
-        case kAudioControlPropertyScope:           REPLY(AudioObjectPropertyScope, kAudioObjectPropertyScopeOutput);
+        case kAudioControlPropertyScope:           REPLY(AudioObjectPropertyScope, cScope);
         case kAudioControlPropertyElement:         REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
-        case kAudioBooleanControlPropertyValue:    REPLY(UInt32, gMuted ? 1u : 0u);
+        case kAudioBooleanControlPropertyValue:    REPLY(UInt32, curMuted ? 1u : 0u);
         default: return kAudioHardwareUnknownPropertyError;
         }
+    }
 
     default:
         return kAudioHardwareBadObjectError;
@@ -621,12 +647,13 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         Float32 *dst = (Float32 *)mainBuf;
         uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
         const uint64_t written = gControl->in_written;
+        const Float32 ig = inputGain();
         if (t + frames > written) diag->in_misses += 1;
         for (UInt32 i = 0; i < frames; ++i, ++t) {
             if (t < written) {
                 const int16_t *src = gIn + 2u * (t % X1E_AUDIO_RING_FRAMES);
-                dst[2u * i]      = (Float32)src[0] / 32768.0f;
-                dst[2u * i + 1u] = (Float32)src[1] / 32768.0f;
+                dst[2u * i]      = ((Float32)src[0] / 32768.0f) * ig;
+                dst[2u * i + 1u] = ((Float32)src[1] / 32768.0f) * ig;
             } else {
                 dst[2u * i]      = 0.0f;
                 dst[2u * i + 1u] = 0.0f;
