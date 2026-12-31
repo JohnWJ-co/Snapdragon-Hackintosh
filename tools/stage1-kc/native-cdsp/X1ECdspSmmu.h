@@ -104,6 +104,14 @@ public:
     IOBufferMemoryDescriptor *ptPages[kMaxPtPages]{};
     uint32_t ptPageCount = 0u;
 
+    // Class-local placement new: no C++ runtime allocator.
+    static void *operator new(size_t, void *p) noexcept { return p; }
+    static CdspSmmuContext *create()
+    {
+        void *storage = IOMallocZero(sizeof(CdspSmmuContext));
+        return storage ? new (storage) CdspSmmuContext : nullptr;
+    }
+
     static int ptAllocPageCb(void *ctx, uint64_t **outVa, uint64_t *outPa)
     {
         return static_cast<CdspSmmuContext *>(ctx)->allocPtPage(outVa, outPa);

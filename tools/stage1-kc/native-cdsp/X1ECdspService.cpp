@@ -246,7 +246,7 @@ struct ListenerState {
     char              lastPath[96]{};
     char              firstMiss[96]{};
 
-    x1e_cdsp_smmu::CdspSmmuContext smmu{};
+    x1e_cdsp_smmu::CdspSmmuContext *smmu = nullptr; // heap: too large for this kext's __DATA
     IOBufferMemoryDescriptor *ctrlMd = nullptr;
     uint8_t          *ctrlVa = nullptr;
     uint64_t          ctrlIova = 0ULL;
@@ -376,7 +376,7 @@ static void glinkPollerThread(void *, wait_result_t)
             IOLockLock(gMux.lock);
             int did = 0;
             for (int i = 0; i < 16; ++i) {
-                int r = qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
+                int r = qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
                 if (r <= 0) break;
                 did += r;
             }
@@ -516,11 +516,11 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
 
     int sendRc = QcomGlinkAgain;
     for (unsigned attempt = 0; attempt < 200u; ++attempt) {
-        sendRc = qcom_glink_send(&x1e_cdsp_pas::gPas.glink, x1e_cdsp_pas::gPas.frpcChan,
+        sendRc = qcom_glink_send(&x1e_cdsp_pas::gPas.link->glink, x1e_cdsp_pas::gPas.frpcChan,
                                  &msg, sizeof(msg));
         if (sendRc != QcomGlinkAgain)
             break;
-        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
+        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
         IOLockUnlock(gMux.lock);
         IOSleep(2);
         if (!x1e_cdsp_pas::gPas.glinkChanUp) {
@@ -531,7 +531,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
     }
     if (sendRc == QcomGlinkOk) {
         __atomic_fetch_add(&gMux.txCount, 1ULL, __ATOMIC_RELAXED);
-        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
+        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
     }
     IOLockUnlock(gMux.lock);
 
@@ -789,14 +789,15 @@ static void rootPdListenerThread(void *, wait_result_t)
     if (!gListener.inWire)  gListener.inWire  = static_cast<uint8_t *>(IOMallocZero(kListenerInWireCap));
     if (!gListener.outWire) gListener.outWire = static_cast<uint8_t *>(IOMallocZero(kListenerOutWireCap));
     if (!gListener.fds)     gListener.fds     = static_cast<ListenerOpenFd *>(IOMallocZero(sizeof(ListenerOpenFd) * kListenerMaxFds));
-    if (!gListener.inWire || !gListener.outWire || !gListener.fds) {
+    if (!gListener.smmu)    gListener.smmu    = x1e_cdsp_smmu::CdspSmmuContext::create();
+    if (!gListener.inWire || !gListener.outWire || !gListener.fds || !gListener.smmu) {
         gListener.lastErr = -ENOMEM;
         gListener.running = false;
         gListener.started = false;
         return;
     }
 
-    if (!gListener.smmu.setup(0)) { // compute-cb@1 dedicated to Root PD
+    if (!gListener.smmu->setup(0)) { // compute-cb@1 dedicated to Root PD
         gListener.lastErr = -ENODEV;
         gListener.running = false;
         gListener.started = false;
@@ -825,7 +826,7 @@ static void rootPdListenerThread(void *, wait_result_t)
         bzero(gListener.ctrlVa, kListenerDmaBytes);
         x1e_cdsp_smmu::cleanDcache(gListener.ctrlVa, kListenerDmaBytes);
         uint64_t aligned = 0;
-        if (gListener.smmu.mapDescriptor(gListener.ctrlMd, kListenerDmaBytes, 4096u, &gListener.ctrlIova, &aligned) != 0) {
+        if (gListener.smmu->mapDescriptor(gListener.ctrlMd, kListenerDmaBytes, 4096u, &gListener.ctrlIova, &aligned) != 0) {
             gListener.lastErr = -EIO;
             gListener.running = false;
             gListener.started = false;
