@@ -6,7 +6,7 @@
  *   frames   the X1ECamera kext's level 4 stream (X1ECameraABI.h) through its read-only sysctls: reading
  *            debug.x1e_camera_next starts the stream and returns the next RAW10 frame, reading debug.x1e_camera_release
  *            stops it. The system runs CMIO extensions under the "cmioextension" sandbox, which denies sysctl writes.
- *   ISP      x1e_isp.h (gray-world white balance, demosaic, colour matrix, sRGB) into a 1920x1080 BGRA scratch,
+ *   ISP      x1e_isp.h (demosaic, lens shading, white balance, colour matrix, sRGB) into a 1920x1080 BGRA scratch,
  *            then scale/crop and publish as BT.709 420v (preferred, video-call path) or BGRA (compatibility fallback).
  *   formats  420v BT.709 1280x720 (default), 1920x1080, 640x480; BGRA 1280x720, 1920x1080, 640x480; 15..30 fps.
  *   pools    IOSurface-backed, Metal-compatible, minimum 24 buffers, 24-buffer allocation threshold.
@@ -51,6 +51,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
     CMFormatDescriptionRef _desc[X1E_CMIO_FORMAT_COUNT];
     CVPixelBufferPoolRef _pool[X1E_CMIO_FORMAT_COUNT];
     NSObject *_stateLock;
+    NSObject *_ownerLock;   /* which worker owns the kernel stream: a start and a release never overlap */
     NSUInteger _active;
     CMTime _duration;
     NSThread *_worker;
@@ -63,6 +64,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
 {
     if (!(self = [super init])) return nil;
     _stateLock = [NSObject new];
+    _ownerLock = [NSObject new];
     _active = 0;  /* 1280x720 420v BT.709 */
     _duration = CMTimeMake(1, X1E_CMIO_DEFAULT_FPS);
     atomic_init(&_running, false);
@@ -132,8 +134,8 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
 
 - (BOOL)setStreamProperties:(CMIOExtensionStreamProperties *)p error:(NSError **)outError
 {
-    NSUInteger nextActive = _active;
-    CMTime nextDuration = _duration;
+    NSUInteger nextActive = 0;
+    CMTime nextDuration = kCMTimeInvalid;
     if (p.activeFormatIndex) {
         NSInteger idx = p.activeFormatIndex.integerValue;
         if (idx < 0 || (NSUInteger)idx >= X1E_CMIO_FORMAT_COUNT) {
@@ -155,8 +157,8 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         nextDuration = t;
     }
     @synchronized(_stateLock) {
-        _active = nextActive;
-        _duration = nextDuration;
+        if (p.activeFormatIndex) _active = nextActive;
+        if (p.frameDuration) _duration = nextDuration;
     }
     if (p.activeFormatIndex) {
         const X1ECameraFormatSpec *spec = &kX1ECameraFormats[nextActive];
@@ -181,9 +183,12 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         if (outError) *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil];
         return NO;
     }
-    atomic_store(&_finished, false);
-    atomic_store(&_running, true);
-    const uint64_t gen = atomic_fetch_add(&_gen, 1) + 1;
+    uint64_t gen;
+    @synchronized(_ownerLock) {
+        gen = atomic_fetch_add(&_gen, 1) + 1;
+        atomic_store(&_finished, false);
+        atomic_store(&_running, true);
+    }
     _worker = [[NSThread alloc] initWithTarget:self selector:@selector(loop:) object:@(gen)];
     _worker.qualityOfService = NSQualityOfServiceUserInteractive;
     _worker.name = @"x1e-camera";
@@ -208,13 +213,25 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
     return YES;
 }
 
+- (BOOL)owns:(uint64_t)gen { return atomic_load(&_running) && atomic_load(&_gen) == gen; }
+
+/* a worker's last step: stop the sensor, unless a newer start already owns the stream */
+- (void)finish:(uint64_t)gen
+{
+    @synchronized(_ownerLock) {
+        if (atomic_load(&_gen) != gen) return;
+        releaseStream();
+        atomic_store(&_finished, true);
+    }
+}
+
 - (void)loop:(NSNumber *)genObj
 {
     const uint64_t gen = genObj.unsignedLongLongValue;
     size_t cap = 0;
     if (sysctlbyname("debug.x1e_camera_next", NULL, &cap, NULL, 0) != 0) {
         os_log_error(gLog, "debug.x1e_camera_next unavailable: %{public}s", strerror(errno));
-        if (atomic_load(&_gen) == gen) atomic_store(&_finished, true);
+        [self finish:gen];
         return;
     }
     uint8_t *buf = malloc(cap);
@@ -229,7 +246,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         free(acc);
         free(scratch);
         free(buf);
-        if (atomic_load(&_gen) == gen) atomic_store(&_finished, true);
+        [self finish:gen];
         return;
     }
     x1e_isp_init(isp, 64);
@@ -242,7 +259,8 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
     BOOL shutterWasClosed = NO;
     uint64_t tick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSDictionary *poolAux = @{ (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey : @(X1E_CMIO_POOL_BUFFERS) };
-    while (atomic_load(&_running) && atomic_load(&_gen) == gen) {
+    /* A pool per frame: this thread has no run loop to drain what sending a frame autoreleases. */
+    while ([self owns:gen]) @autoreleasepool {
         size_t len = cap;
         if (sysctlbyname("debug.x1e_camera_next", buf, &len, NULL, 0) != 0) {
             if (errno == EAGAIN) continue;
@@ -252,6 +270,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
             usleep(300000);
             continue;
         }
+        if (![self owns:gen]) break;  /* stopped, or restarted, while this read waited for a frame */
         fails = 0;
         if (hd->magic != X1E_CAM_LIVE_MAGIC || hd->header_bytes + hd->frame_bytes > len) break;
         seq = hd->seq;
@@ -273,7 +292,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         }
         x1e_isp_means(raw, hd->stride, hd->width, hd->height, hd->black_level, mean);
         if (hd->mode == 1) {
-            x1e_isp_gray_world(isp, mean, first ? 1.0f : 0.1f);
+            x1e_isp_white_balance(isp, raw, hd->stride, hd->width, hd->height, first ? 1.0f : 0.1f);
             const float target = 0.18f * (1023.0f - (float)hd->black_level);
             float want = mean[1] > 0.5f ? target / mean[1] : 8.0f;
             want = want < 1.0f ? 1.0f : want > 6.0f ? 6.0f : want;
@@ -281,8 +300,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
             boost += (want - boost) * 0.1f;
             isp->exposure = boost;
         } else {
-            isp->wb[0] = isp->wb[1] = isp->wb[2] = 1.0f;
-            isp->exposure = 1.0f;
+            x1e_isp_plain(isp);
         }
         /* not mirrored: CMIO clients (Photo Booth, FaceTime) mirror the preview themselves */
         x1e_isp_process(isp, raw, hd->stride, hd->width, hd->height, ((hd->width - SW) / 2u) & ~1u,
@@ -329,6 +347,10 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
         const OSStatus st = CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL,
                                                                _desc[fi], &timing, &sb);
         CVPixelBufferRelease(pb);
+        if (![self owns:gen]) {  /* stopped during the ISP: the client expects no more frames */
+            if (sb) CFRelease(sb);
+            break;
+        }
         if (st == noErr && sb) {
             [self.stream sendSampleBuffer:sb
                             discontinuity:disc
@@ -347,10 +369,7 @@ static NSDictionary *timeDict(CMTime t) { return CFBridgingRelease(CMTimeCopyAsD
             tick = hostNs;
         }
     }
-    if (atomic_load(&_gen) == gen) {
-        releaseStream();  /* not if a newer start owns the stream */
-        atomic_store(&_finished, true);
-    }
+    [self finish:gen];
     free(isp);
     free(bgraTemp);
     free(acc);

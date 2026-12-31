@@ -66,9 +66,7 @@ int main(int argc, char **argv)
         if (prevSeq >= 0 && (int)hd->seq != prevSeq + 1) seqGaps++;
         prevSeq = (int)hd->seq;
         const uint8_t *raw = buf + hd->header_bytes;
-        float mean[3];
-        x1e_isp_means(raw, hd->stride, hd->width, hd->height, hd->black_level, mean);
-        x1e_isp_gray_world(isp, mean, frames == 0 ? 1.0f : 0.1f);
+        x1e_isp_white_balance(isp, raw, hd->stride, hd->width, hd->height, frames == 0 ? 1.0f : 0.1f);
         isp->exposure = 1.0f;
         const double a = now_ms();
         x1e_isp_process(isp, raw, hd->stride, hd->width, hd->height, ((hd->width - SW) / 2u) & ~1u,
