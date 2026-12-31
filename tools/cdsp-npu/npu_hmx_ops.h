@@ -44,6 +44,45 @@ static inline void x1e_hmx_hw_unlock_scoped(int mlrc) {
     }
 }
 
+/* One mxmem packet must not read across a 4 MiB VTCM bank. The hardware raises
+ * a bus error, the user PD dies and the next RPCs never return. VTCM is only
+ * requested with 2 MiB pages, so split at every 2 MiB of virtual address. The
+ * accumulator is kept between packets. Tiles are aligned to their own size and
+ * never straddle a boundary themselves.
+ * Same limit in MIT ggml-hexagon (llama.cpp 76c53ab). */
+#define X1E_HMX_BANK_BYTES (2u * 1024u * 1024u)
+static inline uint32_t hmx_packet_tiles(const void *act, uint32_t act_tile, const void *wt, uint32_t wt_tile,
+                                        uint32_t n_tiles) {
+    const uint32_t act_room = (X1E_HMX_BANK_BYTES - ((uint32_t)(uintptr_t)act & (X1E_HMX_BANK_BYTES - 1u))) / act_tile;
+    const uint32_t wt_room = (X1E_HMX_BANK_BYTES - ((uint32_t)(uintptr_t)wt & (X1E_HMX_BANK_BYTES - 1u))) / wt_tile;
+    uint32_t n = (n_tiles < 32u) ? n_tiles : 32u;
+    if (n > act_room) n = act_room;
+    if (n > wt_room) n = wt_room;
+    return n ? n : 1u;
+}
+
+/* acc += act . wt over n_tiles consecutive FP16 tiles (2 KiB each). */
+static inline void hmx_mac_tiles_f16(const uint8_t *act, const uint8_t *wt, uint32_t n_tiles) {
+    while (n_tiles) {
+        const uint32_t n = hmx_packet_tiles(act, 2048u, wt, 2048u, n_tiles);
+        hmx_load_mpy_deep_f16(act, wt, n * 2048u - 1u);
+        act += (size_t)n * 2048u;
+        wt += (size_t)n * 2048u;
+        n_tiles -= n;
+    }
+}
+
+/* Same for U8 activation tiles (2 KiB) and S8 weight tiles (1 KiB). */
+static inline void hmx_mac_tiles_u8_s8(const uint8_t *act, const uint8_t *wt, uint32_t n_tiles) {
+    while (n_tiles) {
+        const uint32_t n = hmx_packet_tiles(act, 2048u, wt, 1024u, n_tiles);
+        hmx_load_mpy_deep_u8_s8_sm(act, n * 2048u - 1u, wt, n * 1024u - 1u);
+        act += (size_t)n * 2048u;
+        wt += (size_t)n * 1024u;
+        n_tiles -= n;
+    }
+}
+
 #define X1E_VTCM_SCRATCH_BASE_OFF  4096u              /* 4KB..1.5MB scratch; 0..4KB scales */
 #define X1E_VTCM_ARENA_BASE_OFF    (1536u * 1024u)    /* 1.5MB..end (~6.5MB) tensor arena */
 #define X1E_HMX_TILE_ELMS          1024u
@@ -649,13 +688,7 @@ static inline void hmx_exec_tiles_gemm_f16_layout(const uint8_t *vtcm_A, const u
                 ? ((size_t)j * n_mt + i)
                 : ((size_t)i * n_nt + j)) * X1E_HMX_TILE_BYTES;
             hmx_clracc_f16();
-            for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                uint32_t nk = n_kt - kt;
-                if (nk > 32u) nk = 32u;
-                hmx_load_mpy_deep_f16(act_row + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                      wt_col + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                      nk * X1E_HMX_TILE_BYTES - 1u);
-            }
+            hmx_mac_tiles_f16(act_row, wt_col, n_kt);
             hmx_set_bias_vtcm(vtcm_scales);
             if (relu_hw) hmx_store_after_pos_f16(out_tile, 0u);
             else         hmx_store_after_f16(out_tile, 0u);
@@ -894,11 +927,13 @@ static __attribute__((noinline)) int x1e_hmx_gemm_f16_core(uint8_t *vtcm_base, u
     if (N_blk > X1E_HMX_N_CAP) N_blk = X1E_HMX_N_CAP;
     const uint32_t K_pad = (K + 31u) & ~31u;
     uint32_t K_blk = (K_pad > 2048u) ? 2048u : K_pad;
+    /* Pack and MAC always consume whole 32-column tiles. In particular,
+     * 96 / 2 = 48 would put the last 16 columns of packed B inside C. */
     while (M_blk > 32u || N_blk > 32u || K_blk > 128u) {
         size_t need = ((size_t)M_blk * K_blk + (size_t)N_blk * K_blk + (size_t)M_blk * N_blk) * 2u + 8192u;
         if (need <= scratch_cap) break;
         if (M_blk >= N_blk && M_blk > 64u) M_blk = (M_blk > 512u) ? (((M_blk >> 1) + 31u) & ~31u) : ((M_blk > 256u) ? 256u : ((M_blk >> 1) & ~31u));
-        else if (N_blk > 64u) N_blk = (N_blk > 512u) ? (((N_blk >> 1) + 31u) & ~31u) : ((N_blk > 256u) ? 256u : (N_blk >> 1));
+        else if (N_blk > 64u) N_blk = (N_blk > 512u) ? (((N_blk >> 1) + 31u) & ~31u) : ((N_blk > 256u) ? 256u : ((N_blk >> 1) & ~31u));
         else if (M_blk > 32u) M_blk = (M_blk > 64u) ? ((M_blk >> 1) & ~31u) : 32u;
         else if (N_blk > 32u) N_blk >>= 1;
         else if (K_blk > 256u) K_blk >>= 1;
@@ -929,7 +964,7 @@ static __attribute__((noinline)) int x1e_hmx_gemm_f16_core(uint8_t *vtcm_base, u
     __fp16 *vtcm_C_tmp = multi_k ? (__fp16 *)(vtcm_C + (size_t)M_blk * N_blk * 2u) : NULL;
     if (multi_k && (size_t)M_blk * N_blk * 2u + ((size_t)M_blk * K_blk + (size_t)N_blk * K_blk + (size_t)M_blk * N_blk) * 2u + 8192u > scratch_cap) {
         M_blk = (M_blk > 64u) ? ((M_blk >> 1) & ~31u) : 32u;
-        N_blk = (N_blk > 32u) ? (N_blk >> 1) : N_blk;
+        N_blk = (N_blk > 32u) ? ((N_blk >> 1) & ~31u) : N_blk;
         vtcm_B = vtcm_A + (size_t)M_blk * K_blk * 2u;
         vtcm_C = vtcm_B + (size_t)N_blk * K_blk * 2u;
         vtcm_C_tmp = (__fp16 *)(vtcm_C + (size_t)M_blk * N_blk * 2u);
@@ -2006,13 +2041,7 @@ static __attribute__((noinline)) void hmx_exec_ig3(const uint8_t *vtcm_A, const 
                 for (uint32_t dy = dy0; dy < dy1; ++dy) {
                     const uint8_t *act_row = vtcm_A + dy * a_dy + (size_t)i * n_kt * X1E_HMX_TILE_BYTES;
                     const uint8_t *wt_col = vtcm_B + (size_t)(r * stride_h + dy) * b_li + (size_t)t * n_kt * X1E_HMX_TILE_BYTES;
-                    for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                        uint32_t nk = n_kt - kt;
-                        if (nk > 32u) nk = 32u;
-                        hmx_load_mpy_deep_f16(act_row + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                              wt_col + (size_t)kt * X1E_HMX_TILE_BYTES,
-                                              nk * X1E_HMX_TILE_BYTES - 1u);
-                    }
+                    hmx_mac_tiles_f16(act_row, wt_col, n_kt);
                 }
                 hmx_set_bias_vtcm(vtcm_scales);
                 if (relu_hw) hmx_store_after_pos_f16(out_tile, 0u);

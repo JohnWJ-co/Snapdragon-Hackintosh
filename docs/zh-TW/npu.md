@@ -138,7 +138,7 @@
 
 ## 1. Linux 編譯與離線驗證
 
-按[安裝指南](install.md)第 6.1、7 節使用本分支的 `26C60` 核心與驅動。先備份 ESP 和 GPT，只用一次性 BootNext，保留 Windows 和 Linux 回退項。不要寫韌體分割槽。預設 `legacy` 缺少此驅動。以下命令只生成本地檔案。需要帶 Hexagon 後端的 Clang、LLD、LLVM 工具、C++17、ASan、UBSan 和支援 v73 的 QEMU。
+按[安裝指南](install.md)第 6.1、7 節使用本分支的 `26C60` 核心與驅動。先備份 ESP 和 GPT，只用一次性 BootNext，保留 Windows 和 Linux 回退項。不要寫韌體分割槽。預設 `legacy` 缺少此驅動。以下命令只生成本地檔案。需要帶 Hexagon 後端的 Clang、LLD、LLVM 工具、C++17、ASan、UBSan 和支援 v73 的 QEMU。Clang 21.1.8 會漏寫 HVX 尾端資料，建置指令碼會拒絕它，請用 23.1.7。
 
 ```bash
 git rev-parse HEAD
@@ -149,7 +149,7 @@ bash tools/cdsp-npu/tests/run-host.sh
 bash tools/cdsp-npu/tests/run-dwconv3-qemu.sh
 ```
 
-本次 Linux 實測使用 Clang 23.1.7、QEMU 11.1.3。兩個 LOAD 段不重疊，模組 SHA-256 為 `5cd0c4ecb362420888a0d9aed492438cb92965db72056d55cfa6227b4d1c56fe`。CDSP 主機測試、30 項輸出比對和 103 項卷積測試通過。其他工具鏈的摘要可能不同。模擬器無法驗證硬體時序或 macOS 權限。
+本次 Linux 實測使用 Clang 23.1.7、QEMU 11.1.3。兩個 LOAD 段不重疊，模組 SHA-256 為 `275b553c16decc463fdee175a06cabb97dc0aa3a4874b0cac913b82c1b57b509`。CDSP 主機測試、30 項輸出比對和 189 項卷積、矩陣乘法、轉置、softmax 與激活函式測試通過。其他工具鏈的摘要可能不同。模擬器無法驗證硬體時序或 macOS 權限。
 
 ## 2. 在 Apple 晶片 Mac 上編譯和簽署
 

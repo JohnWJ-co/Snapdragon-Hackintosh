@@ -881,7 +881,10 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
 
     const uint32_t n_nt  = (N + 31u) >> 5;
     const uint32_t n_kt  = (K + 31u) >> 5;
-    const size_t wt_bytes  = (size_t)n_nt * n_kt * 1024u;
+    /* Activation and output tiles follow the weights and must stay 2 KiB
+     * aligned. HMX ignores the low address bits, so an odd number of 1 KiB
+     * weight tiles made it read the weights as activations. */
+    const size_t wt_bytes  = ((size_t)n_nt * n_kt * 1024u + 2047u) & ~(size_t)2047u;
     const size_t col_ib_bytes = ((size_t)n_nt * 32u * 4u + 127u) & ~(size_t)127u;
 
     uint32_t M_blk = (M + 31u) & ~31u;
@@ -982,11 +985,7 @@ static __attribute__((noinline, minsize)) int x1e_hmx_gemm_w8a8(uint8_t *vtcm_ba
                 const uint8_t *act_row = vtcm_act + (size_t)i * n_kt * 2048u;
                 uint8_t *out_tile = vtcm_out + ((size_t)i * n_nt + j) * 4096u;
                 hmx_clracc_int();
-                for (uint32_t kt = 0u; kt < n_kt; kt += 32u) {
-                    uint32_t nk = (n_kt - kt > 32u) ? 32u : (n_kt - kt);
-                    hmx_load_mpy_deep_u8_s8_sm(act_row + (size_t)kt * 2048u, nk * 2048u - 1u,
-                                               wt_col + (size_t)kt * 1024u, ((nk * 1024u - 128u) & ~127u) | 0x7Fu);
-                }
+                hmx_mac_tiles_u8_s8(act_row, wt_col, n_kt);
                 hmx_set_bias_vtcm(vtcm_bias);
                 hmx_cvt_ub(cvt_hi);
                 hmx_store_cvt_sm(out_tile, 2047u);
@@ -2591,11 +2590,13 @@ static void x1e_nc2pc_pow2_worker(uint32_t tid, uint32_t nt, void *vctx) {
             for (uint32_t c = 0u; c < C; ++c) v[c] = t[c];
         }
         __fp16 *dst = p->out + ((size_t)s * P + p0) * C;
-        uint32_t rem = n * C;
-        for (uint32_t c = 0u; c < C && rem; ++c) {
-            if (rem >= 64u) { hvx_storeu_f16_unaligned(dst + (size_t)c * 64u, v[c]); rem -= 64u; }
-            else { x1e_vstoreu_bytes(dst + (size_t)c * 64u, v[c], 2u * rem); rem = 0u; }
-        }
+        /* Clang 21 can truncate the hardware loop to full vectors. Keep the tail outside it. */
+        const uint32_t full = (n * C) / 64u;
+        const uint32_t tail = (n * C) % 64u;
+        for (uint32_t c = 0u; c < full; ++c)
+            hvx_storeu_f16_unaligned(dst + (size_t)c * 64u, v[c]);
+        if (tail)
+            x1e_vstoreu_bytes(dst + (size_t)full * 64u, v[full], 2u * tail);
     }
 }
 

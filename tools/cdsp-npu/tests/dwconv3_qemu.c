@@ -86,6 +86,8 @@ static __attribute__((noinline)) HVX_Vector emu_sf_bin(HVX_Vector a, HVX_Vector 
 #define Q6_Vqf16_vadd_VhfVhf(a, b)     emu_vadd_hf((a), (b))
 #define Q6_Vhf_equals_Vqf16(a)         (a)
 
+#include "hmx_qemu.h"
+
 #define main x1e_unused_main
 #include "../npu_skel.c"
 #undef main
@@ -434,6 +436,9 @@ static int run_all(void) {
     return fails;
 }
 
+#include "gemm_qemu.h"
+#include "activation_qemu.h"
+
 void _start(void) {
     int fails = 0;
     out_str("== legacy (no staging)\n");
@@ -455,6 +460,8 @@ void _start(void) {
     fails += run_softmax2(130u);
     out_str("== cross-layer cascade\n");
     fails += run_cascades();
+    fails += run_gemms();
+    fails += run_activations();
     out_str(fails ? "RESULT FAIL\n" : "RESULT PASS\n");
     sys3(93, fails, 0, 0);
     for (;;) {}

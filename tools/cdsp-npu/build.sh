@@ -7,7 +7,12 @@ out="$PWD/../../build/cdsp-npu"
 mkdir -p "$out"
 case "$(uname -s)" in
   Linux)
-    clang --target=hexagon -mv73 -mhvx -mhvx-length=128b -O2 -fPIC -shared -nostdlib -fuse-ld=lld \
+    # LLVM 21.1.8 lost the final masked transpose store under -O2.
+    if [[ $(clang -dumpversion) == 21.1.8 ]]; then
+      echo 'Clang 21.1.8 miscompiles Hexagon HVX tails. Use Clang/LLD 23.1.7.' >&2
+      exit 1
+    fi
+    clang --target=hexagon -mv73 -mhvx -mhvx-length=128b -O2 -fPIC -shared -ffreestanding -nostdlib -fuse-ld=lld \
       -Wl,--hash-style=sysv -T hexagon_skel.lds -o "$out/libx1e_npu_skel.so" npu_skel.c
     ;;
   Darwin)

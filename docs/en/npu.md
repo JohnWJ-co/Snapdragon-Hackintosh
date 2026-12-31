@@ -138,7 +138,7 @@ This Yoga already ran custom services. We restored the original bundle, runtime,
 
 ## 1. Linux build and offline tests
 
-Use the `26C60` kernel and drivers from this branch per [installation](install.md) steps 6.1 and 7. Back up the ESP and GPT first, keep Windows and Linux available and use one-shot BootNext only. Never write firmware partitions. The default `legacy` profile lacks this driver. The commands below create local files only. Install Clang with Hexagon support, LLD, LLVM tools, C++17, ASan, UBSan and QEMU with v73 support.
+Use the `26C60` kernel and drivers from this branch per [installation](install.md) steps 6.1 and 7. Back up the ESP and GPT first, keep Windows and Linux available and use one-shot BootNext only. Never write firmware partitions. The default `legacy` profile lacks this driver. The commands below create local files only. Install Clang with Hexagon support, LLD, LLVM tools, C++17, ASan, UBSan and QEMU with v73 support. Clang 21.1.8 drops the last HVX store of a tail, so the build script rejects it. Use 23.1.7.
 
 ```bash
 git rev-parse HEAD
@@ -149,7 +149,7 @@ bash tools/cdsp-npu/tests/run-host.sh
 bash tools/cdsp-npu/tests/run-dwconv3-qemu.sh
 ```
 
-Linux measurements with Clang 23.1.7 and QEMU 11.1.3 yielded non-overlapping LOAD segments, module SHA-256 `5cd0c4ecb362420888a0d9aed492438cb92965db72056d55cfa6227b4d1c56fe`, passing CDSP host tests, 30 comparator checks and 103 convolution cases. Other toolchains may produce different hashes. Emulation cannot validate hardware timing or macOS entitlements.
+Linux measurements with Clang 23.1.7 and QEMU 11.1.3 yielded non-overlapping LOAD segments, module SHA-256 `275b553c16decc463fdee175a06cabb97dc0aa3a4874b0cac913b82c1b57b509`, passing CDSP host tests, 30 comparator checks and 189 convolution, matrix, transpose, softmax and activation cases. Other toolchains may produce different hashes. Emulation cannot validate hardware timing or macOS entitlements.
 
 ## 2. Build and sign on an Apple silicon Mac
 
