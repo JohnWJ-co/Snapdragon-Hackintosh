@@ -58,6 +58,7 @@
 #include "X1EFastRpcStd.h"
 #include "X1EAdspPas.h"
 #include "X1EPlatformShared.h"
+#include "X1ECursorInteraction.h"
 #include "X1EIomfbSwapCompat.h"
 #include "../native-audio/X1EAudioEngine.h"
 #include "../native-video/X1EVpu33Engine.h"
@@ -6576,25 +6577,34 @@ IOReturn XnuDisplay::set_parameter(IOMFBParameterName name, const unsigned long 
         return IOMobileFramebufferLegacy::set_parameter(name, values, count);
     if (count != 4 || !values)
         return kIOReturnBadArgument;
+    const int16_t newX = static_cast<int16_t>(values[1]);
+    const int16_t newY = static_cast<int16_t>(values[2]);
+    const bool newVisible = !!values[3];
     if (!fGpu.ready() && fScanoutLock) {
         IOLockLock(fScanoutLock);
-        fCursorX = static_cast<int16_t>(values[1]);
-        fCursorY = static_cast<int16_t>(values[2]);
-        fCursorVisible = !!values[3];
+        const bool interacted = x1eCursorParamChanged(fCursorX, fCursorY, fCursorVisible,
+                                                      newX, newY, newVisible);
+        fCursorX = newX;
+        fCursorY = newY;
+        fCursorVisible = newVisible;
         fCursorMoves++;
         fCursorParamCount++;
         fCursorLastSrc = 1;
         blitSwCursorLocked();
         IOLockUnlock(fScanoutLock);
-        x1eNoteUserInteraction();
+        if (interacted)
+            x1eNoteUserInteraction();
         return kIOReturnSuccess;
     }
-    fCursorX = static_cast<int16_t>(values[1]);
-    fCursorY = static_cast<int16_t>(values[2]);
-    bool changed = fCursorVisible != !!values[3];
-    fCursorVisible = !!values[3];
+    const bool interacted = x1eCursorParamChanged(fCursorX, fCursorY, fCursorVisible,
+                                                  newX, newY, newVisible);
+    fCursorX = newX;
+    fCursorY = newY;
+    bool changed = fCursorVisible != newVisible;
+    fCursorVisible = newVisible;
     fCursorMoves++;
-    x1eNoteUserInteraction();
+    if (interacted)
+        x1eNoteUserInteraction();
     return moveCursor(changed);
 }
 
@@ -7110,20 +7120,26 @@ void XnuDisplay::updateCursor(IOSurface *surface, int32_t x, int32_t y)
     if (surface == fCursorSurface && seed == fCursorSeed) {
         if (!fGpu.ready() && fScanoutLock) {
             IOLockLock(fScanoutLock);
+            const bool interacted = x1eCursorSwapChanged(fCursorOffsetX, fCursorOffsetY, fCursorVisible,
+                                                         x, y, true);
             noteCursorSwapPosLocked(x, y);
             fCursorVisible = true;
             fCursorMoves++;
             blitSwCursorLocked();
             IOLockUnlock(fScanoutLock);
-            x1eNoteUserInteraction();
+            if (interacted)
+                x1eNoteUserInteraction();
             return;
         }
+        const bool interacted = x1eCursorSwapChanged(fCursorOffsetX, fCursorOffsetY, fCursorVisible,
+                                                     x, y, true);
         fCursorOffsetX = x;
         fCursorOffsetY = y;
         bool hidden = !fCursorVisible;
         fCursorVisible = true;
         fCursorMoves++;
-        x1eNoteUserInteraction();
+        if (interacted)
+            x1eNoteUserInteraction();
         moveCursor(hidden);
         return;
     }
