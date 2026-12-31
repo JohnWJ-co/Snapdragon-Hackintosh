@@ -26,6 +26,8 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 
+#include "X1EPlatformShared.h"
+
 extern "C" {
 extern char x1e_klog_early[16384];
 extern char * volatile x1e_klog_buf;
@@ -235,6 +237,7 @@ private:
     uint32_t klog_seq_ = 0;
     uint32_t klog_last_pos_ = 0;
     bool klog_ready_ = false;
+    X1EPlatformShared *shared_ = nullptr;
     static X1ENVMeBlock *s_instance_;
     friend void x1e_klog_flush_now(void);
     bool is_write_allowed(uint64_t lba, uint64_t nblks) const {
@@ -303,6 +306,8 @@ X1ENVMeBlock::setup_klog_ring()
     __builtin_arm_dsb(0xf);
 
     s_instance_ = this;
+    if (X1EPlatformShared *sh = x1ePlatformShared())
+        __atomic_store_n(&shared_, sh, __ATOMIC_RELEASE);
     klog_ready_ = true;
     x1e_klog_flush_fn = &X1ENVMeBlock::panicFlushLog;
     flush_klog(false);
@@ -365,6 +370,10 @@ X1ENVMeBlock::logTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
     auto *self = OSDynamicCast(X1ENVMeBlock, owner);
     if (self) {
+        if (!__atomic_load_n(&self->shared_, __ATOMIC_ACQUIRE)) {
+            if (X1EPlatformShared *sh = x1ePlatformShared())
+                __atomic_store_n(&self->shared_, sh, __ATOMIC_RELEASE);
+        }
         self->flush_klog(false);
         sender->setTimeoutMS(3000);
     }
@@ -384,6 +393,15 @@ X1ENVMeBlock::panicFlushLog(void)
 {
     if (s_instance_) {
         s_instance_->flush_klog(true);
+        // Strictly AFTER klog is flushed to NVMe, restore IT8987 EC fans to hardware AUTO
+        // so a panic/watchdog reboot never strands manual low-PWM across warm reboot.
+        X1EPlatformShared *shared = __atomic_load_n(&s_instance_->shared_, __ATOMIC_ACQUIRE);
+        if (!shared)
+            shared = x1ePlatformShared();
+        if (shared) {
+            if (auto fn = __atomic_load_n(&shared->ecHaltResetFn, __ATOMIC_ACQUIRE))
+                fn();
+        }
     }
 }
 

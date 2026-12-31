@@ -2483,10 +2483,64 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_thermal_limit_c, CTLTYPE_INT | CTLFLAG_R
 
 
 // ============================================================================
-// X1E80100 Yoga Slim 7x EC Fan Telemetry (I2C5 0xB94000 @ 0x76) & SMEM Probe (4.65)
+// X1E80100 Yoga Slim 7x EC Fan Telemetry & Auto-Fan Reset (I2C5 0xB94000 @ 0x76) (4.65)
 // ============================================================================
 static IOLock *gX1EEcLock = nullptr;
+static IOMemoryMap *gX1EEcMap = nullptr;
+static volatile uint8_t *gX1EEcBase = nullptr;
+static volatile int32_t gX1EEcShuttingDown = 0;
 static int gX1EEcFanRpm = -1;
+
+static volatile uint8_t *x1eEcEnsureMappedLocked()
+{
+    volatile uint8_t *base = __atomic_load_n(&gX1EEcBase, __ATOMIC_ACQUIRE);
+    if (base)
+        return base;
+    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
+    if (!m)
+        return nullptr;
+    IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
+    m->release();
+    if (!mm)
+        return nullptr;
+    base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    gX1EEcMap = mm;
+    __atomic_store_n(&gX1EEcBase, base, __ATOMIC_RELEASE);
+    return base;
+}
+
+static void x1eEcBootResetLocked(volatile uint8_t *base)
+{
+    const x1e_yoga_ec::AutoResetReport r = x1e_yoga_ec::resetBootAuto(base, x1eAuxDelayUs);
+    IOLog("[x1e-ec] boot-reset: standbyExit(0x23=0) rc=%d dispOn(0x23=4) rc=%d fanAuto(0x30=0) f1=%d f2=%d\n",
+          r.standbyRc, r.displayRc, r.fanRc[0], r.fanRc[1]);
+}
+
+static void x1eEcHaltResetNoLock()
+{
+    // Panic/watchdog/reboot-safe lock-free EC reset: uses pre-mapped gX1EEcBase and
+    // bounded IODelay polling (< 5 ms per write) strictly AFTER NVMe panicFlushLog.
+    __atomic_store_n(&gX1EEcShuttingDown, 1, __ATOMIC_RELEASE);
+    volatile uint8_t *base = __atomic_load_n(&gX1EEcBase, __ATOMIC_ACQUIRE);
+    if (!base)
+        return;
+    (void)x1e_yoga_ec::resetHaltAuto(base, x1eAuxDelayUs);
+}
+
+static void x1eEcShutdownSafeAuto()
+{
+    __atomic_store_n(&gX1EEcShuttingDown, 1, __ATOMIC_RELEASE);
+    if (!gX1EEcLock) {
+        x1eEcHaltResetNoLock();
+        return;
+    }
+    IOLockLock(gX1EEcLock);
+    volatile uint8_t *base = x1eEcEnsureMappedLocked();
+    const x1e_yoga_ec::AutoResetReport r = x1e_yoga_ec::resetHaltAuto(base, x1eAuxDelayUs);
+    IOLockUnlock(gX1EEcLock);
+    IOLog("[x1e-ec] shutdown/restart -> EC AUTO (f1=%d f2=%d stby_rc=%d)\n",
+          r.fanRc[0], r.fanRc[1], r.standbyRc);
+}
 
 static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2495,15 +2549,10 @@ static int x1eEcFanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
     if (gX1EEcLock) IOLockLock(gX1EEcLock);
 
     x1e_yoga_ec::FanResult fr = { -1, 0, 0, 0, {} };
-    IODeviceMemory *m = IODeviceMemory::withRange(x1e_yoga_ec::kI2c5PhysBase, x1e_yoga_ec::kI2c5PhysSize);
-    if (m) {
-        IOMemoryMap *mm = m->map(kIOMapAnywhere | kIOMapInhibitCache);
-        m->release();
-        if (mm) {
-            volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress());
+    if (!__atomic_load_n(&gX1EEcShuttingDown, __ATOMIC_ACQUIRE)) {
+        volatile uint8_t *base = x1eEcEnsureMappedLocked();
+        if (base)
             fr = x1e_yoga_ec::readFanRpm(base, x1eAuxDelayUs);
-            mm->release();
-        }
     }
     if (fr.rc == 0)
         gX1EEcFanRpm = (int)fr.rpm;
@@ -4773,6 +4822,13 @@ static IOReturn x1eSystemSleepWakeHandler(void *, void *, UInt32 messageType, IO
     X1EPlatformShared *shared = x1ePlatformSharedInit();
     switch (messageType) {
     case kIOMessageCanSystemSleep:
+    case kIOMessageCanSystemPowerOff:
+        if (messageArgument)
+            acknowledgeSleepWakeNotification(messageArgument);
+        return kIOReturnSuccess;
+    case kIOMessageSystemWillPowerOff:
+    case kIOMessageSystemWillRestart:
+        x1eEcShutdownSafeAuto();
         if (messageArgument)
             acknowledgeSleepWakeNotification(messageArgument);
         return kIOReturnSuccess;
@@ -4891,6 +4947,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_tsens_max_mc);
     sysctl_register_oid(&sysctl__debug_x1e_thermal_limit_c);
     sysctl_register_oid(&sysctl__debug_x1e_ec_fan);
+    if (!gX1EEcLock)
+        gX1EEcLock = IOLockAlloc();
+    if (gX1EEcLock) {
+        IOLockLock(gX1EEcLock);
+        volatile uint8_t *ecBase = x1eEcEnsureMappedLocked(); // pre-map I2C5 so shutdown/panic paths do zero heap allocations
+        x1eEcBootResetLocked(ecBase);
+        IOLockUnlock(gX1EEcLock);
+    }
+    if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
+        __atomic_store_n(&shared->ecHaltResetFn, x1eEcHaltResetNoLock, __ATOMIC_RELEASE);
+    }
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
     sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
@@ -5400,6 +5467,17 @@ void XnuDisplay::stop(IOService *provider)
         if (gX1ESleepNotifier) {
             gX1ESleepNotifier->remove();
             gX1ESleepNotifier = nullptr;
+        }
+        if (X1EPlatformShared *shared = x1ePlatformShared()) {
+            __atomic_store_n(&shared->ecHaltResetFn, (void (*)(void))nullptr, __ATOMIC_RELEASE);
+        }
+        if (gX1EEcLock) {
+            IOLockLock(gX1EEcLock);
+            __atomic_store_n(&gX1EEcBase, (volatile uint8_t *)nullptr, __ATOMIC_RELEASE);
+            OSSafeReleaseNULL(gX1EEcMap);
+            IOLockUnlock(gX1EEcLock);
+            IOLockFree(gX1EEcLock);
+            gX1EEcLock = nullptr;
         }
         gX1EDisplay = nullptr;
     }
