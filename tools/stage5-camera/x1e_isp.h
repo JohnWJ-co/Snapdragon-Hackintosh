@@ -171,4 +171,50 @@ static inline void x1e_isp_temporal(uint8_t *acc, const uint8_t *cur, size_t n, 
     }
 }
 
+/* Clamp to [lo, hi]. */
+static inline uint8_t x1e_isp_clamp_u8(int v, int lo, int hi)
+{
+    return (uint8_t)(v < lo ? lo : v > hi ? hi : v);
+}
+
+/*
+ * Convert BGRA8888 (sRGB, A=255) to NV12 / kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange (420v) using the
+ * BT.709 matrix and video-range levels: Y in [16,235], Cb/Cr in [16,240] with 2x2 chroma averaging.
+ * Width and height must be even. This is the common system-camera output format for video-call clients;
+ * it avoids client-side BGRA->420v conversion and gives CMIO consistent BT.709 color tags.
+ */
+static inline void x1e_isp_bgra_to_420v(const uint8_t *bgra, size_t src_pitch,
+                                        uint8_t *y_plane, size_t y_pitch,
+                                        uint8_t *uv_plane, size_t uv_pitch,
+                                        uint32_t width, uint32_t height)
+{
+    if (!bgra || !y_plane || !uv_plane || width < 2u || height < 2u || (width & 1u) || (height & 1u)) return;
+    for (uint32_t y = 0; y < height; y += 2u) {
+        const uint8_t *r0 = bgra + (size_t)y * src_pitch;
+        const uint8_t *r1 = r0 + src_pitch;
+        uint8_t *yo0 = y_plane + (size_t)y * y_pitch;
+        uint8_t *yo1 = yo0 + y_pitch;
+        uint8_t *uv = uv_plane + (size_t)(y / 2u) * uv_pitch;
+        for (uint32_t x = 0; x < width; x += 2u) {
+            const uint8_t *p[4] = { r0 + (size_t)x * 4u, r0 + (size_t)(x + 1u) * 4u,
+                                    r1 + (size_t)x * 4u, r1 + (size_t)(x + 1u) * 4u };
+            int rsum = 0, gsum = 0, bsum = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int b = p[i][0], g = p[i][1], r = p[i][2];
+                rsum += r; gsum += g; bsum += b;
+                /* BT.709 video-range Y: 0.182586 R + 0.614231 G + 0.062007 B + 16 */
+                const int yv = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+                uint8_t *dst = (i < 2 ? yo0 : yo1) + x + (i & 1);
+                *dst = x1e_isp_clamp_u8(yv, 16, 235);
+            }
+            const int ra = (rsum + 2) >> 2, ga = (gsum + 2) >> 2, ba = (bsum + 2) >> 2;
+            /* BT.709 video-range Cb/Cr, zero-sum coefficients so neutral gray maps to 128 */
+            const int cb = ((-26 * ra - 86 * ga + 112 * ba + 128) >> 8) + 128;
+            const int cr = ((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128;
+            uv[x] = x1e_isp_clamp_u8(cb, 16, 240);
+            uv[x + 1u] = x1e_isp_clamp_u8(cr, 16, 240);
+        }
+    }
+}
+
 #endif

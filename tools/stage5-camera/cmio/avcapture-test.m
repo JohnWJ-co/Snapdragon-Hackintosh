@@ -2,7 +2,7 @@
 /*
  * avcapture-test: opens the X1E system camera through AVFoundation (the path FaceTime / Photo Booth use), captures for
  * N seconds, prints frame count / fps / format and writes the last frame as PNG.
- *   avcapture-test [seconds=5] [out.png=/tmp/c5-frame.png] [preset: 720|1080|480]
+ *   avcapture-test [seconds=5] [out.png=/tmp/c5-frame.png] [preset: 720|1080|480] [fmt: bgra|420|auto]
  */
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
@@ -12,6 +12,7 @@
 @interface Sink : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(atomic) int frames;
 @property(atomic) CVPixelBufferRef last;
+@property(atomic) OSType lastFormat;
 @end
 
 @implementation Sink
@@ -23,6 +24,7 @@
     @synchronized(self) {
         if (_last) CVPixelBufferRelease(_last);
         _last = CVPixelBufferRetain(pb);
+        _lastFormat = CVPixelBufferGetPixelFormatType(pb);
         _frames++;
     }
 }
@@ -34,6 +36,7 @@ int main(int argc, const char **argv)
         const double secs = argc > 1 ? atof(argv[1]) : 5.0;
         NSString *out = argc > 2 ? @(argv[2]) : @"/tmp/c5-frame.png";
         const char *preset = argc > 3 ? argv[3] : "720";
+        const char *fmt = argc > 4 ? argv[4] : "bgra";
         printf("auth status %ld\n", (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]);
         AVCaptureDeviceDiscoverySession *ds = [AVCaptureDeviceDiscoverySession
             discoverySessionWithDeviceTypes:@[ AVCaptureDeviceTypeExternal, AVCaptureDeviceTypeBuiltInWideAngleCamera ]
@@ -59,7 +62,12 @@ int main(int argc, const char **argv)
                       : !strcmp(preset, "480") ? AVCaptureSessionPreset640x480 : AVCaptureSessionPreset1280x720;
         if ([s canSetSessionPreset:p]) s.sessionPreset = p;
         AVCaptureVideoDataOutput *vo = [AVCaptureVideoDataOutput new];
-        vo.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+        if (!strcmp(fmt, "420"))
+            vo.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
+        else if (!strcmp(fmt, "auto"))
+            vo.videoSettings = nil;
+        else
+            vo.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
         Sink *sink = [Sink new];
         dispatch_queue_t q = dispatch_queue_create("cap", DISPATCH_QUEUE_SERIAL);
         [vo setSampleBufferDelegate:sink queue:q];
@@ -73,8 +81,10 @@ int main(int argc, const char **argv)
         [s stopRunning];
         CVPixelBufferRef pb = NULL;
         @synchronized(sink) { pb = sink.last ? CVPixelBufferRetain(sink.last) : NULL; }
-        printf("RESULT frames=%d fps=%.2f size=%zux%zu\n", f1, (f1 - f0) / secs, pb ? CVPixelBufferGetWidth(pb) : 0,
-               pb ? CVPixelBufferGetHeight(pb) : 0);
+        const OSType gotFmt = sink.lastFormat;
+        char fcc[5] = { (char)(gotFmt >> 24), (char)(gotFmt >> 16), (char)(gotFmt >> 8), (char)gotFmt, 0 };
+        printf("RESULT frames=%d fps=%.2f size=%zux%zu format='%s'(%u)\n", f1, (f1 - f0) / secs,
+               pb ? CVPixelBufferGetWidth(pb) : 0, pb ? CVPixelBufferGetHeight(pb) : 0, fcc, gotFmt);
         if (pb) {
             CIContext *ctx = [CIContext context];
             CIImage *img = [CIImage imageWithCVPixelBuffer:pb];
