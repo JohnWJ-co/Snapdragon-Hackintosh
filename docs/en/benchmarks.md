@@ -214,3 +214,4 @@ The five programs below cover broken browser drawing and cache errors. The build
 | `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |
 
 `texture_while_busy.mm` checks that creating a texture does not wait for the frame the GPU is drawing. The median should stay below 1 ms (83ED: 1240 µs before the fix, about 220 µs after it). With the argument `kill` it keeps killing clients that are drawing and checks the pictures of another one; a faulty driver can hang the machine, so save your work first.
+If your change touches how textures are made on an IOSurface, also build and run `tools/stage4-native-metal/probes/large_surface_reuse.mm` (the command is in its header). The GPU and the CPU take turns writing surfaces of up to 145 MB, with a new texture every time; it should end with `PASS`. The first row should be a few milliseconds a lap; tens of milliseconds mean that a large surface is mapped again for every texture.

@@ -214,3 +214,4 @@ X1E_LAB_KEY=~/.ssh/id_ed25519 tools/perf-suite/run-full-benchmark.sh results/my-
 | `depth_reuse.mm` | 重新載入的深度不受先前畫面影響 | `0 cases wrong` |
 
 `texture_while_busy.mm` 檢查顯示卡忙碌時新建紋理要不要等目前這一幀畫完。中位數應低於 1 ms（83ED 修正前 1240 µs，修正後約 220 µs）。加上參數 `kill` 會反覆強制結束正在繪製的程式，並核對另一個程式的畫面；驅動有錯時可能當機，請先儲存檔案。
+改動 IOSurface 紋理的匯入或快取時，再編譯並執行 `tools/stage4-native-metal/probes/large_surface_reuse.mm`（指令寫在檔案開頭）。它讓顯示卡和 CPU 輪流讀寫最大 145 MB 的畫布，每次都新建紋理，最後應顯示 `PASS`；第一行應為每圈幾毫秒，到幾十毫秒表示大畫布每次都被重新映射。
