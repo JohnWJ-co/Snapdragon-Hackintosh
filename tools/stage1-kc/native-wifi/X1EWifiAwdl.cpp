@@ -628,7 +628,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    char buf[3584];
+    char buf[3968];
     int pos = 0;
     if (!gAwdlStarted || !gAwdlLock || !gAwdlState) {
         pos = snprintf(buf, sizeof(buf), "started=0 attached=%u\n", gAwdlEthAttached ? 1u : 0u);
@@ -741,6 +741,17 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         for (unsigned k = 0; k < seqN; k++)
             pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "%s%u", k ? "," : "", seq[k]);
         pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos), "\n");
+    }
+    if (static_cast<size_t>(pos) + 288u < sizeof(buf)) {
+        nw_awdl_resident_stats rs = {};
+        const uint32_t setting = nw_awdl_get_resident(&rs);
+        pos += snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
+                        "resident: set=%#x up=%u talk=%u up_ms=%u starts=%u fails=%u rc=%d peers=%u rx_sync=%u tx_sync=%u tx_err=%u "
+                        "tx_uc=%u tx_group=%u reply=%u rxd=%u/%u/%u group=%u/%u/%u/%u um=%u/%u/%u/%u\n",
+                        setting, rs.up, rs.talk, rs.up_ms, rs.starts, rs.fails, rs.last_rc, rs.peers, rs.rx_sync, rs.tx_sync, rs.tx_err,
+                        rs.tx_uc, rs.tx_group, rs.tx_reply, ua.rxd_self, ua.rxd_group, ua.rxd_other,
+                        ua.txc[NW_AWDL_TXC_GROUP][0], ua.txc[NW_AWDL_TXC_GROUP][1], ua.txc[NW_AWDL_TXC_GROUP][2], ua.txc[NW_AWDL_TXC_GROUP][3],
+                        ua.txc[NW_AWDL_TXC_UC_MGMT][0], ua.txc[NW_AWDL_TXC_UC_MGMT][1], ua.txc[NW_AWDL_TXC_UC_MGMT][2], ua.txc[NW_AWDL_TXC_UC_MGMT][3]);
     }
     if (static_cast<size_t>(pos) >= sizeof(buf))
         pos = static_cast<int>(sizeof(buf) - 1u);
@@ -862,6 +873,19 @@ int awdlDpBulkSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *re
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_dpbulk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, awdlDpBulkSysctl, "I",
                   "X1E AWDL: dp_mode 4 brings the HW data path up only with this many frames queued (0 = on any 8770 frame)");
+
+int awdlResidentSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(nw_awdl_get_resident(nullptr));
+    const int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr)
+        return error;
+    return (val < 0 || nw_awdl_set_resident(static_cast<uint32_t>(val)) != 0) ? EINVAL : 0;
+}
+
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_awdl_resident, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, awdlResidentSysctl, "I",
+                  "X1E AWDL: with en0 on 5 GHz the 2.4 GHz radio stays on channel 6 (0 = off, 1 = 5 GHz slots too, 2 = only, 3 = 5 GHz slots during traffic; NW_AWDL_RESIDENT_*)");
 
 int awdlDpStallSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -999,6 +1023,7 @@ extern "C" void x1e_wifi_awdl_register_sysctl(void)
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_txp1);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dp_mode);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpbulk);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_resident);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpstall);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpba);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_awdl_dpampdu);
@@ -1128,6 +1153,9 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
     uint32_t dpBulkArg = 0u;
     if (PE_parse_boot_argn("x1e-awdl-dpbulk", &dpBulkArg, sizeof(dpBulkArg)) && nw_awdl_set_dp_bulk(dpBulkArg) != 0)
         awdlLog("wifi-awdl: x1e-awdl-dpbulk=%u out of range\n", dpBulkArg);
+    uint32_t residentArg = 3u; // NW_AWDL_RESIDENT_TALK; without en0 on 5 GHz it does nothing
+    if (PE_parse_boot_argn("x1e-awdl-resident", &residentArg, sizeof(residentArg)) && nw_awdl_set_resident(residentArg) != 0)
+        awdlLog("wifi-awdl: x1e-awdl-resident=%#x out of range\n", residentArg);
     __atomic_store_n(&gAwdlTargetMtu, awdlMtuForDp(dpMode), __ATOMIC_RELAXED);
 
     if (ifnet_t ifp = awdlIfnet()) {
