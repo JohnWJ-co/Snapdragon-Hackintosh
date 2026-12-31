@@ -74,8 +74,9 @@
      uint64_t viewBytes = parentRes.size_bytes;
      uint32_t hwW = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
      uint32_t hwH = _hwDescHeight ? _hwDescHeight : (uint32_t)_desc.height;
-@@ -13293,7 +13336,7 @@
-             sliceRange.location != 0 || sliceRange.length != parentSlices) {
+@@ -13293,8 +13336,8 @@
+             textureType == MTLTextureType1D || textureType == MTLTextureType3D ||
+             textureType == MTLTextureTypeTextureBuffer) {
              return nil;
          }
 -    } else if (_layout == NM_LAYOUT_TILED_6_3) {
@@ -130,9 +131,9 @@
 +        if (useStencilMipPlane) {
 +            overrideViewLayerSize = activeMip.layer_size_bytes;
 +        }
-     } else if (levelRange.location != 0 || sliceRange.location != 0) {
-         return nil;
-     }
+     } else if (levelRange.location == 0 && sliceRange.location > 0 && _layerSizeBytes > 0u) {
+         viewOffset = (uint64_t)sliceRange.location * (uint64_t)_layerSizeBytes;
+         viewBytes = (uint64_t)sliceRange.length * (uint64_t)_layerSizeBytes;
 @@ -13422,7 +13475,7 @@
      view->_baseArrayLayer = _baseArrayLayer + sliceRange.location;
      view->_parentRelativeLevel = levelRange.location;
