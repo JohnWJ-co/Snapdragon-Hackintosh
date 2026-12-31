@@ -491,6 +491,7 @@ system_profiler SPDisplaysDataType
   新建账户或改密码后登录总显示密码错误时，用管理员账户运行 `sudo bash tools/macos/x1e-fix-user.sh 用户名`，按提示重新设置密码。它会先备份原记录，失败时还原。
 - **Apple 账户登录卡住并超时（`akd` 返回 `-7029`）或 iCloud 照片不同步（[社区实测 #69](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/69)）**。Wi-Fi 驱动必须上报 en0 链路质量；可用 `echo 'show State:/Network/Interface/en0/LinkQuality' | scutil` 检查（应返回 20、50 或 100，而不是缺失或 -2）。iCloud 照片同步还需要 DuetActivityScheduler：不要把 `/usr/libexec/dasd` 放进 `k27-deny-exec`（默认 `config/unixnu.toml` 已不包含它）。
 - **已知预期现象（勿误判为故障）**。冷启动 Wi-Fi 自动关联约需 90–100 秒；开机偶发一次 `locationd` 报告（系统自动拉起）与日志里的 `MTLAssetUpgraderD` / `akd BAA failed` 均属已知背景噪声，不影响日常使用。
+- **Chromium / Electron 大内存保留区自然对齐（39-bit VA）**：补丁 `0051-x1e-large-anon-mmap-natural-align.patch` 默认对 `>= 256 MiB` 的非固定 64 位 `PROT_NONE` 匿名 `mmap()` 按最大 2 的幂因子（上限 128 GiB）自然对齐，并在碎片化时逐级减半回退至原版 16 KiB 对齐，避免 V8 / Oilpan / PartitionAlloc 触发 2 倍超额保留导致 448 GiB VA 耗尽崩溃。如需临时回退到原版分配策略，可执行 `sudo sysctl -w debug.x1e_mmap_large_align=0`（可用 `sysctl debug.x1e_mmap_large_align_hits` 查看命中次数）。
 - **macOS 卡住或黑屏**：长按电源键关机，再开机就会按原来的 BootOrder 回到 Windows 或 Linux。
 - **查看上一次启动的内核日志**：macOS 的驱动会把日志写到 iSC 分区尾部的 512 KiB 环形缓冲区。回到 Linux 后执行：
 
