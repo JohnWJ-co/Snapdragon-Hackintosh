@@ -795,6 +795,60 @@ static void madv_note_le_event(struct x1e_bt_h4 *h4, const uint8_t *frame, uint8
     h4->madv_host_adv = false;
 }
 
+static uint64_t adv_hash(uint64_t h, const uint8_t *p, size_t n)
+{
+    while (n-- != 0u)
+        h = (h ^ *p++) * 0x100000001B3ull; // FNV-1a
+    return h;
+}
+
+// The controller drops a repeated advertiser even when its data changed, until scanning restarts. bluetoothd counts
+// on seeing changed data (an AirDrop sender announces itself that way), so take the filtering over: ask for every
+// report and compare address and data here. Filter_Duplicates = 2 (per scan period) stays with the controller.
+static void adv_note_scan_enable(struct x1e_bt_h4 *h4, uint8_t *frame)
+{
+    h4->adv_dedup = (frame[4] != 0u && frame[5] == 1u);
+    if (h4->adv_dedup) {
+        frame[5] = 0u;
+        memset(h4->adv_seen, 0, sizeof(h4->adv_seen));
+        memset(h4->adv_next, 0, sizeof(h4->adv_next));
+    }
+}
+
+// True when the host has already had this report. Anything not understood is passed on.
+static bool adv_is_duplicate(struct x1e_bt_h4 *h4, const uint8_t *frame, uint8_t plen)
+{
+    const uint8_t *p = frame + 3;
+    if (!h4->adv_dedup || plen < 2u || p[1] != 1u)
+        return false;
+    uint64_t h = 0xCBF29CE484222325ull;
+    if (p[0] == 0x02u) { // event type, address type, address[6], data length, data, RSSI
+        if (plen < 12u || (size_t)plen < 12u + p[10])
+            return false;
+        h = adv_hash(h, p + 2, 9u + p[10]);
+    } else if (p[0] == 0x0Du) { // extended: 12 octets up to the set id, TX power, RSSI, interval, direct address
+        if (plen < 26u || (size_t)plen < 26u + p[25] || (p[2] & 0x60u) != 0u) // not for a part of a longer report
+            return false;
+        h = adv_hash(h, p + 2, 12u);
+        h = adv_hash(h, p + 25, 1u + p[25]);
+    } else {
+        return false;
+    }
+    if (h == 0u)
+        h = 1u;
+    h4->stats.adv_reports++;
+    const uint32_t set = (uint32_t)(h >> 32) % X1E_BT_H4_ADV_SETS;
+    for (uint32_t i = 0u; i < X1E_BT_H4_ADV_WAYS; ++i) {
+        if (h4->adv_seen[set][i] == h) {
+            h4->stats.adv_dups++;
+            return true;
+        }
+    }
+    h4->adv_seen[set][h4->adv_next[set]] = h;
+    h4->adv_next[set] = (uint8_t)((h4->adv_next[set] + 1u) % X1E_BT_H4_ADV_WAYS);
+    return false;
+}
+
 void x1e_bt_h4_set_madv_enabled(struct x1e_bt_h4 *h4, bool enabled)
 {
     if (h4)
@@ -883,6 +937,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 }
             }
         } else if (opcode == HCI_OP_LE_SET_SCAN_ENABLE && plen == 2u && len == 6u) {
+            adv_note_scan_enable(h4, frame);
             h4->scan_active = (frame[4] != 0u);
             h4->scan_is_ext = false;
             if (h4->scan_active)
@@ -890,6 +945,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
             else
                 h4->coex_reconfig_pending = false;
         } else if (opcode == HCI_OP_LE_SET_EXT_SCAN_ENABLE && plen == 6u && len == 10u) {
+            adv_note_scan_enable(h4, frame);
             h4->scan_active = (frame[4] != 0u);
             h4->scan_is_ext = true;
             if (h4->scan_active)
@@ -1042,8 +1098,11 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
                 coex_try_start_reconfig(h4);
             return;
         }
-        if (evt == 0x3Eu)
+        if (evt == 0x3Eu) {
+            if (adv_is_duplicate(h4, frame, plen))
+                return;
             madv_note_le_event(h4, frame, plen);
+        }
         // Internal single-credit coex scan reconfiguration state machine
         if (evt == 0x0Eu && plen >= 4u && h4->coex_fsm != COEX_FSM_IDLE &&
             get_le16(frame + 4) == h4->coex_wait_opcode) {

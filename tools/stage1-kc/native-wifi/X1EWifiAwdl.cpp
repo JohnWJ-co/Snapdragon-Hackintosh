@@ -197,8 +197,16 @@ void opsSleepQuiesce(void *)
     nw_wifi_awdl_sleep_quiesce();
 }
 
+// On a Mac awdl0 stays active for as long as the radio is on. Following the AWDL schedule instead makes every AirDrop
+// window a link change, which flushes the Bonjour records of all peers just when they are asked for.
 void opsSetLink(void *, int up)
 {
+    if (gAwdlState && gAwdlState->power_on && !gAwdlState->sleeping)
+        up = 1;
+    static int lastUp = -1; // under gAwdlLock
+    if (up == lastUp)
+        return;
+    lastUp = up;
     if (up != 0) {
         if (ifnet_t ifp = awdlIfnet()) {
             const uint32_t targetMtu = __atomic_load_n(&gAwdlTargetMtu, __ATOMIC_RELAXED);
@@ -574,6 +582,7 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
     } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
         IOLockLock(gAwdlLock);
         sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
+        opsSetLink(nullptr, 0);
         IOLockUnlock(gAwdlLock);
     }
     return kIOReturnSuccess;
@@ -1060,6 +1069,7 @@ extern "C" void x1e_wifi_awdl_radio_power(int on)
         return;
     IOLockLock(gAwdlLock);
     sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
+    opsSetLink(nullptr, 0);
     IOLockUnlock(gAwdlLock);
     if (!on && gAwdlNodeLock && gAwdlNodes) {
         IOLockLock(gAwdlNodeLock);
@@ -1191,6 +1201,9 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
     nw_awdl_set_offchan_tx_params(__atomic_load_n(&gAwdlTxp0, __ATOMIC_RELAXED),
                                   __atomic_load_n(&gAwdlTxp1, __ATOMIC_RELAXED));
     gAwdlStarted = true;
+    IOLockLock(gAwdlLock);
+    opsSetLink(nullptr, 0);
+    IOLockUnlock(gAwdlLock);
     if (IOService::getPMRootDomain())
         (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
     uint32_t avail = 1u;

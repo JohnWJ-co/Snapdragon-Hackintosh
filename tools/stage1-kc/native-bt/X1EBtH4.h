@@ -18,6 +18,8 @@ extern "C" {
 #define X1E_BT_H4_VSC_PAYLOAD_MAX 32u
 #define X1E_BT_H4_MADV_MAX        8u
 #define X1E_BT_H4_LE_LINKS_MAX    16u
+#define X1E_BT_H4_ADV_SETS        64u // remembered advertising reports: sets of X1E_BT_H4_ADV_WAYS
+#define X1E_BT_H4_ADV_WAYS        4u
 
 enum x1e_bt_h4_vsc_action {
     X1E_BT_VSC_ACT_SYNTH = 0,
@@ -90,6 +92,8 @@ struct x1e_bt_h4_stats {
     uint64_t madv_starts;   // advertising enables the controller accepted
     uint64_t madv_errors;   // controller rejected or did not answer a step
     uint8_t madv_last_error;
+    uint64_t adv_reports;   // advertising reports seen while the host wants duplicates filtered
+    uint64_t adv_dups;      // of those, not passed on
 };
 
 struct x1e_bt_h4 {
@@ -148,6 +152,11 @@ struct x1e_bt_h4 {
 
     // LE links whose controller has already reported a Data Length Change (handle + 1; 0 = free slot)
     uint16_t le_dlc_seen[X1E_BT_H4_LE_LINKS_MAX];
+
+    // Duplicate filtering by content: the controller's own filter goes by address and hides changed data
+    bool adv_dedup;
+    uint8_t adv_next[X1E_BT_H4_ADV_SETS];
+    uint64_t adv_seen[X1E_BT_H4_ADV_SETS][X1E_BT_H4_ADV_WAYS]; // 0 = free
 
     uint8_t vsc_default_action;
     uint8_t vsc_default_status;

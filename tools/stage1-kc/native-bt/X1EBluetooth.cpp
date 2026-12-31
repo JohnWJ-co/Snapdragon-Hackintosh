@@ -888,7 +888,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     struct x1e_bt_tty_stats ts{};
     x1e_bt_tty_get_stats(&ts);
 
-    char buf[1792];
+    char buf[1920];
     int n = snprintf(
         buf, sizeof(buf),
         "mode=%u status=%d err=%d loopback=%d baud=%u radio=%u\n"
@@ -902,7 +902,8 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
         "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n"
-        "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n",
+        "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n"
+        "adv: dedup=%u reports=%llu dups=%llu\n",
         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
         gBt.gpll0Vote, gBt.vote2Before, gBt.vote2After,
         gBt.qupHwVer, gBt.seFwRev, (gBt.seFwRev >> 8) & 0xFFu, gBt.geniIos,
@@ -939,7 +940,8 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw,
         gBt.h4.madv_enabled ? 1u : 0u, gBt.h4.madv_on_air ? 1u : 0u, gBt.h4.madv_cur + 1u,
         gBt.h4.madv_host_adv ? 1u : 0u, gBt.h4.stats.madv_cmds, gBt.h4.stats.madv_starts,
-        gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u);
+        gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u,
+        gBt.h4.adv_dedup ? 1u : 0u, gBt.h4.stats.adv_reports, gBt.h4.stats.adv_dups);
     if (n < 0)
         n = 0;
     if (static_cast<size_t>(n) > sizeof(buf))
