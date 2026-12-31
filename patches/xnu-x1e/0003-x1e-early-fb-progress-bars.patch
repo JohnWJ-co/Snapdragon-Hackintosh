@@ -110,11 +110,11 @@ index 79dc5d2..df6bca4 100644
 +	if (freq == 0) {
 +		freq = 19200000ULL;
 +	}
-+	__asm__ volatile ("isb; mrs %0, CNTPCT_EL0" : "=r" (start));
++	__asm__ volatile ("isb\n\tmrs %0, CNTPCT_EL0" : "=r" (start));
 +	uint64_t target = start + 15ULL * freq;
 +	for (;;) {
 +		uint64_t now = 0;
-+		__asm__ volatile ("isb; mrs %0, CNTPCT_EL0" : "=r" (now));
++		__asm__ volatile ("isb\n\tmrs %0, CNTPCT_EL0" : "=r" (now));
 +		if (now >= target) {
 +			break;
 +		}

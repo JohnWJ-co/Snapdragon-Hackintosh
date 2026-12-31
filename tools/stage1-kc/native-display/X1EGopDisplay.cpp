@@ -8467,7 +8467,7 @@ void XnuDisplay::revertDpuSmmuToBypass(const char *reason, uint32_t fsr)
         const uint32_t farHi  = fDpuCb[0x64u / 4u];
         const uint32_t fsynr0 = fDpuCb[0x68u / 4u];
         fDpuCb[0x00u / 4u] = fDpuCbSavedSctlr;
-        __asm__ volatile("dsb sy; isb" ::: "memory");
+        __asm__ volatile("dsb sy\n\tisb" ::: "memory");
         fDpuCb[0x20u / 4u] = fDpuCbSavedRegs[0];
         fDpuCb[0x24u / 4u] = fDpuCbSavedRegs[1];
         fDpuCb[0x10u / 4u] = fDpuCbSavedRegs[2];
@@ -8681,7 +8681,7 @@ void XnuDisplay::initDpuSmmuStage1()
 
     // Enable Stage-1 translation: M | CFRE | CFIE (terminate faults cleanly instead of stalling DPU).
     cb[0x00u / 4u] = 1u | (1u << 5) | (1u << 6);
-    __asm__ volatile("dsb sy; isb" ::: "memory");
+    __asm__ volatile("dsb sy\n\tisb" ::: "memory");
 
     // Watch live 60 Hz GOP scanout for 50 ms (~3 frames); revert immediately on any fault.
     uint32_t fsr = 0;

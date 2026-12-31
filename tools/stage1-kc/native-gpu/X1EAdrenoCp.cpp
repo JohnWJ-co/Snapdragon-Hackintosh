@@ -456,7 +456,7 @@ static CpState gCp;
 static inline uint64_t readCntvctEl0()
 {
     uint64_t v = 0;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
 }
 
