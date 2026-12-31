@@ -216,7 +216,7 @@ new file mode 100644
 index 0000000..658630b
 --- /dev/null
 +++ w/osfmk/arm64/x1e_s2idle.c
-@@ -0,0 +1,875 @@
+@@ -0,0 +1,896 @@
 +/*
 + * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
 + *
@@ -254,7 +254,7 @@ index 0000000..658630b
 + *   - Keyboard IRQ: TLMM GPIO 67  @ 0x0F143000 (active-low)
 + *   - Trackpad IRQ: TLMM GPIO 3   @ 0x0F103000 (active-low)
 + *   - Power key:    PMK8350 PON   @ SPMI v7 observer (0x0C400000 / 0x0C440000, PPID 0x013, reg 0x10 bit 7)
-+ *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (refresh) / 0x1C850000 (control)
++ *   - Watchdog:     ARM SBSA GWDT @ 0x1C840000 (control) / 0x1C850000 (refresh)
 + */
 +
 +#include <arm64/x1e_s2idle.h>
@@ -296,8 +296,8 @@ index 0000000..658630b
 +#define X1E_PON_INT_RT_STS    0x10u
 +#define X1E_PON_KPDPWR_BIT    0x80u
 +
-+#define X1E_GWDT_REFRESH_PHYS 0x1C840000ULL
-+#define X1E_GWDT_CTRL_PHYS    0x1C850000ULL
++#define X1E_GWDT_CTRL_PHYS    0x1C840000ULL /* WCS/WOR/W_IIDR, matching the X1EGopDisplay watchdog */
++#define X1E_GWDT_REFRESH_PHYS 0x1C850000ULL /* write 1 to reload */
 +
 +static volatile int x1e_sleep_on = 0;
 +static uint32_t x1e_sleep_poll_ms = 50u;
@@ -523,24 +523,41 @@ index 0000000..658630b
 +}
 +
 +static void
++x1e_gwdt_disarm_restore(void)
++{
++	if (x1e_gwdt_ctrl != NULL) {
++		x1e_gwdt_ctrl[0] = x1e_wdt_saved_wcs & ~1u;
++		__builtin_arm_dsb(DSB_SY);
++		x1e_gwdt_ctrl[2] = x1e_wdt_saved_wor;
++		__builtin_arm_dsb(DSB_SY);
++	}
++	x1e_wdt_owned = false;
++}
++
++static void
 +x1e_gwdt_arm_for_sleep(void)
 +{
 +	if (!x1e_sleep_wdt_en || x1e_gwdt_refresh == NULL || x1e_gwdt_ctrl == NULL) {
 +		return;
 +	}
++	/* A previous wake escort may still be pending; serialize before touching WCS/WOR. */
++	if (x1e_wdt_call != NULL) {
++		thread_call_cancel_wait(x1e_wdt_call);
++	}
 +	uint32_t cur_wcs = x1e_gwdt_ctrl[0];
 +	uint32_t cur_wor = x1e_gwdt_ctrl[2];
-+	if ((cur_wcs & 1u) != 0u && cur_wor >= 19200000u * 45u) {
-+		/* User watchdog already armed with >= 45s stage; keep & ping it */
-+		x1e_wdt_owned = false;
-+		x1e_gwdt_ping();
-+		return;
++	/* Preserve the pre-sleep state from the first sleep in a chain; we own the watchdog now. */
++	if (!x1e_wdt_owned) {
++		x1e_wdt_saved_wcs = cur_wcs;
++		x1e_wdt_saved_wor = cur_wor;
 +	}
-+	x1e_wdt_saved_wcs = cur_wcs;
-+	x1e_wdt_saved_wor = cur_wor;
++	uint32_t iidr = x1e_gwdt_ctrl[0xfccu / 4u];
 +	x1e_gwdt_ctrl[0] = 0u;
 +	__builtin_arm_dsb(DSB_SY);
 +	x1e_gwdt_ctrl[2] = 19200000u * 45u; /* 45s WS0 / 90s WS1 hard reset */
++	if (((iidr >> 16) & 0xfu) == 1u) {
++		x1e_gwdt_ctrl[3] = 0u;
++	}
 +	__builtin_arm_dsb(DSB_SY);
 +	x1e_gwdt_ctrl[0] = 1u;
 +	__builtin_arm_dsb(DSB_SY);
@@ -561,20 +578,23 @@ index 0000000..658630b
 +		thread_call_enter_delayed(x1e_wdt_call, dl);
 +		return;
 +	}
-+	if (x1e_gwdt_ctrl != NULL) {
-+		x1e_gwdt_ctrl[0] = x1e_wdt_saved_wcs & ~1u;
-+		__builtin_arm_dsb(DSB_SY);
-+		x1e_gwdt_ctrl[2] = x1e_wdt_saved_wor;
-+		__builtin_arm_dsb(DSB_SY);
-+	}
-+	x1e_wdt_owned = false;
++	x1e_gwdt_disarm_restore();
 +	printf("[x1e-sleep] post-wake GWDT escort disarmed cleanly\n");
 +}
 +
 +static void
 +x1e_gwdt_start_wake_escort(void)
 +{
-+	if (!x1e_wdt_owned || x1e_wdt_call == NULL) {
++	if (!x1e_wdt_owned) {
++		return;
++	}
++	if (x1e_wdt_call == NULL || x1e_gwdt_ctrl == NULL || x1e_gwdt_refresh == NULL) {
++		x1e_gwdt_disarm_restore();
++		printf("[x1e-sleep] GWDT disarmed on wake (escort unavailable)\n");
++		return;
++	}
++	thread_call_cancel_wait(x1e_wdt_call);
++	if (!x1e_wdt_owned) {
 +		return;
 +	}
 +	x1e_gwdt_ping();
@@ -940,7 +960,8 @@ index 0000000..658630b
 +	__builtin_arm_isb(ISB_SY);
 +	x1e_slept_abs = mach_absolute_time() - abs0;
 +	rtclock_base_abstime = abs0 - ml_get_hwclock();
-+	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++	int max_cpu = ml_get_max_cpu_number();
++	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
 +		cpu_data_t *c = cpu_datap(cpu);
 +		if (c != NULL) {
 +			c->cpu_base_timebase = rtclock_base_abstime;
