@@ -230,7 +230,7 @@ tools/build-trustcache.py --ipsw UniversalMac_27.3_26C60_Restore.ipsw --out "bui
 X1E_KC_PROFILE="$profile" tools/stage1-kc/build-kc-x1e.sh
 ```
 
-如果 WindowServer 每约 5 秒中止一次，崩溃报告提到 `b3a8` 帧缓冲（菜单栏空白、没有桌面），用 `X1E_ADT_GAMUT=sRGB` 重新构建。其他情况不要设置，27.3 默认色域是 Rec2020。这个办法来自社区（#63），我们的 83ED 不需要。
+如果 WindowServer 每约 5 秒中止一次，崩溃报告提到 `b3a8` 帧缓冲（菜单栏空白、没有桌面），或使用预编译 `XnuCpuMetal.bundle` 启动 `macos-safe` 时出现 `b3a8` 黑屏仅见鼠标（#102），用 `X1E_ADT_GAMUT=sRGB` 重新构建。其他情况不要设置，27.3 默认色域是 Rec2020。这个办法来自社区（#63、#102），我们的 83ED 在默认 GPU 启动项下不需要。
 
 `26C60-control` 对照组使用步骤 4.1 的输入。将 `profile` 改为该值，重新生成配套信任缓存并构建。各组产物分别位于 `build/xnu-x1e/<profile>/efi/`。部署前按步骤 2 备份，在步骤 7 用 `sudo tools/deploy-esp.sh --kc-profile 26C60` 选择实验组。回退时从 Linux 用默认命令部署已备好的 `legacy` 套件。首次上机曾意外复位，详见[实测记录](benchmarks.md)。
 
