@@ -247,7 +247,7 @@ static void maybeLogGpuPerf()
     X1EGpuTlbStats tlbs{};
     x1eGpuGetTlbStats(&tlbs);
     if (tlbs.pendingCount > 0u)
-        x1eGpuFlushPendingTlb();
+        x1eGpuFlushPendingTlb(false);
     char sb[256];
     ScanWatch s{};
     scanWatchFormat(sb, sizeof(sb), &s);
