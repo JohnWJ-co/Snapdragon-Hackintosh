@@ -193,3 +193,5 @@ The five programs below cover broken browser drawing and cache errors. The build
 | `buffer_texture_rows.mm` | Copies between buffers and textures, including row pitches that are not a multiple of 64 bytes | `0 of N copies wrong`; the slowest copy should take a few milliseconds |
 | `random_passes.mm` | Random drawing, copies and uploads compared with a CPU model | `0 of N cases wrong` |
 | `depth_reuse.mm` | Depth that is loaded again is not affected by earlier passes | `0 cases wrong` |
+
+`texture_while_busy.mm` checks that creating a texture does not wait for the frame the GPU is drawing. The median should stay below 1 ms (83ED: 1240 µs before the fix, about 220 µs after it). With the argument `kill` it keeps killing clients that are drawing and checks the pictures of another one; a faulty driver can hang the machine, so save your work first.

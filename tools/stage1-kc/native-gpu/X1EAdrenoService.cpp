@@ -18,6 +18,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
 #include <libkern/libkern.h>
@@ -411,6 +412,13 @@ private:
     int32_t  fPriorityFg = -1;
     int32_t  fPriorityBg = -1;
     bool     fIsWindowServer = false;
+    // The default lock of IOUserClient is off (see start). fGate keeps the part of it that is needed: every call that
+    // touches client state holds it shared, clientClose() holds it exclusively. Fence waits must not hold it.
+    IORWLock *fGate = nullptr;
+    bool     fClosing = false;
+    uint64_t fLastFence[2] = {}; // newest fence of this client per ring, 0 = none
+    void noteFence(uint32_t ring, uint64_t fence);
+    void drainFences();
     void publishVa(bool force);
     void dumpVaLocked(const char *why);
     void accountUnmapLocked(ClientBo *bo);
@@ -421,6 +429,7 @@ private:
     void detachBoSlotLocked(ClientBo *bo, DetachedBo &out);
     void cleanupAllBos();
     IOReturn dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
+    IOReturn runAbiMethod(uint32_t selector, IOExternalMethodArguments *args);
 };
 
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished, IOService)
@@ -475,6 +484,10 @@ void NativeAdrenoUserClient::free()
     if (fRaw) {
         fRaw->release();
         fRaw = nullptr;
+    }
+    if (fGate) {
+        IORWLockFree(fGate);
+        fGate = nullptr;
     }
     IOUserClient::free();
 }
@@ -608,9 +621,10 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
     }
     fClientId = __atomic_fetch_add(&gNextClientId, 1ULL, __ATOMIC_RELAXED);
     fLock = IOLockAlloc();
+    fGate = IORWLockAlloc();
     fBos = static_cast<ClientBo *>(IOMallocZero(sizeof(ClientBo) * kMaxClientBos));
     fHandleIndex = static_cast<X1EHandleIndex *>(IOMallocZero(sizeof(X1EHandleIndex)));
-    if (!fLock || !fBos || !fHandleIndex)
+    if (!fLock || !fGate || !fBos || !fHandleIndex)
         return false;
     fHandleIndex->clear();
     // Assign a recyclable 1 GiB VA slice within 39-bit TTBR0 (slots 1..64) so
@@ -648,7 +662,40 @@ bool NativeAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, U
 
 bool NativeAdrenoUserClient::start(IOService *provider)
 {
-    return IOUserClient::start(provider);
+    if (!IOUserClient::start(provider)) return false;
+    // By default IOKit holds a read-write lock of the client around every call: shared for external methods, exclusive
+    // for IOConnectMapMemory. A thread that sleeps in WaitFence then keeps the lock until the GPU is done, a thread that
+    // maps a new buffer waits for it, and every later call queues up behind that writer. WindowServer lost up to a whole
+    // GPU frame per new texture. This driver has its own locks, so turn the default one off.
+    setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
+    setProperty(kIOUserClientDefaultLockingSetPropertiesKey, kOSBooleanFalse);
+    setProperty(kIOUserClientDefaultLockingSingleThreadExternalMethodKey, kOSBooleanFalse);
+    return true;
+}
+
+void NativeAdrenoUserClient::noteFence(uint32_t ring, uint64_t fence)
+{
+    uint64_t *slot = &fLastFence[ring ? 1 : 0];
+    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while ((!cur || static_cast<int32_t>(static_cast<uint32_t>(fence) - static_cast<uint32_t>(cur)) > 0) &&
+           !__atomic_compare_exchange_n(slot, &cur, fence, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+// Waits until the GPU has finished everything this client submitted, so that its memory can go. fClosing is set, no new
+// submission can arrive. The slices stay below the 500 ms at which a wait resets the GPU; only the last one may do that.
+void NativeAdrenoUserClient::drainFences()
+{
+    for (uint32_t ring = 0; ring < 2u; ++ring) {
+        const uint64_t fence = __atomic_load_n(&fLastFence[ring], __ATOMIC_RELAXED);
+        if (!fence) continue;
+        IOReturn ret = kIOReturnTimeout;
+        for (uint32_t slice = 0; slice < 8u && ret == kIOReturnTimeout; ++slice)
+            ret = x1eGpuWaitFence(fence, (slice == 7u) ? 600000000ULL : 400000000ULL);
+        if (ret != kIOReturnSuccess)
+            IOLog("[x1e-gpu] client %llu closed with work in flight: ring=%u fence=%llu ret=%#x\n",
+                  static_cast<unsigned long long>(fClientId), ring, static_cast<unsigned long long>(fence), ret);
+    }
 }
 
 void NativeAdrenoUserClient::detachBoSlotLocked(ClientBo *bo, DetachedBo &out)
@@ -879,6 +926,12 @@ void NativeAdrenoUserClient::releaseClientStorage()
 
 IOReturn NativeAdrenoUserClient::clientClose()
 {
+    if (fGate) {
+        IORWLockWrite(fGate);
+        fClosing = true;
+        IORWLockUnlock(fGate);
+        drainFences();
+    }
     cleanupAllBos();
     terminate();
     return kIOReturnSuccess;
@@ -968,6 +1021,17 @@ IOReturn NativeAdrenoUserClient::externalMethod(uint32_t selector, IOExternalMet
 }
 
 IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
+{
+    // A fence wait uses no client state and may sleep for a whole GPU frame.
+    if (selector == NativeAdrenoMethodWaitFence)
+        return runAbiMethod(selector, args);
+    IORWLockRead(fGate);
+    const IOReturn ret = fClosing ? kIOReturnNotOpen : runAbiMethod(selector, args);
+    IORWLockUnlock(fGate);
+    return ret;
+}
+
+IOReturn NativeAdrenoUserClient::runAbiMethod(uint32_t selector, IOExternalMethodArguments *args)
 {
     switch (selector) {
     case NativeAdrenoMethodQuery: {
@@ -1584,6 +1648,7 @@ IOReturn NativeAdrenoUserClient::dispatchAbiMethod(uint32_t selector, IOExternal
                                      &ringIdx, writePas, writeCount, writesComplete,
                                      batch.count ? &batch : nullptr,
                                      fIsWindowServer ? nullptr : &pace);
+        if (ret == kIOReturnSuccess) noteFence(ringIdx, fence);
         releasePins();
         if (ret == kIOReturnSuccess) {
             scanWatchWrites(writePas, writeCount);
