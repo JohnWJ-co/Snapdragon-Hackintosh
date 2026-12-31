@@ -92,6 +92,11 @@ extern "C" {
 #define HID_MT2_Y_CENTRE        5000      /* the parsers add it to 2y */
 #define HID_MT2_JUMP_UM         20000u    /* one frame's travel above this is a new touch (F6) */
 #define HID_MT2_TICK_US         8000u     /* trailing frames at most this often (one poll) */
+/* The gesture engine times double taps, tap-drags and edge gestures by the frames' own clock, so a
+ * pause between touches must last as long there as it did. Longer pauses count as this much, far
+ * past any gesture's window and far below the 21-bit field's wrap (2097 s). */
+#define HID_MT2_PAUSE_MAX_US    10000000u
+#define HID_MT2_SCAN_TRUST_US   1000000u  /* Scan Time wraps every 6.55 s: past this, use the host's clock */
 
 enum hid_mt2_init_result {
     HID_MT2_OK = 0,
@@ -123,6 +128,7 @@ struct hid_mt2 {
     uint8_t button, idle_pending, have_time, have_scan;
     uint32_t last_scan;
     uint64_t dev_us, frame_us, last_host_us, last_ms;   /* device clock: now, at the last report */
+    uint64_t report_host_us;                  /* host clock at the last report */
     struct hid_mt2_stats stats;
 };
 
