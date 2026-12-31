@@ -39,7 +39,7 @@
 | **USB-C、外接屏、电池、雷电 3、声音** | `patches/xnu-v4/0031..0045`、`tools/stage0-el2/switch/adsp_start.h`、`build_v5_clean.py --usbc` | 主机单测 + QEMU + 靶机实测通过 | 基于 T13 与 #132、#133、#134（含 #89、#105），完整版 ADSP 由 `el2boot.efi` 在切换前启动；步骤和已知问题见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 7 条 |
 | **视频硬解** | `patches/xnu-v4/0046..0048`、`0051`、`build_v5_clean.py --usbc` | 主机单测 + QEMU + 靶机实测通过 | H.264 / HEVC / VP9 / AV1，最高测到 4K 10 位；没有 Gunyah，由驱动自己启动视频处理器，零安全调用；要配套新版 `x1e-vt-encoderd`，步骤见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 7 条 |
 | **自动亮度、摄像头** | `patches/xnu-v4/0052..0054`、`build_v5_clean.py --usbc`（摄像头另加 `--camera-linux`）、`tools/macos/x1e-sensor-data.sh` | 主机单测 + QEMU + 靶机实测通过 | 屏幕随光线变化；摄像头室内约 15 帧/秒。需要自己 Windows 里的传感器数据，步骤见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 7 条 |
-| **NPU 启动与接管** | `patches/xnu-v4/0065`、`tools/stage0-el2/switch/cdsp_start.h`、`build_v5_clean.py --npu` | 83ED 真机通过：启动、接管、计算、与视频硬解共用（合盖睡眠未测） | `el2boot.efi` 在切换前启动 CDSP，内核接管，零安全调用；步骤见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 10 条 |
+| **NPU 启动与接管** | `patches/xnu-v4/0065`、`tools/stage0-el2/switch/cdsp_start.h`、`build_v5_clean.py --npu` | 83ED 真机通过：启动、接管、计算、实况文本、与视频硬解共用、合盖睡眠 1 次 | `el2boot.efi` 在切换前启动 CDSP，内核接管，零安全调用；步骤见 [reproducing-from-scratch.md](reproducing-from-scratch.md) 第五节第 10 条 |
 | **T14（EL2 NPU 策略）** | `tools/stage0-el2/x1epil/x1e_dsp_takeover.h` | 离线策略单测通过（未上机） | 区分 `0x0c00` bypass 与 `0x0c01+` translate，强制 `x1e_cdsp_keep=2` |
 | **T10（Metal 四项预研）** | [t10-metal4-rt-mesh-fnptr-research.md](t10-metal4-rt-mesh-fnptr-research.md) | 纯调研完成（未改 `supports*`） | 函数指针 3 探针、Turnip `ray_query` 与 MTL4/Mesh 回退分析 |
 

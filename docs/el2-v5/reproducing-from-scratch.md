@@ -483,4 +483,8 @@ sysctl -n debug.x1e_cdsp_pas_status     # class=OK glinkUp=1，stream=1 表示 0
 
 **系统使用 NPU**：启动 `x1e-npud`，再用 `x1e-aned` 代替苹果的 `aned`、`aneuserd`，做法和 EL1 相同。实测（83ED，实况文本，两张测试图）：没有 NPU 时识别不出文字，现在与 EL1 的结果逐字节一致，中位 490–500 ms（EL1 约 516 ms），0 次出错；同时硬解三段视频，画面校验值不变。
 
-**没有测过的**：合盖睡眠、功耗、长时间运行和开机自动启动。
+上面的计算和识别结果，用的是 [JohnWJ-co 的 `npu/enable` 分支](https://github.com/JohnWJ-co/Snapdragon-Hackintosh/tree/npu/enable/tools/cdsp-npu)编出来的 `libx1e_npu_skel.so`、`x1e-npud`、`x1e-aned`（`be81bbd`），不是本仓库 `tools/cdsp-npu` 的版本。本仓库的版本没有在 EL2 上测过。EL1 实测它做 1024³ 时会让 NPU 停止响应，要重启才恢复，原因是矩阵指令的读取跨过了 VTCM 的 4 MB 分界，`npu/enable` 里已修。
+
+**合盖睡眠**：实测 1 次（83ED，插电，`x1e-sleep=1`，合盖 8 分 6 秒）。服务不用重启，醒来后识别结果、视频校验值和 `x1e_npu_bench` 的速度都与睡前相同，累计 2255 次调用 0 次出错。
+
+**没有测过的**：计算进行中合盖、多次合盖、用电池时合盖、功耗、长时间运行和开机自动启动。
