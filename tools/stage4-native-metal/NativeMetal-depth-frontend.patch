@@ -1,0 +1,741 @@
+--- a/NativeAdrenoMetalV2.mm
++++ b/NativeAdrenoMetalV2.mm
+@@ -8594,6 +8594,10 @@
+     uint8_t _swizzle[4];
+     NmV2LinearMipLayout _mipLayout;
+     BOOL _hasMipLayout;
++    NmV2LinearMipLayout _d32s8StencilMipLayout;
++    uint64_t _d32s8StencilPlaneOffset;
++    BOOL _hasD32S8MipPlanes;
++    NMV2Texture *_d32s8RootTex;
+     uint16_t _nmPixelFormat;
+     uint16_t _layout;
+     uint32_t _hwSampleCount;
+@@ -10099,6 +10103,24 @@
+ @property(copy, nullable) NSString *label;
+ @end
+ 
++struct NMV2DrawTail {
++    uint32_t flags;
++    uint32_t draw_prim_type;
++    uint32_t draw_vertex_start;
++    uint32_t draw_count;
++    uint32_t draw_instance_count;
++    uint32_t draw_base_instance;
++    int32_t draw_vertex_offset;
++    uint32_t draw_index_type;
++    uint64_t draw_idx_id;
++    uint32_t draw_idx_gen;
++    uint16_t draw_idx_kind;
++    uint16_t draw_idx_flags;
++    uint64_t draw_idx_offset;
++    uint32_t draw_prim_restart_flags;
++    uint32_t draw_prim_restart_index;
++};
++
+ struct NMV2SingleSampleResolveCopy {
+     __unsafe_unretained NMV2Texture *src; // retained in _cmdBuf->_retainedObjects
+     __unsafe_unretained NMV2Texture *dst; // retained in _cmdBuf->_retainedObjects
+@@ -13235,7 +13257,9 @@
+          (uint64_t)pixelFormat == 252ULL /* MTLPixelFormatDepth32Float */ &&
+          parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+          _layout == NM_LAYOUT_TILED_6_3);
+-    const uint16_t viewFmt = isX32Stencil8View
++    const BOOL stencilAlias = parentFmt == NM_FMT_STENCIL8 &&
++        (uint64_t)_desc.pixelFormat == 261ULL && (uint64_t)pixelFormat == 261ULL;
++    const uint16_t viewFmt = (isX32Stencil8View || stencilAlias)
+         ? (uint16_t)NM_FMT_STENCIL8
+         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
+                           : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat));
+@@ -13277,7 +13301,26 @@
+         return nil;
+     }
+ 
++    if (_d32s8RootTex != nil) {
++        // Keep split views inside their own plane when re-basing a nested subrange.
++        if (!_hasD32S8MipPlanes && pixelFormat != _desc.pixelFormat) return nil;
++        uint8_t childSwiz[4]{};
++        nm_v2_init_swizzle_from_channels(swizzle, childSwiz);
++        uint8_t compSwiz[4]{};
++        for (int c = 0; c < 4; ++c) {
++            compSwiz[c] = nm_v2_compose_tex_swizzle(childSwiz[c], _swizzle);
++        }
++        MTLTextureSwizzleChannels effSwiz = MTLTextureSwizzleChannelsMake(
++            (MTLTextureSwizzle)compSwiz[0], (MTLTextureSwizzle)compSwiz[1],
++            (MTLTextureSwizzle)compSwiz[2], (MTLTextureSwizzle)compSwiz[3]);
++        return [_d32s8RootTex newTextureViewWithPixelFormat:pixelFormat
++                                                textureType:textureType
++                                                     levels:NSMakeRange(_baseMipLevel + levelRange.location, levelRange.length)
++                                                     slices:NSMakeRange(_baseArrayLayer + sliceRange.location, sliceRange.length)
++                                                    swizzle:effSwiz];
++    }
+     uint64_t viewOffset = 0;
++    uint32_t overrideViewLayerSize = 0;
+     uint64_t viewBytes = parentRes.size_bytes;
+     uint32_t hwW = _hwDescWidth ? _hwDescWidth : (uint32_t)_desc.width;
+     uint32_t hwH = _hwDescHeight ? _hwDescHeight : (uint32_t)_desc.height;
+@@ -13293,7 +13336,7 @@
+             sliceRange.location != 0 || sliceRange.length != parentSlices) {
+             return nil;
+         }
+-    } else if (_layout == NM_LAYOUT_TILED_6_3) {
++    } else if (_layout == NM_LAYOUT_TILED_6_3 && !_hasMipLayout) {
+         // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
+         const BOOL fullSurface =
+             (levelRange.location == 0 && levelRange.length == parentMips &&
+@@ -13337,28 +13380,38 @@
+         // #237.3 (Mesa fd6_view.cc:161-205): point A740 base VA directly to absBaseLevel,
+         // set descriptor width/height/pitch to level absBaseLevel, MIPLVLS = levelRange.length - 1,
+         // and MIN_LOD_CLAMP = 0.0f so sample(level(k)), read(coord, 0), and get_width(0) are exact!
++        const BOOL useStencilMipPlane = (_hasD32S8MipPlanes && isX32Stencil8View);
++        const NmV2LinearMipLayout &activeMip = useStencilMipPlane ? _d32s8StencilMipLayout : _mipLayout;
++        const uint64_t planeBaseOff = useStencilMipPlane ? _d32s8StencilPlaneOffset : 0ULL;
+         const NSUInteger absBaseLevel = _baseMipLevel + levelRange.location;
+-        if (_baseMipLevel >= _mipLayout.mip_levels || absBaseLevel >= _mipLayout.mip_levels) {
++        if (_baseMipLevel >= activeMip.mip_levels || absBaseLevel >= activeMip.mip_levels) {
+             return nil;
+         }
+-        const uint64_t sliceOff = (uint64_t)sliceRange.location * (uint64_t)_mipLayout.layer_size_bytes;
+-        const uint64_t parentBaseLvlOff = (uint64_t)_mipLayout.level_offset[_baseMipLevel];
+-        const uint64_t targetLvlOff = (uint64_t)_mipLayout.level_offset[absBaseLevel];
+-        viewOffset = sliceOff + (targetLvlOff - parentBaseLvlOff);
++        const uint64_t sliceOff = (uint64_t)sliceRange.location * (uint64_t)activeMip.layer_size_bytes;
++        const uint64_t parentBaseLvlOff = (uint64_t)activeMip.level_offset[_baseMipLevel];
++        const uint64_t targetLvlOff = (uint64_t)activeMip.level_offset[absBaseLevel];
++        viewOffset = planeBaseOff + sliceOff + (targetLvlOff - parentBaseLvlOff);
+         if (levelRange.length == 1 && sliceRange.length == 1) {
+-            viewBytes = (uint64_t)_mipLayout.level_size[absBaseLevel];
++            viewBytes = (uint64_t)activeMip.level_size[absBaseLevel];
+         } else if (_desc.textureType == MTLTextureType3D) {
+-            viewBytes = (_mipLayout.total_bo_bytes > targetLvlOff)
+-                ? (_mipLayout.total_bo_bytes - targetLvlOff)
+-                : (uint64_t)_mipLayout.level_size[absBaseLevel];
++            viewBytes = (activeMip.total_bo_bytes > targetLvlOff)
++                ? (activeMip.total_bo_bytes - targetLvlOff)
++                : (uint64_t)activeMip.level_size[absBaseLevel];
+         } else {
+-            viewBytes = (uint64_t)sliceRange.length * (uint64_t)_mipLayout.layer_size_bytes - targetLvlOff;
++            viewBytes = (uint64_t)sliceRange.length * (uint64_t)activeMip.layer_size_bytes - targetLvlOff;
++        }
++        if (viewOffset >= parentRes.size_bytes || viewBytes == 0ULL ||
++            viewBytes > parentRes.size_bytes - viewOffset) {
++            return nil;
+         }
+         hwW = (uint32_t)viewW;
+         hwH = (uint32_t)viewH;
+-        hwStride = _mipLayout.level_pitch[absBaseLevel];
++        hwStride = activeMip.level_pitch[absBaseLevel];
+         hwMips = (uint32_t)levelRange.length;
+         minLod = 0.0f;
++        if (useStencilMipPlane) {
++            overrideViewLayerSize = activeMip.layer_size_bytes;
++        }
+     } else if (levelRange.location != 0 || sliceRange.location != 0) {
+         return nil;
+     }
+@@ -13422,7 +13475,7 @@
+     view->_baseArrayLayer = _baseArrayLayer + sliceRange.location;
+     view->_parentRelativeLevel = levelRange.location;
+     view->_parentRelativeSlice = sliceRange.location;
+-    uint32_t viewLayerSize = _layerSizeBytes;
++    uint32_t viewLayerSize = overrideViewLayerSize ? overrideViewLayerSize : _layerSizeBytes;
+     if (_desc.textureType == MTLTextureType3D && _hasMipLayout) {
+         const NSUInteger absBaseLevel = _baseMipLevel + levelRange.location;
+         if (absBaseLevel < _mipLayout.mip_levels && viewD > 0 && _mipLayout.level_size[absBaseLevel] > 0) {
+@@ -13435,8 +13488,15 @@
+     view->_hwDescStride = hwStride;
+     view->_hwDescMips = hwMips;
+     view->_minLodClamp = minLod;
+-    view->_mipLayout = _mipLayout;
++    view->_mipLayout = (_hasD32S8MipPlanes && isX32Stencil8View) ? _d32s8StencilMipLayout : _mipLayout;
+     view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
++    if (_hasD32S8MipPlanes && !isX32Stencil8View && !isD32PlaneView) {
++        view->_hasD32S8MipPlanes = YES;
++        view->_d32s8StencilMipLayout = _d32s8StencilMipLayout;
++        view->_d32s8StencilPlaneOffset = _d32s8StencilPlaneOffset;
++    }
++    if (_hasD32S8MipPlanes || (_layout == NM_LAYOUT_TILED_6_3 && _hasMipLayout &&
++        nm_v2_is_depth_stencil_format(_nmPixelFormat))) view->_d32s8RootTex = self;
+     view->_nmPixelFormat = viewFmt;
+     view->_layout = _layout;
+     view->_hwSampleCount = nm_v2_tex_hw_sample_count(self);
+@@ -13987,6 +14047,43 @@
+ // Shared heap color texture layout decision used identically by both
+ // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
+ // so explicit placement offsets and allocated sizes always match bit-for-bit.
++static inline BOOL nm_v2_compute_depth_tiled63_mip_layout(uint32_t width,
++                                                          uint32_t height,
++                                                          uint16_t fmt,
++                                                          uint32_t mips,
++                                                          uint32_t layers,
++                                                          NmV2LinearMipLayout *outDepthMip,
++                                                          NmV2LinearMipLayout *outStencilMip,
++                                                          uint64_t *outStencilOffset,
++                                                          uint64_t *outTotalBytes,
++                                                          BOOL *outHasD32S8Planes) {
++    if (!outDepthMip || !outTotalBytes || mips == 0u || layers == 0u) return NO;
++    if (outStencilMip) *outStencilMip = NmV2LinearMipLayout{};
++    if (outStencilOffset) *outStencilOffset = 0ULL;
++    if (outHasD32S8Planes) *outHasD32S8Planes = NO;
++    if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        NmV2LinearMipLayout d32Mip{};
++        NmV2LinearMipLayout s8Mip{};
++        if (nm_v2_compute_tiled63_mip_layout(width, height, NM_FMT_DEPTH32_FLOAT, mips, layers, &d32Mip) != NM_V2_OK ||
++            nm_v2_compute_tiled63_mip_layout(width, height, NM_FMT_STENCIL8, mips, layers, &s8Mip) != NM_V2_OK) {
++            return NO;
++        }
++        const uint64_t stOff = d32Mip.total_bo_bytes;
++        if (stOff > UINT64_MAX - s8Mip.total_bo_bytes) return NO;
++        *outDepthMip = d32Mip;
++        if (outStencilMip) *outStencilMip = s8Mip;
++        if (outStencilOffset) *outStencilOffset = stOff;
++        *outTotalBytes = stOff + s8Mip.total_bo_bytes;
++        if (outHasD32S8Planes) *outHasD32S8Planes = YES;
++        return YES;
++    }
++    if (nm_v2_compute_tiled63_mip_layout(width, height, fmt, mips, layers, outDepthMip) != NM_V2_OK) {
++        return NO;
++    }
++    *outTotalBytes = outDepthMip->total_bo_bytes;
++    return YES;
++}
++
+ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *desc,
+                                                         uint16_t fmt,
+                                                         NSUInteger sampleCount,
+@@ -14045,6 +14142,9 @@
+     uint64_t align = 256ULL;
+     NmV2LinearMipLayout mipLayout{};
+     BOOL hasMip = NO;
++    NmV2LinearMipLayout d32s8StencilMipLayout{};
++    uint64_t d32s8StencilPlaneOffset = 0ULL;
++    BOOL hasD32S8MipPlanes = NO;
+ 
+     const uint16_t heapColorLayout = isDepthStencil
+         ? NM_LAYOUT_LINEAR
+@@ -14066,17 +14166,32 @@
+         align = 4096ULL;
+         hasMip = YES;
+     } else if (isDepthStencil) {
+-        if (mips > 1 || is3D) return nil;
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+-            return nil;
+-        }
+-        layout = NM_LAYOUT_TILED_6_3;
+-        pitch = tiled.pixel_pitch;
+-        layerSizeBytes = tiled.layer_size;
+-        totalBytes = tiled.total_bo_bytes;
+-        align = 4096ULL;
++        if (is3D || (mips > 1 && sampleCount > 1)) return nil;
++        if (mips > 1) {
++            if (!nm_v2_compute_depth_tiled63_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                        (uint32_t)mips, (uint32_t)slices,
++                                                        &mipLayout, &d32s8StencilMipLayout,
++                                                        &d32s8StencilPlaneOffset, &totalBytes,
++                                                        &hasD32S8MipPlanes)) {
++                return nil;
++            }
++            layout = NM_LAYOUT_TILED_6_3;
++            pitch = mipLayout.level_pitch[0];
++            layerSizeBytes = mipLayout.layer_size_bytes;
++            align = 4096ULL;
++            hasMip = YES;
++        } else {
++            NmA740Tiled63Layout tiled{};
++            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
++                return nil;
++            }
++            layout = NM_LAYOUT_TILED_6_3;
++            pitch = tiled.pixel_pitch;
++            layerSizeBytes = tiled.layer_size;
++            totalBytes = tiled.total_bo_bytes;
++            align = 4096ULL;
++        }
+     } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -14180,6 +14295,11 @@
+     tex->_layerSizeBytes = layerSizeBytes;
+     tex->_mipLayout = mipLayout;
+     tex->_hasMipLayout = hasMip;
++    if (hasD32S8MipPlanes) {
++        tex->_d32s8StencilMipLayout = d32s8StencilMipLayout;
++        tex->_d32s8StencilPlaneOffset = d32s8StencilPlaneOffset;
++        tex->_hasD32S8MipPlanes = YES;
++    }
+     tex->_nmPixelFormat = fmt;
+     tex->_layout = layout;
+     tex->_hwSampleCount = (uint32_t)sampleCount;
+@@ -19764,7 +19884,7 @@
+ 
+ // X1E C2b ca-triple-buffer (MIT, derived from UniXNU/AdrenoMetal NativeAdrenoMetalPlugin.mm):
+ // Read kern.bootargs via sysctlbyname and set QuartzCore's CA_FORCE_TRIPLE_BUFFERED_LATENCY
+-// in WindowServer when ca-triple-buffer=1 is present (disabled if NativeAdrenoMetal.notriplebuf exists).
++// in WindowServer by default unless ca-triple-buffer=0 (disabled if NativeAdrenoMetal.notriplebuf exists).
+ static bool nm_x1e_boot_arg_set(const char *needle) {
+     char args[2048] = {};
+     size_t sz = sizeof(args) - 1;
+@@ -19787,7 +19907,7 @@
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: CA_FORCE_TRIPLE_BUFFERED_LATENCY disabled by .notriplebuf");
+         return;
+     }
+-    if (!nm_x1e_boot_arg_set("ca-triple-buffer=1")) return;
++    if (nm_x1e_boot_arg_set("ca-triple-buffer=0")) return;
+     auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+     auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+     unsigned index = ~0u;
+@@ -23009,6 +23129,8 @@
+     NMV2Texture *stencil0Tex = nil;
+     NMV2Texture *stencilResolveTex = nil;
+     BOOL stencil0Stores = NO;
++    NmV2RenderAttachmentDesc sepStencilAtt{};
++    BOOL hasSepStencil = NO;
+     id<MTLTexture> depthRawTex = nil;
+     NSUInteger depthRawLevel = 0;
+     NSUInteger depthRawSlice = 0;
+@@ -23319,7 +23441,21 @@
+         depthRawTex = depthAtt.texture;
+         depthRawLevel = depthAtt.level;
+         depthRawSlice = depthAtt.slice;
+-        if (depthAtt.level > 0 || depthAtt.slice > 0) {
++        if (dtex->_hasD32S8MipPlanes) {
++            id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:MTLPixelFormatDepth32Float
++                                                          textureType:MTLTextureType2D
++                                                               levels:NSMakeRange(depthAtt.level, 1)
++                                                               slices:NSMakeRange(depthAtt.slice, 1)];
++            if (![subD isKindOfClass:[NMV2Texture class]]) {
++                NMV2_LOCK(self) {
++                    _error = nm_make_error(
++                        NM_V2_ERR_UNSUPPORTED,
++                        @"depth attachment split-plane D32S8 mip sub-view targeting failed");
++                }
++                return nil;
++            }
++            dtex = (NMV2Texture *)subD;
++        } else if (depthAtt.level > 0 || depthAtt.slice > 0) {
+             id<MTLTexture> subD = [dtex newTextureViewWithPixelFormat:dtex.pixelFormat
+                                                           textureType:MTLTextureType2D
+                                                                levels:NSMakeRange(depthAtt.level, 1)
+@@ -23511,7 +23647,21 @@
+             return nil;
+         }
+         NMV2Texture *stex = (NMV2Texture *)stencilAtt.texture;
+-        if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
++        if (stex->_hasD32S8MipPlanes) {
++            id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8
++                                                          textureType:MTLTextureType2D
++                                                               levels:NSMakeRange(stencilAtt.level, 1)
++                                                               slices:NSMakeRange(stencilAtt.slice, 1)];
++            if (![subS isKindOfClass:[NMV2Texture class]]) {
++                NMV2_LOCK(self) {
++                    _error = nm_make_error(
++                        NM_V2_ERR_UNSUPPORTED,
++                        @"stencil attachment split-plane D32S8 mip sub-view targeting failed");
++                }
++                return nil;
++            }
++            stex = (NMV2Texture *)subS;
++        } else if (stencilAtt.level > 0 || stencilAtt.slice > 0) {
+             id<MTLTexture> subS = [stex newTextureViewWithPixelFormat:stex.pixelFormat
+                                                           textureType:MTLTextureType2D
+                                                                levels:NSMakeRange(stencilAtt.level, 1)
+@@ -23658,36 +23808,100 @@
+         const uint32_t sLoad = nm_v2_map_load_action(stencilAtt.loadAction);
+         if (depth0Tex != nil) {
+             // Pass D1/D2 P1: Compare raw texture/level/slice identity so non-zero mip/slice subviews match!
++            // Also collapse an X32_Stencil8 plane view of the same Depth32Float_Stencil8 parent texture.
+             const BOOL sameCombinedDS =
+-                (stencilAtt.texture == depthRawTex) &&
+-                (stencilAtt.level == depthRawLevel) &&
+-                (stencilAtt.slice == depthRawSlice) &&
+-                (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+-            if (!sameCombinedDS) {
+-                NMV2_LOCK(self) {
+-                    _error = nm_make_error(
+-                        NM_V2_ERR_UNSUPPORTED,
+-                        @"separate distinct depth and stencil attachment textures are unsupported (requires combined Depth32Float_Stencil8)");
++                (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
++                (((stencilAtt.texture == depthRawTex) &&
++                  (stencilAtt.level == depthRawLevel) &&
++                  (stencilAtt.slice == depthRawSlice)) ||
++                 (stex->_parentTexture == depthRawTex &&
++                  stex->_nmPixelFormat == NM_FMT_STENCIL8 &&
++                  (stex->_parentRelativeLevel + stencilAtt.level) == depthRawLevel &&
++                  (stex->_parentRelativeSlice + stencilAtt.slice) == depthRawSlice &&
++                  stex->_desc.width == depth0Tex->_desc.width &&
++                  stex->_desc.height == depth0Tex->_desc.height));
++            if (sameCombinedDS) {
++                const BOOL dsNeedsIo =
++                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
++                     sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
++                     rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
++                     rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
++                if (dsNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
++                    nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 D32S8 layout=%u mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
++                                    (unsigned)depth0Tex->_layout, rp.render_mode, rp.depth_stencil.load_action,
++                                    rp.depth_stencil.store_action, sLoad, sStore);
++                    NMV2_LOCK(self) {
++                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                               @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
++                    }
++                    return nil;
+                 }
+-                return nil;
+-            }
+-            const BOOL dsNeedsIo =
+-                (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+-                 sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
+-                 rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+-                 rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
+-            if (dsNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
+-                nm_v2_diag_logf("renderCommandEncoder -> nil (non-TILE6_3 D32S8 layout=%u mode=%u dLoad=%u dStore=%u sLoad=%u sStore=%u)",
+-                                (unsigned)depth0Tex->_layout, rp.render_mode, rp.depth_stencil.load_action,
+-                                rp.depth_stencil.store_action, sLoad, sStore);
+-                NMV2_LOCK(self) {
+-                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                           @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
++                stencil0Tex = depth0Tex;
++                stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
++            } else {
++                // Separate distinct depth + stencil attachment textures (Adreno 740/750 programs
++                // RB_DEPTH_BUFFER_* and RB_STENCIL_BUFFER_* independently in both GMEM & SYSMEM).
++                if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
++                    stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++                    nm_v2_oslog_err("renderCommandEncoder -> nil (sep-DS bad stencil fmt=%u dFmt=%u)",
++                                    (unsigned)stex->_nmPixelFormat, (unsigned)depth0Tex->_nmPixelFormat);
++                    NMV2_LOCK(self) {
++                        _error = nm_make_error(
++                            NM_V2_ERR_UNSUPPORTED,
++                            @"separate stencil attachment requires MTLPixelFormatStencil8 or MTLPixelFormatDepth32Float_Stencil8");
++                    }
++                    return nil;
+                 }
+-                return nil;
+-            }
+-            stencil0Tex = depth0Tex;
+-            stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
++                const BOOL dNeedsIo =
++                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
++                     rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
++                     rp.depth_stencil.store_action == NM_STORE_ACTION_STORE);
++                if (dNeedsIo &&
++                    (depth0Tex->_layout == NM_LAYOUT_LINEAR ||
++                     (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
++                      depth0Tex->_layout != NM_LAYOUT_TILED_6_3))) {
++                    nm_v2_diag_logf("renderCommandEncoder -> nil (sep-DS bad depth layout=%u fmt=%u mode=%u dLoad=%u dStore=%u)",
++                                    (unsigned)depth0Tex->_layout, (unsigned)depth0Tex->_nmPixelFormat,
++                                    rp.render_mode, rp.depth_stencil.load_action, rp.depth_stencil.store_action);
++                    NMV2_LOCK(self) {
++                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                               @"separate depth attachment DDR LOAD/STORE or SYSMEM requires tiled/UBWC layout");
++                    }
++                    return nil;
++                }
++                const BOOL sNeedsIo =
++                    (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
++                     sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE);
++                if (sNeedsIo && stex->_layout != NM_LAYOUT_TILED_6_3) {
++                    nm_v2_diag_logf("renderCommandEncoder -> nil (sep-DS non-TILE6_3 stencil fmt=%u layout=%u mode=%u sLoad=%u sStore=%u)",
++                                    (unsigned)stex->_nmPixelFormat, (unsigned)stex->_layout,
++                                    rp.render_mode, sLoad, sStore);
++                    NMV2_LOCK(self) {
++                        _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                               @"separate stencil attachment DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
++                    }
++                    return nil;
++                }
++                if (!explicitWidth) {
++                    const uint32_t w = (uint32_t)stex->_desc.width;
++                    derivedWidth = (derivedWidth == 0u || w < derivedWidth) ? w : derivedWidth;
++                }
++                if (!explicitHeight) {
++                    const uint32_t h = (uint32_t)stex->_desc.height;
++                    derivedHeight = (derivedHeight == 0u || h < derivedHeight) ? h : derivedHeight;
++                }
++                hasSepStencil = YES;
++                sepStencilAtt.token_id = stex->_res.token_id;
++                sepStencilAtt.token_generation = stex->_res.token_generation;
++                sepStencilAtt.token_kind = stex->_res.token_kind;
++                sepStencilAtt.token_flags = stex->_res.token_flags;
++                sepStencilAtt.load_action = sLoad;
++                sepStencilAtt.store_action = sStore;
++                sepStencilAtt.clear_value[0] = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
++                stencil0Tex = stex;
++                stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
++                if (passTextureCount < 20u) passTextures[passTextureCount++] = stex;
++            }
+         } else {
+             // Stencil-only pass (depthAttachment == nil): accepts STENCIL8 (253) or DEPTH32_FLOAT_STENCIL8 (260).
+             if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
+@@ -23735,7 +23949,8 @@
+         rp.stencil_clear_value = (uint32_t)(stencilAtt.clearStencil & 0xFFu);
+         rp.stencil_flags = NM_V2_STENCIL_FLAG_HAS_ACTIONS |
+                            ((sLoad & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
+-                           ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
++                           ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT) |
++                           (hasSepStencil ? NM_V2_STENCIL_FLAG_SEPARATE_STENCIL : 0u);
+     } else if (depth0Tex && depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         const BOOL dNeedsIo =
+             (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+@@ -24015,10 +24230,11 @@
+             }
+         }
+     }
+-    const int32_t rc = hasVisDesc
+-        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
+-              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
+-              &visDesc)
++    const int32_t rc = (hasVisDesc || hasSepStencil)
++        ? nm_v2_batch_begin_render_pass_mrt_full(
++              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
++              hasSepStencil ? &sepStencilAtt : nullptr, renderArrayLen,
++              hasVisDesc ? &visDesc : nullptr)
+         : nm_v2_batch_begin_render_pass_mrt_ex(
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+     if (rc != NM_V2_OK) {
+@@ -24317,6 +24533,20 @@
+     }
+     _cmdBuf->_hasGpuCommands = YES;
+ }
++static NMV2Texture *nm_v2_depth_plane_for_blit(NMV2Texture *tex,
++                                                   NSUInteger &level, NSUInteger &slice) {
++    if (tex->_layout != NM_LAYOUT_TILED_6_3 || !tex->_hasMipLayout ||
++        tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
++        !nm_v2_is_depth_stencil_format(tex->_nmPixelFormat)) return tex;
++    auto view = [tex newTextureViewWithPixelFormat:tex.pixelFormat
++                                        textureType:MTLTextureType2D
++                                             levels:NSMakeRange(level, 1)
++                                             slices:NSMakeRange(slice, 1)];
++    if (![view isKindOfClass:[NMV2Texture class]]) return nil;
++    level = slice = 0;
++    return (NMV2Texture *)view;
++}
++
+ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
+     if (outUnsupported) *outUnsupported = NO;
+     if (![tex isKindOfClass:[NMV2Texture class]]) return tex;
+@@ -24755,6 +24985,16 @@
+             destinationOrigin:destinationOrigin options:MTLBlitOptionStencilFromDepthStencil];
+         return;
+     }
++    s = nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice);
++    d = nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice);
++    if (!s || !d) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil texture copy subresource");
++        }
++        return;
++    }
++    sourceTexture = s;
++    destinationTexture = d;
+     if (s->_plane1Res.token_id != 0 || d->_plane1Res.token_id != 0) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+@@ -25389,13 +25629,13 @@
+         const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
+         if ((wantDepth || wantStencil) &&
+             d->_layout == NM_LAYOUT_TILED_6_3 &&
+-            destinationLevel == 0 && destinationOrigin.z == 0 && sourceSize.depth == 1) {
++            (destinationLevel == 0 || d->_hasD32S8MipPlanes) && destinationOrigin.z == 0 && sourceSize.depth == 1) {
+             const MTLPixelFormat viewMtlFmt = wantDepth
+                 ? MTLPixelFormatDepth32Float
+                 : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
+             id<MTLTexture> planeView = [d newTextureViewWithPixelFormat:viewMtlFmt
+                                                             textureType:MTLTextureType2D
+-                                                                 levels:NSMakeRange(0, 1)
++                                                                 levels:NSMakeRange(destinationLevel, 1)
+                                                                  slices:NSMakeRange(destinationSlice, 1)];
+             if (planeView) {
+                 [self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset
+@@ -25408,10 +25648,18 @@
+         }
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                            @"copyFromBuffer:toTexture: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
++                                            @"copyFromBuffer:toTexture: combined Depth32Float_Stencil8 requires a valid TILE6_3 plane with DepthFromDepthStencil or StencilFromDepthStencil");
+         }
+         return;
+     }
++    d = nm_v2_depth_plane_for_blit(d, destinationLevel, destinationSlice);
++    if (!d) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil buffer copy subresource");
++        }
++        return;
++    }
++    destinationTexture = d;
+     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
+         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
+             NMV2_LOCK(_cmdBuf) {
+@@ -25878,13 +26126,13 @@
+         const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
+         if ((wantDepth || wantStencil) &&
+             s->_layout == NM_LAYOUT_TILED_6_3 &&
+-            sourceLevel == 0 && sourceOrigin.z == 0 && sourceSize.depth == 1) {
++            (sourceLevel == 0 || s->_hasD32S8MipPlanes) && sourceOrigin.z == 0 && sourceSize.depth == 1) {
+             const MTLPixelFormat viewMtlFmt = wantDepth
+                 ? MTLPixelFormatDepth32Float
+                 : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
+             id<MTLTexture> planeView = [s newTextureViewWithPixelFormat:viewMtlFmt
+                                                             textureType:MTLTextureType2D
+-                                                                 levels:NSMakeRange(0, 1)
++                                                                 levels:NSMakeRange(sourceLevel, 1)
+                                                                  slices:NSMakeRange(sourceSlice, 1)];
+             if (planeView) {
+                 [self copyFromTexture:planeView sourceSlice:0 sourceLevel:0
+@@ -25897,10 +26145,18 @@
+         }
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                            @"copyFromTexture:toBuffer: combined Depth32Float_Stencil8 requires TILE6_3 level 0 with DepthFromDepthStencil or StencilFromDepthStencil");
++                                            @"copyFromTexture:toBuffer: combined Depth32Float_Stencil8 requires a valid TILE6_3 plane with DepthFromDepthStencil or StencilFromDepthStencil");
+         }
+         return;
+     }
++    s = nm_v2_depth_plane_for_blit(s, sourceLevel, sourceSlice);
++    if (!s) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"Invalid depth/stencil buffer copy subresource");
++        }
++        return;
++    }
++    sourceTexture = s;
+     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT) {
+         if (options != MTLBlitOptionNone && options != MTLBlitOptionDepthFromDepthStencil) {
+             NMV2_LOCK(_cmdBuf) {
+@@ -27139,7 +27395,7 @@
+         if (!hitFastLut) {
+             uint32_t uboSpecCount = 0u;
+             NSString *uboSpecKey = nil;
+-            BOOL canCacheInLut = YES;
++            BOOL canCacheInLut = !(origPipe->_needsWgsSpec && dispTotalTgs < 8ULL);
+             if (rawUboCnt > 0u) {
+                 char kbuf[192];
+                 int kpos = 0;
+@@ -29203,7 +29459,7 @@
+     return YES;
+ }
+ 
+-- (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
++- (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+     if (((x1e_ws_trackA_flags() & 0x20u) != 0u) && nm_v2_is_window_server_proc()) {
+@@ -29970,7 +30226,7 @@
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+         return;
+     }
+-    NmV2DrawBundle drawTail{};
++    NMV2DrawTail drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+     drawTail.draw_prim_type = pt;
+     drawTail.draw_vertex_start = (uint32_t)vertexStart;
+@@ -30012,7 +30268,7 @@
+                 instanceCount:(NSUInteger)instanceCount
+                    baseVertex:(NSInteger)baseVertex
+                  baseInstance:(NSUInteger)baseInstance {
+-    if (indexCount == 0 || instanceCount == 0) return;
++    if (indexCount == 0 || instanceCount == 0 || _ended || !_slots) return;
+     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
+     if (!ib) {
+         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer is not a NativeAdrenoMetalV2 buffer"];
+@@ -30111,7 +30367,7 @@
+         }
+     }
+ 
+-    NmV2DrawBundle drawTail{};
++    NMV2DrawTail drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+     drawTail.draw_prim_type = pt;
+     drawTail.draw_count = (uint32_t)indexCount;
+@@ -32628,10 +32884,54 @@
+     }
+ 
+     if (isDepthStencil) {
+-        // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+-        if (mips > 1 || is3D) {
++        if (is3D || (mips > 1 && sampleCount > 1)) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+             return nil;
++        }
++        if (mips > 1) {
++            NmV2LinearMipLayout depthMip{};
++            NmV2LinearMipLayout stencilMip{};
++            uint64_t stencilOffset = 0ULL;
++            uint64_t totalBytes = 0ULL;
++            BOOL hasD32S8Planes = NO;
++            if (!nm_v2_compute_depth_tiled63_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                        (uint32_t)mips, (uint32_t)layers,
++                                                        &depthMip, &stencilMip,
++                                                        &stencilOffset, &totalBytes,
++                                                        &hasD32S8Planes)) {
++                nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mip_layout_err", desc, fmt, 0);
++                return nil;
++            }
++            constexpr uint32_t mask = 3u;
++            NmV2ResourceInfo info{};
++            for (unsigned attempt = 0; attempt < 2; ++attempt) {
++                if (attempt) [st _reclaimGpuMemoryForAllocFailure];
++                const int32_t rc = nm_v2_resource_alloc_ex(st->_dev, NM_RES_TEXTURE_2D, totalBytes,
++                    4096, fmt, NM_LAYOUT_TILED_6_3, (uint32_t)desc.width, (uint32_t)desc.height,
++                    depthMip.level_pitch[0], 0, mask, nullptr, &info);
++                if (rc == NM_V2_OK) break;
++                if (attempt) return nil;
++            }
++            NMV2Texture *tex = [[NMV2Texture alloc] init];
++            tex->_device = (id<MTLDevice>)self;
++            tex->_backendBox = st->_backendBox;
++            tex->_res = info;
++            tex->_desc = [desc copy];
++            tex->_bytesPerRow = depthMip.level_pitch[0];
++            tex->_bytesPerImage = depthMip.layer_size_bytes;
++            tex->_layerSizeBytes = depthMip.layer_size_bytes;
++            tex->_mipLayout = depthMip;
++            tex->_hasMipLayout = YES;
++            if (hasD32S8Planes) {
++                tex->_d32s8StencilMipLayout = stencilMip;
++                tex->_d32s8StencilPlaneOffset = stencilOffset;
++                tex->_hasD32S8MipPlanes = YES;
++            }
++            tex->_nmPixelFormat = fmt;
++            tex->_layout = NM_LAYOUT_TILED_6_3;
++            tex->_hwSampleCount = 1u;
++            nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++            return tex;
+         }
+         NmA740Tiled63Layout tiled{};
+         const NmEmitStatus tst = nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -33916,7 +34216,17 @@
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+     const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+     if (isDepthStencil) {
+-        if (mips > 1 || is3D) return MTLSizeAndAlign{ 0, 4096u };
++        if (is3D || (mips > 1 && sampleCount > 1)) return MTLSizeAndAlign{ 0, 4096u };
++        if (mips > 1) {
++            NmV2LinearMipLayout dMip{};
++            uint64_t totalBytes = 0ULL;
++            if (nm_v2_compute_depth_tiled63_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                       (uint32_t)mips, (uint32_t)slices,
++                                                       &dMip, nullptr, nullptr, &totalBytes, nullptr)) {
++                return MTLSizeAndAlign{ (NSUInteger)totalBytes, 4096u };
++            }
++            return MTLSizeAndAlign{ 0, 4096u };
++        }
+         NmA740Tiled63Layout tiled{};
+         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
+@@ -34834,7 +35144,10 @@
+             }
+         }
+     }
+-    if (error && mtlbErr) *error = mtlbErr;
++    if (error) {
++        *error = mtlbErr ?: nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                          @"failed to wrap Apple library functions from MTLCompilerService");
++    }
+     return nil;
+ }
+ 
