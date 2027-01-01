@@ -41,9 +41,9 @@ index ed53793..47b8c9f 100644
  #include "dp_cmn.h"
  #include <linux/mhi.h>
  
-@@ -299,9 +301,140 @@
-   log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
-   if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }
+@@ -318,9 +320,140 @@ static void recovery_check(u64 now) {
+   atomic_set(&ab->reset_count, 0);
+   queue_work(ab->workqueue_aux, &ab->reset_work);
  }
 +
 +/* ==== M1: 排队式 MHI M3 平台休眠（由 worker 在 nw_wifi_step 串行执行，避免多线程竞争与 BAR0 误触） ==== */

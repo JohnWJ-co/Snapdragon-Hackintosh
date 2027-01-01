@@ -117,6 +117,7 @@ apply_patch 0027-hv-table-pool.patch            "$V4/build/xnu-x1e/xnu"
 apply_patch 0028-vm-macos-compressor.patch      "$V4/build/xnu-x1e/xnu"
 apply_patch 0029-hv-tables-on-demand.patch      "$V4/build/xnu-x1e/xnu"   # needs patches/efi/el2-m1/0008
 apply_patch 0030-work-interval-instances.patch  "$V4/build/xnu-x1e/xnu"
+apply_patch 0060-user-va-no-gpu-carveout.patch  "$V4/build/xnu-x1e/xnu"
 # Drivers for build_v5_clean.py --usbc: USB-C, external displays, battery, USB4 and sound. Off by default: a build without --usbc stays as it was.
 if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0031-el2-full-display-driver.patch      "$V4"
@@ -143,12 +144,18 @@ if [ "${USBC:-0}" = "1" ]; then
   apply_patch 0052-light-sensor-listener.patch        "$V4"
   apply_patch 0053-streams-all-groups.patch           "$V4"
   apply_patch 0054-camera-heap-buffers.patch          "$V4"
+  apply_patch 0061-airdrop-wifi-bt.patch              "$V4"   # PR 120; 0056 and 0059 change the same files
+  apply_patch 0062-airdrop-resident-channel.patch     "$V4"
+  apply_patch 0063-airdrop-link-and-ble-duplicates.patch "$V4"
+  apply_patch 0064-airdrop-search-before-scans.patch  "$V4"
   apply_patch 0048-sandbox-grant-video-decoder.patch  "$V4/build/xnu-x1e/xnu"
   apply_patch 0055-s2idle.patch                       "$V4/build/xnu-x1e/xnu"
   apply_patch 0058-s2idle-retention.patch             "$V4/build/xnu-x1e/xnu"
   apply_patch 0056-sleep-drivers.patch                "$V4"
   apply_patch 0059-sleep-part-power.patch             "$V4"
   apply_patch 0057-usb-power-tree.patch               "$V4/build/xnu-x1e/platform"
+  apply_patch 0065-npu-from-before-el2.patch          "$V4"   # only built with --npu
+  apply_patch 0066-ane-chip-id-from-the-driver.patch  "$V4/build/xnu-x1e/xnu"
 fi
 
 echo "OK: reconstructed $V4 cleanly (k8k9 $K8K9_SHA minus 0038 + patches/xnu-v4/)"

@@ -1,0 +1,367 @@
+diff --git a/tools/stage1-kc/native-bt/X1EBluetooth.cpp b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+index 21380b8..6a86a2a 100644
+--- a/tools/stage1-kc/native-bt/X1EBluetooth.cpp
++++ b/tools/stage1-kc/native-bt/X1EBluetooth.cpp
+@@ -888,7 +888,7 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+     struct x1e_bt_tty_stats ts{};
+     x1e_bt_tty_get_stats(&ts);
+ 
+-    char buf[1792];
++    char buf[1920];
+     int n = snprintf(
+         buf, sizeof(buf),
+         "mode=%u status=%d err=%d loopback=%d baud=%u radio=%u\n"
+@@ -902,7 +902,8 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x count=%llu empty=%llu\n"
+         "tty: node=%u open=%u boot=%d gen=%u opens=%llu closes=%llu rx_push=%llu rx_drop=%llu tx_pop=%llu ioctls=%llu unk=%#x\n"
+         "h4: tx_cmd=%llu tx_acl=%llu tx_sco=%llu tx_iso=%llu rx_evt=%llu rx_acl=%llu rx_sco=%llu rx_iso=%llu ibs=%llu ibs_tx=%llu/%llu edl_blk=%llu vsc_shim=%llu(last=%#x) lemask=%llu dlc_inj=%llu rand_inj=%llu asleep=%u pacfix=%llu trace_data=%u resync=%llu/%llu coex_en=%u coex_2g=%u clamp=%llu reconf=%llu scan_eff=%u/%u(raw=%u/%u)\n"
+-        "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n",
++        "madv: en=%u on_air=%u inst=%u host=%u cmds=%llu starts=%llu errors=%llu(last=%#x) slow=%u\n"
++        "adv: dedup=%u reports=%llu dups=%llu\n",
+         gBt.mode, gBt.status, gBt.lastError, gBt.loopbackErr, gBt.uart.baud, gBt.radioPublished ? 1u : 0u,
+         gBt.gpll0Vote, gBt.vote2Before, gBt.vote2After,
+         gBt.qupHwVer, gBt.seFwRev, (gBt.seFwRev >> 8) & 0xFFu, gBt.geniIos,
+@@ -939,7 +940,8 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+         gBt.h4.stats.last_scan_int_raw, gBt.h4.stats.last_scan_win_raw,
+         gBt.h4.madv_enabled ? 1u : 0u, gBt.h4.madv_on_air ? 1u : 0u, gBt.h4.madv_cur + 1u,
+         gBt.h4.madv_host_adv ? 1u : 0u, gBt.h4.stats.madv_cmds, gBt.h4.stats.madv_starts,
+-        gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u);
++        gBt.h4.stats.madv_errors, gBt.h4.stats.madv_last_error, gBt.h4.madv_slow_nonconn ? 1u : 0u,
++        gBt.h4.adv_dedup ? 1u : 0u, gBt.h4.stats.adv_reports, gBt.h4.stats.adv_dups);
+     if (n < 0)
+         n = 0;
+     if (static_cast<size_t>(n) > sizeof(buf))
+diff --git a/tools/stage1-kc/native-bt/X1EBtH4.c b/tools/stage1-kc/native-bt/X1EBtH4.c
+index 2638a7b..aedbd33 100644
+--- a/tools/stage1-kc/native-bt/X1EBtH4.c
++++ b/tools/stage1-kc/native-bt/X1EBtH4.c
+@@ -795,6 +795,60 @@ static void madv_note_le_event(struct x1e_bt_h4 *h4, const uint8_t *frame, uint8
+     h4->madv_host_adv = false;
+ }
+ 
++static uint64_t adv_hash(uint64_t h, const uint8_t *p, size_t n)
++{
++    while (n-- != 0u)
++        h = (h ^ *p++) * 0x100000001B3ull; // FNV-1a
++    return h;
++}
++
++// The controller drops a repeated advertiser even when its data changed, until scanning restarts. bluetoothd counts
++// on seeing changed data (an AirDrop sender announces itself that way), so take the filtering over: ask for every
++// report and compare address and data here. Filter_Duplicates = 2 (per scan period) stays with the controller.
++static void adv_note_scan_enable(struct x1e_bt_h4 *h4, uint8_t *frame)
++{
++    h4->adv_dedup = (frame[4] != 0u && frame[5] == 1u);
++    if (h4->adv_dedup) {
++        frame[5] = 0u;
++        memset(h4->adv_seen, 0, sizeof(h4->adv_seen));
++        memset(h4->adv_next, 0, sizeof(h4->adv_next));
++    }
++}
++
++// True when the host has already had this report. Anything not understood is passed on.
++static bool adv_is_duplicate(struct x1e_bt_h4 *h4, const uint8_t *frame, uint8_t plen)
++{
++    const uint8_t *p = frame + 3;
++    if (!h4->adv_dedup || plen < 2u || p[1] != 1u)
++        return false;
++    uint64_t h = 0xCBF29CE484222325ull;
++    if (p[0] == 0x02u) { // event type, address type, address[6], data length, data, RSSI
++        if (plen < 12u || (size_t)plen < 12u + p[10])
++            return false;
++        h = adv_hash(h, p + 2, 9u + p[10]);
++    } else if (p[0] == 0x0Du) { // extended: 12 octets up to the set id, TX power, RSSI, interval, direct address
++        if (plen < 26u || (size_t)plen < 26u + p[25] || (p[2] & 0x60u) != 0u) // not for a part of a longer report
++            return false;
++        h = adv_hash(h, p + 2, 12u);
++        h = adv_hash(h, p + 25, 1u + p[25]);
++    } else {
++        return false;
++    }
++    if (h == 0u)
++        h = 1u;
++    h4->stats.adv_reports++;
++    const uint32_t set = (uint32_t)(h >> 32) % X1E_BT_H4_ADV_SETS;
++    for (uint32_t i = 0u; i < X1E_BT_H4_ADV_WAYS; ++i) {
++        if (h4->adv_seen[set][i] == h) {
++            h4->stats.adv_dups++;
++            return true;
++        }
++    }
++    h4->adv_seen[set][h4->adv_next[set]] = h;
++    h4->adv_next[set] = (uint8_t)((h4->adv_next[set] + 1u) % X1E_BT_H4_ADV_WAYS);
++    return false;
++}
++
+ void x1e_bt_h4_set_madv_enabled(struct x1e_bt_h4 *h4, bool enabled)
+ {
+     if (h4)
+@@ -883,6 +937,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
+                 }
+             }
+         } else if (opcode == HCI_OP_LE_SET_SCAN_ENABLE && plen == 2u && len == 6u) {
++            adv_note_scan_enable(h4, frame);
+             h4->scan_active = (frame[4] != 0u);
+             h4->scan_is_ext = false;
+             if (h4->scan_active)
+@@ -890,6 +945,7 @@ static void handle_tx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
+             else
+                 h4->coex_reconfig_pending = false;
+         } else if (opcode == HCI_OP_LE_SET_EXT_SCAN_ENABLE && plen == 6u && len == 10u) {
++            adv_note_scan_enable(h4, frame);
+             h4->scan_active = (frame[4] != 0u);
+             h4->scan_is_ext = true;
+             if (h4->scan_active)
+@@ -1042,8 +1098,11 @@ static void handle_rx_frame(struct x1e_bt_h4 *h4, uint8_t *frame, size_t len)
+                 coex_try_start_reconfig(h4);
+             return;
+         }
+-        if (evt == 0x3Eu)
++        if (evt == 0x3Eu) {
++            if (adv_is_duplicate(h4, frame, plen))
++                return;
+             madv_note_le_event(h4, frame, plen);
++        }
+         // Internal single-credit coex scan reconfiguration state machine
+         if (evt == 0x0Eu && plen >= 4u && h4->coex_fsm != COEX_FSM_IDLE &&
+             get_le16(frame + 4) == h4->coex_wait_opcode) {
+diff --git a/tools/stage1-kc/native-bt/X1EBtH4.h b/tools/stage1-kc/native-bt/X1EBtH4.h
+index ef010dc..1aeb8da 100644
+--- a/tools/stage1-kc/native-bt/X1EBtH4.h
++++ b/tools/stage1-kc/native-bt/X1EBtH4.h
+@@ -18,6 +18,8 @@ extern "C" {
+ #define X1E_BT_H4_VSC_PAYLOAD_MAX 32u
+ #define X1E_BT_H4_MADV_MAX        8u
+ #define X1E_BT_H4_LE_LINKS_MAX    16u
++#define X1E_BT_H4_ADV_SETS        64u // remembered advertising reports: sets of X1E_BT_H4_ADV_WAYS
++#define X1E_BT_H4_ADV_WAYS        4u
+ 
+ enum x1e_bt_h4_vsc_action {
+     X1E_BT_VSC_ACT_SYNTH = 0,
+@@ -90,6 +92,8 @@ struct x1e_bt_h4_stats {
+     uint64_t madv_starts;   // advertising enables the controller accepted
+     uint64_t madv_errors;   // controller rejected or did not answer a step
+     uint8_t madv_last_error;
++    uint64_t adv_reports;   // advertising reports seen while the host wants duplicates filtered
++    uint64_t adv_dups;      // of those, not passed on
+ };
+ 
+ struct x1e_bt_h4 {
+@@ -149,6 +153,11 @@ struct x1e_bt_h4 {
+     // LE links whose controller has already reported a Data Length Change (handle + 1; 0 = free slot)
+     uint16_t le_dlc_seen[X1E_BT_H4_LE_LINKS_MAX];
+ 
++    // Duplicate filtering by content: the controller's own filter goes by address and hides changed data
++    bool adv_dedup;
++    uint8_t adv_next[X1E_BT_H4_ADV_SETS];
++    uint64_t adv_seen[X1E_BT_H4_ADV_SETS][X1E_BT_H4_ADV_WAYS]; // 0 = free
++
+     uint8_t vsc_default_action;
+     uint8_t vsc_default_status;
+     struct x1e_bt_h4_vsc_rule vsc_rules[X1E_BT_H4_VSC_RULES_MAX];
+diff --git a/tools/stage1-kc/native-bt/test_bt_h4_advdup.c b/tools/stage1-kc/native-bt/test_bt_h4_advdup.c
+new file mode 100644
+index 0000000..7585f4e
+--- /dev/null
++++ b/tools/stage1-kc/native-bt/test_bt_h4_advdup.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//
++// Host test for the content based advertising duplicate filter in X1EBtH4.
++// cc -std=gnu11 -fsanitize=address,undefined -I. test_bt_h4_advdup.c X1EBtH4.c -o t && ./t
++
++#include "X1EBtH4.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int g_checks;
++#define CHECK(c) do { g_checks++; if (!(c)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #c); exit(1); } } while (0)
++
++static struct x1e_bt_h4 h4;
++static uint8_t uart[300], host[300];
++static size_t uart_len, host_len;
++static unsigned uarts, hosts;
++
++static uint64_t now_ms(void *c) { (void)c; return 1000u; }
++static int to_uart(void *c, const uint8_t *d, size_t n)
++{
++    (void)c;
++    if (d[0] == 1u) { memcpy(uart, d, n); uart_len = n; uarts++; }
++    return 0;
++}
++static int to_host(void *c, const uint8_t *d, size_t n)
++{
++    (void)c; memcpy(host, d, n); host_len = n; hosts++;
++    return 0;
++}
++
++static void complete(uint16_t op)
++{
++    const uint8_t e[] = {4, 0x0E, 4, 1, (uint8_t)op, (uint8_t)(op >> 8), 0};
++    x1e_bt_h4_feed_rx(&h4, e, sizeof(e));
++}
++
++static void scan(bool ext, uint8_t enable, uint8_t filter)
++{
++    const uint8_t l[] = {1, 0x0C, 0x20, 2, enable, filter};
++    const uint8_t x[] = {1, 0x42, 0x20, 6, enable, filter, 0, 0, 0, 0};
++    x1e_bt_h4_feed_tx(&h4, ext ? x : l, ext ? sizeof(x) : sizeof(l));
++    complete(ext ? 0x2042u : 0x200Cu);
++}
++
++// Returns whether the host got it, byte for byte.
++static bool legacy(uint8_t type, uint8_t who, const uint8_t *data, uint8_t n, int8_t rssi)
++{
++    uint8_t e[64] = {4, 0x3E, (uint8_t)(12u + n), 2, 1, type, 1, who, 2, 3, 4, 5, 6, n};
++    memcpy(e + 14, data, n);
++    e[14 + n] = (uint8_t)rssi;
++    const unsigned before = hosts;
++    x1e_bt_h4_feed_rx(&h4, e, 15u + n);
++    CHECK(hosts == before || (host_len == 15u + n && !memcmp(host, e, host_len)));
++    return hosts != before;
++}
++
++static bool extended(uint16_t type, uint8_t who, uint8_t sid, const uint8_t *data, uint8_t n, int8_t rssi)
++{
++    uint8_t e[300] = {4, 0x3E, (uint8_t)(26u + n), 0x0D, 1, (uint8_t)type, (uint8_t)(type >> 8), 1, who, 2, 3, 4, 5, 6,
++                      1, 0, sid, 0x7F, (uint8_t)rssi};
++    e[28] = n;
++    memcpy(e + 29, data, n);
++    const unsigned before = hosts;
++    x1e_bt_h4_feed_rx(&h4, e, 29u + n);
++    CHECK(hosts == before || (host_len == 29u + n && !memcmp(host, e, host_len)));
++    return hosts != before;
++}
++
++int main(void)
++{
++    const struct x1e_bt_h4_ops ops = {.emit_to_uart = to_uart, .emit_to_host = to_host, .now_ms = now_ms};
++    const uint8_t near[] = {6, 0xFF, 0x4C, 0, 0x10, 1, 0x20}, drop[] = {6, 0xFF, 0x4C, 0, 0x05, 1, 0x20};
++    x1e_bt_h4_init(&h4, &ops, true, true, false);
++
++    // filter off: everything passes and the command is untouched
++    scan(false, 1, 0);
++    CHECK(uart_len == 6u && uart[4] == 1u && uart[5] == 0u);
++    CHECK(legacy(0, 1, near, sizeof(near), -40) && legacy(0, 1, near, sizeof(near), -40));
++    CHECK(h4.stats.adv_reports == 0u);
++
++    // filter on: the controller is asked for all reports; repeats are dropped, changed data and other senders are not
++    scan(false, 0, 0);
++    scan(false, 1, 1);
++    CHECK(uart[4] == 1u && uart[5] == 0u && uart_len == 6u);
++    CHECK(legacy(0, 1, near, sizeof(near), -40));
++    CHECK(!legacy(0, 1, near, sizeof(near), -40));
++    CHECK(!legacy(0, 1, near, sizeof(near), -70)); // RSSI does not count
++    CHECK(legacy(0, 1, drop, sizeof(drop), -40));  // same sender, AirDrop starts: this is what got lost before
++    CHECK(!legacy(0, 1, drop, sizeof(drop), -40) && !legacy(0, 1, near, sizeof(near), -40));
++    CHECK(legacy(4, 1, near, sizeof(near), -40)); // scan response is a report of its own
++    CHECK(legacy(0, 2, near, sizeof(near), -40));
++    CHECK(legacy(0, 3, near, 0, -40) && !legacy(0, 3, near, 0, -40));
++    CHECK(h4.stats.adv_dups == 5u);
++
++    // restarting the scan forgets everything
++    scan(false, 0, 1);
++    CHECK(uart[4] == 0u && uart[5] == 1u);
++    CHECK(legacy(0, 1, near, sizeof(near), -40) && legacy(0, 1, near, sizeof(near), -40)); // stopped: pass
++    scan(false, 1, 1);
++    CHECK(legacy(0, 1, near, sizeof(near), -40) && !legacy(0, 1, near, sizeof(near), -40));
++
++    // extended scan
++    scan(true, 1, 1);
++    CHECK(uart_len == 10u && uart[4] == 1u && uart[5] == 0u);
++    CHECK(extended(0x13, 1, 0xFF, near, sizeof(near), -40) && !extended(0x13, 1, 0xFF, near, sizeof(near), -60));
++    CHECK(extended(0x13, 1, 0xFF, drop, sizeof(drop), -40) && extended(0x13, 1, 2, drop, sizeof(drop), -40));
++    CHECK(extended(0x20, 1, 1, near, sizeof(near), -40) && extended(0x20, 1, 1, near, sizeof(near), -40)); // fragments
++    uint8_t big[229];
++    memset(big, 7, sizeof(big));
++    CHECK(extended(0, 9, 1, big, sizeof(big), -40) && !extended(0, 9, 1, big, sizeof(big), -40));
++    scan(true, 1, 2);
++    CHECK(uart[5] == 2u); // per-period filtering stays with the controller
++    CHECK(extended(0x13, 1, 0xFF, near, sizeof(near), -40) && extended(0x13, 1, 0xFF, near, sizeof(near), -40));
++
++    // malformed or multi-report events and other LE events pass
++    scan(false, 1, 1);
++    const uint8_t two[] = {4, 0x3E, 22, 2, 2, 0, 1, 1, 2, 3, 4, 5, 6, 0, 0xD0, 0, 1, 2, 2, 3, 4, 5, 6, 0, 0xD0};
++    const uint8_t lie[] = {4, 0x3E, 12, 2, 1, 0, 1, 1, 2, 3, 4, 5, 6, 200, 0xD0};
++    const uint8_t tiny[] = {4, 0x3E, 1, 2}, other[] = {4, 0x3E, 4, 0x14, 1, 0, 0};
++    for (int i = 0; i < 2; ++i) {
++        unsigned b = hosts;
++        x1e_bt_h4_feed_rx(&h4, two, sizeof(two));
++        x1e_bt_h4_feed_rx(&h4, lie, sizeof(lie));
++        x1e_bt_h4_feed_rx(&h4, tiny, sizeof(tiny));
++        x1e_bt_h4_feed_rx(&h4, other, sizeof(other));
++        CHECK(hosts == b + 4u);
++    }
++
++    // a crowded room: at worst an old report comes again, a new one is never held back
++    for (unsigned r = 0; r < 20000u; ++r) {
++        const uint8_t d[] = {5, 0xFF, (uint8_t)r, (uint8_t)(r >> 8), (uint8_t)(r >> 16), 9};
++        CHECK(legacy(0, (uint8_t)(r % 200u), d, sizeof(d), -40));
++        CHECK(!legacy(0, (uint8_t)(r % 200u), d, sizeof(d), -41));
++    }
++
++    // a coexistence restart keeps the controller's filter off
++    const uint8_t params[] = {1, 0x0B, 0x20, 7, 0, 0x60, 0, 0x60, 0, 1, 0};
++    scan(false, 0, 0);
++    x1e_bt_h4_feed_tx(&h4, params, sizeof(params));
++    complete(0x200Bu);
++    scan(false, 1, 1);
++    x1e_bt_h4_set_coex_2g(&h4, true);
++    complete(0x200Cu);
++    complete(0x200Bu);
++    CHECK(uart[1] == 0x0Cu && uart[4] == 1u && uart[5] == 0u);
++    complete(0x200Cu);
++    CHECK(legacy(0, 1, near, sizeof(near), -40) && !legacy(0, 1, near, sizeof(near), -40));
++
++    printf("advdup: %d checks ok\n", g_checks);
++    return 0;
++}
+diff --git a/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp b/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp
+index f6c1815..51e10c0 100644
+--- a/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp
++++ b/tools/stage1-kc/native-wifi/X1EWifiAwdl.cpp
+@@ -197,8 +197,16 @@ void opsSleepQuiesce(void *)
+     nw_wifi_awdl_sleep_quiesce();
+ }
+ 
++// On a Mac awdl0 stays active for as long as the radio is on. Following the AWDL schedule instead makes every AirDrop
++// window a link change, which flushes the Bonjour records of all peers just when they are asked for.
+ void opsSetLink(void *, int up)
+ {
++    if (gAwdlState && gAwdlState->power_on && !gAwdlState->sleeping)
++        up = 1;
++    static int lastUp = -1; // under gAwdlLock
++    if (up == lastUp)
++        return;
++    lastUp = up;
+     if (up != 0) {
+         if (ifnet_t ifp = awdlIfnet()) {
+             const uint32_t targetMtu = __atomic_load_n(&gAwdlTargetMtu, __ATOMIC_RELAXED);
+@@ -574,6 +582,7 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void
+     } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
+         IOLockLock(gAwdlLock);
+         sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
++        opsSetLink(nullptr, 0);
+         IOLockUnlock(gAwdlLock);
+     }
+     return kIOReturnSuccess;
+@@ -1060,6 +1069,7 @@ extern "C" void x1e_wifi_awdl_radio_power(int on)
+         return;
+     IOLockLock(gAwdlLock);
+     sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
++    opsSetLink(nullptr, 0);
+     IOLockUnlock(gAwdlLock);
+     if (!on && gAwdlNodeLock && gAwdlNodes) {
+         IOLockLock(gAwdlNodeLock);
+@@ -1191,6 +1201,9 @@ extern "C" void x1e_wifi_awdl_start(const uint8_t primary_mac[6])
+     nw_awdl_set_offchan_tx_params(__atomic_load_n(&gAwdlTxp0, __ATOMIC_RELAXED),
+                                   __atomic_load_n(&gAwdlTxp1, __ATOMIC_RELAXED));
+     gAwdlStarted = true;
++    IOLockLock(gAwdlLock);
++    opsSetLink(nullptr, 0);
++    IOLockUnlock(gAwdlLock);
+     if (IOService::getPMRootDomain())
+         (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
+     uint32_t avail = 1u;

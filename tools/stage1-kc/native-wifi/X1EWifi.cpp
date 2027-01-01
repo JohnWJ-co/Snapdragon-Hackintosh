@@ -1044,9 +1044,29 @@ int controlSocketSend(uint64_t session, const void *bytes, size_t length)
     const errno_t result = ctl_enqueuedata(gControlRef, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
     if (!result)
         return NW_CONTROL_SEND_OK;
-    if (result == ENOBUFS || result == EWOULDBLOCK)
+    // ENOMEM: no packet buffer right now (ctl_enqueuedata allocates without waiting), the reader is still there.
+    if (result == ENOBUFS || result == EWOULDBLOCK || result == ENOMEM)
         return NW_CONTROL_SEND_AGAIN;
     return NW_CONTROL_SEND_CLOSED;
+}
+// The driver can drop a session on its own (queue overflow), which the reader of the socket does not notice: it would wait for
+// events forever while every scan and join request times out. A message too short to be one makes it exit; launchd starts it anew.
+void controlSocketEndDropped()
+{
+    if (!gControlLock)
+        return;
+    IOLockLock(gControlLock);
+    const uint64_t session = gControlClient ? gControlClient->session : 0;
+    const uint32_t unit = gControlClient ? gControlClient->unit : 0;
+    IOLockUnlock(gControlLock);
+    nw_control_stats stats = {};
+    nw_wifi_control_stats_get(&stats);
+    if (!session || stats.active_session == session)
+        return;
+    uint8_t runt[8] = {};
+    static_assert(sizeof(runt) < NW_CONTROL_HEADER_SIZE, "not a message");
+    const errno_t result = ctl_enqueuedata(gControlRef, unit, runt, sizeof(runt), CTL_DATA_EOR);
+    xlog("ctl socket: session %llu was dropped (tx full %llu), told the reader -> %d\n", session, stats.tx_full, result);
 }
 int controlSocketStart()
 {
@@ -1432,7 +1452,7 @@ void worker(void *, wait_result_t)
         x1e_wifi_awdl_start(kInitAwdlSeed);
     }
     joinLoad();
-    uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0;
+    uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0, nextControlCheck = 0;
     unsigned scans = 0, joinRounds = 0;
     bool radioOn = false, sawSupplicant = false, awdlRadioSynced = false;
     uint32_t lastState = 0xffffffffu;
@@ -1480,6 +1500,10 @@ void worker(void *, wait_result_t)
         if (radioOn && !awdlRadioSynced) {
             awdlRadioSynced = true;
             x1e_wifi_awdl_radio_power(1);
+        }
+        if (now >= nextControlCheck) {
+            controlSocketEndDropped();
+            nextControlCheck = now + 1000;
         }
         const bool supplicant = supplicantOnSocket();
         if (supplicant != sawSupplicant) {
