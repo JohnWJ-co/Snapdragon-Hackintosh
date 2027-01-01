@@ -40,6 +40,7 @@ extern "C" {
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
+#include "WifiScanThrottle.h"
 #include "WifiScanCacheNotify.h"
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
@@ -757,7 +758,8 @@ int map_state(unsigned s)
     }
 }
 
-uint64_t gLastUnassocAirScanMs = 0;
+X1EWifiScanTimes gUnassocAirScans; // while no network is joined
+uint64_t gJoinedAirScanMs;          // while one is
 
 int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wifi_status &st)
 {
@@ -815,20 +817,14 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     if (st.state != NW_STA_UP) gLinkUpMs = 0;
     else if (!gLinkUpMs) gLinkUpMs = now;
     const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-    const uint32_t awdlCoex = (link == ShengWifiLinkNone) ? x1e_wifi_awdl_coex_flags() : 0u;
+    const uint32_t awdlCoex = (link != ShengWifiLinkJoining) ? x1e_wifi_awdl_coex_flags() : 0u;
     const bool unassocBgScan = (link == ShengWifiLinkNone && nw_wifi_bss_count() > 0 && ssidLength == 0 && awdlCoex != 0u);
-    uint64_t unassocThrottleMs = 0;
-    if (unassocBgScan) {
-        if (awdlCoex & kX1EAwdlCoexDataActive)
-            unassocThrottleMs = 120000ULL;
-        else if (awdlCoex & kX1EAwdlCoexActivePeer)
-            unassocThrottleMs = 60000ULL;
-        else
-            unassocThrottleMs = 25000ULL;
-    }
-    const uint64_t lastUnassocMs = __atomic_load_n(&gLastUnassocAirScanMs, __ATOMIC_RELAXED);
     const bool throttledByAwdl =
-        unassocBgScan && lastUnassocMs != 0 && now >= lastUnassocMs && (now - lastUnassocMs) < unassocThrottleMs;
+        (unassocBgScan &&
+         x1eWifiScanThrottled(gUnassocAirScans, frequencies, (awdlCoex & kX1EAwdlCoexActivePeer) != 0u,
+                              (awdlCoex & kX1EAwdlCoexDataActive) != 0u, now)) ||
+        (link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 &&
+         x1eWifiScanYields(gJoinedAirScanMs, ssidLength != 0, (awdlCoex & kX1EAwdlCoexBusy) != 0u, now));
     if (throttledByAwdl || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan)
             gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
@@ -844,6 +840,7 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
             thread_call_enter_delayed(gCachedScan, at);
         return 0;
     }
+    const uint32_t asked = frequencies; // before 6 GHz is left out below
     if (unassocBgScan && (awdlCoex & kX1EAwdlCoexActivePeer) != 0u) {
         // 已有 AWDL 在线邻居且到期需要刷新后台 Wi-Fi 列表时，只扫 2.4/5 GHz 信道（~2 s < 5 s AWDL 邻居超时）。
         uint32_t kept = 0;
@@ -875,7 +872,9 @@ int scan(apple80211req &rq, uint8_t *raw, nw_wifi_channel *hw_chans, const nw_wi
     if (!merged) {
         sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
         if (link == ShengWifiLinkNone)
-            __atomic_store_n(&gLastUnassocAirScanMs, now, __ATOMIC_RELAXED);
+            x1eWifiScanMark(gUnassocAirScans, asked, now);
+        else if (link == ShengWifiLinkUp)
+            gJoinedAirScanMs = now;
     }
     x1e_wifi_wake();
     return 0;

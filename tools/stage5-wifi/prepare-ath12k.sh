@@ -8,6 +8,7 @@
 #                                                  cfg80211 control, tests; against UniXNU/Ath12kWifi 61c3fac)
 #   patches/drivers/Ath12kWifi-x1e-m3-sleep.patch (puts the firmware into MHI M3 and back for system sleep; on top of
 #                                                  the overlay)
+#   patches/drivers/Ath12kWifi-x1e-awdl-resident.patch (AirDrop: the 2.4 GHz radio stays on channel 6; on top of those)
 # The three Ath12kWifi-awdl-*.patch files are applied later by build-ath12k-objs.py, not here.
 #
 # Usage: tools/stage5-wifi/prepare-ath12k.sh [--force]
@@ -17,7 +18,8 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="$ROOT/build/ath12k/src"
 REPO="${ATH12K_REPO:-https://github.com/UniXNU/Ath12kWifi.git}"
 BASE=61c3fac122ccfdc54c4adc70eae93c545918928c
-PATCHES=("$ROOT/patches/drivers/Ath12kWifi-x1e-overlay.patch" "$ROOT/patches/drivers/Ath12kWifi-x1e-m3-sleep.patch")
+PATCHES=("$ROOT/patches/drivers/Ath12kWifi-x1e-overlay.patch" "$ROOT/patches/drivers/Ath12kWifi-x1e-m3-sleep.patch"
+  "$ROOT/patches/drivers/Ath12kWifi-x1e-awdl-resident.patch")
 
 if [ -e "$SRC" ]; then
   if [ "${1:-}" = --force ]; then

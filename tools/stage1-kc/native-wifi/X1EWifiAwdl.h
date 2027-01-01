@@ -14,6 +14,7 @@ enum {
     kX1EAwdlCoexEnabled    = 1u << 0, // awdl0 sync enabled by wifip2pd
     kX1EAwdlCoexActivePeer = 1u << 1, // live AWDL peer(s) or explicit traffic session
     kX1EAwdlCoexDataActive = 1u << 2, // AWDL data TX/RX moved within last 15 s
+    kX1EAwdlCoexBusy       = 1u << 3, // a search began, or a device appeared or talks to us
 };
 
 void x1e_wifi_awdl_register_sysctl(void);

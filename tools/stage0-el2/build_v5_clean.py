@@ -47,7 +47,7 @@ EL2_V5_ARGS = (
     "x1e-native-metal=1 x1e-fb-bgra=1 x1e-gpu-va-gib=7 x1e-gpu-actlr=0x303 "
     "x1e-dpu-flip=2 x1e-dpu-irq=2 x1e-dpu-90hz=2 x1e-dpr=2 x1e-scale=1 x1e-dpu-pcc=1 "
     "x1e-dpu-10bit=1 x1e-cpufreq=3 x1e-memlat=1 x1e-bt=4 x1e-bt-irq=1 x1e-bt-vsc-shim=1 "
-    "x1e-bt-lemask=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4"
+    "x1e-bt-lemask=1 x1e-awdl=1 x1e-bt-coex=1 x1e-awdl-dp=4 x1e-awdl-dpbulk=24"
 )
 
 REQUIRED_ENV_KEYS = (
@@ -656,7 +656,7 @@ def main() -> None:
         ("tcblaunch.exe 26100.1", bool(tcb_path and tcb_path.is_file()), "pass --tcblaunch /path/to/tcblaunch-1.exe or --fetch-tcblaunch"),
         ("IONetworkingFamily-188", net_hdrs.is_file(), "git clone --depth 1 --branch IONetworkingFamily-188 https://github.com/apple-oss-distributions/IONetworkingFamily.git build/IONetworkingFamily-188"),
         ("USB xHCI ABI source", existing_usb_abi.is_file() or (xhci_abi_py.is_file() and xhci_abi_json.is_file()), "bash tools/fetch-refs.sh"),
-        ("Ath12kWifi objects", ath_objs_json.is_file(), "auto-built via: python3 -I tools/stage5-wifi/build-ath12k-objs.py --incremental-awdl"),
+        ("Ath12kWifi objects", ath_objs_json.is_file(), "auto-built via: python3 -I tools/stage5-wifi/build-ath12k-objs.py"),
         ("Wi-Fi firmware dir", WIFI_FW_DIR.is_dir(), f"install WCN7850 firmware under {WIFI_FW_DIR}"),
         ("BT firmware dir", BT_FW_DIR.is_dir(), f"install QCA BT firmware under {BT_FW_DIR}"),
     ]
@@ -727,10 +727,10 @@ def main() -> None:
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Auto-build Ath12kWifi objects if absent
-    if not ath_objs_json.is_file():
-        print("==> Building Ath12kWifi objects (GPL-2.0 independent component)...")
-        sp.run([sys.executable, "-I", str(ROOT / "tools/stage5-wifi/build-ath12k-objs.py"), "--incremental-awdl"], check=True)
+    # Always a full build of the Ath12kWifi objects (seconds): --incremental-awdl only checks a few files, so an edit to
+    # nw_awdl_proto.c or a shared header would leave old objects in the kernel collection.
+    print("==> Building Ath12kWifi objects (GPL-2.0 independent component)...")
+    sp.run([sys.executable, "-I", str(ROOT / "tools/stage5-wifi/build-ath12k-objs.py")], check=True)
 
     # Ensure OriginalUsbXhciABI.h is available (auto-generate into out_dir/abi if missing)
     usb_abi_src = existing_usb_abi
