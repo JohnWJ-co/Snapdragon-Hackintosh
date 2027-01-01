@@ -1,0 +1,3215 @@
+diff --git a/tools/stage1-kc/native-camera/X1ECamera.cpp b/tools/stage1-kc/native-camera/X1ECamera.cpp
+--- a/tools/stage1-kc/native-camera/X1ECamera.cpp
++++ b/tools/stage1-kc/native-camera/X1ECamera.cpp
+@@ -259,6 +259,7 @@ struct KernelOps {
+         for (auto *p : pt) cacheCleanInv(p->getBytesNoCopy(), 4096u);
+         rep.add("dma: buffer and tables ready l1=%llx\n", (unsigned long long)l1Pa);
+ 
++        X1EStreamLockGuard streams;
+         const uint32_t idr0 = srd(0x20u), idr1 = srd(0x24u), idr2 = srd(0x28u);
+         const uint32_t groups = idr0 & 0xFFu, banks = idr1 & 0xFFu;
+         const uint32_t pages = 1u << (((idr1 >> 28) & 7u) + 1u);
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspCore.c b/tools/stage1-kc/native-cdsp/X1ECdspCore.c
+--- a/tools/stage1-kc/native-cdsp/X1ECdspCore.c
++++ b/tools/stage1-kc/native-cdsp/X1ECdspCore.c
+@@ -57,20 +57,36 @@ int x1e_cdsp_pack_invoke(uint8_t *ctrl_va, uint64_t ctrl_iova, uint32_t ctrl_cap
+                              + X1E_CDSP_MAX_CRCLIST * 4u
+                              + 4u;
+ 
++    /* Validate before touching the shared DMA packet. Handles carry their
++     * own u32 offset, so keep their page descriptor relative to the fd. */
++    for (uint32_t i = 0; i < n; ++i) {
++        const X1ECdspPackArg *a = &args[i];
++        if (i >= nbufs && (a->offset > UINT32_MAX || a->len > UINT32_MAX)) return -22;
++        if (!a->is_mapped) continue;
++        const uint64_t size = a->mapped_page_size;
++        if (size > UINT64_MAX - a->mapped_iova || a->offset > size ||
++            a->len > size - a->offset) return -22;
++        /* The exclusive end must also be representable after page rounding. */
++        if (a->len && a->mapped_iova + a->offset + a->len > UINT64_MAX - 4095ULL)
++            return -22;
++    }
++
+     uint32_t cur = align_up32(metalen, X1E_CDSP_ALIGN);
+     for (uint32_t i = 0; i < nbufs; ++i) {
+         out_layout->arg_len[i]   = args[i].len;
+         out_layout->is_mapped[i] = args[i].is_mapped;
+         if (!args[i].is_mapped && args[i].len > 0u) {
+-            if (args[i].len > ctrl_cap) return -12;
++            if (args[i].len > ctrl_cap || cur > UINT32_MAX - (X1E_CDSP_ALIGN - 1u)) return -12;
+             cur = align_up32(cur, X1E_CDSP_ALIGN);
+             if (cur > ctrl_cap - (uint32_t)args[i].len) return -12;
+             out_layout->arg_off[i] = cur;
+             cur += (uint32_t)args[i].len;
+         }
+     }
++    if (cur > UINT32_MAX - 4095u) return -12;
+     const uint32_t aligned_sz = align_up32(cur, 4096u);
+     if (aligned_sz > ctrl_cap) return -12;
++    if (ctrl_iova > UINT64_MAX - aligned_sz) return -22;
+ 
+     memset(ctrl_va, 0, aligned_sz);
+     out_layout->pkt_size     = cur;
+@@ -86,31 +102,17 @@ int x1e_cdsp_pack_invoke(uint8_t *ctrl_va, uint64_t ctrl_iova, uint32_t ctrl_cap
+         wr32(list_p + 0u, len ? 1u : 0u);
+         wr32(list_p + 4u, i);
+ 
+-        if (len > 0u) {
+-            if (args[i].is_mapped) {
+-                const uint64_t arg_iova = args[i].mapped_iova + args[i].offset;
+-                const uint64_t pg_start = arg_iova & ~4095ULL;
+-                const uint64_t pg_end   = (arg_iova + len - 1ULL) & ~4095ULL;
+-                const uint64_t pg_size  = (args[i].mapped_page_size > 0ULL)
+-                                        ? args[i].mapped_page_size
+-                                        : ((pg_end - pg_start) + 4096ULL);
+-                wr64(rpra_p + 0u, arg_iova);
+-                wr64(page_p + 0u, args[i].mapped_iova & ~4095ULL);
+-                wr64(page_p + 8u, pg_size);
+-            } else {
+-                const uint32_t off = out_layout->arg_off[i];
+-                const uint64_t arg_iova = ctrl_iova + off;
+-                const uint64_t pg_start = arg_iova & ~4095ULL;
+-                const uint64_t pg_end   = (arg_iova + len - 1ULL) & ~4095ULL;
+-                const uint64_t pg_size  = (pg_end - pg_start) + 4096ULL;
+-                wr64(rpra_p + 0u, arg_iova);
+-                wr64(page_p + 0u, pg_start);
+-                wr64(page_p + 8u, pg_size);
+-                if (i < in_bufs && args[i].ptr) {
+-                    memcpy(ctrl_va + off, args[i].ptr, (size_t)len);
+-                }
+-            }
+-        }
++        if (!len) continue;
++        const uint32_t off = out_layout->arg_off[i];
++        const uint64_t arg_iova = args[i].is_mapped
++                                ? args[i].mapped_iova + args[i].offset : ctrl_iova + off;
++        const uint64_t pg_start = arg_iova & ~4095ULL;
++        const uint64_t pg_last = (arg_iova + len - 1ULL) & ~4095ULL;
++        wr64(rpra_p, arg_iova);
++        wr64(page_p, pg_start);
++        wr64(page_p + 8u, pg_last - pg_start + 4096ULL);
++        if (!args[i].is_mapped && i < in_bufs && args[i].ptr)
++            memcpy(ctrl_va + off, args[i].ptr, (size_t)len);
+     }
+ 
+     for (uint32_t i = nbufs; i < n; ++i) {
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspIdlePolicy.h b/tools/stage1-kc/native-cdsp/X1ECdspIdlePolicy.h
+new file mode 100644
+--- /dev/null
++++ b/tools/stage1-kc/native-cdsp/X1ECdspIdlePolicy.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * X1ECdspIdlePolicy.h: Clean-room adaptive idle polling backoff policy for
++ * X1ECdspService GLINK poller thread (eliminates 200 Hz / 5 ms idle wakeups
++ * when no foreground CDSP/NPU RPC is in flight).
++ */
++
++#ifndef X1E_CDSP_IDLE_POLICY_H
++#define X1E_CDSP_IDLE_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define X1E_CDSP_IDLE_IRQ_SWEEP_MS  500u
++#define X1E_CDSP_IDLE_POLL_MIN_MS   5u
++#define X1E_CDSP_IDLE_POLL_MAX_MS   100u
++
++/*
++ * Return the idle wait duration (in milliseconds) for glinkPollerThread when
++ * activeForeground == 0 and the latest GLINK poll drained no packets.
++ *
++ * - When hardware IPCC SPI interrupts are active and healthy (irq_active),
++ *   incoming CDSP packets wake the thread immediately via cdspIpccIrqHandler()
++ *   -> kickPoller(), and foreground invokes wake it via kickPoller(). Use a
++ *   500 ms (2 Hz) safety sweep instead of 5 ms (200 Hz).
++ * - When falling back to polling (!irq_active), back off exponentially from
++ *   5 ms -> 10 -> 20 -> 40 -> 80 -> 100 ms so sustained idle drops from 200 Hz
++ *   to 10 Hz while keeping instant wake on kickPoller().
++ */
++static inline uint32_t x1e_cdsp_idle_wait_ms(bool irq_active, uint32_t idle_iters)
++{
++    if (irq_active)
++        return X1E_CDSP_IDLE_IRQ_SWEEP_MS;
++
++    uint32_t shift = (idle_iters < 5u) ? idle_iters : 5u;
++    uint32_t ms = X1E_CDSP_IDLE_POLL_MIN_MS << shift;
++    if (ms > X1E_CDSP_IDLE_POLL_MAX_MS)
++        ms = X1E_CDSP_IDLE_POLL_MAX_MS;
++    return ms;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* X1E_CDSP_IDLE_POLICY_H */
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspPas.h b/tools/stage1-kc/native-cdsp/X1ECdspPas.h
+--- a/tools/stage1-kc/native-cdsp/X1ECdspPas.h
++++ b/tools/stage1-kc/native-cdsp/X1ECdspPas.h
+@@ -156,6 +156,12 @@ struct ScmRet {
+     uint32_t resumes;
+ };
+ 
++// On the heap: the kernel collection has little room for a native kext's __DATA.
++struct GlinkMemory {
++    QcomGlink glink;
++    uint8_t rxStorage[1024 * 16] __attribute__((aligned(8))); // intent size * intents
++};
++
+ struct PasState {
+     volatile int32_t running = 0;
+     volatile int32_t stage = StIdle;
+@@ -182,10 +188,12 @@ struct PasState {
+     int64_t  pasSupX0[2] = {}; // {18, 37}
+     uint64_t pasSupX1[2] = {};
+ 
+-    QcomGlink glink{};
++    GlinkMemory *link = nullptr; // taken once at bring-up and kept; set before glinkChanUp
+     QcomGlinkChannel *frpcChan = nullptr;
+-    uint8_t rxStorage[16384] __attribute__((aligned(8)));
+     volatile bool glinkChanUp = false;
++    volatile uint32_t *slaveState = nullptr;
++    uint32_t restartDone = 0;
++    bool linkUsed = false; // the queues start at 0 once, and nobody can restart this DSP
+     volatile uint32_t nspBoostRefs = 0;
+ };
+ 
+@@ -207,6 +215,11 @@ static inline void kickIpcc(uint32_t client, uint32_t sig)
+     if (gIpccW.va) gIpccW.wr32(kIpccSendOff, ipccId(client, sig));
+ }
+ 
++static inline bool channelUp()
++{
++    return __atomic_load_n(&gPas.glinkChanUp, __ATOMIC_ACQUIRE);
++}
++
+ static inline bool ipccReady()
+ {
+     return gIpccW.va != nullptr;
+@@ -232,10 +245,10 @@ static inline void ipccRecvDisable(uint32_t client, uint32_t sig)
+     if (gIpccW.va) gIpccW.wr32(kIpccRecvDisableOff, ipccId(client, sig));
+ }
+ 
+-static void kickAop(void *)       { kickIpcc(kIpccClientAop, kIpccSigGlink); }
+ static void kickSmp2p()           { kickIpcc(kIpccClientCdsp, kIpccSigSmp2p); }
+ static void kickCdspGlink(void *) { kickIpcc(kIpccClientCdsp, kIpccSigGlink); }
+ 
++#if !defined(X1E_EL2_NO_PAS)
+ static ScmRet scmCall(uint32_t cmd, uint32_t arginfo, uint32_t pasId, uint64_t b, uint64_t c)
+ {
+     ScmRet r = { -1, 0, 0 };
+@@ -277,6 +290,8 @@ static ScmRet scmCall(uint32_t cmd, uint32_t arginfo, uint32_t pasId, uint64_t b
+ 
+ static inline bool scmOk(const ScmRet &r) { return r.x0 == 0 && r.x1 == 0; }
+ 
++#endif
++
+ static void setFail(int32_t st, int32_t err, const char *cls, const char *msg)
+ {
+     gPas.lastErr = err;
+@@ -287,6 +302,7 @@ static void setFail(int32_t st, int32_t err, const char *cls, const char *msg)
+           st, err, gPas.errClass, gPas.detail);
+ }
+ 
++#if !defined(X1E_EL2_NO_PAS)
+ static bool lockSmem()
+ {
+     for (unsigned i = 0; i < 1000u; ++i) {
+@@ -307,6 +323,8 @@ static int allocSmemItem(QcomSmem *smem, QcomSmemPartition *part, uint16_t itemI
+     return (rc == QcomSmemExists) ? 0 : rc;
+ }
+ 
++#endif
++
+ static volatile uint8_t *findSmemItem(QcomSmem *smem, const QcomSmemPartition *part, uint16_t id, uint32_t *outSize)
+ {
+     uint32_t at = 0, bytes = 0;
+@@ -340,6 +358,7 @@ static bool mapBaseWindows()
+            gRscW.open(kRscDrv2Phys, kRscSize);
+ }
+ 
++#if !defined(X1E_EL2_NO_PAS)
+ static int fwReadCb(void *ctx, uint64_t off, void *to, size_t len)
+ {
+     return x1e_adsp_fw_read(ctx, off, to, len);
+@@ -377,6 +396,8 @@ static void getFwPaths(char *dtbPath, size_t dtbCap, char *mainPath, size_t main
+     }
+ }
+ 
++#endif
++
+ static bool lookupRails()
+ {
+     if (gRailsLookedUp) return true;
+@@ -452,6 +473,7 @@ static int rpmhSendLocked(const uint32_t *addrs, uint32_t *vals, unsigned count,
+     return 0;
+ }
+ 
++#if !defined(X1E_EL2_NO_PAS)
+ static int voteRails(uint32_t cxLvl, uint32_t mxLvl, uint32_t nspLvl)
+ {
+     if (!gRscW.va || !lookupRails()) return -2;
+@@ -463,6 +485,8 @@ static int voteRails(uint32_t cxLvl, uint32_t mxLvl, uint32_t nspLvl)
+     return rc;
+ }
+ 
++#endif
++
+ static void releaseCdspProxyRails()
+ {
+     // MXC is an APPS-wide vote, shared with VPU33 and scanout.
+@@ -505,6 +529,7 @@ static inline void voteNspPerf(bool enable, uint32_t level)
+     if (cnt > 0u) (void)rpmhSendLocked(addrs, vals, cnt);
+ }
+ 
++#if !defined(X1E_EL2_NO_PAS)
+ static inline void mmioWriteSafe(volatile uint8_t *dst, const uint8_t *src, size_t n)
+ {
+     size_t i = 0;
+@@ -594,6 +619,8 @@ static int loadSegments(Image &img, uint64_t base, uint64_t size)
+     return rc;
+ }
+ 
++#endif
++
+ static int runSurveyOnly()
+ {
+     gPas.crashText[0] = '\0';
+@@ -637,6 +664,11 @@ static int runSurveyOnly()
+     gPas.aossInfo = (gAossW.rd32(0) == 0x4D41494Cu) ? 1u : 0u;
+     (void)lookupRails();
+ 
++#if defined(X1E_EL2_NO_PAS)
++    snprintf(gPas.detail, sizeof(gPas.detail), "survey_ok smem=0x%x", gPas.smemBits);
++    strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
++    gPas.lastErr = 0;
++#else
+     const uint32_t pasIds[2] = { kPasCdspMain, kPasCdspDtb };
+     for (unsigned i = 0; i < 2u; ++i) {
+         ScmRet r = scmCall(QCOM_SCM_PAS_IS_SUPPORTED, qcom_scm_args(1, QCOM_SCM_VAL, 0, 0), pasIds[i], 0, 0);
+@@ -663,11 +695,15 @@ static int runSurveyOnly()
+         strlcpy(gPas.errClass, "OK", sizeof(gPas.errClass));
+         gPas.lastErr = 0;
+     }
++#endif
+     gPas.stage = StSurveyed;
+     IOLog("[x1e-cdsp-pas] %s\n", gPas.detail);
+     return 0;
+ }
+ 
++#if !defined(X1E_EL2_NO_PAS)
++static void kickAop(void *) { kickIpcc(kIpccClientAop, kIpccSigGlink); }
++
+ static bool sendQmpLoadState(bool on)
+ {
+     if (!gAossW.va) return false;
+@@ -687,11 +723,74 @@ static bool sendQmpLoadState(bool on)
+     return sentOk;
+ }
+ 
++#endif
++
++#if defined(X1E_EL2_NO_PAS)
++/* TrustZone starts no DSP for an EL2 system. el2boot does it before the switch to EL2 (tools/stage0-el2/switch/cdsp_start.h) and leaves
++ * the two smp2p items: ours, and the DSP's with "ready" in it. */
++static bool findStarted(QcomSmp2p *p2p)
++{
++    if (!mapBaseWindows()) return false;
++    QcomSmem smem = { gSmemW.va, kSmemSize };
++    QcomSmemPartition part{};
++    if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, kRemotePid, &part) != 0) return false;
++    p2p->out = reinterpret_cast<volatile uint32_t *>(findSmemItem(&smem, &part, kItemOut, nullptr));
++    p2p->in = reinterpret_cast<volatile uint32_t *>(findSmemItem(&smem, &part, kItemIn, nullptr));
++    p2p->local_pid = 0;
++    p2p->remote_pid = kRemotePid;
++    if (!p2p->out || p2p->out[0] != QCOM_SMP2P_MAGIC || qcom_smp2p_check_in(p2p->in, 0, kRemotePid) != 0) return false;
++    p2p->ssr_acked = (p2p->out[4] & QCOM_SMP2P_FLAG_RESTART_ACK) ? 1u : 0u;
++    const int index = qcom_smp2p_find_in(p2p, "slave-kernel");
++    if (index < 0) return false;
++    gPas.postSlaveBits = static_cast<int32_t>(qcom_smp2p_in_value(p2p, index));
++    return (gPas.postSlaveBits & (kBitFatal | kBitReady)) == kBitReady;
++}
++
++static bool firmwareUp()
++{
++    QcomSmp2p view{};
++    return findStarted(&view);
++}
++
++static int adoptStarted(QcomSmem *smem, QcomSmp2p *p2p, uint32_t *slaveVal)
++{
++    if (!findStarted(p2p)) {
++        readCrashReason(smem);
++        setFail(StReady, -19, (gPas.postSlaveBits > 0 && (gPas.postSlaveBits & kBitFatal)) ? "SMP2P_FATAL" : "NOT_STARTED",
++                gPas.crashText[0] ? gPas.crashText : "el2boot left no running CDSP");
++        return ENODEV;
++    }
++    uint32_t changed = 0;
++    if (qcom_smp2p_service(p2p, "slave-kernel", slaveVal, &changed)) kickSmp2p();
++    /* The votes that el2boot could not give back, since the screen needed them until our drivers were up. */
++    releaseCdspProxyRails();
++    voteBusAndXo(false);
++    gPas.handedOver = 1u;
++    return 0;
++}
++#endif
++
+ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
+ {
+     if (gPas.stage == StGlinkUp) return 0;
+     (void)runSurveyOnly();
+ 
++#if defined(X1E_EL2_NO_PAS)
++    QcomSmem smem = { gSmemW.va, kSmemSize };
++    QcomSmemPartition part{};
++    if (!gSmemW.va || qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, kRemotePid, &part) != 0) {
++        setFail(StSmp2p, -2, "SMEM_NO_PART", "APPS-CDSP SMEM partition missing");
++        return ENODEV;
++    }
++    QcomSmp2p p2p{};
++    uint32_t slaveVal = 0;
++    if (gPas.linkUsed) {
++        setFail(StGlinkUp, -19, "LINK_USED", "the channel did not open before, restart the machine");
++        return ENODEV;
++    }
++    if (const int rc = adoptStarted(&smem, &p2p, &slaveVal)) return rc;
++    gPas.linkUsed = true;
++#else
+     char dtbPath[160], mainPath[160];
+     getFwPaths(dtbPath, sizeof(dtbPath), mainPath, sizeof(mainPath));
+     int rc = openAndParseImage(gDtbImg, dtbPath);
+@@ -863,6 +962,10 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
+         (void)sendQmpLoadState(false);
+         return EIO;
+     }
++#endif
++    // Retain the negotiated SMEM view, never a cached ready bit.
++    gPas.slaveState = p2p.in;
++    gPas.restartDone = p2p.in[4] & QCOM_SMP2P_FLAG_RESTART_DONE;
+     gPas.stage = StReady;
+ 
+     // Bind GLINK APPS(0) <-> CDSP(5) FIFOs (wait up to 1s for CDSP to allocate rx item 480 if missing)
+@@ -882,9 +985,14 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
+     volatile uint32_t *desc = reinterpret_cast<volatile uint32_t *>(gDesc);
+     QcomGlinkFifo txFifo = { &desc[1], &desc[0], gTx, txSz };
+     QcomGlinkFifo rxFifo = { &desc[3], &desc[2], gRx, gRx ? rxSz : 0u };
+-    qcom_glink_init(&gPas.glink, txFifo, rxFifo, kickCdspGlink, nullptr);
+-    gPas.frpcChan = qcom_glink_channel(&gPas.glink, "fastrpcglink-apps-dsp", 1024u, 16u,
+-                                       gPas.rxStorage, glinkClient, clientCtx, 1);
++    if (!gPas.link) gPas.link = static_cast<GlinkMemory *>(IOMallocZero(sizeof(GlinkMemory)));
++    if (!gPas.link) {
++        setFail(StGlinkUp, -12, "GLINK_NO_MEM", "link state");
++        return ENOMEM;
++    }
++    qcom_glink_init(&gPas.link->glink, txFifo, rxFifo, kickCdspGlink, nullptr);
++    gPas.frpcChan = qcom_glink_channel(&gPas.link->glink, "fastrpcglink-apps-dsp", 1024u, 16u,
++                                       gPas.link->rxStorage, glinkClient, clientCtx, 1);
+     if (!gPas.frpcChan) {
+         setFail(StGlinkUp, -12, "GLINK_CHAN_FAIL", "fastrpcglink-apps-dsp");
+         return ENOMEM;
+@@ -893,13 +1001,13 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
+     for (unsigned t = 0; t < 300u; ++t) {
+         if (!gRx) {
+             gRx = findSmemItem(&smem, &part, kItemGlinkRx, &rxSz);
+-            if (gRx) qcom_glink_set_rx(&gPas.glink, gRx, rxSz);
++            if (gRx) qcom_glink_set_rx(&gPas.link->glink, gRx, rxSz);
+         }
+-        while (qcom_glink_poll(&gPas.glink) > 0) {}
+-        if (gPas.glinkChanUp) break;
++        while (qcom_glink_poll(&gPas.link->glink) > 0) {}
++        if (channelUp()) break;
+         IOSleep(10);
+     }
+-    if (!gPas.glinkChanUp) {
++    if (!channelUp()) {
+         setFail(StGlinkUp, -60, "GLINK_OPEN_TIMEOUT", "fastrpcglink-apps-dsp not UP");
+         return ETIMEDOUT;
+     }
+@@ -913,6 +1021,18 @@ static int bringupSync(const QcomGlinkClient *glinkClient, void *clientCtx)
+     return 0;
+ }
+ 
++static bool slaveReady()
++{
++    QcomSmp2p view{};
++    view.in = gPas.slaveState;
++    if (!view.in || qcom_smp2p_check_in(view.in, 0, kRemotePid) != 0 ||
++        (view.in[4] & QCOM_SMP2P_FLAG_RESTART_DONE) != gPas.restartDone) return false;
++    const int index = qcom_smp2p_find_in(&view, "slave-kernel");
++    if (index < 0) return false;
++    const uint32_t value = qcom_smp2p_in_value(&view, index);
++    return (value & (kBitFatal | kBitReady)) == kBitReady;
++}
++
+ static inline size_t formatStatus(char *buf, size_t cap)
+ {
+     if (!buf || cap == 0u) return 0u;
+@@ -938,7 +1058,7 @@ static inline size_t formatStatus(char *buf, size_t cap)
+         gPas.voteDone,
+         gPas.readyMs,
+         gPas.handedOver,
+-        gPas.glinkChanUp ? 1 : 0,
++        channelUp() ? 1 : 0,
+         static_cast<long long>(gPas.pasSupX0[0]), static_cast<unsigned long long>(gPas.pasSupX1[0]),
+         static_cast<long long>(gPas.pasSupX0[1]), static_cast<unsigned long long>(gPas.pasSupX1[1]),
+         gPas.detail,
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp b/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
+--- a/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
++++ b/tools/stage1-kc/native-cdsp/X1ECdspService.cpp
+@@ -5,6 +5,9 @@
+  */
+ #include "X1ECdspService.h"
+ #include "X1ECdspPas.h"
++#include "X1ECdspIdlePolicy.h"
++#include "X1ECdspSleep.h"
++#include "X1EPowerContract.h"
+ 
+ #include <IOKit/IOSubMemoryDescriptor.h>
+ #include <kern/clock.h>
+@@ -23,6 +26,7 @@ extern "C" {
+ #include "X1ECdspCore.h"
+ #include "../native-display/X1EFastRpcCore.h"
+ void thread_set_thread_name(thread_t th, const char *name);
++IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                            uint32_t *readback, uint64_t *router);
+ }
+@@ -61,7 +65,8 @@ static constexpr const char *kDspSearchDirs[] = {
+ struct PendingInvoke {
+     volatile uint32_t used;
+     volatile uint32_t done;
+-    int32_t           ownerClientId;
++    bool              abandoned;
++    uint8_t          *ctrlVa;
+     uint64_t          ctx;
+     X1ECdspRsp        rsp;
+ };
+@@ -180,6 +185,70 @@ struct AneEvents {
+     }
+ };
+ 
++static uint64_t gAneGpuWaits = 0, gAneGpuWaitUs = 0, gAneGpuLate = 0;
++
++static OSObject *retainKernelIOSurfaceById(uint32_t surfaceId);
++
++// A client queues its next ANE request while the GPU is still drawing that request's inputs, and says so nowhere in the
++// request: with Apple's drivers the surface itself makes the ANE wait. Without this the service reads a half-written or
++// empty input. The wait happens on the caller's thread, before the service sees the request.
++static IOReturn waitForGpuInputs(const uint8_t *request, uint64_t deadline)
++{
++    static IOService *gpu = nullptr;
++    uint32_t inputs = 0;
++    memcpy(&inputs, request + 0x20u, sizeof(inputs));
++    if (inputs > 255u)
++        return kIOReturnSuccess;   // the service rejects it
++    IOService *svc = __atomic_load_n(&gpu, __ATOMIC_ACQUIRE);
++    if (!svc) {
++        OSDictionary *match = IOService::serviceMatching("NativeAdrenoGpuPublished");
++        svc = match ? IOService::copyMatchingService(match) : nullptr;
++        OSSafeReleaseNULL(match);
++        if (!svc)
++            return kIOReturnSuccess;   // nothing can be drawing
++        IOService *expected = nullptr;
++        if (!__atomic_compare_exchange_n(&gpu, &expected, svc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            svc->release();
++            svc = expected;
++        }
++    }
++    const uint64_t begin = mach_absolute_time();
++    IOReturn ret = kIOReturnSuccess;
++    for (uint32_t i = 0; i < inputs && ret == kIOReturnSuccess; ++i) {
++        uint32_t id = 0;
++        memcpy(&id, request + 0x24u + i * 4u, sizeof(id));
++        OSObject *object = retainKernelIOSurfaceById(id);
++        if (!object)
++            continue;   // the service reports it
++        const auto *surface = reinterpret_cast<const IOSurface *>(object);
++        IOMemoryDescriptor *md = x1eCdspSurfMemory(surface);
++        const uint64_t base = x1eCdspSurfBaseOffset(surface);
++        const uint64_t bytes = x1eCdspSurfAllocSize(surface);
++        const uint64_t now = mach_absolute_time();
++        uint64_t left = 0;
++        if (now < deadline)
++            absolutetime_to_nanoseconds(deadline - now, &left);
++        if (md && base < md->getLength()) {
++            const uint64_t room = md->getLength() - base;
++            ret = svc->callPlatformFunction("X1EGpuWaitMemoryWrites", false, md, reinterpret_cast<void *>(base),
++                                            reinterpret_cast<void *>(bytes < room ? bytes : room),
++                                            reinterpret_cast<void *>(left));
++            if (ret != kIOReturnTimeout)
++                ret = kIOReturnSuccess;   // the GPU is not running, so it owes nothing
++        }
++        object->release();
++    }
++    uint64_t took = 0;
++    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
++    if (took > 100000ULL) {
++        __atomic_fetch_add(&gAneGpuWaits, 1ULL, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&gAneGpuWaitUs, took / 1000u, __ATOMIC_RELAXED);
++    }
++    if (ret != kIOReturnSuccess)
++        __atomic_fetch_add(&gAneGpuLate, 1ULL, __ATOMIC_RELAXED);
++    return ret;
++}
++
+ struct AneBridgeSlot {
+     uint32_t       state;
+     uint8_t        doneEvt;
+@@ -246,7 +315,7 @@ struct ListenerState {
+     char              lastPath[96]{};
+     char              firstMiss[96]{};
+ 
+-    x1e_cdsp_smmu::CdspSmmuContext smmu{};
++    x1e_cdsp_smmu::CdspSmmuContext *smmu = nullptr; // heap: too large for this kext's __DATA
+     IOBufferMemoryDescriptor *ctrlMd = nullptr;
+     uint8_t          *ctrlVa = nullptr;
+     uint64_t          ctrlIova = 0ULL;
+@@ -261,13 +330,50 @@ static X1ECdspNpu   *gPublishedSvc = nullptr;
+ static bool          gSysctlsRegistered = false;
+ static uint32_t      gBootMode = 0u;
+ 
++using x1e_cdsp::SleepState;
++static SleepState gSleep{};
++
++// Sleep callbacks never wait on a lock held by a caller doing DMA or copyin.
++// The event is armed before rechecking the gate to cover an intervening kOn.
++class DeviceAccess {
++    bool held = false;
++public:
++    DeviceAccess() = default;
++    DeviceAccess(const DeviceAccess &) = delete;
++    DeviceAccess &operator=(const DeviceAccess &) = delete;
++    ~DeviceAccess() { release(); }
++    void release() {
++        if (held) gSleep.calls.leave();
++        held = false;
++    }
++    bool tryAcquire() {
++        if (!held) held = gSleep.calls.enter();
++        return held;
++    }
++    IOReturn acquire() {
++        if (tryAcquire()) return kIOReturnSuccess;
++        uint64_t deadline = 0;
++        clock_interval_to_deadline(10000u, NSEC_PER_MSEC, &deadline);
++        while (gSleep.state() != SleepState::Offline) {
++            if (mach_absolute_time() >= deadline) return kIOReturnTimeout;
++            assert_wait_deadline(reinterpret_cast<event_t>(&gSleep.calls), THREAD_UNINT, deadline);
++            if (!gSleep.calls.blocked() || gSleep.state() == SleepState::Offline)
++                clear_wait(current_thread(), THREAD_AWAKENED);
++            else
++                thread_block(THREAD_CONTINUE_NULL);
++            if (tryAcquire()) return kIOReturnSuccess;
++        }
++        return kIOReturnOffline;
++    }
++};
++
+ static void kickPoller()
+ {
+     __atomic_fetch_add(&gMux.pollEpoch, 1u, __ATOMIC_RELEASE);
+     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)));
+ }
+ 
+-static void cdspIpccIrqHandler(void *)
++static void drainIpcc()
+ {
+     const uint32_t cdspGlinkId = x1e_cdsp_pas::ipccId(x1e_cdsp_pas::kIpccClientCdsp, x1e_cdsp_pas::kIpccSigGlink);
+     bool gotGlink = false;
+@@ -299,6 +405,14 @@ static void cdspIpccIrqHandler(void *)
+     if (gotGlink) kickPoller();
+ }
+ 
++// SPI 261 is level triggered: returning without clearing the source re-enters
++// at once, so the handler never bails out on a closed gate. Sleep masks the SPI
++// before it closes the transport and unmasks it only after reopening it.
++static void cdspIpccIrqHandler(void *)
++{
++    drainIpcc();
++}
++
+ static int setCdspIrqEnabled(bool enable)
+ {
+     if (!x1e_cdsp_pas::ipccReady()) return ENXIO;
+@@ -334,9 +448,123 @@ static int setCdspIrqEnabled(bool enable)
+     return 0;
+ }
+ 
++static x1e_cdsp::WakePlan gWake{};
++static uint32_t gVetoes = 0;
++
++static void vetoSleep(const char *reason)
++{
++    gSleep.veto();
++    thread_wakeup(reinterpret_cast<event_t>(&gSleep.transport));
++    kickPoller();
++    __atomic_fetch_add(&gVetoes, 1u, __ATOMIC_RELAXED);
++    const IOReturn rc = x1epower::cancelSystemSleep("X1ECdspNpu", reason);
++    IOLog("[x1e-cdsp] sleep veto %s rc=%#x\n", reason, rc);
++}
++
++static void prepareSleep()
++{
++    if (!gSleep.begin()) return;
++    uint64_t deadline = 0;
++    clock_interval_to_deadline(1500u, NSEC_PER_MSEC, &deadline);
++    while (!gSleep.drained()) {
++        if (mach_absolute_time() >= deadline) return vetoSleep("rpc-in-flight");
++        IOSleep(2);
++    }
++
++    // No PAS or IRQ setup means just a software gate, including on kOn.
++    const int stage = x1e_cdsp_pas::gPas.stage;
++    x1e_cdsp::WakePlan plan;
++    plan.capture(stage != x1e_cdsp_pas::StIdle, stage == x1e_cdsp_pas::StGlinkUp,
++                  __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE),
++                  __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0);
++    if (plan.maskSpi &&
++        armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, false) != kIOReturnSuccess)
++        return vetoSleep("ipcc-mask");
++    // Every veto below unwinds through kOn, which unmasks from this snapshot.
++    gWake = plan;
++
++    gSleep.transport.close();
++    const bool started = __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE);
++    if (started) kickPoller();
++    while (!gSleep.transportIdle(started)) {
++        if (mach_absolute_time() >= deadline) return vetoSleep("transport-busy");
++        IOSleep(1);
++    }
++
++    if (plan.probe) {
++        // No more host writers. The passive receive descriptors should reach
++        // the peer now. A peer that stopped reading is dead: sleep anyway, as
++        // staying awake with the lid closed is worse, and let linkSurvived()
++        // find the unread FIFO and take the device offline on wake.
++        const auto &link = x1e_cdsp_pas::gPas.link->glink;
++        gWake.txHead = *link.tx.head;
++        while (*link.tx.tail != gWake.txHead) {
++            if (mach_absolute_time() >= deadline) {
++                IOLog("[x1e-cdsp] peer stopped reading GLINK before sleep\n");
++                break;
++            }
++            IOSleep(1);
++        }
++    }
++    if (plan.restoreIrq) (void)setCdspIrqEnabled(false);
++    if (!gSleep.park(started)) vetoSleep("park-raced");
++}
++
++static bool linkSurvived()
++{
++    using namespace x1e_cdsp_pas;
++    if (!channelUp() || !gPas.link || !slaveReady()) return false;
++    QcomGlink &link = gPas.link->glink;
++    // A cached READY bit can outlive the peer. A fresh READ_NOTIF must be
++    // consumed by the remote while we are the sole FIFO writer.
++    if (*link.tx.head != gWake.txHead || *link.tx.tail != gWake.txHead ||
++        qcom_glink_request_read(&link) != QcomGlinkOk) return false;
++    const uint32_t goal = *link.tx.head;
++    uint64_t deadline = 0;
++    clock_interval_to_deadline(250u, NSEC_PER_MSEC, &deadline);
++    while (*link.tx.tail != goal) {
++        if (mach_absolute_time() >= deadline) return false;
++        IOSleep(1);
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++    return slaveReady() && qcom_glink_poll(&link) >= 0 && channelUp() &&
++           x1e_cdsp_smmu::CdspSmmuContext::mappingsRetained();
++}
++
++static void resumeDevice()
++{
++    const uint32_t phase = gSleep.state();
++    if (phase == SleepState::Running || phase == SleepState::Offline) return;
++    // A veto returns via normal kOn without freezing or losing link ownership.
++    const bool alive = phase == SleepState::Draining || !gWake.probe || linkSurvived();
++    const x1e_cdsp::WakePlan plan = gWake;
++    gWake = {};
++    if (!alive) {
++        __atomic_store_n(&gMux.stopPoller, true, __ATOMIC_RELEASE);
++        __atomic_store_n(&x1e_cdsp_pas::gPas.glinkChanUp, false, __ATOMIC_RELEASE);
++        IOLog("[x1e-cdsp] resume failed, offline until reboot\n");
++    }
++    gSleep.resume(alive);
++    // Interrupts come last. Without them the poller still serves the link.
++    if (alive && plan.maskSpi) {
++        if (plan.restoreIrq) (void)setCdspIrqEnabled(true);
++        if (armcpu_spi_set_enabled(x1e_cdsp_pas::kIpccSpiIntid, true) != kIOReturnSuccess) {
++            if (plan.restoreIrq) (void)setCdspIrqEnabled(false);
++            IOLog("[x1e-cdsp] IPCC interrupt not restored, polling\n");
++        }
++    }
++    thread_wakeup(reinterpret_cast<event_t>(&gSleep.transport));
++    if (!alive) {
++        for (auto &slot : gMux.slots)
++            thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)));
++    }
++    if (__atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE)) kickPoller();
++    thread_wakeup(reinterpret_cast<event_t>(&gSleep.calls));
++}
++
+ static void onGlinkState(void *, QcomGlinkChannel *, int up)
+ {
+-    x1e_cdsp_pas::gPas.glinkChanUp = (up != 0);
++    __atomic_store_n(&x1e_cdsp_pas::gPas.glinkChanUp, up != 0, __ATOMIC_RELEASE);
+     IOLog("[x1e-cdsp] GLINK channel fastrpcglink-apps-dsp -> %s\n", up ? "UP" : "DOWN");
+     kickPoller();
+ }
+@@ -351,6 +579,12 @@ static void onGlinkRx(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t
+     for (uint32_t i = 0; i < kMaxPendingRpcs; ++i) {
+         PendingInvoke &s = gMux.slots[i];
+         if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && s.ctx == rsp.ctx) {
++            if (s.abandoned) {
++                s.abandoned = false;
++                __atomic_store_n(&s.used, 0u, __ATOMIC_RELEASE);
++                gSleep.dmaReplied();
++                return;
++            }
+             s.rsp = rsp;
+             __atomic_store_n(&s.done, 1u, __ATOMIC_RELEASE);
+             thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&s.done)));
+@@ -369,14 +603,29 @@ static void glinkPollerThread(void *, wait_result_t)
+     thread_set_thread_name(current_thread(), "x1e-cdsp-glink");
+     IOLog("[x1e-cdsp] GLINK poller thread started\n");
+     uint32_t activeLoops = 0u;
++    uint32_t idleIters = 0u;
+ 
+     while (!__atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
++        // Both waits must cover the gap between the FIFO read and assert_wait.
++        const uint32_t seenEpoch = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
++        if (!gSleep.transport.enter()) {
++            activeLoops = idleIters = 0u;
++            __atomic_store_n(&gSleep.pollerParked, true, __ATOMIC_RELEASE);
++            assert_wait(reinterpret_cast<event_t>(&gSleep.transport), THREAD_UNINT);
++            if (!gSleep.transport.blocked() || __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE))
++                clear_wait(current_thread(), THREAD_AWAKENED);
++            else
++                thread_block(THREAD_CONTINUE_NULL);
++            __atomic_store_n(&gSleep.pollerParked, false, __ATOMIC_RELEASE);
++            continue;
++        }
+         bool pumped = false;
+-        if (x1e_cdsp_pas::gPas.glinkChanUp && gMux.lock) {
++        if (!__atomic_load_n(&x1e_cdsp_pas::gPas.running, __ATOMIC_ACQUIRE) &&
++            x1e_cdsp_pas::channelUp() && gMux.lock) {
+             IOLockLock(gMux.lock);
+             int did = 0;
+             for (int i = 0; i < 16; ++i) {
+-                int r = qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
++                int r = qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
+                 if (r <= 0) break;
+                 did += r;
+             }
+@@ -384,8 +633,10 @@ static void glinkPollerThread(void *, wait_result_t)
+             pumped = (did > 0);
+         }
+ 
++        gSleep.transport.leave();
+         const uint32_t fg = __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE);
+         if (fg > 0u) {
++            idleIters = 0u;
+             if (pumped) {
+                 activeLoops = 0u;
+                 continue;
+@@ -398,12 +649,11 @@ static void glinkPollerThread(void *, wait_result_t)
+                     ++activeLoops;
+                     continue;
+                 }
+-                const uint32_t seen = __atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE);
+                 uint64_t dl = 0;
+                 clock_interval_to_deadline(2u, NSEC_PER_MSEC, &dl);
+                 assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)),
+                                      THREAD_UNINT, dl);
+-                if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seen ||
++                if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seenEpoch ||
+                     __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE) ||
+                     __atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) == 0) {
+                     clear_wait(current_thread(), THREAD_AWAKENED);
+@@ -422,15 +672,31 @@ static void glinkPollerThread(void *, wait_result_t)
+         }
+ 
+         activeLoops = 0u;
++        if (pumped) {
++            idleIters = 0u;
++            continue;
++        }
++        const bool irqActive =
++            (__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE) != 0 &&
++             __atomic_load_n(&gCdspIrqAttached, __ATOMIC_ACQUIRE) &&
++             !__atomic_load_n(&gCdspIrqTripped, __ATOMIC_ACQUIRE));
++        const uint32_t waitMs = x1e_cdsp_idle_wait_ms(irqActive, idleIters);
++        if (idleIters < 1000u) ++idleIters;
+         uint64_t dl = 0;
+-        clock_interval_to_deadline(5u, NSEC_PER_MSEC, &dl);
++        clock_interval_to_deadline(waitMs, NSEC_PER_MSEC, &dl);
+         assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gMux.pollEpoch)),
+                              THREAD_UNINT, dl);
+-        if (__atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
++        if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seenEpoch ||
++            __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u ||
+             __atomic_load_n(&gMux.stopPoller, __ATOMIC_ACQUIRE)) {
+             clear_wait(current_thread(), THREAD_AWAKENED);
++            idleIters = 0u;
+         } else {
+             thread_block(THREAD_CONTINUE_NULL);
++            if (__atomic_load_n(&gMux.pollEpoch, __ATOMIC_ACQUIRE) != seenEpoch ||
++                __atomic_load_n(&gMux.activeForeground, __ATOMIC_ACQUIRE) > 0u) {
++                idleIters = 0u;
++            }
+         }
+     }
+ 
+@@ -456,15 +722,87 @@ static inline int32_t currentFastRpcTid()
+     return (tid != 0) ? tid : 1;
+ }
+ 
++static int awaitReply(int slotIdx, bool stopOnRootExit, uint32_t timeoutMs,
++                      uint8_t *ctrlVa, const X1ECdspPackLayout &layout,
++                      const X1ECdspPackArg *args, int32_t *outDspRet, int *listenerRpc)
++{
++    PendingInvoke &slot = gMux.slots[slotIdx];
++    uint64_t endAbs = 0ULL;
++    if (timeoutMs > 0u) {
++        uint64_t waitNs = static_cast<uint64_t>(timeoutMs) * 1000000ULL;
++        uint64_t ticks = 0;
++        nanoseconds_to_absolutetime(waitNs, &ticks);
++        endAbs = mach_absolute_time() + ticks;
++    }
++
++    bool timedOut = false;
++    for (;;) {
++        if (gSleep.state() == SleepState::Offline || __atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u)
++            break;
++        if (stopOnRootExit && !__atomic_load_n(&gListener.running, __ATOMIC_ACQUIRE)) {
++            timedOut = true;
++            break;
++        }
++        if (timeoutMs > 0u && mach_absolute_time() >= endAbs) {
++            timedOut = true;
++            break;
++        }
++
++        uint64_t dl = 0;
++        if (timeoutMs > 0u) {
++            dl = endAbs;
++        } else {
++            clock_interval_to_deadline(200u, NSEC_PER_MSEC, &dl);
++        }
++        assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)),
++                             THREAD_UNINT, dl);
++        if (gSleep.state() == SleepState::Offline || __atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u) {
++            clear_wait(current_thread(), THREAD_AWAKENED);
++            break;
++        }
++        thread_block(THREAD_CONTINUE_NULL);
++    }
++
++    if (gSleep.state() == SleepState::Offline) return -ENXIO;
++    if (timedOut) {
++        IOLockLock(gMux.lock);
++        if (!__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE)) {
++            // A timeout is not a DMA fence. Keep the slot and mapping until
++            // the actual reply. UserPD NEXT2 resumes this exact ctx on retry.
++            if (!listenerRpc) {
++                slot.abandoned = true;
++                gSleep.dmaTimedOut();
++            }
++            IOLockUnlock(gMux.lock);
++            __atomic_fetch_add(&gMux.invokeTimeout, 1ULL, __ATOMIC_RELAXED);
++            return -ETIMEDOUT;
++        }
++        IOLockUnlock(gMux.lock);
++    }
++    __asm__ volatile("dsb sy" ::: "memory");
++    x1e_cdsp_unpack_outputs(ctrlVa, &layout, args);
++    if (outDspRet) *outDspRet = slot.rsp.retval;
++    __atomic_fetch_add(&gMux.invokeOk, 1ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&slot.used, 0u, __ATOMIC_RELEASE);
++    if (listenerRpc) *listenerRpc = -1;
++    return 0;
++}
++
+ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+                            uint32_t pdMode, int32_t tid,
+                            uint8_t *ctrlVa, uint64_t ctrlIova, uint32_t ctrlCap,
+                            int32_t clientId, uint32_t handle, uint32_t sc,
+                            const X1ECdspPackArg *args,
+                            uint32_t timeoutMs,
+-                           int32_t *outDspRet)
++                           int32_t *outDspRet, DeviceAccess *passive = nullptr,
++                           int *listenerRpc = nullptr, X1ECdspPackLayout *listenerLayout = nullptr)
+ {
+-    if (!gMux.lock || !x1e_cdsp_pas::gPas.glinkChanUp || !x1e_cdsp_pas::gPas.frpcChan)
++    if (listenerRpc && *listenerRpc >= 0) {
++        passive->release();
++        return awaitReply(*listenerRpc, false, timeoutMs, ctrlVa, *listenerLayout,
++                          args, outDspRet, listenerRpc);
++    }
++    if (!gMux.lock || !x1e_cdsp_pas::channelUp() || !x1e_cdsp_pas::gPas.frpcChan)
+         return -ENOTCONN;
+ 
+     if (isForeground)
+@@ -474,6 +812,15 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+     int slotIdx = -1;
+     uint64_t ctx = 0ULL;
+     IOLockLock(gMux.lock);
++    if (gSleep.pendingDma()) {
++        for (const auto &s : gMux.slots) {
++            if (s.abandoned && s.ctrlVa == ctrlVa) {
++                IOLockUnlock(gMux.lock);
++                if (isForeground) __atomic_fetch_sub(&gMux.activeForeground, 1u, __ATOMIC_RELEASE);
++                return -EBUSY;
++            }
++        }
++    }
+     for (uint32_t i = 0; i < kMaxPendingRpcs; ++i) {
+         if (__atomic_load_n(&gMux.slots[i].used, __ATOMIC_ACQUIRE) == 0u) {
+             slotIdx = static_cast<int>(i);
+@@ -482,7 +829,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+                 | ((static_cast<uint64_t>(i + 1u) & 0xFFULL) << 8)
+                 | (static_cast<uint64_t>(pdMode) & 0xFFULL);
+             gMux.slots[i].ctx = ctx;
+-            gMux.slots[i].ownerClientId = clientId;
++            gMux.slots[i].ctrlVa = ctrlVa;
+             __atomic_store_n(&gMux.slots[i].done, 0u, __ATOMIC_RELEASE);
+             __atomic_store_n(&gMux.slots[i].used, 1u, __ATOMIC_RELEASE);
+             break;
+@@ -516,14 +863,14 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+ 
+     int sendRc = QcomGlinkAgain;
+     for (unsigned attempt = 0; attempt < 200u; ++attempt) {
+-        sendRc = qcom_glink_send(&x1e_cdsp_pas::gPas.glink, x1e_cdsp_pas::gPas.frpcChan,
++        sendRc = qcom_glink_send(&x1e_cdsp_pas::gPas.link->glink, x1e_cdsp_pas::gPas.frpcChan,
+                                  &msg, sizeof(msg));
+         if (sendRc != QcomGlinkAgain)
+             break;
+-        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
++        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
+         IOLockUnlock(gMux.lock);
+         IOSleep(2);
+-        if (!x1e_cdsp_pas::gPas.glinkChanUp) {
++        if (!x1e_cdsp_pas::channelUp()) {
+             IOLockLock(gMux.lock);
+             break;
+         }
+@@ -531,7 +878,7 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+     }
+     if (sendRc == QcomGlinkOk) {
+         __atomic_fetch_add(&gMux.txCount, 1ULL, __ATOMIC_RELAXED);
+-        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.glink);
++        (void)qcom_glink_poll(&x1e_cdsp_pas::gPas.link->glink);
+     }
+     IOLockUnlock(gMux.lock);
+ 
+@@ -545,55 +892,13 @@ static int muxSubmitInvoke(bool isForeground, bool stopOnRootExit,
+ 
+     kickPoller();
+ 
+-    PendingInvoke &slot = gMux.slots[slotIdx];
+-    uint64_t endAbs = 0ULL;
+-    if (timeoutMs > 0u) {
+-        uint64_t waitNs = static_cast<uint64_t>(timeoutMs) * 1000000ULL;
+-        uint64_t ticks = 0;
+-        nanoseconds_to_absolutetime(waitNs, &ticks);
+-        endAbs = mach_absolute_time() + ticks;
+-    }
+-
+-    bool timedOut = false;
+-    for (;;) {
+-        if (__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u)
+-            break;
+-        if (stopOnRootExit && !__atomic_load_n(&gListener.running, __ATOMIC_ACQUIRE)) {
+-            timedOut = true;
+-            break;
+-        }
+-        if (timeoutMs > 0u && mach_absolute_time() >= endAbs) {
+-            timedOut = true;
+-            break;
+-        }
+-
+-        uint64_t dl = 0;
+-        if (timeoutMs > 0u) {
+-            dl = endAbs;
+-        } else {
+-            clock_interval_to_deadline(200u, NSEC_PER_MSEC, &dl);
+-        }
+-        assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&slot.done)),
+-                             THREAD_UNINT, dl);
+-        if (__atomic_load_n(&slot.done, __ATOMIC_ACQUIRE) != 0u) {
+-            clear_wait(current_thread(), THREAD_AWAKENED);
+-            break;
+-        }
+-        thread_block(THREAD_CONTINUE_NULL);
++    if (listenerRpc) {
++        *listenerRpc = slotIdx;
++        *listenerLayout = layout;
+     }
+-
+-    int rc = 0;
+-    if (!timedOut) {
+-        __asm__ volatile("dsb sy" ::: "memory");
+-        x1e_cdsp_unpack_outputs(ctrlVa, &layout, args);
+-        if (outDspRet) *outDspRet = slot.rsp.retval;
+-        __atomic_fetch_add(&gMux.invokeOk, 1ULL, __ATOMIC_RELAXED);
+-    } else {
+-        rc = -ETIMEDOUT;
+-        __atomic_fetch_add(&gMux.invokeTimeout, 1ULL, __ATOMIC_RELAXED);
+-    }
+-
+-    __atomic_store_n(&slot.used, 0u, __ATOMIC_RELEASE);
++    if (passive) passive->release();
++    const int rc = awaitReply(slotIdx, stopOnRootExit, timeoutMs, ctrlVa, layout, args,
++                              outDspRet, listenerRpc);
+     if (isForeground)
+         __atomic_fetch_sub(&gMux.activeForeground, 1u, __ATOMIC_RELEASE);
+     return rc;
+@@ -786,17 +1091,24 @@ static void rootPdListenerThread(void *, wait_result_t)
+     thread_set_thread_name(current_thread(), "x1e-cdsp-rootpd");
+     IOLog("[x1e-cdsp] Root PD reverse listener starting\n");
+ 
++    DeviceAccess access;
++    if (access.acquire() != kIOReturnSuccess) {
++        gListener.running = false;
++        gListener.started = false;
++        return;
++    }
+     if (!gListener.inWire)  gListener.inWire  = static_cast<uint8_t *>(IOMallocZero(kListenerInWireCap));
+     if (!gListener.outWire) gListener.outWire = static_cast<uint8_t *>(IOMallocZero(kListenerOutWireCap));
+     if (!gListener.fds)     gListener.fds     = static_cast<ListenerOpenFd *>(IOMallocZero(sizeof(ListenerOpenFd) * kListenerMaxFds));
+-    if (!gListener.inWire || !gListener.outWire || !gListener.fds) {
++    if (!gListener.smmu)    gListener.smmu    = x1e_cdsp_smmu::CdspSmmuContext::create();
++    if (!gListener.inWire || !gListener.outWire || !gListener.fds || !gListener.smmu) {
+         gListener.lastErr = -ENOMEM;
+         gListener.running = false;
+         gListener.started = false;
+         return;
+     }
+ 
+-    if (!gListener.smmu.setup(0)) { // compute-cb@1 dedicated to Root PD
++    if (!gListener.smmu->setup(0)) { // compute-cb@1 dedicated to Root PD
+         gListener.lastErr = -ENODEV;
+         gListener.running = false;
+         gListener.started = false;
+@@ -825,7 +1137,7 @@ static void rootPdListenerThread(void *, wait_result_t)
+         bzero(gListener.ctrlVa, kListenerDmaBytes);
+         x1e_cdsp_smmu::cleanDcache(gListener.ctrlVa, kListenerDmaBytes);
+         uint64_t aligned = 0;
+-        if (gListener.smmu.mapDescriptor(gListener.ctrlMd, kListenerDmaBytes, 4096u, &gListener.ctrlIova, &aligned) != 0) {
++        if (gListener.smmu->mapDescriptor(gListener.ctrlMd, kListenerDmaBytes, 4096u, &gListener.ctrlIova, &aligned) != 0) {
+             gListener.lastErr = -EIO;
+             gListener.running = false;
+             gListener.started = false;
+@@ -938,7 +1250,8 @@ static void rootPdListenerThread(void *, wait_result_t)
+     gListener.stage = 5;
+     IOLog("[x1e-cdsp] *** ROOT PD LISTENER LOOP ACTIVE (apps_std ready) ***\n");
+ 
+-    while (gListener.running && x1e_cdsp_pas::gPas.glinkChanUp) {
++    while (gListener.running && x1e_cdsp_pas::channelUp()) {
++        if (access.acquire() != kIOReturnSuccess) break;
+         uint32_t nextIn0[4]  = { retRctx, retRes, retOutLen, kListenerInWireCap };
+         uint32_t nextOut0[4] = { 0u, 0u, 0u, 0u };
+         X1ECdspPackArg nextArgs[4]{};
+@@ -951,7 +1264,7 @@ static void rootPdListenerThread(void *, wait_result_t)
+                              gListener.ctrlVa, gListener.ctrlIova, kListenerDmaBytes,
+                              kRootPdClientId, X1E_CDSP_HANDLE_LISTENER,
+                              x1e_cdsp_scalars(0u, X1E_FRPC_LISTENER_NEXT2, 2u, 2u, 0u, 0u),
+-                             nextArgs, 0u, &dspRet);
++                             nextArgs, 0u, &dspRet, &access);
+         if (rc != 0 || dspRet != 0) {
+             gListener.lastErr = rc ? rc : dspRet;
+             break;
+@@ -994,15 +1307,65 @@ static void startRootPdListener()
+     }
+ }
+ 
++#if defined(X1E_EL2_NO_PAS)
++extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t); // kpi.libkern has it, the headers only for programs
++
++// ANEDriver and H11ANEIn, until the first user process runs on the DSP. The system tries a Neural Engine that it can see again and again,
++// also when nothing answers.
++static IOService *gAneWaiting[2]{};
++static bool gAneLive = false;
++
++static void showAneServices()
++{
++    for (auto &slot : gAneWaiting)
++        if (IOService *svc = __atomic_exchange_n(&slot, nullptr, __ATOMIC_SEQ_CST)) svc->registerService();
++}
++
++static void neuralEngineIsUp()
++{
++    if (__atomic_exchange_n(&gAneLive, true, __ATOMIC_SEQ_CST)) return;
++    uint32_t on = 1u; // what programs ask before they look for the services (0040-x1e-ane-user-chip-id.patch)
++    const int rc = sysctlbyname("debug.x1e_ane_chipid", nullptr, nullptr, &on, sizeof(on));
++    showAneServices();
++    IOLog("[x1e-ane] shown to the system, chip-id rc=%d\n", rc);
++}
++
++// Both are off at boot, as the interrupt needs the registers that the takeover maps. x1e-cdsp-irq=0 and x1e-cdsp-coherent=0 keep them off.
++static void speedUp()
++{
++    uint32_t irq = 1u, coherent = 1u;
++    PE_parse_boot_argn("x1e-cdsp-irq", &irq, sizeof(irq));
++    PE_parse_boot_argn("x1e-cdsp-coherent", &coherent, sizeof(coherent));
++    if (irq) (void)setCdspIrqEnabled(true);
++    __atomic_store_n(&gCdspCoherent, coherent ? 1 : 0, __ATOMIC_RELEASE);
++}
++#endif
++
+ static int performBringup()
+ {
+     if (__atomic_exchange_n(&x1e_cdsp_pas::gPas.running, 1, __ATOMIC_ACQ_REL) != 0)
+         return EBUSY;
+     ensurePollerStarted();
++    if (!__atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE)) {
++        __atomic_store_n(&x1e_cdsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
++        return EIO;
++    }
++#if defined(X1E_EL2_NO_PAS)
++    if (x1e_cdsp_pas::firmwareUp() && !x1e_cdsp_smmu::claimFirmwareStream()) {
++        x1e_cdsp_pas::setFail(x1e_cdsp_pas::StReady, -5, "SMMU_STREAM", "stream 0x0c00 not ours");
++        __atomic_store_n(&x1e_cdsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
++        return EIO;
++    }
++#endif
+     int rc = x1e_cdsp_pas::bringupSync(&kCdspGlinkClient, nullptr);
+     __atomic_store_n(&x1e_cdsp_pas::gPas.running, 0, __ATOMIC_RELEASE);
+-    if (rc == 0)
++    if (rc == 0) {
++        kickPoller();
+         startRootPdListener();
++#if defined(X1E_EL2_NO_PAS)
++        speedUp();
++#endif
++    }
+     return rc;
+ }
+ 
+@@ -1014,10 +1377,19 @@ static int cdspPasSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
+     int err = sysctl_handle_int(nullptr, &value, 0, req);
+     if (err || !req->newptr) return err;
+ 
++    DeviceAccess access;
++    if (access.acquire() != kIOReturnSuccess) return ENXIO;
+     if (value == 1) {
+-        return x1e_cdsp_pas::runSurveyOnly();
++        auto &pas = x1e_cdsp_pas::gPas;
++        if (__atomic_exchange_n(&pas.running, 1, __ATOMIC_ACQ_REL)) return EBUSY;
++        const int rc = pas.stage == x1e_cdsp_pas::StGlinkUp ? EBUSY : x1e_cdsp_pas::runSurveyOnly();
++        __atomic_store_n(&pas.running, 0, __ATOMIC_RELEASE);
++        return rc;
+     }
+     if (value == 2) {
++        // The diagnostic boot override disables the only safe timeout path.
++        uint32_t cancel = 1;
++        if (PE_parse_boot_argn("x1e-sleep-cancel", &cancel, sizeof(cancel)) && !cancel) return ENOTSUP;
+         return performBringup();
+     }
+     return EINVAL;
+@@ -1026,8 +1398,19 @@ static int cdspPasSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
+ static int cdspPasStatusSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+ {
+     if (req->newptr) return EPERM;
+-    char buf[512]{};
++    char buf[1024]{};
+     size_t n = x1e_cdsp_pas::formatStatus(buf, sizeof(buf));
++#if defined(X1E_EL2_NO_PAS)
++    const auto &stream = x1e_cdsp_smmu::gFirmwareStream;
++    if (n + 1u < sizeof(buf)) {
++        const int more = snprintf(buf + n, sizeof(buf) - n, " stream=%d@%u", static_cast<int>(stream.result), stream.slot);
++        if (more > 0) n += static_cast<size_t>(more) < sizeof(buf) - n ? static_cast<size_t>(more) : sizeof(buf) - n - 1u;
++        for (unsigned i = 0; i < stream.changes && n + 1u < sizeof(buf); ++i) {
++            const int was = snprintf(buf + n, sizeof(buf) - n, " %u:%#x/%#x", stream.changed[i].slot, stream.changed[i].smr, stream.changed[i].s2cr);
++            if (was > 0) n += static_cast<size_t>(was) < sizeof(buf) - n ? static_cast<size_t>(was) : sizeof(buf) - n - 1u;
++        }
++    }
++#endif
+     return SYSCTL_OUT(req, buf, n + 1u);
+ }
+ 
+@@ -1062,6 +1445,8 @@ static int cdspIrqSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
+     int err = sysctl_handle_int(nullptr, &value, 0, req);
+     if (err || !req->newptr) return err;
+     if (value != 0 && value != 1) return EINVAL;
++    DeviceAccess access;
++    if (access.acquire() != kIOReturnSuccess) return ENXIO;
+     return setCdspIrqEnabled(value != 0);
+ }
+ 
+@@ -1073,14 +1458,17 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
+     uint32_t activeCnt = shared ? __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) : 0u;
+     int n = snprintf(
+         buf, sizeof(buf),
+-        "stage=%d glinkUp=%d poller=%d tx=%llu rx=%llu invOk=%llu invErr=%llu invTo=%llu "
++        "stage=%d glinkUp=%d poller=%d pm=%u veto=%u pendingDma=%u tx=%llu rx=%llu invOk=%llu invErr=%llu invTo=%llu "
+         "rootPdStage=%d calls=%u opensOk=%u opensMiss=%u activeNpu=%u cbMask=0x%x last=\"%s\" miss=\"%s\" "
+         "iosurfImports=%llu aneOpens=%u aneCalls=%u "
+         "planCleanNs=%llu planCount=%llu wtCleanNs=%llu wtCount=%llu scratchCleanNs=%llu scratchCount=%llu "
+-        "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqOk=%llu irqOther=%llu irqStray=%llu",
++        "surfCleanNs=%llu surfCount=%llu coherent=%d irqEn=%d irqOk=%llu irqOther=%llu irqStray=%llu "
++        "gpuWaits=%llu gpuWaitUs=%llu gpuLate=%llu",
+         static_cast<int>(__atomic_load_n(&x1e_cdsp_pas::gPas.stage, __ATOMIC_ACQUIRE)),
+-        x1e_cdsp_pas::gPas.glinkChanUp ? 1 : 0,
++        x1e_cdsp_pas::channelUp() ? 1 : 0,
+         __atomic_load_n(&gMux.pollerStarted, __ATOMIC_ACQUIRE) ? 1 : 0,
++        gSleep.state(), __atomic_load_n(&gVetoes, __ATOMIC_RELAXED),
++        gSleep.pendingDma(),
+         static_cast<unsigned long long>(__atomic_load_n(&gMux.txCount, __ATOMIC_RELAXED)),
+         static_cast<unsigned long long>(__atomic_load_n(&gMux.rxCount, __ATOMIC_RELAXED)),
+         static_cast<unsigned long long>(__atomic_load_n(&gMux.invokeOk, __ATOMIC_RELAXED)),
+@@ -1105,7 +1493,9 @@ static int cdspStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *
+         static_cast<int>(__atomic_load_n(&gCdspIrqEn, __ATOMIC_ACQUIRE)),
+         static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOk, __ATOMIC_RELAXED)),
+         static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqOther, __ATOMIC_RELAXED)),
+-        static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqStray, __ATOMIC_RELAXED)));
++        static_cast<unsigned long long>(__atomic_load_n(&gCdspIrqStray, __ATOMIC_RELAXED)),
++        __atomic_load_n(&gAneGpuWaits, __ATOMIC_RELAXED), __atomic_load_n(&gAneGpuWaitUs, __ATOMIC_RELAXED),
++        __atomic_load_n(&gAneGpuLate, __ATOMIC_RELAXED));
+     if (n < 0) n = 0;
+     if (static_cast<size_t>(n) >= sizeof(buf)) n = static_cast<int>(sizeof(buf)) - 1;
+     return SYSCTL_OUT(req, buf, static_cast<size_t>(n) + 1u);
+@@ -1226,7 +1616,7 @@ static bool cleanMdCacheRange(IOMemoryDescriptor *md, uint64_t offset, uint64_t
+ } // namespace
+ 
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspPasSysctl, "I",
+                   "X1E CDSP PAS bringup trigger (1=survey, 2=bringup)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas_status,
+@@ -1234,7 +1624,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_pas_status,
+                   nullptr, 0, cdspPasStatusSysctl, "A",
+                   "X1E CDSP PAS status string");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_fw,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspFwSysctl, "I",
+                   "X1E CDSP firmware mode (0=generic 00094, 1=83ED 00075)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_stats,
+@@ -1242,11 +1632,11 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_stats,
+                   nullptr, 0, cdspStatsSysctl, "A",
+                   "X1E CDSP GLINK mux, listener & SMMU stats");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_coherent,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspCoherentSysctl, "I",
+                   "X1E CDSP hardware IO coherency fastpath (0=cleanDcache, 1=dsb ish)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_cdsp_irq,
+-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                   nullptr, 0, cdspIrqSysctl, "I",
+                   "X1E CDSP IPCC GICv3 SPI 261 wakeup (0=poll, 1=irq)");
+ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_ane_trace,
+@@ -1265,6 +1655,15 @@ bool X1ECdspNpu::start(IOService *provider)
+ 
+     if (!gMux.lock) gMux.lock = IOLockAlloc();
+     x1e_cdsp_smmu::initGlobal();
++    if (!gMux.lock) return false;
++#if defined(X1E_EL2_NO_PAS)
++    // The DSP has been running since before the kernel. The rest waits until someone asks for it.
++    if (x1e_cdsp_pas::firmwareUp()) (void)x1e_cdsp_smmu::claimFirmwareStream();
++#endif
++    if (x1epower::join(this) != kIOReturnSuccess) {
++        PMstop();
++        return false;
++    }
+ 
+     PE_parse_boot_argn("x1e-cdsp", &gBootMode, sizeof(gBootMode));
+     uint32_t fwArg = 0u;
+@@ -1299,8 +1698,16 @@ bool X1ECdspNpu::start(IOService *provider)
+     return true;
+ }
+ 
++IOReturn X1ECdspNpu::setPowerState(unsigned long state, IOService *)
++{
++    if (state == x1epower::kOff) prepareSleep();
++    else if (state == x1epower::kOn) resumeDevice();
++    return kIOPMAckImplied;
++}
++
+ void X1ECdspNpu::stop(IOService *provider)
+ {
++    PMstop();
+     if (gPublishedSvc == this) gPublishedSvc = nullptr;
+     IOService::stop(provider);
+ }
+@@ -1310,6 +1717,9 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
+ {
+     if (!handler) return kIOReturnBadArgument;
+     *handler = nullptr;
++    DeviceAccess access;
++    const IOReturn rc = access.acquire();
++    if (rc != kIOReturnSuccess) return rc;
+     auto *uc = new X1ECdspUserClient;
+     if (!uc) return kIOReturnNoMemory;
+     if (!uc->initWithTask(owningTask, securityID, type, properties)) {
+@@ -1321,6 +1731,7 @@ IOReturn X1ECdspNpu::newUserClient(task_t owningTask, void *securityID, UInt32 t
+         return kIOReturnError;
+     }
+     if (!uc->start(this)) {
++        uc->cleanupClient();
+         uc->detach(this);
+         uc->release();
+         return kIOReturnError;
+@@ -1372,8 +1783,12 @@ bool X1ECdspUserClient::start(IOService *provider)
+         kernel_task,
+         static_cast<IOOptionBits>(kIODirectionInOut) | kIOMemoryKernelUserShared,
+         kCtrlDmaBytes, 4096ULL);
+-    if (!fCtrlMd || fCtrlMd->prepare(kIODirectionInOut) != kIOReturnSuccess)
++    if (!fCtrlMd) return false;
++    if (fCtrlMd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
++        fCtrlMd->release();
++        fCtrlMd = nullptr;
+         return false;
++    }
+     fCtrlVa = static_cast<uint8_t *>(fCtrlMd->getBytesNoCopy());
+     if (!fCtrlVa)
+         return false;
+@@ -1457,13 +1872,95 @@ void X1ECdspUserClient::releaseCtrlSlot(int slotIdx)
+ {
+     if (!fLock || slotIdx < 0 || static_cast<uint32_t>(slotIdx) >= kCtrlSlotCount) return;
+     IOLockLock(fLock);
++    bzero(fPinned[slotIdx], sizeof(fPinned[slotIdx]));
+     fCtrlSlotMask &= ~(1u << static_cast<uint32_t>(slotIdx));
+     IOLockUnlock(fLock);
+ }
+ 
+ void X1ECdspUserClient::cleanupClient()
++{
++    if (__atomic_exchange_n(&fClosing, true, __ATOMIC_ACQ_REL)) return;
++    fMethods.close();
++    detachWorker();
++    // stop() can run on a PM path. Never wait there for the matching wake.
++    // Retain the SMMU context, descriptors and IOSurfaces as a unit until
++    // hardware is accessible and no method can still own a buffer.
++    retain();
++    DeviceAccess access;
++    if (fMethods.idle() && access.tryAcquire()) {
++        if (releaseResources()) release();
++        return;
++    }
++    thread_t th = THREAD_NULL;
++    if (kernel_thread_start(deferredCleanup, this, &th) == KERN_SUCCESS && th != THREAD_NULL)
++        thread_deallocate(th);
++    else
++        IOLog("[x1e-cdsp] deferred close unavailable, retaining DMA mappings\n");
++}
++
++void X1ECdspUserClient::deferredCleanup(void *context, wait_result_t)
++{
++    auto *self = static_cast<X1ECdspUserClient *>(context);
++    uint64_t deadline = 0;
++    clock_interval_to_deadline(16000u, NSEC_PER_MSEC, &deadline);
++    while (!self->fMethods.idle() && mach_absolute_time() < deadline) IOSleep(10);
++    DeviceAccess access;
++    if (self->fMethods.idle() && access.acquire() == kIOReturnSuccess && self->releaseResources())
++        self->release();
++    else
++        IOLog("[x1e-cdsp] close without DMA fence, retaining mappings until reboot\n");
++}
++
++void X1ECdspUserClient::detachWorker()
+ {
+     __atomic_store_n(&fWorkerClosed, true, __ATOMIC_RELEASE);
++    if (__atomic_load_n(&gAneBridgeInit, __ATOMIC_ACQUIRE) == 2u) {
++        AneBridgeState *br = gAneBridge;
++        IOLockLock(br->lock);
++        if (fIsAneWorker) {
++            fIsAneWorker = false;
++            --br->activeWorkers;
++            for (auto &slot : br->slots) {
++                if (slot.worker == this) {
++                    slot.worker = nullptr;
++                    if (slot.state == ANE_SLOT_ABANDONED) {
++                        slot.state = ANE_SLOT_FREE;
++                        continue;
++                    }
++                } else if (br->activeWorkers || slot.state != ANE_SLOT_PENDING) {
++                    continue;
++                }
++                bzero(&slot.resp, sizeof(slot.resp));
++                slot.resp.reqId = slot.req.reqId;
++                slot.resp.kr = kIOReturnAborted;
++                slot.state = ANE_SLOT_DONE;
++                IOLockWakeup(br->lock, &slot.doneEvt, true);
++            }
++            IOLockWakeup(br->lock, &br->pendingEvt, false);
++        }
++        IOLockUnlock(br->lock);
++    }
++}
++
++bool X1ECdspUserClient::hasUnconfirmedDma() const
++{
++    if (!gSleep.pendingDma()) return false;
++    bool found = false;
++    IOLockLock(gMux.lock);
++    for (const auto &s : gMux.slots) {
++        if (s.abandoned && reinterpret_cast<uintptr_t>(s.ctrlVa) -
++                           reinterpret_cast<uintptr_t>(fCtrlVa) < kCtrlDmaBytes) {
++            found = true;
++            break;
++        }
++    }
++    IOLockUnlock(gMux.lock);
++    return found;
++}
++
++bool X1ECdspUserClient::releaseResources()
++{
++    if (hasUnconfirmedDma()) return false;
+     if (fPerfVoted) {
+         if (X1EPlatformShared *shared = x1ePlatformShared()) {
+             uint32_t prev = __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_ACQUIRE);
+@@ -1479,7 +1976,8 @@ void X1ECdspUserClient::cleanupClient()
+         fPerfVoted = false;
+     }
+ 
+-    if (fHasPd && fClientId != 0 && x1e_cdsp_pas::gPas.glinkChanUp && fCtrlVa && fCtrlIova) {
++    if ((fHasPd || fInitMd) && fClientId != 0) {
++        if (!x1e_cdsp_pas::channelUp() || !fCtrlVa || !fCtrlIova) return false;
+         const int32_t relCid = fClientId;
+         uint8_t *slotVa = nullptr;
+         uint64_t slotIova = 0ULL;
+@@ -1496,63 +1994,21 @@ void X1ECdspUserClient::cleanupClient()
+             IOLog("[x1e-cdsp] INIT_RELEASE cid=%d pd=%u rc=%d dsp=%d (0x%x)\n",
+                   relCid, fPdMode, rc, dspRet, static_cast<uint32_t>(dspRet));
+             releaseCtrlSlot(cslot);
++            if (rc || dspRet) return false;
++        } else {
++            return false;
+         }
+-        if (gMux.lock) {
++        // INIT_RELEASE acknowledged teardown of this PD, including its
++        // passive NEXT2. No active waiter remains once fMethods is idle.
++        if (fListenerRpc >= 0) {
+             IOLockLock(gMux.lock);
+-            for (uint32_t i = 0; i < kMaxPendingRpcs; ++i) {
+-                PendingInvoke &s = gMux.slots[i];
+-                if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) != 0u &&
+-                    __atomic_load_n(&s.done, __ATOMIC_ACQUIRE) == 0u &&
+-                    s.ownerClientId == relCid) {
+-                    s.rsp.ctx = s.ctx;
+-                    s.rsp.retval = -ECONNRESET;
+-                    __atomic_store_n(&s.done, 1u, __ATOMIC_RELEASE);
+-                    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&s.done)));
+-                }
+-            }
++            __atomic_store_n(&gMux.slots[fListenerRpc].used, 0u, __ATOMIC_RELEASE);
+             IOLockUnlock(gMux.lock);
+         }
+         fHasPd = false;
+         fClientId = 0;
+     }
+ 
+-    if (__atomic_load_n(&gAneBridgeInit, __ATOMIC_ACQUIRE) == 2u) {
+-        AneBridgeState *br = gAneBridge;
+-        IOLockLock(br->lock);
+-        if (fIsAneWorker) {
+-            fIsAneWorker = false;
+-            --br->activeWorkers;
+-            for (auto &slot : br->slots) {
+-                if (slot.worker == this) {
+-                    slot.worker = nullptr;
+-                    if (slot.state == ANE_SLOT_ABANDONED) {
+-                        slot.state = ANE_SLOT_FREE;
+-                        continue;
+-                    }
+-                } else if (br->activeWorkers || slot.state != ANE_SLOT_PENDING) {
+-                    continue;
+-                }
+-                bzero(&slot.resp, sizeof(slot.resp));
+-                slot.resp.reqId = slot.req.reqId;
+-                slot.resp.kr = kIOReturnAborted;
+-                slot.state = ANE_SLOT_DONE;
+-                IOLockWakeup(br->lock, &slot.doneEvt, true);
+-            }
+-            IOLockWakeup(br->lock, &br->pendingEvt, false);
+-        }
+-        IOLockUnlock(br->lock);
+-    }
+-
+-    if (fLock) {
+-        for (unsigned w = 0; w < 100u; ++w) {
+-            IOLockLock(fLock);
+-            const uint32_t mask = fCtrlSlotMask;
+-            IOLockUnlock(fLock);
+-            if (mask == 0u) break;
+-            IOSleep(5);
+-        }
+-    }
+-
+     if (fLock && fBufs) {
+         IOLockLock(fLock);
+         for (uint32_t i = 0; i < kMaxClientBufs; ++i) {
+@@ -1576,13 +2032,14 @@ void X1ECdspUserClient::cleanupClient()
+     fCtrlVa = nullptr;
+ 
+     fSmmu.teardown();
++    if (fBufs) { IOFree(fBufs, sizeof(ClientBuf) * kMaxClientBufs); fBufs = nullptr; }
++    if (fLock) { IOLockFree(fLock); fLock = nullptr; }
++    return true;
+ }
+ 
+ void X1ECdspUserClient::stop(IOService *provider)
+ {
+     cleanupClient();
+-    if (fBufs) { IOFree(fBufs, sizeof(ClientBuf) * kMaxClientBufs); fBufs = nullptr; }
+-    if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+     IOUserClient::stop(provider);
+ }
+ 
+@@ -1596,6 +2053,11 @@ IOReturn X1ECdspUserClient::clientClose()
+ IOReturn X1ECdspUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                                  IOMemoryDescriptor **memory)
+ {
++    x1e_cdsp::MethodRef method(fMethods);
++    if (!method.active) return kIOReturnNotOpen;
++    DeviceAccess access;
++    const IOReturn rc = access.acquire();
++    if (rc != kIOReturnSuccess) return rc;
+     if (!options || !memory) return kIOReturnBadArgument;
+     *memory = nullptr;
+     if (!fLock || !fBufs) return kIOReturnNotReady;
+@@ -1621,7 +2083,7 @@ IOReturn X1ECdspUserClient::handleGetInfo(IOExternalMethodArguments *args)
+     bzero(out, sizeof(*out));
+     out->abiVersion  = X1E_CDSP_ABI_VERSION;
+     out->cdspReady   = (x1e_cdsp_pas::gPas.stage == x1e_cdsp_pas::StGlinkUp) ? 1u : 0u;
+-    out->glinkUp     = x1e_cdsp_pas::gPas.glinkChanUp ? 1u : 0u;
++    out->glinkUp     = x1e_cdsp_pas::channelUp() ? 1u : 0u;
+     out->cbReg       = fSmmu.cbReg;
+     out->smmuBank    = fSmmu.bank;
+     out->sid         = fSmmu.sid;
+@@ -1639,8 +2101,8 @@ IOReturn X1ECdspUserClient::handleInitAttach(IOExternalMethodArguments *args)
+         args->structureOutputSize < sizeof(X1ECdspAttachArgs) ||
+         !args->structureInput || !args->structureOutput)
+         return kIOReturnBadArgument;
+-    if (fHasPd) return kIOReturnBusy;
+-    if (!x1e_cdsp_pas::gPas.glinkChanUp) return kIOReturnNotReady;
++    if (fHasPd || fInitMd) return kIOReturnBusy;
++    if (!x1e_cdsp_pas::channelUp()) return kIOReturnNotReady;
+ 
+     const auto *in = static_cast<const X1ECdspAttachArgs *>(args->structureInput);
+     auto *out = static_cast<X1ECdspAttachArgs *>(args->structureOutput);
+@@ -1666,8 +2128,8 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
+         args->structureOutputSize < sizeof(X1ECdspCreateArgs) ||
+         !args->structureInput || !args->structureOutput)
+         return kIOReturnBadArgument;
+-    if (fHasPd) return kIOReturnBusy;
+-    if (!x1e_cdsp_pas::gPas.glinkChanUp) return kIOReturnNotReady;
++    if (fHasPd || fInitMd) return kIOReturnBusy;
++    if (!x1e_cdsp_pas::channelUp()) return kIOReturnNotReady;
+ 
+     const auto *in = static_cast<const X1ECdspCreateArgs *>(args->structureInput);
+     auto *out = static_cast<X1ECdspCreateArgs *>(args->structureOutput);
+@@ -1784,7 +2246,7 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
+         releaseCtrlSlot(cslot);
+     }
+ 
+-    if (rc != 0 || dspRet != 0) {
++    if (rc != -ETIMEDOUT && (rc != 0 || dspRet != 0)) {
+         IOLog("[x1e-cdsp] INIT_CREATE_ATTR failed cid=%d comm=%s rc=%d dsp=0x%x fsr=0x%x\n",
+               cid, commBuf, rc, static_cast<uint32_t>(dspRet), fSmmu.readFsr());
+         fSmmu.unmapIova(iIova, iAl);
+@@ -1806,15 +2268,20 @@ IOReturn X1ECdspUserClient::handleInitCreate(IOExternalMethodArguments *args)
+     fInitMd       = imd;
+     fInitIova     = iIova;
+     fInitAligned  = iAl;
+-    fHasPd        = true;
+     fPdMode       = X1ECdspPdUser;
+     fClientId     = cid;
++    // On a lost create response both mappings may still belong to the DSP.
++    if (rc == -ETIMEDOUT) return kIOReturnTimeout;
++    fHasPd = true;
+ 
+     out->dspRet   = 0;
+     out->clientId = cid;
+     args->structureOutputSize = sizeof(*out);
+     IOLog("[x1e-cdsp] User PD created cid=%d comm=%s cb=%u sid=0x%x\n",
+           cid, commBuf, fSmmu.cbReg, fSmmu.sid);
++#if defined(X1E_EL2_NO_PAS)
++    neuralEngineIsUp();
++#endif
+     return kIOReturnSuccess;
+ }
+ 
+@@ -2059,6 +2526,18 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
+         IOLockUnlock(fLock);
+         return kIOReturnNotFound;
+     }
++    for (const auto &slot : fPinned) {
++        for (uint32_t id : slot) {
++            if (id == buf->bufId) {
++                IOLockUnlock(fLock);
++                return kIOReturnBusy;
++            }
++        }
++    }
++    if (hasUnconfirmedDma()) {
++        IOLockUnlock(fLock);
++        return kIOReturnBusy;
++    }
+     releaseBufLocked(buf);
+     IOLockUnlock(fLock);
+     return kIOReturnSuccess;
+@@ -2066,11 +2545,15 @@ IOReturn X1ECdspUserClient::handleBufFree(IOExternalMethodArguments *args)
+ 
+ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
+ {
++    DeviceAccess access;
++    const IOReturn admitted = access.acquire();
++    if (admitted != kIOReturnSuccess) return admitted;
++    if (hasUnconfirmedDma()) return kIOReturnBusy;
+     if (args->structureInputSize != sizeof(X1ECdspInvokeIn) ||
+         args->structureOutputSize < sizeof(X1ECdspInvokeOut) ||
+         !args->structureInput || !args->structureOutput)
+         return kIOReturnBadArgument;
+-    if (!fHasPd || !x1e_cdsp_pas::gPas.glinkChanUp)
++    if (!fHasPd || !x1e_cdsp_pas::channelUp())
+         return kIOReturnNotReady;
+ 
+     const auto *in = static_cast<const X1ECdspInvokeIn *>(args->structureInput);
+@@ -2085,6 +2568,28 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
+     if (total > X1E_CDSP_MAX_INVOKE_ARGS)
+         return kIOReturnBadArgument;
+ 
++    // Only the two listener ABIs can post a passive receive. They have no
++    // compute work outstanding once their associated foreground RPC drains.
++    const bool isLst = (in->handle == X1E_CDSP_HANDLE_LISTENER &&
++                        in->sc == x1e_cdsp_scalars(0, X1E_FRPC_LISTENER_NEXT2, 2, 2, 0, 0)) ||
++                       (in->handle == 7u && in->sc == x1e_cdsp_scalars(0, 6, 2, 2, 0, 0));
++    if (isLst && __atomic_exchange_n(&fListenerBusy, true, __ATOMIC_ACQ_REL)) return kIOReturnBusy;
++    struct ListenerGuard {
++        bool *busy;
++        ~ListenerGuard() { if (busy) __atomic_store_n(busy, false, __ATOMIC_RELEASE); }
++    } listenerGuard{isLst ? &fListenerBusy : nullptr};
++    const bool retry = isLst && fListenerRpc >= 0;
++    if (retry) {
++        if (in->handle != fListenerRequest.handle || in->sc != fListenerRequest.sc)
++            return kIOReturnBusy;
++        for (uint32_t i = 0; i < total; ++i) {
++            const auto &a = in->args[i];
++            const auto &saved = fListenerRequest.args[i];
++            if (a.length != saved.length || a.bufId != saved.bufId || (a.bufId && a.ptr != saved.ptr))
++                return kIOReturnBusy;
++        }
++    }
++
+     // Stage inline payloads in temporary bounce storage
+     uint32_t inlineNeed = 0u;
+     for (uint32_t i = 0; i < total; ++i) {
+@@ -2173,7 +2678,7 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
+         __asm__ volatile("dsb ish" ::: "memory");
+     } else {
+         for (uint32_t i = 0; i < nbufs; ++i) {
+-            if (!zcMds[i] || zcNeedCleanOut[i]) continue;
++            if (retry || !zcMds[i] || zcNeedCleanOut[i]) continue;
+             const bool measure = mid == 10u && inBufs >= 3u && i < 3u;
+             const uint64_t start = mach_absolute_time();
+             if (!cleanMdCacheRange(zcMds[i], zcOffs[i], zcArgLens[i])) {
+@@ -2208,21 +2713,49 @@ IOReturn X1ECdspUserClient::handleInvoke(IOExternalMethodArguments *args)
+ 
+     uint8_t *slotVa = nullptr;
+     uint64_t slotIova = 0ULL;
+-    const int cslot = acquireCtrlSlot(&slotVa, &slotIova);
+-    if (cslot < 0) {
+-        releaseZcMds();
+-        if (bounce) IOFree(bounce, inlineNeed);
+-        return kIOReturnBusy;
++    int cslot;
++    if (retry) {
++        cslot = fListenerCtrl;
++        const uint64_t off = static_cast<uint64_t>(cslot) * kCtrlSlotBytes;
++        slotVa = fCtrlVa + off;
++        slotIova = fCtrlIova + off;
++    } else {
++        cslot = acquireCtrlSlot(&slotVa, &slotIova);
++        if (cslot < 0) {
++            releaseZcMds();
++            if (bounce) IOFree(bounce, inlineNeed);
++            return kIOReturnBusy;
++        }
++        // Revalidate after cache maintenance and pin even coherent/DSP-only
++        // buffers that have no temporary descriptor reference.
++        IOLockLock(fLock);
++        for (uint32_t i = 0; i < total; ++i) {
++            const uint32_t id = in->args[i].bufId;
++            if (!id) continue;
++            const ClientBuf *buf = findBufLocked(id);
++            if (!buf || buf->dspIova != packArgs[i].mapped_iova) {
++                IOLockUnlock(fLock);
++                releaseCtrlSlot(cslot);
++                releaseZcMds();
++                if (bounce) IOFree(bounce, inlineNeed);
++                return kIOReturnNotFound;
++            }
++            fPinned[cslot][i] = id;
++        }
++        IOLockUnlock(fLock);
++        if (isLst) {
++            fListenerCtrl = cslot;
++            fListenerRequest = *in;
++        }
+     }
+-
+-    const bool isLst = ((in->handle == X1E_CDSP_HANDLE_LISTENER && mid == 4u) ||
+-                        (in->handle == 7u && mid == 6u));
+     int32_t dspRet = -1;
+     const uint32_t tout = in->timeoutMs ? in->timeoutMs : 15000u;
+     const int rc = muxSubmitInvoke(!isLst, false, fPdMode, currentFastRpcTid(),
+                                    slotVa, slotIova, kCtrlSlotBytes,
+-                                   fClientId, in->handle, in->sc, packArgs, tout, &dspRet);
+-    releaseCtrlSlot(cslot);
++                                   fClientId, in->handle, in->sc, packArgs, tout, &dspRet,
++                                   isLst ? &access : nullptr, isLst ? &fListenerRpc : nullptr,
++                                   isLst ? &fListenerLayout : nullptr);
++    if (!isLst || fListenerRpc < 0) releaseCtrlSlot(cslot);
+ 
+     IOReturn ret = kIOReturnSuccess;
+     if (rc != 0) {
+@@ -2488,7 +3021,21 @@ IOReturn X1ECdspUserClient::handleSurfaceRW(IOExternalMethodArguments *args)
+ IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                            IOExternalMethodDispatch *, OSObject *, void *)
+ {
++    x1e_cdsp::MethodRef method(fMethods);
++    if (!method.active) return kIOReturnNotOpen;
+     if (!args) return kIOReturnBadArgument;
++    // The software ANE tunnel and CPU IOSurface copies never access CDSP
++    // hardware. Keep them usable for CPU inference after a failed wake.
++    switch (selector) {
++    case X1ECdspMethodInvoke:      return handleInvoke(args);
++    case X1ECdspMethodAneDequeue:  return handleAneDequeue(args);
++    case X1ECdspMethodAneComplete: return handleAneComplete(args);
++    case X1ECdspMethodSurfaceRW:   return handleSurfaceRW(args);
++    default: break;
++    }
++    DeviceAccess access;
++    const IOReturn rc = access.acquire();
++    if (rc != kIOReturnSuccess) return rc;
+     switch (selector) {
+     case X1ECdspMethodGetInfo:     return handleGetInfo(args);
+     case X1ECdspMethodInitAttach:  return handleInitAttach(args);
+@@ -2496,11 +3043,7 @@ IOReturn X1ECdspUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
+     case X1ECdspMethodBufAlloc:    return handleBufAlloc(args);
+     case X1ECdspMethodBufImport:   return handleBufImport(args);
+     case X1ECdspMethodBufFree:     return handleBufFree(args);
+-    case X1ECdspMethodInvoke:      return handleInvoke(args);
+     case X1ECdspMethodPerfVote:    return handlePerfVote(args);
+-    case X1ECdspMethodAneDequeue:  return handleAneDequeue(args);
+-    case X1ECdspMethodAneComplete: return handleAneComplete(args);
+-    case X1ECdspMethodSurfaceRW:   return handleSurfaceRW(args);
+     default:                       return kIOReturnUnsupported;
+     }
+ }
+@@ -2562,8 +3105,13 @@ static void initAneServiceCommon(IOService *svc, const char *name)
+         dp->release();
+     }
+ 
++#if defined(X1E_EL2_NO_PAS)
++    __atomic_store_n(&gAneWaiting[strcmp(name, "ANEDriver") ? 1 : 0], svc, __ATOMIC_SEQ_CST);
++    if (__atomic_load_n(&gAneLive, __ATOMIC_SEQ_CST)) showAneServices();
++#else
+     svc->registerService();
+     IOLog("[x1e-ane] %s nub registered on IOResources\n", name);
++#endif
+ }
+ 
+ OSDefineMetaClassAndStructors(ANEDriver, IOService)
+@@ -2743,6 +3291,7 @@ IOReturn H11ANEInUserClient::externalMethod(uint32_t selector, IOExternalMethodA
+         memcpy(&addr, slot.req.structIn + 0xc30u, sizeof(addr));
+         if (addr && current_task() != fTask) return discard(kIOReturnNotPrivileged);
+         IOReturn status = events.prepare(addr, fTask, endAbs);
++        if (status == kIOReturnSuccess) status = waitForGpuInputs(slot.req.structIn, endAbs);
+         if (status != kIOReturnSuccess) return discard(status);
+     }
+ 
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspService.h b/tools/stage1-kc/native-cdsp/X1ECdspService.h
+--- a/tools/stage1-kc/native-cdsp/X1ECdspService.h
++++ b/tools/stage1-kc/native-cdsp/X1ECdspService.h
+@@ -15,12 +15,14 @@
+ 
+ #include "X1ECdspAbi.h"
+ #include "X1ECdspSmmu.h"
++#include "X1ECdspSleep.h"
+ 
+ class X1ECdspNpu : public IOService {
+     OSDeclareDefaultStructors(X1ECdspNpu)
+ public:
+     bool start(IOService *provider) override;
+     void stop(IOService *provider) override;
++    IOReturn setPowerState(unsigned long state, IOService *device) override;
+     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                            OSDictionary *properties, IOUserClient **handler) override;
+     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+@@ -73,7 +75,12 @@ private:
+     IOReturn handleAneComplete(IOExternalMethodArguments *args);
+     IOReturn handleSurfaceRW(IOExternalMethodArguments *args);
+ 
++    friend class X1ECdspNpu;
+     void cleanupClient();
++    bool releaseResources();
++    void detachWorker();
++    static void deferredCleanup(void *context, wait_result_t);
++    bool hasUnconfirmedDma() const;
+     int acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova);
+     void releaseCtrlSlot(int slotIdx);
+     ClientBuf *allocBufSlotLocked();
+@@ -88,6 +95,14 @@ private:
+     uint32_t               fNextCpuToken = 0x4E500001u;
+     uint64_t               fMappedBytes  = 0ULL;
+     uint32_t               fCtrlSlotMask = 0u;
++    uint32_t               fPinned[kCtrlSlotCount][X1E_CDSP_MAX_INVOKE_ARGS]{};
++    x1e_cdsp::Gate         fMethods{};
++    bool                   fClosing = false;
++    bool                   fListenerBusy = false;
++    int                    fListenerCtrl = -1;
++    int                    fListenerRpc = -1;
++    X1ECdspPackLayout      fListenerLayout{};
++    X1ECdspInvokeIn        fListenerRequest{};
+ 
+     x1e_cdsp_smmu::CdspSmmuContext fSmmu{};
+     IOBufferMemoryDescriptor *fCtrlMd    = nullptr;
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspSleep.h b/tools/stage1-kc/native-cdsp/X1ECdspSleep.h
+new file mode 100644
+--- /dev/null
++++ b/tools/stage1-kc/native-cdsp/X1ECdspSleep.h
+@@ -0,0 +1,99 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#pragma once
++
++#include <stdint.h>
++
++namespace x1e_cdsp {
++
++// Admission and the reference count share one CAS. Once draining starts,
++// no caller can pass a stale Running check and reach hardware after kOff.
++// PM transitions are serialized by IOKit. The poller uses the second gate
++// so that replies can still drain while normal admission is closed.
++class Gate {
++    static constexpr uint32_t closed = 1u << 31;
++    uint32_t word = 0;
++public:
++    bool enter() {
++        uint32_t old = __atomic_load_n(&word, __ATOMIC_ACQUIRE);
++        while (old < closed - 1u) {
++            if (__atomic_compare_exchange_n(&word, &old, old + 1u, true,
++                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
++        }
++        return false;
++    }
++    void leave() { __atomic_fetch_sub(&word, 1u, __ATOMIC_RELEASE); }
++    void close() { __atomic_fetch_or(&word, closed, __ATOMIC_ACQ_REL); }
++    void open() { __atomic_fetch_and(&word, ~closed, __ATOMIC_RELEASE); }
++    bool blocked() const { return (__atomic_load_n(&word, __ATOMIC_ACQUIRE) & closed) != 0u; }
++    bool idle() const { return (__atomic_load_n(&word, __ATOMIC_ACQUIRE) & ~closed) == 0u; }
++};
++
++class MethodRef {
++    Gate &gate;
++public:
++    const bool active;
++    explicit MethodRef(Gate &g) : gate(g), active(g.enter()) {}
++    MethodRef(const MethodRef &) = delete;
++    MethodRef &operator=(const MethodRef &) = delete;
++    ~MethodRef() { if (active) gate.leave(); }
++};
++
++// Only the PM callback writes this snapshot. A disabled or tripped source
++// must stay disabled even when the SPI had previously been attached.
++struct WakePlan {
++    bool probe = false;
++    bool maskSpi = false;
++    bool restoreIrq = false;
++    uint32_t txHead = 0;
++
++    void capture(bool pasStarted, bool online, bool attached, bool enabled) {
++        probe = pasStarted && online;
++        maskSpi = pasStarted && attached;
++        restoreIrq = maskSpi && enabled;
++    }
++};
++
++struct SleepState {
++    enum Phase : uint32_t { Running, Draining, Parked, Offline };
++    Gate calls, transport;
++    uint32_t phase = Running;
++    uint32_t unconfirmed = 0;
++    bool pollerParked = false;
++
++    void dmaTimedOut() { __atomic_fetch_add(&unconfirmed, 1u, __ATOMIC_RELEASE); }
++    void dmaReplied() { __atomic_fetch_sub(&unconfirmed, 1u, __ATOMIC_RELEASE); }
++    uint32_t pendingDma() const { return __atomic_load_n(&unconfirmed, __ATOMIC_ACQUIRE); }
++    uint32_t state() const { return __atomic_load_n(&phase, __ATOMIC_ACQUIRE); }
++    bool begin() {
++        if (state() != Running) return false;
++        calls.close();
++        __atomic_store_n(&phase, Draining, __ATOMIC_RELEASE);
++        return true;
++    }
++    // A call that timed out keeps its buffers mapped until reboot, so a late
++    // DMA stays contained. It must not keep the machine awake.
++    bool drained() const { return calls.idle(); }
++    bool transportIdle(bool started) const {
++        return transport.blocked() && transport.idle() &&
++               (!started || __atomic_load_n(&pollerParked, __ATOMIC_ACQUIRE));
++    }
++    bool park(bool started) {
++        if (state() != Draining || !drained() || !transportIdle(started)) return false;
++        __atomic_store_n(&phase, Parked, __ATOMIC_RELEASE);
++        return true;
++    }
++    // A veto keeps admission closed until PM unwinds back to kOn.
++    void veto() { transport.open(); }
++    void resume(bool alive) {
++        if (state() == Offline || state() == Running) return;
++        if (!alive) {
++            __atomic_store_n(&phase, Offline, __ATOMIC_RELEASE);
++            return;
++        }
++        transport.open();
++        __atomic_store_n(&phase, Running, __ATOMIC_RELEASE);
++        calls.open();
++    }
++};
++
++} // namespace x1e_cdsp
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h b/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h
+--- a/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h
++++ b/tools/stage1-kc/native-cdsp/X1ECdspSmmu.h
+@@ -13,6 +13,9 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
++#include "../native-display/X1EPlatformShared.h"
++#include "X1ECdspStream.h"
++
+ extern "C" {
+ #include "X1ECdspCore.h"
+ }
+@@ -70,7 +73,9 @@ static inline void mmioWr32(volatile uint32_t *base, uint32_t off, uint32_t val)
+     __asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++class CdspSmmuContext;
+ struct GlobalSmmuState {
++    CdspSmmuContext *contexts[12]{};
+     IOLock *lock = nullptr;
+     uint32_t cbUsedMask = 0u; // bit i = kComputeCbs[i] in use
+ };
+@@ -91,9 +96,9 @@ public:
+     uint16_t sid = 0u;
+     uint16_t sidMask = 0x20u;
+     uint32_t bank = 0xFFFFFFFFu;
+-    uint32_t smrSlot = 0xFFFFFFFFu;
+-    uint32_t oldSmr = 0u;
+-    uint32_t oldS2cr = 0u;
++    x1e_streams::Change routes[x1e_streams::kMaxChanges]{}; // our stream entries, as they were before
++    uint32_t liveSmr[x1e_streams::kMaxChanges]{};
++    unsigned routeCount = 0u;
+     uint32_t cbOff = 0u;
+ 
+     IOMemoryMap *smmuMap = nullptr;
+@@ -104,6 +109,14 @@ public:
+     IOBufferMemoryDescriptor *ptPages[kMaxPtPages]{};
+     uint32_t ptPageCount = 0u;
+ 
++    // Class-local placement new: no C++ runtime allocator.
++    static void *operator new(size_t, void *p) noexcept { return p; }
++    static CdspSmmuContext *create()
++    {
++        void *storage = IOMallocZero(sizeof(CdspSmmuContext));
++        return storage ? new (storage) CdspSmmuContext : nullptr;
++    }
++
+     static int ptAllocPageCb(void *ctx, uint64_t **outVa, uint64_t *outPa)
+     {
+         return static_cast<CdspSmmuContext *>(ctx)->allocPtPage(outVa, outPa);
+@@ -207,6 +220,7 @@ public:
+         }
+         smmu = reinterpret_cast<volatile uint32_t *>(smmuMap->getVirtualAddress());
+ 
++        X1EStreamLockGuard streams;
+         const uint32_t idr0 = mmioRd32(smmu, 0x20u);
+         const uint32_t idr1 = mmioRd32(smmu, 0x24u);
+         const uint32_t idr2 = mmioRd32(smmu, 0x28u);
+@@ -217,7 +231,7 @@ public:
+         const uint32_t oas    = (idr2 >> 4) & 0x7u; // 2=40-bit, 1=36-bit
+         const uint32_t pasize = (oas >= 2u) ? 2u : 1u;
+ 
+-        if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u || groups > 128u ||
++        if (!(idr0 & (1u << 30)) || !(idr2 & (1u << 12)) || groups == 0u ||
+             banks < 2u || banks > 128u || (uint64_t)(pages + banks) * pgSz > kAppsSmmuBytes) {
+             IOLockUnlock(gSmmuGlobal.lock);
+             teardown();
+@@ -272,37 +286,25 @@ public:
+         for (int i = 0; i < 1000 && (mmioRd32(smmu, cbOff + 0x7F4u) & 1u); ++i) IODelay(1);
+         mmioWr32(smmu, cbOff + 0x00u, 0x00001027u);             // SCTLR: M=1, TRE=1, AFE=1, CFRE=1
+ 
+-        uint32_t slot = 0xFFFFFFFFu, freeSlot = 0xFFFFFFFFu;
+-        for (uint32_t i = 0; i < groups; ++i) {
+-            const uint32_t smr = mmioRd32(smmu, 0x800u + 4u * i);
+-            if (!(smr & 0x80000000u)) {
+-                if (freeSlot == 0xFFFFFFFFu) freeSlot = i;
+-                continue;
+-            }
+-            const uint16_t id = static_cast<uint16_t>(smr & 0x7FFFu);
+-            const uint16_t mk = static_cast<uint16_t>((smr >> 16) & 0x7FFFu);
+-            if (((id ^ sid) & static_cast<uint16_t>(~(mk | sidMask))) == 0u) {
+-                slot = i;
+-                break;
+-            }
+-        }
+-        if (slot == 0xFFFFFFFFu) slot = freeSlot;
+-        if (slot == 0xFFFFFFFFu) {
++        const x1e_streams::Stream stream = { sid, sidMask };
++        const x1e_streams::Result routed = x1e_streams::route(
++            [&](uint32_t off) { return mmioRd32(smmu, off); },
++            [&](uint32_t off, uint32_t value) { mmioWr32(smmu, off, value); }, groups, &stream, 1u, bank, routes, routeCount);
++        if (routed != x1e_streams::kRouted) {
++            IOLog("[x1e-cdsp-smmu] stream 0x%x not routed (%d), %u groups\n", sid, static_cast<int>(routed), groups);
++            mmioWr32(smmu, cbOff + 0x00u, 0u);
+             IOLockUnlock(gSmmuGlobal.lock);
+             teardown();
+             return false;
+         }
+-        smrSlot = slot;
+-        oldSmr  = mmioRd32(smmu, 0x800u + 4u * slot);
+-        oldS2cr = mmioRd32(smmu, 0xC00u + 4u * slot);
+-        mmioWr32(smmu, 0xC00u + 4u * slot, bank & 0xFFu);
+-        mmioWr32(smmu, 0x800u + 4u * slot, 0x80000000u | (static_cast<uint32_t>(sidMask) << 16) | sid);
++        for (unsigned i = 0; i < routeCount; ++i) liveSmr[i] = mmioRd32(smmu, 0x800u + 4u * routes[i].slot);
+         tlbSyncGlobalLocked();
+ 
++        gSmmuGlobal.contexts[specIdx] = this;
+         active = true;
+         IOLockUnlock(gSmmuGlobal.lock);
+         IOLog("[x1e-cdsp-smmu] CB[%u] ready for compute-cb@%u SID=0x%x/0x%x slot=%u (oas=%u)\n",
+-              bank, cbReg, sid, sidMask, slot, oas);
++              bank, cbReg, sid, sidMask, routes[0].slot, oas);
+         return true;
+     }
+ 
+@@ -368,6 +370,24 @@ public:
+         x1e_cdsp_iova_free(&iovaAlloc, iova32);
+     }
+ 
++    // kOn only, after the live GLINK handshake and before opening admission.
++    // No concurrent setup/teardown while both gates are closed.
++    static bool mappingsRetained()
++    {
++        for (const auto *cb : gSmmuGlobal.contexts) {
++            if (!cb) continue;
++            const auto base = cb->smmu;
++            const uint32_t asid = cb->bank & 0xffu;
++            if (!(mmioRd32(base, cb->cbOff) & 1u) ||
++                mmioRd32(base, cb->cbOff + 0x20u) != static_cast<uint32_t>(cb->pt.l1_pa) ||
++                mmioRd32(base, cb->cbOff + 0x24u) != (static_cast<uint32_t>(cb->pt.l1_pa >> 32) | (asid << 16))) return false;
++            for (unsigned i = 0; i < cb->routeCount; ++i)
++                if (mmioRd32(base, 0x800u + 4u * cb->routes[i].slot) != cb->liveSmr[i] ||
++                    (mmioRd32(base, 0xc00u + 4u * cb->routes[i].slot) & 0x300ffu) != asid) return false;
++        }
++        return true;
++    }
++
+     uint32_t readFsr()
+     {
+         return (smmu && bank != 0xFFFFFFFFu) ? mmioRd32(smmu, cbOff + 0x58u) : 0u;
+@@ -376,17 +396,20 @@ public:
+     void teardown()
+     {
+         if (gSmmuGlobal.lock) IOLockLock(gSmmuGlobal.lock);
+-        if (smmu && smrSlot != 0xFFFFFFFFu) {
+-            mmioWr32(smmu, 0x800u + 4u * smrSlot, oldSmr);
+-            mmioWr32(smmu, 0xC00u + 4u * smrSlot, oldS2cr);
++        if (smmu && routeCount) {
++            for (unsigned i = 0; i < routeCount; ++i) {
++                mmioWr32(smmu, 0x800u + 4u * routes[i].slot, routes[i].smr);
++                mmioWr32(smmu, 0xC00u + 4u * routes[i].slot, routes[i].s2cr);
++            }
+             if (bank != 0xFFFFFFFFu) {
+                 mmioWr32(smmu, cbOff + 0x00u, 0u);
+                 tlbSyncCb();
+             }
+             tlbSyncGlobalLocked();
+-            smrSlot = 0xFFFFFFFFu;
++            routeCount = 0u;
+         }
+         if (specIdx < 12u) {
++            gSmmuGlobal.contexts[specIdx] = nullptr;
+             gSmmuGlobal.cbUsedMask &= ~(1u << specIdx);
+             specIdx = 0xFFFFFFFFu;
+         }
+@@ -413,4 +436,34 @@ public:
+     }
+ };
+ 
++#if defined(X1E_EL2_NO_PAS)
++static x1e_cdsp_stream::Report gFirmwareStream{};
++
++/* Once, as soon as the driver sees the firmware that el2boot started. */
++static bool claimFirmwareStream()
++{
++    using x1e_cdsp_stream::Result;
++    if (gFirmwareStream.result != Result::Untried) return gFirmwareStream.result == Result::Ready;
++    IODeviceMemory *memory = IODeviceMemory::withRange(kAppsSmmuPhys, 0x1000ULL);
++    IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++    OSSafeReleaseNULL(memory);
++    if (!map) return false;
++    auto *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++    {
++        X1EStreamLockGuard streams;
++        gFirmwareStream = x1e_cdsp_stream::claim([&](uint32_t off) { return mmioRd32(base, off); },
++                                                 [&](uint32_t off, uint32_t value) { mmioWr32(base, off, value); });
++        mmioWr32(base, 0x68u, 0xFFFFFFFFu); // TLBIALLNSNH
++        mmioWr32(base, 0x70u, 0xFFFFFFFFu); // TLBGSYNC
++        for (int i = 0; i < 1000 && (mmioRd32(base, 0x74u) & 1u); ++i) IODelay(1);
++    }
++    map->release();
++    IOLog("[x1e-cdsp-smmu] firmware stream: result %d, entry %u\n", static_cast<int>(gFirmwareStream.result), gFirmwareStream.slot);
++    for (unsigned i = 0; i < gFirmwareStream.changes; ++i)
++        IOLog("[x1e-cdsp-smmu] entry %u was %#x/%#x\n", gFirmwareStream.changed[i].slot, gFirmwareStream.changed[i].smr,
++              gFirmwareStream.changed[i].s2cr);
++    return gFirmwareStream.result == Result::Ready;
++}
++#endif
++
+ } // namespace x1e_cdsp_smmu
+diff --git a/tools/stage1-kc/native-cdsp/X1ECdspStream.h b/tools/stage1-kc/native-cdsp/X1ECdspStream.h
+new file mode 100644
+--- /dev/null
++++ b/tools/stage1-kc/native-cdsp/X1ECdspStream.h
+@@ -0,0 +1,99 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * X1ECdspStream.h: let the compute DSP's own firmware reach memory without the page tables that Gunyah left behind.
++ *
++ * The firmware uses stream 0x0c00 (with 0x0c20) of the APPS SMMU and is placed at fixed physical addresses, so the stream has to bypass
++ * translation, as native-display/X1EAdspStream.h does for the audio DSP. 0x0c01 to 0x0c3f belong to the DSP's user processes: each gets a
++ * context bank of ours when it starts (X1ECdspSmmu.h), so no entry left from before may cover them. All entries are searched, those above
++ * 127 too. An entry that also covers another device is not ours to change: then nothing is written.
++ *
++ * Nothing here touches hardware: the caller supplies the register access, as test_cdsp_stream.cpp does.
++ */
++#pragma once
++
++#include "../native-display/X1EStreamRoute.h"
++
++namespace x1e_cdsp_stream {
++
++using x1e_streams::Change;
++using x1e_streams::kS2cr;
++using x1e_streams::kSmr;
++using x1e_streams::kValid;
++
++static constexpr uint32_t kSelf = 0x0c00u, kSelfMask = 0x20u, kSpan = 0x3fu, kBypass = 1u << 16;
++static constexpr uint32_t kEntry = kValid | kSelfMask << 16 | kSelf;
++static constexpr unsigned kMaxChanges = 16u;
++
++enum class Result : uint8_t { Untried, Ready, Shared, NoEntry, TooMany, Refused, Unsupported };
++
++struct Report {
++    Result result;
++    uint32_t slot;      /* the entry of the firmware's stream */
++    unsigned changes;
++    Change changed[kMaxChanges];
++};
++
++/* The entries as they were, the firmware's last: never two entries for one stream. */
++template <typename Write>
++static inline void undo(const Report &r, Write &&wr)
++{
++    wr(kSmr + 4u * r.slot, 0u);
++    for (unsigned i = 0; i < r.changes; ++i) {
++        wr(kS2cr + 4u * r.changed[i].slot, r.changed[i].s2cr);
++        wr(kSmr + 4u * r.changed[i].slot, r.changed[i].smr);
++    }
++}
++
++template <typename Read, typename Write>
++static inline Report claim(Read &&rd, Write &&wr)
++{
++    Report out = {};
++    const uint32_t idr0 = rd(0x20u), groups = idr0 & 0xffu;
++    out.result = Result::Unsupported;
++    if (!(idr0 & (1u << 27)) || !groups) return out; /* no stream matching */
++
++    uint32_t home = ~0u, spare = ~0u;
++    for (uint32_t i = 0; i < groups; ++i) {
++        const uint32_t smr = rd(kSmr + 4u * i);
++        if (!(smr & kValid)) {
++            if (spare == ~0u && i < x1e_streams::kNewGroups) spare = i;
++            continue;
++        }
++        if ((smr ^ kSelf) & x1e_streams::kIdBits & ~(smr >> 16) & ~kSpan) continue; /* none of the DSP's streams */
++        if ((smr >> 16) & x1e_streams::kIdBits & ~kSpan) {
++            out.result = Result::Shared;
++            out.slot = i;
++            return out;
++        }
++        if (out.changes == kMaxChanges - 1u) {
++            out.result = Result::TooMany;
++            return out;
++        }
++        out.changed[out.changes++] = Change{i, smr, rd(kS2cr + 4u * i)};
++        if (x1e_streams::covers(smr, kSelf)) home = i;
++    }
++    if (home == ~0u) {
++        if (spare == ~0u) {
++            out.result = Result::NoEntry;
++            return out;
++        }
++        home = spare;
++        out.changed[out.changes++] = Change{home, rd(kSmr + 4u * home), rd(kS2cr + 4u * home)};
++    }
++    out.slot = home;
++
++    /* The firmware is running: its stream goes straight from the old entry to the new one. */
++    wr(kS2cr + 4u * home, kBypass);
++    for (unsigned i = 0; i < out.changes; ++i)
++        if (out.changed[i].slot != home) wr(kSmr + 4u * out.changed[i].slot, 0u);
++    wr(kSmr + 4u * home, kEntry);
++    if (rd(kSmr + 4u * home) != kEntry || (rd(kS2cr + 4u * home) & (3u << 16)) != kBypass) {
++        undo(out, wr);
++        out.result = Result::Refused;
++        return out;
++    }
++    out.result = Result::Ready;
++    return out;
++}
++
++} // namespace x1e_cdsp_stream
+diff --git a/tools/stage1-kc/native-cdsp/test_cdsp_adopt.cpp b/tools/stage1-kc/native-cdsp/test_cdsp_adopt.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/stage1-kc/native-cdsp/test_cdsp_adopt.cpp
+@@ -0,0 +1,243 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The driver's side of a DSP that el2boot started: X1ECdspPas.h against memory that looks as tools/stage0-el2/switch/cdsp_start.h leaves it,
++// and a DSP that speaks GLINK. The kernel headers are empty files, what is used of them is below:
++//   d=$(mktemp -d); for h in IOKit/{IOBufferMemoryDescriptor,IODeviceMemory,IOLib,IOLocks,IOService} kern/{clock,thread} libkern/libkern libkern/c++/OSNumber pexpert/pexpert
++//   do mkdir -p $d/$(dirname $h); : > $d/$h.h; done
++//   cc -c ../native-display/Qcom{Glink,Rpmh,Smem,Smp2p}.c
++//   c++ -std=c++20 -DX1E_EL2_NO_PAS=1 -I$d -I../native-display test_cdsp_adopt.cpp Qcom*.o && ./a.out
++#include <cassert>
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <initializer_list>
++
++extern "C" {
++#include "QcomGlink.h"
++#include "QcomRpmh.h"
++#include "QcomSmem.h"
++#include "QcomSmp2p.h"
++}
++
++static void step();
++static void lockTaken();
++static uint64_t gNow = 1;
++
++struct IOLock { bool held; };
++static IOLock *IOLockAlloc() { return new IOLock{}; }
++static void IOLockFree(IOLock *l) { delete l; }
++static bool IOLockTryLock(IOLock *l) { assert(!l->held); l->held = true; lockTaken(); return true; }
++static void IOLockLock(IOLock *l) { (void)IOLockTryLock(l); }
++static void IOLockUnlock(IOLock *l) { assert(l->held); l->held = false; }
++static void *IOMalloc(size_t n) { return malloc(n); }
++static void *IOMallocZero(size_t n) { return calloc(1, n); }
++static void IOFree(void *p, size_t) { free(p); }
++static void IODelay(unsigned) { gNow += 1000; step(); }
++static void IOSleep(unsigned ms) { gNow += ms * 1000000ull; step(); }
++static void IOLog(const char *, ...) {}
++#define mach_absolute_time() gNow
++static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
++#if defined(__linux__)
++static size_t strlcpy(char *to, const char *from, size_t n) { return static_cast<size_t>(snprintf(to, n, "%s", from)); }
++#endif
++
++struct OSObject { virtual ~OSObject() = default; void release() {} };
++struct OSNumber : OSObject {
++    uint64_t v = 0;
++    static OSNumber *withNumber(unsigned long long v, unsigned) { auto *n = new OSNumber; n->v = v; return n; }
++    uint64_t unsigned64BitValue() const { return v; }
++};
++#define OSDynamicCast(type, object) dynamic_cast<type *>(object)
++struct IOService {
++    OSObject *shared = nullptr;
++    static IOService *getPlatform() { static IOService s; return &s; }
++    OSObject *copyProperty(const char *) { return shared; }
++    void setProperty(const char *, OSObject *o) { shared = o; }
++};
++using IOOptionBits = uint32_t;
++enum { kIOMapAnywhere = 1, kIOMapInhibitCache = 2 };
++struct IOBufferMemoryDescriptor : OSObject {};
++struct IOMemoryMap { uint8_t *at; uintptr_t getVirtualAddress() { return reinterpret_cast<uintptr_t>(at); } void release() { delete this; } };
++
++static struct Machine {
++    alignas(8) uint8_t smem[0x200000], ipcc[0x10000], aoss[0x400], rsc[0x10000], db[0x20000], mutex[0x1000];
++    uint32_t cx, mxc, nsp, co0, xo, votes;
++    int lateFifo;
++    bool deaf, dead;
++    QcomGlink dsp;
++    alignas(8) uint8_t dspRx[1024 * 16];
++    bool dspUp, haveDsp;
++} *m;
++
++struct IODeviceMemory {
++    uint8_t *at;
++    static IODeviceMemory *withRange(uint64_t phys, uint64_t size)
++    {
++        const struct { uint64_t phys, size; uint8_t *at; } all[] = {
++            {0xffe00000, sizeof m->smem, m->smem}, {0x408000, sizeof m->ipcc, m->ipcc}, {0xc300000, sizeof m->aoss, m->aoss},
++            {0x17520000, sizeof m->rsc, m->rsc}, {0x81c60000, sizeof m->db, m->db}, {0x1f43000, sizeof m->mutex, m->mutex},
++        };
++        for (auto &w : all) if (w.phys == phys) { assert(size <= w.size); return new IODeviceMemory{w.at}; }
++        assert(!"an address that is none of the driver's");
++        return nullptr;
++    }
++    IOMemoryMap *map(IOOptionBits) { return new IOMemoryMap{at}; }
++    void release() { delete this; }
++};
++
++#if !defined(__aarch64__)
++#define volatile(...) ("")   // __asm__ volatile("dsb sy" ...), no other use has the parenthesis
++#endif
++#include "X1ECdspPas.h"
++#undef volatile
++
++using namespace x1e_cdsp_pas;
++
++static constexpr uint32_t kPart = 0x10000, kToc = 0x200000 - 0x1000;
++enum { CX = 0x30010, MXC = 0x30020, NSP = 0x30030, CO0 = 0x50040, XO = 0x30050 };
++static uint32_t &word(uint8_t *base, uint32_t off) { return *reinterpret_cast<uint32_t *>(base + off); }
++static uint32_t &tcs(uint32_t off) { return word(m->rsc, 0xd00 + off); }
++static QcomSmem smemOf() { return QcomSmem{m->smem, 0x200000}; }
++static uint8_t *itemAt(uint16_t id)
++{
++    QcomSmem s = smemOf();
++    QcomSmemPartition part{};
++    uint32_t at = 0, size = 0;
++    assert(!qcom_smem_partition(&s, QCOM_SMEM_HOST_APPS, 5, &part));
++    return qcom_smem_find(&s, &part, id, &at, &size) ? nullptr : m->smem + at;
++}
++static void make(uint16_t id, uint32_t size)
++{
++    QcomSmem s = smemOf();
++    QcomSmemPartition part{};
++    assert(!qcom_smem_partition(&s, QCOM_SMEM_HOST_APPS, 5, &part) && !qcom_smem_alloc(&s, &part, id, size));
++}
++
++static void dspKick(void *) {}
++static void dspState(void *, QcomGlinkChannel *, int up) { m->dspUp = up; }
++static void dspReceive(void *, QcomGlinkChannel *, const uint8_t *, uint32_t) {}
++static const QcomGlinkClient kDspClient = {dspState, dspReceive};
++
++// The firmware makes its queue and starts to talk long before the driver is there.
++static void dspGlink()
++{
++    make(480, 16384);
++    auto *d = reinterpret_cast<volatile uint32_t *>(itemAt(478));
++    qcom_glink_init(&m->dsp, QcomGlinkFifo{&d[3], &d[2], itemAt(480), 16384}, QcomGlinkFifo{&d[1], &d[0], itemAt(479), 16384}, dspKick, nullptr);
++    assert(qcom_glink_channel(&m->dsp, "fastrpcglink-apps-dsp", 1024u, 16u, m->dspRx, &kDspClient, nullptr, 1));
++    m->haveDsp = true;
++}
++
++static void lockTaken()      // before each vote: what the write to the clear register does
++{
++    const QcomRscLayout l = qcom_rsc_layout(word(m->rsc, 0));
++    tcs(l.irq_status) &= ~tcs(l.irq_clear);
++}
++
++static void step()
++{
++    const QcomRscLayout l = qcom_rsc_layout(word(m->rsc, 0));
++    const uint32_t base = l.tcs_stride;
++    if (tcs(base + l.control) >> 24 & 1) {
++        for (uint32_t i = 0; i < 4; ++i) {
++            if (!(tcs(base + l.cmd_enable) >> i & 1)) continue;
++            const uint32_t where = tcs(base + i * l.cmd_stride + l.cmd_addr), what = tcs(base + i * l.cmd_stride + l.cmd_data);
++            uint32_t *to = where == CX ? &m->cx : where == MXC ? &m->mxc : where == NSP ? &m->nsp : where == CO0 ? &m->co0 : where == XO ? &m->xo : nullptr;
++            assert(to);
++            *to = what;
++        }
++        ++m->votes;
++        tcs(base + l.control) &= ~(1u << 24);
++        tcs(l.irq_status) |= 2;
++    }
++    if (m->lateFifo && !--m->lateFifo) dspGlink();
++    if (m->haveDsp && !m->deaf) while (qcom_glink_poll(&m->dsp) > 0) {}
++}
++
++static void smp2p(uint16_t id, uint16_t me, uint16_t you, const char *name, uint32_t value)
++{
++    QcomSmp2p p{};
++    make(id, QCOM_SMP2P_ITEM_BYTES);
++    qcom_smp2p_init_out(&p, reinterpret_cast<volatile uint32_t *>(itemAt(id)), me, you);
++    const int index = qcom_smp2p_add_entry(&p, name);
++    (void)qcom_smp2p_update(&p, index, ~0u, value);
++}
++
++// ready: the DSP's "slave-kernel"; -1 = it never wrote its item
++static void fresh(int ready, bool booted = true)
++{
++    free(m);
++    m = static_cast<Machine *>(calloc(1, sizeof *m));
++    gPas = PasState{};
++    for (Window *w : {&gSmemW, &gMutexW, &gIpccW, &gAossW, &gRscW}) *w = Window{};
++    gRailsLookedUp = false;
++    word(m->smem, kToc) = 0x434f5424; word(m->smem, kToc + 4) = 1; word(m->smem, kToc + 8) = 1;
++    word(m->smem, kToc + 32) = kPart; word(m->smem, kToc + 36) = 0x10000; word(m->smem, kToc + 44) = 5u << 16; word(m->smem, kToc + 48) = 128;
++    word(m->smem, kPart) = 0x54525024; word(m->smem, kPart + 4) = 5u << 16; word(m->smem, kPart + 8) = 0x10000;
++    word(m->smem, kPart + 12) = 32; word(m->smem, kPart + 16) = 0x10000;
++    word(m->rsc, 0) = 0x30000;
++    word(m->db, 4) = QCOM_CMD_DB_MAGIC;
++    m->db[8] = 3; m->db[12] = 5 * 24; m->db[14] = 5;
++    const struct { const char *name; uint32_t address; } db[] = {{"cx.lvl", CX}, {"mxc.lvl", MXC}, {"nsp.lvl", NSP}, {"CO0", CO0}, {"xo.lvl", XO}};
++    for (uint32_t i = 0; i < 5; ++i) {
++        uint8_t *e = m->db + 144 + 24 * i, *levels = m->db + 144 + 5 * 24 + 8 * i;
++        memcpy(e, db[i].name, strlen(db[i].name));
++        memcpy(e + 16, &db[i].address, 4);
++        e[20] = 8; e[22] = static_cast<uint8_t>(8 * i);
++        levels[2] = 16; levels[4] = 48; levels[6] = 128;
++    }
++    m->cx = m->mxc = m->xo = 3; m->co0 = 0x40000000;                 // as el2boot leaves them
++    if (booted) {
++        smp2p(432, 0, 5, "master-kernel", 0);
++        make(478, 16);
++        make(479, 16384);
++        if (ready >= 0) smp2p(94, 5, 0, "slave-kernel", static_cast<uint32_t>(ready));
++    }
++}
++
++static int up = 0;
++static void state(void *, QcomGlinkChannel *, int now) { up = now; gPas.glinkChanUp = now != 0; }
++static void receive(void *, QcomGlinkChannel *, const uint8_t *, uint32_t) {}
++static const QcomGlinkClient kClient = {state, receive};
++
++int main()
++{
++    assert((m = static_cast<Machine *>(calloc(1, sizeof *m))) && x1ePlatformSharedInit());
++
++    fresh(6);
++    dspGlink();
++    step();                                                          // the DSP has said hello and waits
++    const uint32_t *desc = reinterpret_cast<uint32_t *>(itemAt(478));
++    assert(desc[3] && !desc[2] && firmwareUp() && !m->votes);
++    assert(bringupSync(&kClient, nullptr) == 0 && up && gPas.stage == StGlinkUp && channelUp() && slaveReady());
++    step();
++    while (qcom_glink_poll(&gPas.link->glink) > 0) step();            // its receive buffers
++    assert(m->dspUp);
++    assert(m->cx == 0 && m->nsp == 0 && m->xo == 0 && m->co0 == 0x40000000 && m->mxc == 3 && m->votes == 2);  // MXC is the screen's and the video unit's
++    assert(bringupSync(&kClient, nullptr) == 0 && m->votes == 2);     // asked for again
++    const uint8_t text[4] = {1, 2, 3, 4};
++    assert(qcom_glink_send(&gPas.link->glink, gPas.frpcChan, text, 4) == QcomGlinkOk);
++    char status[1024];
++    assert(formatStatus(status, sizeof status) && strstr(status, "class=OK"));
++    word(itemAt(94), 36) = 7;                                         // it dies later
++    assert(!slaveReady() && !firmwareUp());
++
++    fresh(6); m->lateFifo = 30;                                       // the queue comes late
++    assert(bringupSync(&kClient, nullptr) == 0 && channelUp());
++
++    struct { int ready; bool booted; } off[] = {{-1, true}, {0, true}, {4, true}, {1, true}, {7, true}, {0, false}};
++    for (auto &o : off) {                                             // not started, not ready, crashed, el2boot without dsp=
++        fresh(o.ready, o.booted);
++        assert(!firmwareUp() && bringupSync(&kClient, nullptr) == ENODEV && !channelUp() && gPas.stage < 0);
++        assert(!m->votes && m->cx == 3 && m->mxc == 3);              // nothing given back that nobody asked for
++        assert(strstr(gPas.errClass, o.ready > 0 && (o.ready & 1) ? "FATAL" : "NOT_STARTED"));
++    }
++    fresh(6); word(m->smem, kToc + 44) = 7u << 16;                    // no partition for this processor
++    assert(!firmwareUp() && bringupSync(&kClient, nullptr) == ENODEV && !m->votes);
++    fresh(6); dspGlink(); m->deaf = true;
++    assert(bringupSync(&kClient, nullptr) == ETIMEDOUT && !channelUp() && gNow < 60000000000ull);
++    m->deaf = false;                                                  // the queues hold half a conversation now
++    assert(bringupSync(&kClient, nullptr) == ENODEV && !strcmp(gPas.errClass, "LINK_USED") && !channelUp());
++    puts("cdsp_adopt: ok");
++}
+diff --git a/tools/stage1-kc/native-cdsp/test_cdsp_host.cpp b/tools/stage1-kc/native-cdsp/test_cdsp_host.cpp
+--- a/tools/stage1-kc/native-cdsp/test_cdsp_host.cpp
++++ b/tools/stage1-kc/native-cdsp/test_cdsp_host.cpp
+@@ -104,7 +104,7 @@ static void test_pack_invoke() {
+     args[1].len = 1048576u;
+     args[1].is_mapped = 1u;
+     args[1].mapped_iova = (1ULL << 32) | 0x20000000ULL;
+-    args[1].mapped_page_size = 1048576u;
++    args[1].mapped_page_size = 1048576u + 4096u;
+     args[1].offset = 4096u;
+     // arg[2]: inline out
+     args[2].ptr = out_scalar;
+@@ -138,7 +138,79 @@ static void test_pack_invoke() {
+     printf("[OK] test_pack_invoke\n");
+ }
+ 
++static void test_mapped_ranges() {
++    uint8_t ctrl[4096];
++    X1ECdspPackLayout layout{};
++    X1ECdspMsg msg{};
++    X1ECdspPackArg arg{};
++    const uint64_t base = 0x120000000ULL;
++    const uint32_t input = x1e_cdsp_scalars(0, 0, 1, 0, 0, 0);
++    const uint32_t output = x1e_cdsp_scalars(0, 0, 0, 1, 0, 0);
++    const uint32_t handle = x1e_cdsp_scalars(0, 0, 0, 0, 1, 0);
++    auto pack = [&](uint32_t sc, uint64_t addr = 0x8000, uint32_t cap = 4096) {
++        memset(ctrl, 0xa5, sizeof(ctrl));
++        int rc = x1e_cdsp_pack_invoke(ctrl, addr, cap, 1, 2, 3, 4, sc, &arg, &layout, &msg);
++        if (rc) for (auto b : ctrl) assert(b == 0xa5);
++        return rc;
++    };
++    auto word = [&](unsigned off) {
++        uint64_t value;
++        memcpy(&value, ctrl + off, sizeof(value));
++        return value;
++    };
++    arg.is_mapped = 1;
++    arg.mapped_iova = base;
++    arg.mapped_page_size = 16384;
++    const struct { uint64_t offset, len, first, span; } cases[] = {
++        {0, 4096, 0, 4096}, {1, 4096, 0, 8192}, {4095, 1, 0, 4096},
++        {4095, 2, 0, 8192}, {4096, 1, 4096, 4096}, {4096, 12288, 4096, 12288},
++        {8193, 8191, 8192, 8192}, {16383, 1, 12288, 4096}, {16384, 0, 0, 0},
++    };
++    const uint32_t directions[] = {input, output};
++    for (auto sc : directions) for (auto c : cases) {
++        arg.offset = c.offset;
++        arg.len = c.len;
++        assert(pack(sc) == 0);
++        assert(word(0) == (c.len ? base + c.offset : 0) && word(8) == c.len);
++        assert(word(16) == (c.len ? 1u : 0u));
++        assert(word(24) == (c.len ? base + c.first : 0) && word(32) == c.span);
++    }
++    arg.offset = 4096;
++    arg.len = 1;
++    assert(pack(handle) == 0 && word(0) == (4096ULL << 32));
++    assert(word(24) == base && word(32) == 16384);
++    arg.offset = 16384;
++    assert(pack(input) < 0 && pack(handle) < 0);
++    arg.offset = 8193;
++    arg.len = 8192;
++    assert(pack(output) < 0);
++    arg.offset = UINT64_MAX;
++    arg.len = 0;
++    assert(pack(input) < 0);
++    arg.offset = 1;
++    arg.len = UINT64_MAX;
++    assert(pack(output) < 0);
++    arg.len = 1;
++    arg.mapped_iova = UINT64_MAX - 1;
++    assert(pack(input) < 0);
++    arg.mapped_iova = 0;
++    arg.mapped_page_size = UINT64_MAX;
++    arg.len = UINT64_MAX - 1;
++    assert(pack(input) < 0);
++    arg.len = 1ULL << 32;
++    assert(pack(handle) < 0);
++    arg.offset = arg.len;
++    arg.len = 1;
++    assert(pack(handle) < 0);
++    arg = {};
++    assert(pack(input, UINT64_MAX - 4094) < 0);
++    arg.len = UINT32_MAX - 1024u;
++    assert(pack(input, 0, UINT32_MAX) < 0);
++    puts("[OK] test_mapped_ranges");
++}
++
+ int main() {
++    test_mapped_ranges();
+     test_iova_and_pt();
+     test_pack_invoke();
+     printf("ALL CDSP HOST TESTS PASSED!\n");
+diff --git a/tools/stage1-kc/native-cdsp/test_cdsp_idle_policy.cpp b/tools/stage1-kc/native-cdsp/test_cdsp_idle_policy.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/stage1-kc/native-cdsp/test_cdsp_idle_policy.cpp
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host unit tests for X1ECdspIdlePolicy.h (ASan/UBSan, C++17).
++
++#include "X1ECdspIdlePolicy.h"
++
++#include <assert.h>
++#include <stdio.h>
++
++int main(void)
++{
++    // Hardware IPCC IRQ active -> immediate 500 ms safety sweep regardless of idle_iters
++    assert(x1e_cdsp_idle_wait_ms(true, 0u) == 500u);
++    assert(x1e_cdsp_idle_wait_ms(true, 1u) == 500u);
++    assert(x1e_cdsp_idle_wait_ms(true, 100u) == 500u);
++    assert(x1e_cdsp_idle_wait_ms(true, UINT32_MAX) == 500u);
++
++    // Polling fallback -> smooth exponential backoff 5 -> 10 -> 20 -> 40 -> 80 -> 100 ms
++    assert(x1e_cdsp_idle_wait_ms(false, 0u) == 5u);
++    assert(x1e_cdsp_idle_wait_ms(false, 1u) == 10u);
++    assert(x1e_cdsp_idle_wait_ms(false, 2u) == 20u);
++    assert(x1e_cdsp_idle_wait_ms(false, 3u) == 40u);
++    assert(x1e_cdsp_idle_wait_ms(false, 4u) == 80u);
++    assert(x1e_cdsp_idle_wait_ms(false, 5u) == 100u);
++    assert(x1e_cdsp_idle_wait_ms(false, 6u) == 100u);
++    assert(x1e_cdsp_idle_wait_ms(false, 1000u) == 100u);
++    assert(x1e_cdsp_idle_wait_ms(false, UINT32_MAX) == 100u);
++
++    puts("test_cdsp_idle_policy: all assertions passed");
++    return 0;
++}
+diff --git a/tools/stage1-kc/native-cdsp/test_cdsp_sleep.cpp b/tools/stage1-kc/native-cdsp/test_cdsp_sleep.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/stage1-kc/native-cdsp/test_cdsp_sleep.cpp
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "X1ECdspSleep.h"
++extern "C" {
++#include "QcomGlink.h"
++}
++#include <assert.h>
++#include <stdio.h>
++#include <atomic>
++#include <chrono>
++#include <thread>
++#include <vector>
++
++using x1e_cdsp::SleepState;
++using x1e_cdsp::MethodRef;
++
++template<typename Predicate>
++static void waitFor(Predicate ready) {
++    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    while (!ready()) {
++        assert(std::chrono::steady_clock::now() < end);
++        std::this_thread::yield();
++    }
++}
++
++static void drain(unsigned count) {
++    SleepState pm;
++    std::atomic<unsigned> active{0};
++    std::atomic<bool> finish{false}, waiting{false}, arrived{false};
++    std::vector<std::thread> clients;
++    for (unsigned i = 0; i < count; ++i) {
++        clients.emplace_back([&] {
++            MethodRef call(pm.calls);
++            assert(call.active);
++            ++active;
++            waitFor([&] { return finish.load(); });
++        });
++    }
++    waitFor([&] { return active.load() == count; });
++    assert(pm.begin() && !pm.begin());
++    assert(pm.drained() == (count == 0));
++    std::thread newClient([&] {
++        assert(!pm.calls.enter());
++        waiting = true;
++        waitFor([&] { return pm.calls.enter(); });
++        assert(pm.state() == SleepState::Running);
++        arrived = true;
++        pm.calls.leave();
++    });
++    waitFor([&] { return waiting.load(); });
++    finish = true;
++    for (auto &client : clients) client.join();
++    assert(pm.drained());
++    assert(pm.transport.enter()); // An IRQ already past its entry check.
++    pm.transport.close();
++    assert(!pm.transport.enter() && !pm.park(true));
++    pm.transport.leave();
++    assert(!pm.park(true));
++    pm.pollerParked = true;
++    assert(pm.park(true));
++    assert(!arrived && !pm.calls.enter() && !pm.transport.enter());
++    pm.resume(true);
++    newClient.join();
++    assert(arrived && pm.calls.idle());
++}
++
++static void timeoutAndLateReply() {
++    SleepState pm;
++    assert(pm.calls.enter() && pm.begin());
++    assert(!pm.drained());
++    pm.veto();
++    assert(!pm.calls.enter() && pm.transport.enter());
++    pm.transport.leave();
++    pm.resume(true);
++    pm.dmaTimedOut();
++    pm.dmaTimedOut();
++    pm.calls.leave();
++    // A dead call keeps its mappings but must not block every later sleep.
++    assert(pm.begin() && pm.drained() && pm.pendingDma() == 2);
++    pm.transport.close();
++    assert(pm.park(false));
++    pm.resume(true);
++    assert(pm.pendingDma() == 2);
++    pm.dmaReplied();
++    pm.dmaReplied();
++    assert(pm.pendingDma() == 0);
++}
++
++static void closeWhileParked(bool survives) {
++    SleepState pm;
++    x1e_cdsp::Gate methods;
++    assert(methods.enter()); // Passive NEXT2 holds a client reference only.
++    assert(pm.begin() && pm.drained());
++    pm.transport.close();
++    assert(pm.park(false));
++    methods.close();
++    assert(!methods.enter() && !methods.idle());
++    methods.leave();
++    std::atomic<bool> queued{false}, released{false};
++    std::thread close([&] {
++        assert(methods.idle() && !pm.calls.enter());
++        queued = true;
++        waitFor([&] { return pm.state() == SleepState::Offline || pm.calls.enter(); });
++        if (pm.state() == SleepState::Offline) return;
++        released = true;
++        pm.calls.leave();
++    });
++    waitFor([&] { return queued.load(); });
++    assert(!released);
++    pm.resume(survives);
++    close.join();
++    assert(released == survives);
++    if (!survives) {
++        assert(!pm.begin());
++        pm.resume(true);
++        assert(pm.state() == SleepState::Offline && !pm.calls.enter() && !pm.transport.enter());
++    }
++}
++
++static void concurrentCycles() {
++    SleepState pm;
++    bool sleeping = false;
++    std::atomic<bool> stop{false};
++    std::atomic<unsigned> calls{0}, interrupts{0};
++    auto worker = [&](x1e_cdsp::Gate &gate, std::atomic<unsigned> &visits) {
++        while (!stop.load()) {
++            MethodRef ref(gate);
++            if (ref.active) {
++                assert(!sleeping);
++                ++visits;
++            }
++        }
++    };
++    std::thread caller([&] { worker(pm.calls, calls); });
++    std::thread irq([&] { worker(pm.transport, interrupts); });
++    waitFor([&] { return calls && interrupts; });
++    for (unsigned i = 0; i < 2000; ++i) {
++        assert(pm.begin());
++        waitFor([&] { return pm.drained(); });
++        pm.transport.close();
++        waitFor([&] { return pm.transportIdle(false); });
++        assert(pm.park(false));
++        sleeping = true;
++        assert(!pm.calls.enter() && !pm.transport.enter());
++        sleeping = false;
++        pm.resume(true);
++    }
++    stop = true;
++    caller.join();
++    irq.join();
++}
++
++static void wakePlans() {
++    x1e_cdsp::WakePlan plan;
++    plan.capture(false, false, false, false); // PAS=0, no MMIO at either edge.
++    assert(!plan.probe && !plan.maskSpi && !plan.restoreIrq);
++    plan.capture(true, true, true, true);
++    assert(plan.probe && plan.maskSpi && plan.restoreIrq);
++    plan.capture(true, true, true, false); // tripped / disabled
++    assert(plan.probe && plan.maskSpi && !plan.restoreIrq);
++    plan.capture(true, true, false, false); // polling only
++    assert(plan.probe && !plan.maskSpi && !plan.restoreIrq);
++}
++
++static void readNotification() {
++    uint8_t tx[64]{};
++    uint32_t head = 56, tail = 56, rings = 0;
++    QcomGlink link{};
++    link.tx = {&head, &tail, tx, sizeof(tx)};
++    link.kick_context = &rings;
++    link.kick = [](void *p) { ++*static_cast<uint32_t *>(p); };
++    assert(qcom_glink_request_read(&link) == QcomGlinkNotOpen && !rings);
++    link.version_agreed = 1;
++    assert(qcom_glink_request_read(&link) == QcomGlinkOk);
++    assert(rings == 1 && tx[56] == QCOM_GLINK_READ_NOTIF && head == 0 && tail != head);
++    tail = head;
++    assert(qcom_glink_request_read(&link) == QcomGlinkOk);
++    assert(rings == 2 && head == 8 && tail != head);
++    head = 48;
++    assert(qcom_glink_request_read(&link) == QcomGlinkAgain && rings == 2 && head == 48);
++    link.broken = 1;
++    assert(qcom_glink_request_read(&link) == QcomGlinkNotOpen && rings == 2);
++}
++
++int main() {
++    drain(0);
++    drain(1);
++    drain(8);
++    timeoutAndLateReply();
++    closeWhileParked(true);
++    closeWhileParked(false);
++    concurrentCycles();
++    wakePlans();
++    readNotification();
++    puts("[OK] CDSP sleep gates, veto, delayed DMA, close, failed wake, 2000 cycles, PAS=0, IRQ restore, GLINK");
++}
+diff --git a/tools/stage1-kc/native-cdsp/test_cdsp_stream.cpp b/tools/stage1-kc/native-cdsp/test_cdsp_stream.cpp
+new file mode 100644
+--- /dev/null
++++ b/tools/stage1-kc/native-cdsp/test_cdsp_stream.cpp
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// c++ -std=c++17 -fsanitize=address,undefined test_cdsp_stream.cpp && ./a.out
++#include "X1ECdspStream.h"
++
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <set>
++#include <vector>
++
++using namespace x1e_cdsp_stream;
++
++struct Smmu {
++    std::vector<uint32_t> reg = std::vector<uint32_t>(0x1000);         // by offset
++    uint32_t groups, stuck = 0;
++    unsigned writes = 0;
++    explicit Smmu(uint32_t n) : groups(n) { reg[0x20] = n | 1u << 27 | 1u << 30; }
++    void entry(uint32_t slot, uint32_t id, uint32_t mask, uint32_t s2cr) { reg[kSmr + 4 * slot] = kValid | mask << 16 | id; reg[kS2cr + 4 * slot] = s2cr; }
++    void write(uint32_t off, uint32_t v)
++    {
++        assert((off >= kSmr && off < kSmr + 4 * groups) || (off >= kS2cr && off < kS2cr + 4 * groups));
++        ++writes;
++        if (off != stuck) reg[off] = v;
++        for (uint32_t id = kSelf; id <= kSelf + kSpan; ++id) (void)to(id);     // no moment with two entries for a stream
++    }
++    // What a stream meets: ~0 nothing, otherwise the S2CR. Two entries are a conflict.
++    uint32_t to(uint32_t id)
++    {
++        uint32_t found = ~0u, n = 0;
++        for (uint32_t i = 0; i < groups; ++i)
++            if (x1e_streams::covers(reg[kSmr + 4 * i], id)) { found = reg[kS2cr + 4 * i]; ++n; }
++        assert(n <= 1);
++        return found;
++    }
++    Report run() { return claim([&](uint32_t o) { return reg[o]; }, [&](uint32_t o, uint32_t v) { write(o, v); }); }
++    x1e_streams::Result process(uint32_t id, uint32_t bank)
++    {
++        const x1e_streams::Stream s = {static_cast<uint16_t>(id), 0x20};
++        Change c[x1e_streams::kMaxChanges];
++        unsigned n = 0;
++        return x1e_streams::route([&](uint32_t o) { return reg[o]; }, [&](uint32_t o, uint32_t v) { write(o, v); }, groups, &s, 1, bank, c, n);
++    }
++};
++
++// Everything a started DSP needs: its firmware bypasses, each process can have a bank of its own, the neighbours keep theirs.
++static void works(Smmu &m)
++{
++    static const uint32_t process[] = {0xc01, 0xc02, 0xc03, 0xc04, 0xc05, 0xc06, 0xc07, 0xc08, 0xc0c, 0xc0d, 0xc0e, 0xc0f};
++    std::vector<uint32_t> others;
++    for (uint32_t id = 0xb00; id < 0xe00; ++id) others.push_back(m.to(id));
++    const auto before = m.reg;
++    const Report r = m.run();
++    assert(r.result == Result::Ready && m.to(0xc00) == kBypass && m.to(0xc20) == kBypass);
++    for (uint32_t i = 1; i < 0x20; ++i) assert(m.to(0xc00 + i) == ~0u && m.to(0xc20 + i) == ~0u);
++    const auto claimed = m.reg;
++    uint32_t bank = 20;
++    for (uint32_t id : process) {
++        assert(m.process(id, bank) == x1e_streams::kRouted);
++        assert(m.to(id) == bank && m.to(id | 0x20) == bank && m.to(0xc00) == kBypass);
++        ++bank;
++    }
++    for (uint32_t id = 0xb00; id < 0xe00; ++id) assert((id >= 0xc00 && id < 0xc40) || m.to(id) == others[id - 0xb00]);
++    m.reg = claimed;
++    const Report again = m.run();                                              // a second time changes nothing
++    assert(again.result == Result::Ready && m.reg == claimed);
++    undo(r, [&](uint32_t o, uint32_t v) { m.write(o, v); });
++    assert(m.reg == before);
++}
++
++int main()
++{
++    { Smmu m(154); works(m); }                                                 // Gunyah left nothing
++    { Smmu m(154); m.entry(145, 0x1000, 0x80, 7); m.entry(3, 0xc00, 0x20, 9); works(m); }
++    { Smmu m(154); m.entry(150, 0xc00, 0, 9); m.entry(2, 0xc20, 0, 9); works(m); }
++    { Smmu m(154); m.entry(150, 0xc00, 0x3f, 9); m.entry(2, 0xb00, 0xff, 4); m.entry(5, 0xc40, 0x3f, 5); works(m); }  // one entry for all
++    { Smmu m(128); m.entry(1, 0xc20, 0x1f, 9); m.entry(127, 0xc01, 0x20 & 0, 8); works(m); }
++    { Smmu m(154); for (uint32_t i = 0; i < 12; ++i) m.entry(100 + i, 0xc01 + i, 0, 3); works(m); }
++    {   // no free entry below 128 and none of the DSP's own
++        Smmu m(154);
++        for (uint32_t i = 0; i < 128; ++i) m.entry(i, 0x2000 + i, 0, 1);
++        const auto before = m.reg;
++        assert(m.run().result == Result::NoEntry && !m.writes && m.reg == before);
++    }
++    for (uint32_t mask : {0x40u, 0xffu, 0x7fffu, 0x1000u}) {                   // shared with another device
++        Smmu m(154);
++        m.entry(140, 0xc00, mask, 9);
++        const Report r = m.run();
++        assert(r.result == Result::Shared && r.slot == 140 && !m.writes);
++    }
++    { Smmu m(154); for (uint32_t i = 0; i < 16; ++i) m.entry(i, 0xc00 + i, 0, 9); assert(m.run().result == Result::TooMany && !m.writes); }
++    for (uint32_t base : {kSmr, kS2cr}) {                                      // the register does not take it
++        Smmu m(154);
++        m.entry(9, 0xc00, 0x3f, 9);
++        m.stuck = base + 4 * 9;
++        const auto before = m.reg;
++        assert(m.run().result == Result::Refused && m.reg == before);
++    }
++    { Smmu m(154); m.reg[0x20] &= ~(1u << 27); assert(m.run().result == Result::Unsupported && !m.writes); }
++    srand(1);
++    unsigned ready = 0;
++    for (int n = 0; n < 1000; ++n) {
++        Smmu m(154);
++        std::set<uint32_t> used;
++        for (int i = rand() % 14; i > 0; --i) {
++            const uint32_t mask = rand() & rand() & 0x3f, id = 0xbc0 + (static_cast<uint32_t>(rand()) % 192 & ~mask), slot = static_cast<uint32_t>(rand()) % 154;
++            bool ok = !(m.reg[kSmr + 4 * slot] & kValid);
++            for (uint32_t x = 0xb80; x < 0xd00; ++x) ok = ok && !(x1e_streams::covers(kValid | mask << 16 | id, x) && used.count(x));
++            if (!ok) continue;
++            for (uint32_t x = 0xb80; x < 0xd00; ++x) if (x1e_streams::covers(kValid | mask << 16 | id, x)) used.insert(x);
++            m.entry(slot, id, mask, static_cast<uint32_t>(rand()) % 60);
++        }
++        works(m);
++        ++ready;
++    }
++    printf("cdsp_stream: %u random layouts passed\n", ready);
++}
+diff --git a/tools/stage1-kc/native-display/QcomGlink.c b/tools/stage1-kc/native-display/QcomGlink.c
+--- a/tools/stage1-kc/native-display/QcomGlink.c
++++ b/tools/stage1-kc/native-display/QcomGlink.c
+@@ -113,6 +113,18 @@ static int command(QcomGlink *g, uint16_t cmd, uint16_t param1, uint32_t param2)
+     return tx(g, m, 8, 0, 0);
+ }
+ 
++int qcom_glink_request_read(QcomGlink *g)
++{
++    if (!g || !g->kick || !g->version_agreed || g->broken) return QcomGlinkNotOpen;
++    if (qcom_glink_tx_avail(&g->tx) < 8u) return QcomGlinkAgain;
++    const int rc = command(g, QCOM_GLINK_READ_NOTIF, 0, 0);
++    if (rc == QcomGlinkOk) {
++        g->kick_pending = 0;
++        g->kick(g->kick_context);
++    }
++    return rc;
++}
++
+ void qcom_glink_init(QcomGlink *g, QcomGlinkFifo txf, QcomGlinkFifo rxf, void (*kick)(void *), void *kick_context)
+ {
+     for (size_t i = 0; i < sizeof *g; ++i) ((uint8_t *)g)[i] = 0;
+diff --git a/tools/stage1-kc/native-display/QcomGlink.h b/tools/stage1-kc/native-display/QcomGlink.h
+--- a/tools/stage1-kc/native-display/QcomGlink.h
++++ b/tools/stage1-kc/native-display/QcomGlink.h
+@@ -125,6 +125,9 @@ void qcom_glink_channel_rx_ready(QcomGlink *g, QcomGlinkChannel *channel);
+ /* Sends VERSION (once) and any channel OPEN that is due, then handles every complete message in the receive FIFO. Returns the number of
+  * messages handled or QcomGlinkCorrupt. Rings the remote when anything was written. */
+ int qcom_glink_poll(QcomGlink *g);
++/* With the link owner parked, ring READ_NOTIF and wait for the remote to
++ * advance tx.tail to the new tx.head before issuing any further writes. */
++int qcom_glink_request_read(QcomGlink *g);
+ /* Queues one message on an open channel (single chunk, up to the remote intent size). */
+ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *channel, const void *data, uint32_t length);
+ 
+diff --git a/tools/stage1-kc/native-display/X1EFastRpcStd.h b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+--- a/tools/stage1-kc/native-display/X1EFastRpcStd.h
++++ b/tools/stage1-kc/native-display/X1EFastRpcStd.h
+@@ -37,6 +37,7 @@ extern int x1e_adsp_fw_read(void *handle, uint64_t offset, void *to, size_t leng
+ extern void x1e_adsp_fw_close(void *handle);
+ }
+ 
++#include "X1EPlatformShared.h"
+ #include "X1ESensorSnapshot.h"
+ #include "X1EStreamRoute.h"
+ 
+@@ -247,6 +248,7 @@ static int setupSmmuAndDma()
+     if (!map) return -12;
+ 
+     volatile uint32_t *smmu = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++    X1EStreamLockGuard streams;
+     const uint32_t idr0 = mmioRd32(smmu, 0x20u);
+     const uint32_t idr1 = mmioRd32(smmu, 0x24u);
+     const uint32_t idr2 = mmioRd32(smmu, 0x28u);
+diff --git a/tools/stage1-kc/native-display/X1EPlatformShared.h b/tools/stage1-kc/native-display/X1EPlatformShared.h
+--- a/tools/stage1-kc/native-display/X1EPlatformShared.h
++++ b/tools/stage1-kc/native-display/X1EPlatformShared.h
+@@ -225,6 +225,12 @@ struct X1EScmLockGuard {
+     X1EScmLockGuard &operator=(const X1EScmLockGuard &) = delete;
+ };
+ 
++/* Every driver that takes a context bank and stream entries of the APPS SMMU first looks for free ones, and none knows of the others.
++ * Hold this from the search until the entries are written. It is the lock of the TrustZone calls: without Gunyah there are none. */
++struct X1EStreamLockGuard : X1EScmLockGuard {
++    X1EStreamLockGuard() : X1EScmLockGuard(6u) {}
++};
++
+ struct X1ERpmhLockGuard {
+     X1EPlatformShared *shared = nullptr;
+     IOLock *locked = nullptr;
+diff --git a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+--- a/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
++++ b/tools/stage1-kc/native-gpu/X1EAdrenoService.cpp
+@@ -349,6 +349,58 @@ void x1eAdrenoRecordSurfaceWrites(const uint64_t *pages, uint32_t count, bool co
+     IOSimpleLockUnlock(gScanLock);
+ }
+ 
++// Wait until the GPU has finished every write to part of `md` that was handed to it before this call.
++static IOReturn waitForMemoryWrites(IOMemoryDescriptor *md, uint64_t offset, uint64_t length, uint64_t timeoutNs)
++{
++    if (!md || !length || offset >= md->getLength() || length > md->getLength() - offset)
++        return kIOReturnBadArgument;
++    if (!gScanLock)
++        return kIOReturnNotReady;
++    IOReturn ret = md->prepare();
++    if (ret != kIOReturnSuccess)
++        return ret;
++    uint64_t fences[x1e_gpu::SurfaceFenceTable::kRings] = {};
++    const uint64_t end = offset + length;
++    for (uint64_t at = offset & ~4095ULL; at < end;) {
++        uint64_t pages[64];
++        uint32_t count = 0;
++        while (count < 64u && at < end) {
++            const uint64_t page = md->getPhysicalSegment(at, nullptr, kIOMemoryMapperNone);
++            if (!page) {
++                md->complete();
++                return kIOReturnVMError;
++            }
++            pages[count++] = page & ~4095ULL;
++            at += 4096u;
++        }
++        IOSimpleLockLock(gScanLock);
++        X1EGpuRecoveryStats rec{};
++        x1eGpuGetRecoveryStats(&rec);
++        if (rec.recoveryEpoch)
++            gSurfFence.recordRecovery(rec.recoveryEpoch);
++        for (uint32_t i = 0; i < count; ++i)
++            gSurfFence.raiseToPendingWrite(pages[i], fences);
++        IOSimpleLockUnlock(gScanLock);
++    }
++    md->complete();
++
++    uint64_t limit = 0;
++    nanoseconds_to_absolutetime(timeoutNs, &limit);
++    limit += mach_absolute_time();
++    for (const uint64_t fence : fences) {
++        if (!fence)
++            continue;
++        const uint64_t now = mach_absolute_time();
++        uint64_t left = 0;
++        if (now < limit)
++            absolutetime_to_nanoseconds(limit - now, &left);
++        ret = x1eGpuWaitFence(fence, left);
++        if (ret != kIOReturnSuccess)
++            return ret;
++    }
++    return kIOReturnSuccess;
++}
++
+ class NativeAdrenoGpuPublished : public IOService {
+     OSDeclareDefaultStructors(NativeAdrenoGpuPublished)
+ public:
+@@ -568,6 +620,10 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
+             }
+             return kIOReturnSuccess;
+         }
++        if (functionName->isEqualTo("X1EGpuWaitMemoryWrites")) {   // IOMemoryDescriptor *, offset, length, timeout in ns
++            return waitForMemoryWrites(static_cast<IOMemoryDescriptor *>(param1), reinterpret_cast<uintptr_t>(param2),
++                                       reinterpret_cast<uintptr_t>(param3), reinterpret_cast<uintptr_t>(param4));
++        }
+         if (functionName->isEqualTo("X1EGpuFreqMHz")) {
+             if (!param1) return kIOReturnBadArgument;
+             *static_cast<uint32_t *>(param1) = x1eGmuGetCurMHz();
+diff --git a/tools/stage1-kc/native-gpu/X1ESurfaceFence.h b/tools/stage1-kc/native-gpu/X1ESurfaceFence.h
+--- a/tools/stage1-kc/native-gpu/X1ESurfaceFence.h
++++ b/tools/stage1-kc/native-gpu/X1ESurfaceFence.h
+@@ -196,6 +196,24 @@ public:
+         }
+     }
+ 
++    // Raise `fence` to the newest write each ring may still owe to this page. Unlike query(), which has to be right for a page
++    // the table forgot and so waits for everything, a page no submission named costs nothing: writes that were forgotten are
++    // bounded by the evicted fence of their set, and lists that were cut short by the unmanifested one.
++    void raiseToPendingWrite(uint64_t page, uint64_t (&fence)[kRings]) const
++    {
++        const uint32_t set = setFor(page);
++        const Slot *slot = nullptr;
++        for (uint32_t way = 0; way < kWays; ++way)
++            if (page && fSlots[set * kWays + way].pa == page)
++                slot = &fSlots[set * kWays + way];
++        for (uint32_t r = 0; r < kRings; ++r) {
++            const uint64_t named = slot ? slot->fence[r] : fEvicted[set][r];
++            const uint64_t target = named > fLastUnmanifestedFence[r] ? named : fLastUnmanifestedFence[r];
++            if (target > fence[r])
++                fence[r] = target;
++        }
++    }
++
+     uint64_t overflowFence(uint32_t ringIdx = 0u) const
+     {
+         uint64_t latest = 0;
+diff --git a/tools/stage1-kc/native-gpu/test_scanout_fences.cpp b/tools/stage1-kc/native-gpu/test_scanout_fences.cpp
+--- a/tools/stage1-kc/native-gpu/test_scanout_fences.cpp
++++ b/tools/stage1-kc/native-gpu/test_scanout_fences.cpp
+@@ -168,9 +168,47 @@ static void checkSwapWait()
+     assert(presentLatchExpired(kLatchFlushTicks, 0));
+ }
+ 
++// The exact form used before the NPU reads a surface: never less than the last write, and nothing for untouched pages.
++static void checkPendingWrites()
++{
++    SurfaceFenceTable table;
++    uint64_t last[1024][2]{};
++    uint32_t random = 7;
++    uint64_t fence = 0;
++    auto pending = [&](uint64_t page, uint64_t (&out)[2]) { out[0] = out[1] = 0; table.raiseToPendingWrite(page, out); };
++    uint64_t got[2];
++    const uint64_t one = 5ULL << 12;
++    table.recordSubmit(&one, 1, true, ++fence, 1);
++    pending(one, got);
++    assert(!got[0] && got[1] == 1);
++    pending(6ULL << 12, got);
++    assert(!got[0] && !got[1]);
++    got[0] = 9;                                      // only ever raises
++    table.raiseToPendingWrite(one, got);
++    assert(got[0] == 9 && got[1] == 1);
++    for (int step = 0; step < 50000; ++step) {
++        random = 1664525u * random + 1013904223u;
++        const uint32_t index = random >> 22, ring = (random >> 9) & 1u;
++        const uint64_t page = (index + 100ULL) << 12;
++        last[index][ring] = ++fence;
++        table.recordSubmit(&page, 1, true, fence, ring);
++        const uint32_t probe = (random >> 11) & 1023u;
++        pending((probe + 100ULL) << 12, got);
++        assert(got[0] >= last[probe][0] && got[1] >= last[probe][1]);
++        assert(got[0] <= fence && got[1] <= fence);
++    }
++    table.recordSubmit(nullptr, 0, false, ++fence, 0);   // a list cut short may have written anything
++    pending(77ULL << 30, got);
++    assert(got[0] == fence);
++    table.recordRecovery(1);
++    pending(77ULL << 30, got);
++    assert(got[0] == fence && got[1]);
++}
++
+ int main()
+ {
+     checkTable();
++    checkPendingWrites();
+     checkIncompleteManifest();
+     checkDeadlines();
+     checkSwapWait();
+diff --git a/tools/stage1-kc/native-video/X1EVpu33Engine.h b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+--- a/tools/stage1-kc/native-video/X1EVpu33Engine.h
++++ b/tools/stage1-kc/native-video/X1EVpu33Engine.h
+@@ -1147,6 +1147,7 @@ static bool setupAppsSmmu()
+     if (gVpu.smmuReady) return true;
+     if (!gVpu.smmu.va && !gVpu.smmu.open(kAppsSmmuPhys, kAppsSmmuSize))
+         return false;
++    X1EStreamLockGuard streams;
+ 
+     const uint32_t idr0 = gVpu.smmu.rd32(0x20u);
+     const uint32_t idr1 = gVpu.smmu.rd32(0x24u);

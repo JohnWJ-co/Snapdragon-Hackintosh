@@ -1,0 +1,13 @@
+The NPU driver turns the chip-id of 0040-x1e-ane-user-chip-id.patch on when the NPU answers. A kext may only write what is marked CTLFLAG_KERN.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3734,7 +3734,7 @@
+ static uint32_t x1e_ane_chipid_hits = 0;
+ 
+ SYSCTL_UINT(_debug, OID_AUTO, x1e_ane_chipid,
+-    CTLFLAG_RW | CTLFLAG_LOCKED,
++    CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+     &x1e_ane_chipid_enable, 0,
+     "Return synthetic Apple chip-id on /chosen for non-desktop user processes");
+ SYSCTL_UINT(_debug, OID_AUTO, x1e_ane_chipid_hits,

@@ -439,3 +439,52 @@ sysctl -b debug.x1e_wifi_awdl_stats   # 投送窗口打开时，resident: 一行
 ```
 
 **代价和没有测过的**：投送期间 Wi-Fi 列表可能最多晚 2 分钟更新。`en0` 就在 AWDL 用的 5 GHz 信道上时，搜索期间网络延迟会间歇升高。没有测过：睡眠后投送、`en0` 在其他 5 GHz 信道、与 iPhone 互传、长时间运行、其他机型。
+
+### 10. NPU 怎样启动？（`0065`、`0066`）
+
+NPU 是另一颗 DSP（CDSP）。UEFI 不启动它，切到 EL2 之后 TrustZone 也不再启动它，所以和声音 DSP 一样，由 `el2boot.efi` 在切换前启动，内核只接管已经在运行的固件，不发安全调用。
+
+**编译**：在第 7 条的命令后面加 `--npu <目录>`，目录里放 `cdsp_dtbs.elf` 和 `qccdsp8380.mbn`。用你自己 Windows 里的版本，EL1 装过 NPU 的话，它们在 `/private/var/firmware/qcom/x1e80100/LENOVO/83ED/`。这是联想和高通的文件，不要提交。不加 `--npu`，内核里没有 NPU 驱动，菜单也不变。
+
+`--npu` 做四件事：编入 `X1ECdspNpu` 驱动；把两个固件放进 `adsp` 文件夹；菜单里的 `adsp=` 换成 `dsp=`，表示两颗 DSP 都启动；在 `.adt` 里加 `ane` 节点。没有这个节点，苹果的编译器不认识引擎型号，日志里是 “ANECompiler does not support the … architecture”，模型一个也用不了。
+
+| 部分 | 做什么 |
+| --- | --- |
+| `switch/cdsp_start.h` | UEFI 阶段验证并载入固件；切换前供电、启动，等它报告就绪。任何一步失败都关掉 NPU，照常进系统 |
+| `X1ECdspStream.h` | 固件自己的内存流 `0x0c00` 改成直通，清掉 Gunyah 留给 `0x0c01`–`0x0c3f` 的登记，否则后来的用户进程会撞上重复登记。有登记同时覆盖别的设备时不动任何东西 |
+| `X1ECdspPas.h` | 找到就绪标志后打开消息通道，交还 CX、XO 供电。MXC 不交还：屏幕和视频处理器也靠它 |
+| 流登记锁 | 视频、声音、摄像头、NPU 找空闲登记时互斥，避免同时占用同一项 |
+
+启动时第 8 个位置的色块（第 6、7 块下面，前面有一排小白条）表示 NPU：绿色是在运行，红色是没有启动。
+
+**检查**：驱动不会自动接管，进桌面后手动执行：
+
+```bash
+sudo sysctl debug.x1e_cdsp_pas=2        # 接管，成功后读出来是 11
+sysctl -n debug.x1e_cdsp_pas_status     # class=OK glinkUp=1，stream=1 表示 0x0c00 已直通
+```
+
+通道打开超时后不能再试，要重启（`LINK_USED`）。
+
+接管后用 EL1 的 `x1e-npud` 和 `x1e_npu_bench` 就能计算，两者不用改。接管成功后驱动会打开 `debug.x1e_cdsp_irq` 和 `debug.x1e_cdsp_coherent`，速度才和 EL1 相同。启动参数 `x1e-cdsp-irq=0`、`x1e-cdsp-coherent=0` 可以让它们保持关闭。
+
+`x1e-npud` 建好第一个计算进程后，驱动才登记 `ANEDriver`、`H11ANEIn`，并把 `debug.x1e_ane_chipid` 设为 1（`0066` 允许驱动写它）。系统从这时起能看到神经网络引擎。没有启动 NPU 时系统看不到它，不会反复尝试。
+
+**实测**（83ED，插电，每种设置各一次开机中的一轮测试）：
+
+| `x1e_npu_bench` | EL1（开关打开） | EL2，开关关闭 | EL2，开关打开 |
+| --- | --- | --- | --- |
+| `GEMM_FP16` 1024³（f=0） | 1.05 ms | 2.68 ms | 1.15 ms |
+| `HMX_GEMM_FP16_PREPACK` 1024³ | 1.25 ms | 2.68 ms | 1.09 ms |
+| `EXEC_GRAPH_8LAYER_VTCM` 512³ | 1.14 ms | 1.80 ms | 0.98 ms |
+| `HMX_GEMM_W8A8` 1024³ | 111.65 ms | 114.82 ms | 111.78 ms |
+
+各项误差与 EL1 相同，1024³ 连续 50 次全对，共 13138 次调用 0 次出错。NPU 计算的同时硬解三段视频（H.264、HEVC 10 位、4K AV1 10 位，共 900 帧），画面校验值不变。
+
+**系统使用 NPU**：启动 `x1e-npud`，再用 `x1e-aned` 代替苹果的 `aned`、`aneuserd`，做法和 EL1 相同。实测（83ED，实况文本，两张测试图）：没有 NPU 时识别不出文字，现在与 EL1 的结果逐字节一致，中位 490–500 ms（EL1 约 516 ms），0 次出错；同时硬解三段视频，画面校验值不变。
+
+上面的计算和识别结果，用的是 [JohnWJ-co 的 `npu/enable` 分支](https://github.com/JohnWJ-co/Snapdragon-Hackintosh/tree/npu/enable/tools/cdsp-npu)编出来的 `libx1e_npu_skel.so`、`x1e-npud`、`x1e-aned`（`be81bbd`），不是本仓库 `tools/cdsp-npu` 的版本。本仓库的版本没有在 EL2 上测过。EL1 实测它做 1024³ 时会让 NPU 停止响应，要重启才恢复，原因是矩阵指令的读取跨过了 VTCM 的 4 MB 分界，`npu/enable` 里已修。
+
+**合盖睡眠**：实测 1 次（83ED，插电，`x1e-sleep=1`，合盖 8 分 6 秒）。服务不用重启，醒来后识别结果、视频校验值和 `x1e_npu_bench` 的速度都与睡前相同，累计 2255 次调用 0 次出错。
+
+**没有测过的**：计算进行中合盖、多次合盖、用电池时合盖、功耗、长时间运行和开机自动启动。

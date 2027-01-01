@@ -146,16 +146,21 @@ static inline int adsp_load_image(struct adsp *a, struct adsp_image *i, uint32_t
 	return 1;
 }
 
-static inline volatile uint32_t *adsp_item(struct adsp *a, uint16_t id, uint32_t bytes)
+static inline volatile uint32_t *dsp_item(struct adsp *a, uint16_t pid, uint16_t id, uint32_t bytes)
 {
 	QcomSmem smem = { a->smem, a->smem_bytes };
 	QcomSmemPartition part;
 	uint32_t at, size;
 
-	if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, ADSP_PID, &part) || qcom_smem_find(&smem, &part, id, &at, &size) ||
+	if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, pid, &part) || qcom_smem_find(&smem, &part, id, &at, &size) ||
 	    size < bytes || (at & 3))
 		return NULL;
 	return (volatile uint32_t *)(a->smem + at);
+}
+
+static inline volatile uint32_t *adsp_item(struct adsp *a, uint16_t id, uint32_t bytes)
+{
+	return dsp_item(a, ADSP_PID, id, bytes);
 }
 
 static inline enum adsp_result adsp_prepare(struct adsp *a)
@@ -197,14 +202,14 @@ static inline enum adsp_result adsp_prepare(struct adsp *a)
 	return r;
 }
 
-/* Keeps the DSP's supply up while no firmware asks for it. Level 0 gives the vote back. */
-static inline int adsp_vote(struct adsp *a, uint32_t lcx, uint32_t lmx)
+/* Up to four requests to the power controller in one go. Each replaces what was asked of that address before. */
+static inline int dsp_vote(struct adsp *a, const uint32_t *address, const uint32_t *value, unsigned count)
 {
 	const QcomRscLayout l = qcom_rsc_layout(a->rsc[0]);
 	volatile uint32_t *tcs = a->rsc + ADSP_TCS_BLOCK / 4;
-	const uint32_t bit = 1u << ADSP_TCS, address[2] = { a->lcx, a->lmx }, value[2] = { lcx, lmx };
-	QcomRpmhWrite w[16];
-	unsigned i, n = qcom_rpmh_active_request(&l, ADSP_TCS, address, value, 2, w, 16);
+	const uint32_t bit = 1u << ADSP_TCS;
+	QcomRpmhWrite w[18];
+	unsigned i, n = qcom_rpmh_active_request(&l, ADSP_TCS, address, value, count, w, 18);
 	int done = 0;
 
 	if (!n)
@@ -217,11 +222,19 @@ static inline int adsp_vote(struct adsp *a, uint32_t lcx, uint32_t lmx)
 		a->delay(a->ctx, 500);	/* first: the done bit of the vote before must be gone */
 		done = !!(tcs[l.irq_status / 4] & bit);
 	}
-	n = qcom_rpmh_finish(&l, ADSP_TCS, w, 16);
+	n = qcom_rpmh_finish(&l, ADSP_TCS, w, 18);
 	for (i = 0; i < n; i++)
 		tcs[w[i].offset / 4] = w[i].value;
 	a->votes_done += done;
 	return done;
+}
+
+/* Keeps the DSP's supply up while no firmware asks for it. Level 0 gives the vote back. */
+static inline int adsp_vote(struct adsp *a, uint32_t lcx, uint32_t lmx)
+{
+	const uint32_t address[2] = { a->lcx, a->lmx }, value[2] = { lcx, lmx };
+
+	return dsp_vote(a, address, value, 2);
 }
 
 static inline void adsp_ring(struct adsp *a, uint32_t client, uint32_t signal)
@@ -234,8 +247,8 @@ static inline void adsp_ring_aop(void *context)
 	adsp_ring(context, QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);
 }
 
-/* Tells the always-on processor that the DSP is wanted. Not fatal under EL1 either. */
-static inline void adsp_tell_aop(struct adsp *a)
+/* Tells the always-on processor whether a DSP is wanted. Not fatal under EL1 either. */
+static inline void dsp_tell_aop(struct adsp *a, const char *message)
 {
 	QcomQmp q;
 	unsigned t;
@@ -243,13 +256,18 @@ static inline void adsp_tell_aop(struct adsp *a)
 	qcom_qmp_init(&q, a->aoss, 0x400, adsp_ring_aop, a);
 	for (t = 0; t < 200 && qcom_qmp_step(&q) > 0 && q.state != QcomQmpOpen; t++)
 		a->delay(a->ctx, 5000);
-	if (q.state == QcomQmpOpen && qcom_qmp_send(&q, "{class: image, res: load_state, name: adsp, val: on}") == QcomQmpSending) {
+	if (q.state == QcomQmpOpen && qcom_qmp_send(&q, message) == QcomQmpSending) {
 		for (t = 0; t < 200 && qcom_qmp_step(&q) != QcomQmpOpen; t++)
 			a->delay(a->ctx, 5000);
 		if (q.state != QcomQmpOpen)
 			qcom_qmp_abandon(&q);
 	}
 	a->qmp_state = (uint32_t)q.state;
+}
+
+static inline void adsp_tell_aop(struct adsp *a)
+{
+	dsp_tell_aop(a, "{class: image, res: load_state, name: adsp, val: on}");
 }
 
 static inline enum adsp_result adsp_stop(struct adsp *a, enum adsp_result r)

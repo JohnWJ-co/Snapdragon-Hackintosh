@@ -57,19 +57,32 @@ static void block(int step, uint32_t colour)
 	}
 }
 
-/* One narrow bar more, below the block of step 6. */
-static void tick(void)
+/* One narrow bar more in the row that starts at y0. */
+static void bar(uint32_t n, uint32_t y0)
 {
-	static uint32_t n;
-	uint32_t x, y, x0 = fb_w - 160 + n++ * 10;
+	uint32_t x, y, x0 = fb_w - 160 + n * 10;
 
-	if (!fb || fb_w < 200 || fb_h < 780 || x0 + 7 > fb_w)
+	if (!fb || fb_w < 200 || fb_h < y0 + 50 || x0 + 7 > fb_w)
 		return;
-	for (y = 730; y < 770; y++) {
+	for (y = y0; y < y0 + 40; y++) {
 		for (x = x0; x < x0 + 7; x++)
 			((volatile uint32_t *)fb)[y * fb_stride + x] = WHITE;
 		clear_dcache_range((uint64_t)&fb[y * fb_stride + x0], 7 * 4);
 	}
+}
+
+static void tick(void)
+{
+	static uint32_t n;
+
+	bar(n++, 730);				/* below the block of step 6 */
+}
+
+static void cdsp_tick(void)
+{
+	static uint32_t n;
+
+	bar(n++, 780);				/* above the block of step 8 */
 }
 
 static void fail_reboot(int step)
@@ -121,7 +134,7 @@ static EFI_STATUS clean_loader_memory(void)
 static EFI_STATUS sl_ExitBootServices(EFI_HANDLE image, UINTN key)
 {
 	EFI_STATUS st;
-	int adsp;
+	int adsp, cdsp;
 
 	block(0, WHITE);			/* 1: the kernel is leaving UEFI */
 	st = clean_loader_memory();
@@ -135,6 +148,9 @@ static EFI_STATUS sl_ExitBootServices(EFI_HANDLE image, UINTN key)
 	adsp = el2adsp_switch(tick);
 	if (adsp)				/* 7: the audio DSP: full firmware, UEFI's, none */
 		block(6, adsp == 1 ? GREEN : adsp == -1 ? YELLOW : RED);
+	cdsp = el2cdsp_switch(cdsp_tick);
+	if (cdsp)				/* 8: the compute DSP (NPU): runs, does not */
+		block(8, cdsp == 1 ? GREEN : RED);
 	if (sl_smc(smc_data, SL_CMD_AUTH, pe_data, pe_size, arg_data, arg_size))
 		fail_reboot(3);
 	block(3, YELLOW);			/* 4: AUTH accepted */

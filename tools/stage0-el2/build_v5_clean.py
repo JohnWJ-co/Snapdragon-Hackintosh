@@ -183,6 +183,8 @@ ADSP_FW_FILES = (
     pathlib.Path("/lib/firmware/qcom/x1e80100/LENOVO/83ED/adsp_dtbs.elf"),
     pathlib.Path("/lib/firmware/qcom/x1e80100/LENOVO/83ED/qcadsp8380.mbn"),
 )
+# The compute DSP (NPU) firmware of --npu, in the same directory on the ESP. linux-firmware lacks the first; both are on the Windows partition.
+CDSP_FW_NAMES = ("cdsp_dtbs.elf", "qccdsp8380.mbn")
 WIFI_FW_DIR = pathlib.Path("/lib/firmware/ath12k/WCN7850/hw2.0")
 BT_FW_DIR = pathlib.Path("/lib/firmware/qca")
 
@@ -303,7 +305,7 @@ def toml_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def menu_args(usbc: bool, camera: bool = False) -> str:
+def menu_args(usbc: bool, camera: bool = False, npu: bool = False) -> str:
     """The el2-v5 line of the menu. --usbc: start the full DSP firmware, and turn on USB-C, displays, USB4 and the
     built-in panel's own identity. Three Bluetooth arguments that only repeat the defaults make room for them."""
     line = EL2_V5_ARGS
@@ -313,6 +315,9 @@ def menu_args(usbc: bool, camera: bool = False) -> str:
             line = line.replace(default, "")
         assert line.startswith("el2boot.efi ")
         line = "el2boot.efi adsp=\\EFI\\UniXNU\\EL2B\\adsp" + line[len("el2boot.efi"):] + " x1e-backlight=1 x1e-ext=2 x1e-usb4=7 x1e-dp-auto=3"
+    if npu:
+        line = line.replace("el2boot.efi adsp=", "el2boot.efi dsp=", 1)
+        assert line.startswith("el2boot.efi dsp=")
     if camera:
         line += " x1e-camera=3"
     size = len(line.encode("utf-8"))
@@ -517,6 +522,58 @@ def compile_camera(compile_obj, nroot: pathlib.Path, tree: pathlib.Path, linux: 
     return manifest
 
 
+def compile_npu(compile_obj, nroot: pathlib.Path, tree: pathlib.Path) -> pathlib.Path:
+    """The compute DSP that el2boot starts before the switch: message channel, user processes and their memory.
+    ANEDriver and H11ANEIn stand in for Apple's Neural Engine. The system sees them once a process runs on the DSP."""
+    cdsp_dir = tree / "tools/stage1-kc/native-cdsp"
+    disp_inc = tree / "tools/stage1-kc/native-display"
+    d = nroot / "X1ECdspNpu"
+    d.mkdir(parents=True, exist_ok=True)
+    flags = [f"-I{cdsp_dir}", f"-I{disp_inc}", "-DX1E_EL2_NO_PAS=1"]
+    objs = []
+    for src in (cdsp_dir / "X1ECdspCore.c", *(disp_inc / f"{n}.c" for n in
+                ("X1EFastRpcCore", "QcomGlink", "QcomRpmh", "QcomSmem", "QcomSmp2p", "X1EAdspFw"))):
+        compile_obj(src, d / f"{src.stem}.o", extra_flags=flags, is_c=True)
+        objs.append(str(d / f"{src.stem}.o"))
+    compile_obj(cdsp_dir / "X1ECdspService.cpp", d / "X1ECdspService.o", extra_flags=flags)
+    objs.append(str(d / "X1ECdspService.o"))
+    for obj in objs:
+        text = sp.check_output(["llvm-objdump", "-d", "--no-show-raw-insn", obj], text=True)
+        if re.search(r"\t(smc|hvc)\b", text):
+            sys.exit(f"NPU VIOLATION: secure monitor or hypervisor call in {obj}")
+    (d / "objects.json").write_text(json.dumps(objs, indent=2) + "\n")
+    manifest = d / "X1ECdspNpu.json"
+    manifest.write_text(json.dumps({
+        "name": "X1ECdspNpu",
+        "bundle": "com.x1e.driver.CdspNpu",
+        "version": "1.0.0",
+        "objects": str(d / "objects.json"),
+        "start": "_x1e_cdsp_start",
+        "stop": "_x1e_cdsp_stop",
+        "libraries": {"com.apple.iokit.IOSurface": "1.0"} |
+                     {f"com.apple.kpi.{k}": "18.0.0" for k in ("iokit", "libkern", "mach", "bsd", "private", "unsupported")},
+        "personalities": {
+            "X1ECdspNpu": {
+                "CFBundleIdentifier": "com.x1e.driver.CdspNpu",
+                "IOClass": "X1ECdspNpu",
+                "IOProviderClass": "IOResources",
+                "IOResourceMatch": "IOKit",
+                "IOMatchCategory": "X1ECdspNpu",
+                "IOUserClientClass": "X1ECdspUserClient",
+            },
+            **{name: {
+                "CFBundleIdentifier": "com.x1e.driver.CdspNpu",
+                "IOClass": name,
+                "IOProviderClass": "IOResources",
+                "IOResourceMatch": "IOKit",
+                "IOMatchCategory": name,
+                "IOUserClientClass": "H11ANEInUserClient",
+            } for name in ("H11ANEIn", "ANEDriver")},
+        },
+    }, indent=2) + "\n")
+    return manifest
+
+
 def compile_usb4(compile_obj, nroot: pathlib.Path, tree: pathlib.Path, work: pathlib.Path) -> pathlib.Path:
     kdir = tree / "tools/stage1-kc"
     usb4_dir = kdir / "native-usb4"
@@ -602,6 +659,8 @@ def main() -> None:
     ap.add_argument("--readonly-nvme", action="store_true", help="Compile X1ENVMeBlock with -DX1E_NVME_READONLY=1")
     ap.add_argument("--camera-linux", type=pathlib.Path, metavar="DIR",
                     help="add the front camera (OV02C10); DIR is a Linux source tree, read for its register tables, see tools/stage1-kc/native-camera")
+    ap.add_argument("--npu", type=pathlib.Path, metavar="DIR",
+                    help=f"add the compute DSP (NPU); DIR holds its firmware, {' and '.join(CDSP_FW_NAMES)}, from the machine's own Windows")
     ap.add_argument("--usbc", action="store_true",
                     help="Full display driver (USB-C orientation, external displays, battery), USB4 and sound; needs a tree made with USBC=1 and build/usb4/x1e-usb4-uc.bin")
     ap.add_argument("--out-dir", type=pathlib.Path, default=ROOT / "build/el2-v5-clean")
@@ -624,7 +683,10 @@ def main() -> None:
     laa_prefix = format_laa_prefix(env_vals["X1E_MAC_PREFIX"])
     if args.camera_linux and not args.usbc:
         sys.exit("ERROR: --camera-linux needs --usbc: the change for a system without Gunyah is part of that tree")
-    boot_args = menu_args(args.usbc, args.camera_linux is not None)
+    if args.npu and not args.usbc:
+        sys.exit("ERROR: --npu needs --usbc: el2boot starts both DSPs, and the changes for a system without Gunyah are part of that tree")
+    cdsp_fw = [args.npu.resolve() / n for n in CDSP_FW_NAMES] if args.npu else []
+    boot_args = menu_args(args.usbc, args.camera_linux is not None, args.npu is not None)
     usb_menu_text = build_usb_menu_text(boot_args)
     merged_menu_text = None
     if args.live_menu is not None:
@@ -663,6 +725,7 @@ def main() -> None:
     if args.usbc:
         checks.append(("USB4 microcode", (ROOT / "build/usb4/x1e-usb4-uc.bin").is_file(), "tools/usb4/extract-uc-fw.sh <read-only Windows>/Windows/System32/drivers/QcUsb4Filter8380.sys"))
         checks += [(f"ADSP fw {fw.name}", fw.is_file(), check_firmware_hint(fw)) for fw in ADSP_FW_FILES]
+    checks += [(f"CDSP fw {fw.name}", fw.is_file(), "from the machine's own Windows, see docs/el2-v5/reproducing-from-scratch.md") for fw in cdsp_fw]
     for fw in GPU_FW_FILES:
         checks.append((f"GPU fw {fw.name}", fw.is_file(), check_firmware_hint(fw)))
 
@@ -819,6 +882,9 @@ def main() -> None:
     if args.camera_linux:
         manifests.append(compile_camera(compile_obj, out_dir / "native", v4_dir, args.camera_linux.resolve()))
 
+    if args.npu:
+        manifests.append(compile_npu(compile_obj, out_dir / "native", v4_dir))
+
     ean_strs = sp.check_output(["strings", str(out_dir / "native/X1EEAN/X1EEAN.o")], text=True)
     assert "published IONVRAM resource" in ean_strs, "X1EEAN missing IONVRAM publish!"
     gop_strs = sp.check_output(["strings", str(out_dir / "native/X1EGopDisplay/X1EGopDisplay.o")], text=True)
@@ -843,6 +909,8 @@ def main() -> None:
     optional = {"com.x1e.driver.Usb4"} if args.usbc else set()
     if args.camera_linux:
         optional |= {"com.x1e.driver.Camera"}
+    if args.npu:
+        optional |= {"com.x1e.driver.CdspNpu"}
     expected = EXPECTED_89_MEMBERS | optional
     if have != expected:
         sys.exit(
@@ -874,6 +942,8 @@ def main() -> None:
 
     adt_path = pathlib.Path(f"{kc_out}.adt")
     adt_env = os.environ | {"X1E_MACHINE_ENV": str(args.machine_env.resolve())}
+    if args.npu:
+        adt_env["X1E_KC_PROFILE"] = "26C60"     # adds the "ane" node: Apple's compiler takes the engine's type from it
     sp.run([
         sys.executable, str(ROOT / "tools/stage1-kernel/build_x1e_adt.py"),
         "--for-kc", "--no-ramdisk", "--addon", "--window-gib", "8",
@@ -913,7 +983,7 @@ def main() -> None:
     # Not in the default menu's boot path: the first hardware check, and the DSP firmware of --usbc.
     extra = [(ROOT / "build/el2-build/sltest.efi", "sltest.efi")]
     if args.usbc:
-        extra += [(fw, f"adsp/{fw.name}") for fw in ADSP_FW_FILES]
+        extra += [(fw, f"adsp/{fw.name}") for fw in (*ADSP_FW_FILES, *cdsp_fw)]
     for src, name in extra:
         if src.is_file():
             (stage / name).parent.mkdir(exist_ok=True)
